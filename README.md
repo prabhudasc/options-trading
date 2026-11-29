@@ -2,7 +2,6 @@
 
 A decoupled, real-time quantitative options microstructure engine and institutional dark-mode alerting dashboard for `SPX` and `SPY` 0DTE & 1DTE credit spreads, powered by **ThetaData** (direct v3 Python client, no local Java terminal), **Polars**, **FastAPI**, and **Next.js + TradingView Lightweight Charts**.
 
----
 
 ## Architecture
 
