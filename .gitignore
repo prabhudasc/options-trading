@@ -10,9 +10,7 @@ backend/data/
 *.db-wal
 
 # Environment secrets (keep .env.example template only)
-.env
-.env.*
-!.env.example
+
 
 # Local notes & secret keys
 notes
