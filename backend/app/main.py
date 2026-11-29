@@ -1,0 +1,888 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections import deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from app.alerts import AlertDispatcher
+from app.config import Settings, get_settings
+from app.db import Database
+from app.ingestion import CandleStore, IngestionWorker
+from app.live_alerts import (
+    CENTRAL_TZ,
+    LiveAlertEngine,
+    compute_live_alerts_summary,
+)
+from app.models import (
+    AlertEvent,
+    BlackoutWindow,
+    CandleBar,
+    LiveAlertsSnapshotResponse,
+    LiveFeedToggleRequest,
+    LiveSessionStatus,
+    LongOtmBacktestRequest,
+    LongOtmBacktestResponse,
+    LongOtmRangeBacktestRequest,
+    MarketStatePayload,
+    MockScenario,
+    RawMarketSnapshot,
+    SimControlRequest,
+    SimLiveAlertControlRequest,
+    SimLiveAlertSessionInfo,
+    SimLiveAlertStartRequest,
+    SimRunDetail,
+    SimRunRecord,
+    SimStartRequest,
+    TrackedPosition,
+)
+from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime
+from app.simulation import (
+    SimulationDataError,
+    SimulationManager,
+    ThetaDataHistoricalLoader,
+)
+from app.strategy import (
+    BlackoutConfigLoader,
+    IntradayContextTracker,
+    check_circuit_breakers,
+    check_time_blackout_breakers,
+    compute_position_pnl,
+    evaluate_mechanical_exit,
+    format_exit_alert_copy,
+    format_ticket_alert_copy,
+    is_calm_contango_regime,
+    is_long_option_strategy,
+    select_credit_spread,
+    select_long_otm_option,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+logger = logging.getLogger("zero-dte-engine")
+
+
+class WebSocketHub:
+    """Non-blocking WebSocket broadcaster partitioned by ticker subscription."""
+
+    def __init__(self) -> None:
+        self._connections: dict[WebSocket, str] = {}
+
+    @property
+    def client_count(self) -> int:
+        return len(self._connections)
+
+    async def connect(self, websocket: WebSocket, ticker: str) -> None:
+        await websocket.accept()
+        self._connections[websocket] = ticker.upper()
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        self._connections.pop(websocket, None)
+
+    async def broadcast(self, payload: MarketStatePayload) -> None:
+        if not self._connections:
+            return
+        message = payload.model_dump_json()
+        targets = [
+            ws
+            for ws, sub_ticker in list(self._connections.items())
+            if sub_ticker == payload.ticker.upper()
+        ]
+        if not targets:
+            return
+
+        async def _send_one(ws: WebSocket) -> Optional[WebSocket]:
+            try:
+                await asyncio.wait_for(ws.send_text(message), timeout=2.0)
+                return None
+            except Exception:
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in targets))
+        for dead in results:
+            if dead is not None:
+                self.disconnect(dead)
+
+
+class EngineRuntime:
+    """Coordinates decoupled ingestion, Polars quant evaluation, strategy, DB, webhooks, and WS."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        sim_loader: Optional[ThetaDataHistoricalLoader] = None,
+    ) -> None:
+        self.settings = settings
+        self.db = Database(settings.resolved_database_path)
+        self.alerts = AlertDispatcher(settings, self.db)
+        self.blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        self.candle_store = CandleStore()
+        self.ws_hub = WebSocketHub()
+        self.live_alerts = LiveAlertEngine(
+            settings=settings,
+            db=self.db,
+            blackouts=self.blackouts,
+            candle_store=self.candle_store,
+            alert_dispatcher=self.alerts,
+        )
+        self.simulation = SimulationManager(
+            settings=settings,
+            db=self.db,
+            blackouts=self.blackouts,
+            loader=sim_loader,
+        )
+
+        self._snapshot_queue: asyncio.Queue[RawMarketSnapshot] = asyncio.Queue(maxsize=16)
+        self.ingestion = IngestionWorker(settings, self.candle_store, self._snapshot_queue)
+
+        self.latest_states: dict[str, MarketStatePayload] = {}
+        self._open_positions: dict[int, TrackedPosition] = {}
+        self._emitted_ticket_keys: dict[str, str] = {}
+        self._context_trackers: dict[str, IntradayContextTracker] = {}
+        self._pos_meta: dict[int, dict[str, float]] = {}
+        self._otm_cooldown_until: dict[str, float] = {}
+        self._otm_daily_counts: dict[tuple[str, str], int] = {}
+        self._otm_consecutive_losses: dict[tuple[str, str], int] = {}
+        self._eval_task: Optional[asyncio.Task[None]] = None
+
+    async def start(self) -> None:
+        await self.db.init()
+        await self.alerts.start()
+
+        # Rehydrate open paper positions from SQLite on startup
+        for pos in await self.db.get_open_positions():
+            self._open_positions[pos.id] = pos
+
+        await self.live_alerts.start()
+        self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
+        self.ingestion.start()
+        logger.info("EngineRuntime started (mock_mode=%s)", self.settings.mock_mode)
+
+    async def stop(self) -> None:
+        await self.live_alerts.stop()
+        await self.simulation.shutdown()
+        await self.ingestion.stop()
+        if self._eval_task is not None:
+            self._eval_task.cancel()
+            try:
+                await self._eval_task
+            except asyncio.CancelledError:
+                pass
+            self._eval_task = None
+        await self.alerts.stop()
+        await self.db.close()
+        logger.info("EngineRuntime stopped")
+
+    async def _evaluation_loop(self) -> None:
+        while True:
+            snapshot = await self._snapshot_queue.get()
+            try:
+                await self._process_snapshot(snapshot)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Error processing snapshot for %s: %s", snapshot.ticker, exc)
+            finally:
+                self._snapshot_queue.task_done()
+
+    async def _process_snapshot(self, snapshot: RawMarketSnapshot) -> None:
+        ts_iso = snapshot.timestamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        snap_utc = (
+            snapshot.timestamp.replace(tzinfo=timezone.utc)
+            if snapshot.timestamp.tzinfo is None
+            else snapshot.timestamp.astimezone(timezone.utc)
+        )
+        snap_epoch = float(snap_utc.timestamp())
+
+        # 1. Vectorized Polars GEX + Expected Move + Regime + Intraday Greeks/Structure Tracker
+        tracker = self._context_trackers.get(snapshot.ticker)
+        if tracker is None:
+            tracker = IntradayContextTracker(momentum_lookback=self.settings.momentum_lookback_bars)
+            self._context_trackers[snapshot.ticker] = tracker
+
+        candles = self.candle_store.get_candles(snapshot.ticker, interval="1m")
+        last_candle = candles[-1] if candles else None
+        open_px = last_candle.open if last_candle is not None else snapshot.spot
+        high_px = last_candle.high if last_candle is not None else snapshot.spot
+        low_px = last_candle.low if last_candle is not None else snapshot.spot
+        ctx = tracker.update(
+            timestamp_utc=snap_utc,
+            open_px=open_px,
+            high_px=high_px,
+            low_px=low_px,
+            close_px=snapshot.spot,
+            vix1d=snapshot.vix1d,
+            chain=snapshot.chain,
+        )
+
+        gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
+        regime = evaluate_volatility_regime(gex_metrics.net_gex, snapshot.vix, snapshot.vix1d)
+
+        # 2. Hard Circuit Breakers (time/blackouts block all; TREND_VOLATILE blocks credit spreads)
+        blackout_windows = await self.blackouts.get_windows()
+        time_cb = check_time_blackout_breakers(
+            timestamp_utc=snap_utc,
+            blackout_windows=blackout_windows,
+            simulated_et_override=snapshot.simulated_et_override,
+            force_blackout_reason=snapshot.force_blackout_reason,
+        )
+        circuit_breaker = check_circuit_breakers(
+            timestamp_utc=snap_utc,
+            regime=regime,
+            vix=snapshot.vix,
+            vix1d=snapshot.vix1d,
+            net_gex=gex_metrics.net_gex,
+            blackout_windows=blackout_windows,
+            simulated_et_override=snapshot.simulated_et_override,
+            force_blackout_reason=snapshot.force_blackout_reason,
+        )
+
+        # 3. Mechanical Exit Monitor for active tracked positions of this ticker
+        await self._evaluate_open_positions(snapshot, ts_iso, snap_epoch)
+
+        # 4. Dual-Regime Strategy Selection (Tier 1):
+        #    - When CALM_CONTANGO (VIX1D < VIX & VIX1D < 30), evaluate high-conviction OTM breakouts
+        #      across both POS_GEX & NEG_GEX (max 1 open + cooldown + daily/loss halts).
+        #    - In MEAN_REVERSION (POS_GEX + CALM_CONTANGO), fall back to 10-15 delta Credit Spreads
+        #      whenever no high-conviction OTM breakout triggers.
+        et_date_str = snap_utc.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        daily_key = (snapshot.ticker, et_date_str)
+        active_ticket = None
+        if not time_cb.active:
+            if is_calm_contango_regime(
+                snapshot.vix,
+                snapshot.vix1d,
+                self.settings.long_otm_panic_vix1d_threshold,
+            ):
+                has_open_otm = any(
+                    p.status == "OPEN"
+                    and p.ticker == snapshot.ticker
+                    and is_long_option_strategy(p.strategy)
+                    for p in self._open_positions.values()
+                )
+                in_cooldown = snap_epoch < self._otm_cooldown_until.get(snapshot.ticker, 0.0)
+                daily_count = self._otm_daily_counts.get(daily_key, 0)
+                consecutive_losses = self._otm_consecutive_losses.get(daily_key, 0)
+                if (
+                    not has_open_otm
+                    and not in_cooldown
+                    and daily_count < self.settings.long_otm_max_daily_trades
+                    and consecutive_losses < self.settings.long_otm_max_consecutive_losses
+                ):
+                    active_ticket = select_long_otm_option(
+                        chain=snapshot.chain,
+                        spot=snapshot.spot,
+                        gex=gex_metrics,
+                        momentum=ctx.momentum,
+                        delta_min=self.settings.long_otm_delta_min,
+                        delta_max=self.settings.long_otm_delta_max,
+                        max_spread_ratio=self.settings.long_otm_max_spread_ratio,
+                        take_profit_multiplier=self.settings.long_otm_take_profit_multiplier,
+                        stop_loss_multiplier=self.settings.long_otm_stop_loss_multiplier,
+                        context=ctx,
+                        timestamp_utc=snap_utc,
+                        ticker=snapshot.ticker,
+                        min_conviction_score=self.settings.long_otm_min_conviction_score,
+                        max_theta_15m_pct=self.settings.long_otm_max_theta_15m_pct,
+                        entry_start_et=self.settings.long_otm_entry_start_et,
+                        entry_cutoff_et=self.settings.long_otm_entry_cutoff_et,
+                        min_warmup_bars=self.settings.long_otm_min_warmup_bars,
+                        vix=snapshot.vix,
+                        vix1d=snapshot.vix1d,
+                        panic_vix1d_threshold=self.settings.long_otm_panic_vix1d_threshold,
+                        panic_min_conviction_score=self.settings.long_otm_panic_min_conviction_score,
+                        panic_stop_loss_multiplier=self.settings.long_otm_panic_stop_loss_multiplier,
+                    )
+
+            if active_ticket is None and regime == "MEAN_REVERSION":
+                active_ticket = select_credit_spread(
+                    chain=snapshot.chain,
+                    spot=snapshot.spot,
+                    gex=gex_metrics,
+                    spread_width=self.settings.spread_width_for(snapshot.ticker),
+                    delta_min=self.settings.target_delta_min,
+                    delta_max=self.settings.target_delta_max,
+                    max_spread_ratio=self.settings.max_spread_liquidity_ratio,
+                    take_profit_pct=self.settings.take_profit_pct,
+                    stop_loss_multiplier=self.settings.stop_loss_multiplier,
+                )
+
+        # 5. Deduplicated ticket logging, paper position tracking, and alert dispatch
+        if active_ticket is not None:
+            ticket_key = (
+                f"{snapshot.ticker}:{active_ticket.strategy}:{active_ticket.expiration}:"
+                f"{active_ticket.short_strike}:{active_ticket.long_strike}"
+            )
+            if self._emitted_ticket_keys.get(snapshot.ticker) != ticket_key:
+                self._emitted_ticket_keys[snapshot.ticker] = ticket_key
+                await self.db.log_trade_ticket(
+                    timestamp=ts_iso,
+                    ticker=snapshot.ticker,
+                    ticket=active_ticket,
+                    spot=snapshot.spot,
+                    vix=snapshot.vix,
+                    vix1d=snapshot.vix1d,
+                    net_gex=gex_metrics.net_gex,
+                )
+
+                # Auto-track open paper position if an identical open trade is not already active
+                has_same_open = any(
+                    p.status == "OPEN"
+                    and p.ticker == snapshot.ticker
+                    and p.strategy == active_ticket.strategy
+                    and p.expiration == active_ticket.expiration
+                    and p.short_strike == active_ticket.short_strike
+                    and p.long_strike == active_ticket.long_strike
+                    for p in self._open_positions.values()
+                )
+                if not has_same_open:
+                    pos = await self.db.create_position(snapshot.ticker, active_ticket, ts_iso)
+                    self._open_positions[pos.id] = pos
+                    self._pos_meta[pos.id] = {
+                        "peak_mark": float(pos.entry_credit),
+                        "opened_epoch": snap_epoch,
+                    }
+                    if is_long_option_strategy(active_ticket.strategy):
+                        self._otm_daily_counts[daily_key] = self._otm_daily_counts.get(daily_key, 0) + 1
+
+                alert_title, alert_msg, alert_details = format_ticket_alert_copy(active_ticket)
+                await self.alerts.emit(
+                    AlertEvent(
+                        timestamp=ts_iso,
+                        ticker=snapshot.ticker,
+                        event_type="NEW_TICKET",
+                        strategy=active_ticket.strategy,
+                        title=alert_title,
+                        message=alert_msg,
+                        details=alert_details,
+                    )
+                )
+
+        # 6. Assemble exact WebSocket JSON contract and fan-out asynchronously
+        payload = MarketStatePayload(
+            timestamp=ts_iso,
+            ticker=snapshot.ticker,
+            spot=round(snapshot.spot, 2),
+            vix=round(snapshot.vix, 2),
+            vix1d=round(snapshot.vix1d, 2),
+            regime=regime,
+            gex=gex_metrics,
+            active_ticket=active_ticket,
+            circuit_breaker=circuit_breaker,
+        )
+        self.latest_states[snapshot.ticker] = payload
+        await self.ws_hub.broadcast(payload)
+
+        # 7. Real-time ThetaData Live Alerts tracker (strictly non-mock snapshots)
+        if snapshot.source == "THETADATA":
+            await self.live_alerts.process_snapshot(
+                snapshot,
+                blackout_windows=blackout_windows,
+                greeks_tier=self.ingestion.live_greeks_tier,
+                warmup_feed=self.ingestion.live_feed,
+            )
+
+    async def _evaluate_open_positions(
+        self,
+        snapshot: RawMarketSnapshot,
+        ts_iso: str,
+        snap_epoch: float,
+    ) -> None:
+        ticker_positions = [
+            pos
+            for pos in list(self._open_positions.values())
+            if pos.status == "OPEN" and pos.ticker == snapshot.ticker
+        ]
+        for pos in ticker_positions:
+            meta = self._pos_meta.setdefault(
+                pos.id,
+                {"peak_mark": float(pos.current_mark), "opened_epoch": snap_epoch},
+            )
+            held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
+            current_mark, trigger = evaluate_mechanical_exit(
+                pos,
+                snapshot.chain,
+                peak_mark=meta["peak_mark"],
+                held_minutes=held_minutes,
+                trailing_arm_multiplier=self.settings.long_otm_trailing_arm_multiplier,
+                trailing_pullback_pct=self.settings.long_otm_trailing_pullback_pct,
+                time_stop_minutes=self.settings.long_otm_time_stop_minutes,
+            )
+            meta["peak_mark"] = max(meta["peak_mark"], current_mark)
+            unrealized_pnl, pnl_pct = compute_position_pnl(pos, current_mark)
+
+            if trigger in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TRAILING_STOP", "EXIT_TIME_STOP"):
+                fill_mark = (
+                    min(current_mark, pos.take_profit)
+                    if is_long_option_strategy(pos.strategy) and trigger == "EXIT_TAKE_PROFIT"
+                    else current_mark
+                )
+                exit_pnl, exit_pct = compute_position_pnl(pos, fill_mark)
+                is_win_exit = trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") and exit_pnl >= 0
+                new_status = "CLOSED_TP" if is_win_exit else "CLOSED_SL"
+                alert_event_type = "EXIT_TAKE_PROFIT" if trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") else "EXIT_STOP_LOSS"
+                await self.db.update_position_mark(
+                    pos.id, fill_mark, exit_pnl, exit_pct, status=new_status, closed_at=ts_iso
+                )
+                self._open_positions.pop(pos.id, None)
+                self._pos_meta.pop(pos.id, None)
+                if is_long_option_strategy(pos.strategy):
+                    cd_mins = (
+                        self.settings.long_otm_cooldown_tp_minutes
+                        if exit_pnl >= 0
+                        else self.settings.long_otm_cooldown_sl_minutes
+                    )
+                    self._otm_cooldown_until[pos.ticker] = snap_epoch + cd_mins * 60.0
+                    et_date_str = (
+                        datetime.fromtimestamp(snap_epoch, tz=timezone.utc)
+                        .astimezone(ZoneInfo("America/New_York"))
+                        .date()
+                        .isoformat()
+                    )
+                    loss_key = (pos.ticker, et_date_str)
+                    if exit_pnl < 0:
+                        self._otm_consecutive_losses[loss_key] = (
+                            self._otm_consecutive_losses.get(loss_key, 0) + 1
+                        )
+                    else:
+                        self._otm_consecutive_losses[loss_key] = 0
+
+                exit_title, exit_msg, exit_details = format_exit_alert_copy(
+                    pos, trigger, fill_mark, exit_pnl, exit_pct
+                )
+                exit_details["position_id"] = pos.id
+                await self.alerts.emit(
+                    AlertEvent(
+                        timestamp=ts_iso,
+                        ticker=pos.ticker,
+                        event_type=alert_event_type,
+                        strategy=pos.strategy,
+                        title=exit_title,
+                        message=exit_msg,
+                        details=exit_details,
+                    )
+                )
+            else:
+                updated = pos.model_copy(
+                    update={
+                        "current_mark": current_mark,
+                        "unrealized_pnl": unrealized_pnl,
+                        "pnl_pct_of_max": pnl_pct,
+                    }
+                )
+                self._open_positions[pos.id] = updated
+                await self.db.update_position_mark(pos.id, current_mark, unrealized_pnl, pnl_pct)
+
+    async def manual_close_position(self, position_id: int) -> TrackedPosition:
+        pos = self._open_positions.get(position_id) or await self.db.get_position_by_id(position_id)
+        if pos is None:
+            raise HTTPException(status_code=404, detail="Position not found")
+        if pos.status != "OPEN":
+            return pos
+
+        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self.db.update_position_mark(
+            pos.id,
+            pos.current_mark,
+            pos.unrealized_pnl,
+            pos.pnl_pct_of_max,
+            status="CLOSED_MANUAL",
+            closed_at=ts_iso,
+        )
+        self._open_positions.pop(pos.id, None)
+        closed = pos.model_copy(update={"status": "CLOSED_MANUAL", "closed_at": ts_iso})
+        await self.alerts.emit(
+            AlertEvent(
+                timestamp=ts_iso,
+                ticker=pos.ticker,
+                event_type="MANUAL_CLOSE",
+                strategy=pos.strategy,
+                title="Position Closed Manually",
+                message=(
+                    f"Manually closed {pos.short_strike}/{pos.long_strike} "
+                    f"@ ${pos.current_mark:.2f} (P&L ${pos.unrealized_pnl:+.2f})"
+                ),
+                details={
+                    "position_id": pos.id,
+                    "entry_credit": f"${pos.entry_credit:.2f}",
+                    "exit_mark": f"${pos.current_mark:.2f}",
+                },
+            )
+        )
+        return closed
+
+
+class MockScenarioRequest(BaseModel):
+    scenario: MockScenario
+
+
+def create_app(
+    settings: Optional[Settings] = None,
+    sim_loader: Optional[ThetaDataHistoricalLoader] = None,
+) -> FastAPI:
+    cfg = settings or get_settings()
+    runtime = EngineRuntime(cfg, sim_loader=sim_loader)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.runtime = runtime
+        await runtime.start()
+        try:
+            yield
+        finally:
+            await runtime.stop()
+
+    app = FastAPI(
+        title="0DTE & 1DTE SPX/SPY Quantitative Options Engine",
+        version="1.0.0",
+        lifespan=lifespan,
+    )
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cfg.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/api/health")
+    async def health() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        return {
+            "status": "ok",
+            "mock_mode": rt.settings.mock_mode,
+            "mock_scenario": rt.ingestion.mock_feed.scenario if rt.ingestion.mock_feed else None,
+            "tickers": rt.settings.ticker_list,
+            "ws_clients": rt.ws_hub.client_count,
+            "webhooks_configured": rt.alerts.webhooks_configured,
+        }
+
+    @app.get("/api/state/{ticker}", response_model=MarketStatePayload)
+    async def get_market_state(ticker: str) -> MarketStatePayload:
+        rt: EngineRuntime = app.state.runtime
+        state = rt.latest_states.get(ticker.upper())
+        if state is None:
+            raise HTTPException(status_code=503, detail=f"No market state available yet for {ticker.upper()}")
+        return state
+
+    @app.get("/api/candles/{ticker}", response_model=list[CandleBar])
+    async def get_candles(
+        ticker: str,
+        interval: str = Query(default="1m", pattern="^(1m|5m)$"),
+    ) -> list[CandleBar]:
+        rt: EngineRuntime = app.state.runtime
+        return rt.candle_store.get_candles(ticker.upper(), interval=interval)
+
+    @app.get("/api/tickets")
+    async def get_tickets(limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.db.get_recent_tickets(limit=limit)
+
+    @app.get("/api/positions", response_model=list[TrackedPosition])
+    async def get_positions(limit: int = Query(default=50, ge=1, le=200)) -> list[TrackedPosition]:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.db.get_positions(limit=limit)
+
+    @app.post("/api/positions/{position_id}/close", response_model=TrackedPosition)
+    async def close_position(position_id: int) -> TrackedPosition:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.manual_close_position(position_id)
+
+    @app.get("/api/alerts", response_model=list[AlertEvent])
+    async def get_alerts(limit: int = Query(default=100, ge=1, le=500)) -> list[AlertEvent]:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.db.get_recent_alerts(limit=limit)
+
+    @app.get("/api/live-alerts", response_model=LiveAlertsSnapshotResponse)
+    async def get_live_alerts(
+        date_str: Optional[str] = Query(default=None, alias="date"),
+        ticker: Optional[str] = Query(default=None),
+    ) -> LiveAlertsSnapshotResponse:
+        rt: EngineRuntime = app.state.runtime
+        today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        session_date = (date_str or "").strip() or today_cst
+        alerts = await rt.db.get_live_alerts(trade_date=session_date, ticker=ticker)
+        db_dates = await rt.db.get_live_alert_dates()
+        available_dates = [today_cst, *[d for d in db_dates if d != today_cst]]
+        if session_date not in available_dates:
+            available_dates.append(session_date)
+        return LiveAlertsSnapshotResponse(
+            session_date=session_date,
+            available_dates=available_dates,
+            status=rt.live_alerts.get_status(),
+            summary=compute_live_alerts_summary(alerts),
+            alerts=alerts,
+        )
+
+    @app.post("/api/live-alerts/feed", response_model=LiveSessionStatus)
+    async def toggle_live_alerts_feed(req: LiveFeedToggleRequest) -> LiveSessionStatus:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.live_alerts.set_on_demand_feed(req.enabled)
+
+    @app.websocket("/ws/live-alerts")
+    async def live_alerts_ws(websocket: WebSocket) -> None:
+        rt: EngineRuntime = app.state.runtime
+        await rt.live_alerts.ws_hub.connect(websocket)
+        try:
+            today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+            today_alerts = await rt.db.get_live_alerts(trade_date=today_cst)
+            db_dates = await rt.db.get_live_alert_dates()
+            available_dates = [today_cst, *[d for d in db_dates if d != today_cst]]
+            await websocket.send_json(
+                {
+                    "type": "snapshot",
+                    "session_date": today_cst,
+                    "available_dates": available_dates,
+                    "status": rt.live_alerts.get_status().model_dump(),
+                    "alerts": [a.model_dump() for a in today_alerts],
+                }
+            )
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            rt.live_alerts.ws_hub.disconnect(websocket)
+        except Exception:
+            rt.live_alerts.ws_hub.disconnect(websocket)
+
+    @app.post("/api/simulated-live-alerts/start", response_model=SimLiveAlertSessionInfo)
+    async def start_simulated_live_alerts(req: SimLiveAlertStartRequest) -> SimLiveAlertSessionInfo:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.simulation.start_live_alert_replay(
+                ticker=req.ticker,
+                date_str=req.date,
+                speed=req.speed,
+            )
+        except SimulationDataError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.post(
+        "/api/simulated-live-alerts/{session_id}/control",
+        response_model=SimLiveAlertSessionInfo,
+    )
+    async def control_simulated_live_alerts(
+        session_id: str,
+        req: SimLiveAlertControlRequest,
+    ) -> SimLiveAlertSessionInfo:
+        rt: EngineRuntime = app.state.runtime
+        updated = await rt.simulation.control_live_alert_replay(
+            session_id,
+            action=req.action,
+            speed=req.speed,
+        )
+        if updated is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Simulated Live Alerts session '{session_id}' not found.",
+            )
+        return updated
+
+    @app.websocket("/ws/simulated-live-alerts/{session_id}")
+    async def simulated_live_alerts_ws(websocket: WebSocket, session_id: str) -> None:
+        rt: EngineRuntime = app.state.runtime
+        session = rt.simulation.get_live_alert_session(session_id)
+        await websocket.accept()
+        if session is None:
+            await websocket.close(
+                code=1008,
+                reason=f"Simulated Live Alerts session '{session_id}' is not active",
+            )
+            return
+
+        session.add_subscriber(websocket)
+        try:
+            initial_frame = session.latest_frame or session.build_snapshot_frame("snapshot")
+            await websocket.send_text(initial_frame.model_dump_json())
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            session.remove_subscriber(websocket)
+        except Exception:
+            session.remove_subscriber(websocket)
+
+    @app.get("/api/blackouts", response_model=list[BlackoutWindow])
+    async def get_blackouts() -> list[BlackoutWindow]:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.blackouts.get_windows()
+
+    @app.get("/api/config")
+    async def get_public_config() -> dict:
+        """Return strictly non-secret engine and risk parameters for UI display."""
+        rt: EngineRuntime = app.state.runtime
+        s = rt.settings
+        return {
+            "mock_mode": s.mock_mode,
+            "poll_interval_seconds": s.poll_interval_seconds,
+            "mock_tick_interval_seconds": s.mock_tick_interval_seconds,
+            "tickers": s.ticker_list,
+            "spx_spread_width": s.spx_spread_width,
+            "spy_spread_width": s.spy_spread_width,
+            "target_delta_min": s.target_delta_min,
+            "target_delta_max": s.target_delta_max,
+            "max_spread_liquidity_ratio": s.max_spread_liquidity_ratio,
+            "take_profit_pct": s.take_profit_pct,
+            "stop_loss_multiplier": s.stop_loss_multiplier,
+            "long_otm_delta_min": s.long_otm_delta_min,
+            "long_otm_delta_max": s.long_otm_delta_max,
+            "long_otm_take_profit_multiplier": s.long_otm_take_profit_multiplier,
+            "long_otm_stop_loss_multiplier": s.long_otm_stop_loss_multiplier,
+            "opening_lockout_et": "08:30–09:00 AM CST",
+            "thetadata_configured": bool(s.thetadata_api_key.strip()),
+            "discord_configured": bool(s.discord_webhook_url),
+            "telegram_configured": bool(s.telegram_bot_token and s.telegram_chat_id),
+        }
+
+    # ==========================================================================
+    # Historical Simulation Endpoints (Strictly ThetaData, Isolated SQLite)
+    # ==========================================================================
+
+    @app.post("/api/simulation/start", response_model=SimRunRecord)
+    async def start_simulation(req: SimStartRequest) -> SimRunRecord:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.simulation.start_run(
+                ticker=req.ticker,
+                date_str=req.date,
+                interval=req.interval,
+                speed=req.speed,
+            )
+        except SimulationDataError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.post("/api/backtest/long-otm", response_model=LongOtmBacktestResponse)
+    async def run_long_otm_backtest(req: LongOtmBacktestRequest) -> LongOtmBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.simulation.run_long_otm_backtest(
+                ticker=req.ticker,
+                date_str=req.date,
+                interval=req.interval,
+                regime_mode=req.regime_mode,
+            )
+        except SimulationDataError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    @app.post("/api/backtest/long-otm/range-stream")
+    async def stream_long_otm_range_backtest(req: LongOtmRangeBacktestRequest) -> StreamingResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            t_upper, weekdays = rt.simulation.validate_range_request(
+                ticker=req.ticker,
+                start_date_str=req.start_date,
+                end_date_str=req.end_date,
+            )
+        except SimulationDataError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+        async def _ndjson_stream():
+            async for event in rt.simulation.stream_long_otm_range_backtest(
+                ticker=t_upper,
+                dates=weekdays,
+                interval=req.interval,
+                regime_mode=req.regime_mode,
+            ):
+                yield json.dumps(event) + "\n"
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.post("/api/simulation/{run_id}/control", response_model=SimRunRecord)
+    async def control_simulation(run_id: int, req: SimControlRequest) -> SimRunRecord:
+        rt: EngineRuntime = app.state.runtime
+        updated = await rt.simulation.control_run(run_id, action=req.action, speed=req.speed)
+        if updated is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Simulation run {run_id} is not active in memory. Start a new replay to control playback.",
+            )
+        return updated
+
+    @app.get("/api/simulation/runs", response_model=list[SimRunRecord])
+    async def list_simulation_runs(limit: int = Query(default=20, ge=1, le=100)) -> list[SimRunRecord]:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.db.list_sim_runs(limit=limit)
+
+    @app.get("/api/simulation/runs/{run_id}", response_model=SimRunDetail)
+    async def get_simulation_run_detail(run_id: int) -> SimRunDetail:
+        rt: EngineRuntime = app.state.runtime
+        detail = await rt.simulation.get_run_detail(run_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Simulation run {run_id} not found")
+        return detail
+
+    @app.websocket("/ws/simulation/{run_id}")
+    async def simulation_ws(websocket: WebSocket, run_id: int) -> None:
+        rt: EngineRuntime = app.state.runtime
+        session = rt.simulation.get_session(run_id)
+        await websocket.accept()
+        if session is None:
+            await websocket.close(code=1008, reason=f"Simulation run {run_id} is not active")
+            return
+
+        session.add_subscriber(websocket)
+        try:
+            if session.latest_frame is not None:
+                await websocket.send_text(session.latest_frame.model_dump_json())
+
+            while True:
+                # Keep socket open until client disconnects
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            session.remove_subscriber(websocket)
+        except Exception:
+            session.remove_subscriber(websocket)
+
+    @app.post("/api/mock/scenario")
+    async def set_mock_scenario(req: MockScenarioRequest) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        if not rt.settings.mock_mode or rt.ingestion.mock_feed is None:
+            raise HTTPException(status_code=400, detail="Mock scenarios are only available when MOCK_MODE=true")
+        rt.ingestion.mock_feed.set_scenario(req.scenario)
+        return {"scenario": req.scenario}
+
+    @app.websocket("/ws/market-state")
+    async def market_state_ws(
+        websocket: WebSocket,
+        ticker: str = Query(default="SPX"),
+    ) -> None:
+        rt: EngineRuntime = app.state.runtime
+        sub_ticker = ticker.upper()
+        await rt.ws_hub.connect(websocket, sub_ticker)
+        try:
+            # Hydrate immediately with latest snapshot if already available
+            latest = rt.latest_states.get(sub_ticker)
+            if latest is not None:
+                await websocket.send_text(latest.model_dump_json())
+
+            # Keep socket alive and allow optional client ping/ticker switch messages
+            while True:
+                msg = await websocket.receive_text()
+                if msg.strip().upper() in ("SPX", "SPY"):
+                    sub_ticker = msg.strip().upper()
+                    rt.ws_hub._connections[websocket] = sub_ticker
+                    latest = rt.latest_states.get(sub_ticker)
+                    if latest is not None:
+                        await websocket.send_text(latest.model_dump_json())
+        except WebSocketDisconnect:
+            rt.ws_hub.disconnect(websocket)
+        except Exception:
+            rt.ws_hub.disconnect(websocket)
+
+    return app
+
+
+app = create_app()

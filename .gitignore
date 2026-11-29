@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+.pytest_cache/
+.ruff_cache/
+backend/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Environment secrets (keep .env.example template only)
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!**/.env.example
+
+# Local notes, logs & keys
+notes
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret*
+backend/.venv/
+
+# Node / Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+*.tsbuildinfo
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.running-pids.json

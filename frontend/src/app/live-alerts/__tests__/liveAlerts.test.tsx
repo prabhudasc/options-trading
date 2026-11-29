@@ -1,0 +1,234 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import LiveAlertsPage from "@/app/live-alerts/page";
+import { NAV_SECTIONS } from "@/config/navigation";
+import { getTodayCstDate } from "@/lib/timezone";
+
+class MockWebSocket {
+  static instances: MockWebSocket[] = [];
+  url: string;
+  readyState = 1;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  constructor(url: string) {
+    this.url = url;
+    MockWebSocket.instances.push(this);
+    queueMicrotask(() => {
+      this.onopen?.();
+    });
+  }
+
+  emitJson(payload: unknown) {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  close() {
+    this.readyState = 3;
+    this.onclose?.();
+  }
+}
+
+afterEach(() => {
+  cleanup();
+  MockWebSocket.instances = [];
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
+describe("LiveAlertsPage", () => {
+  it("registers Live Alerts link under Live Desk navigation", () => {
+    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
+    expect(liveDesk).toBeDefined();
+    const item = liveDesk?.items.find((i) => i.href === "/live-alerts");
+    expect(item?.label).toBe("Live Alerts");
+  });
+
+  it("renders exact 8 columns, leaves Exit Price & P/L blank while OPEN, and updates in real time on WS events", async () => {
+    const todayStr = getTodayCstDate();
+    const statusPayload = {
+      active: true,
+      session_date: todayStr,
+      session_window: "08:30 AM – 03:00 PM CST",
+      current_time_cst: "09:42:15 CST",
+      feed_mode: "THETADATA_AUTO",
+      feed_active: true,
+      monitored_tickers: ["SPX", "SPY"],
+      last_poll_at: `${todayStr}T15:42:15Z`,
+      last_error: null,
+      tickers: {
+        SPX: {
+          ticker: "SPX",
+          spot: 5985.4,
+          vix: 16.5,
+          vix1d: 13.2,
+          net_gex: -1500000000,
+          macro_regime: "TREND_VOLATILE",
+          sub_regime: "NEG_GEX + CALM_CONTANGO",
+          warmup_bars: 24,
+          warmup_ready: true,
+          greeks_tier: "all",
+          updated_at: `${todayStr}T15:42:15Z`,
+        },
+      },
+    };
+
+    const initialOpenAlert = {
+      id: 1,
+      trade_date: todayStr,
+      triggered_at: `${todayStr}T15:35:00Z`,
+      ticker: "SPX",
+      strategy: "LONG_CALL",
+      contract: "SPX 6005 C",
+      expiration: todayStr,
+      strike: 6005,
+      delta: 0.3,
+      macro_regime: "TREND_VOLATILE",
+      sub_regime: "NEG_GEX + CALM_CONTANGO",
+      ticker_price_at_alert: 5985.4,
+      entry_price: 4.0,
+      take_profit: 6.0,
+      stop_loss: 2.6,
+      exit_price: null,
+      exit_spot: null,
+      profit_loss: null,
+      profit_loss_pct: null,
+      profit_loss_contract: null,
+      exit_reason: null,
+      closed_at: null,
+      conviction_score: 84,
+      signal_reasons: ["EMA9>21>50", "Mom +1.2ATR"],
+      panic_mode: false,
+      status: "OPEN",
+    };
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        session_date: todayStr,
+        available_dates: [todayStr, "2026-11-20"],
+        status: statusPayload,
+        summary: {
+          total_alerts: 1,
+          open_alerts: 1,
+          closed_alerts: 0,
+          wins: 0,
+          losses: 0,
+          win_rate_pct: 0,
+          net_pnl: 0,
+          net_pnl_contract: 0,
+        },
+        alerts: [initialOpenAlert],
+      }),
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    render(<LiveAlertsPage />);
+
+    // Verify all 8 exact table headers
+    for (const col of [
+      "Date",
+      "Ticker",
+      "Sub Regime",
+      "Macro Regime",
+      "Ticker Price at Alert",
+      "Entry Price",
+      "Exit Price",
+      "Profit / Loss",
+    ]) {
+      expect(await screen.findByRole("columnheader", { name: col })).toBeInTheDocument();
+    }
+
+    // OPEN alert populates entry fields, keeps Exit Price & Profit / Loss as '—'
+    expect(screen.getByText("$5,985.40")).toBeInTheDocument();
+    expect(screen.getByText("$4.00")).toBeInTheDocument();
+    const row1 = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
+    const cells1 = Array.from(row1.querySelectorAll("td"));
+    expect(cells1).toHaveLength(8);
+    expect(cells1[6].textContent?.trim()).toBe("—");
+    expect(cells1[7].textContent?.trim()).toBe("—");
+
+    // Simulate WS alert_created for SPY followed by WS alert_updated closing SPX
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
+    const ws = MockWebSocket.instances[0];
+
+    act(() => {
+      ws.emitJson({
+        type: "snapshot",
+        session_date: todayStr,
+        available_dates: [todayStr, "2026-11-20"],
+        status: statusPayload,
+        alerts: [initialOpenAlert],
+      });
+      ws.emitJson({
+        type: "alert_created",
+        status: statusPayload,
+        alert: {
+          id: 2,
+          trade_date: todayStr,
+          triggered_at: `${todayStr}T15:40:00Z`,
+          ticker: "SPY",
+          strategy: "LONG_PUT",
+          contract: "SPY 595 P",
+          expiration: todayStr,
+          strike: 595,
+          delta: -0.29,
+          macro_regime: "MEAN_REVERSION",
+          sub_regime: "POS_GEX + CALM_CONTANGO",
+          ticker_price_at_alert: 598.1,
+          entry_price: 2.2,
+          take_profit: 3.3,
+          stop_loss: 1.43,
+          exit_price: null,
+          exit_spot: null,
+          profit_loss: null,
+          profit_loss_pct: null,
+          profit_loss_contract: null,
+          exit_reason: null,
+          closed_at: null,
+          conviction_score: 78,
+          signal_reasons: ["VWAP Breakdown"],
+          panic_mode: false,
+          status: "OPEN",
+        },
+      });
+    });
+
+    expect(await screen.findByText(/LONG PUT · 595 P/)).toBeInTheDocument();
+
+    // Update SPX alert as CLOSED TP (+50% cap: $6.00, +$2.00)
+    act(() => {
+      ws.emitJson({
+        type: "alert_updated",
+        status: statusPayload,
+        alert: {
+          ...initialOpenAlert,
+          exit_price: 6.0,
+          exit_spot: 6012.0,
+          profit_loss: 2.0,
+          profit_loss_pct: 50.0,
+          profit_loss_contract: 200.0,
+          exit_reason: "TAKE_PROFIT",
+          closed_at: `${todayStr}T15:45:00Z`,
+          status: "CLOSED",
+        },
+      });
+    });
+
+    const updatedSpxRow = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
+    const updatedCells = Array.from(updatedSpxRow.querySelectorAll("td"));
+    expect(updatedCells[6].textContent).toContain("$6.00");
+    expect(updatedCells[6].textContent).toContain("TP");
+    expect(updatedCells[7].textContent).toContain("+$2.00");
+    expect(updatedCells[7].textContent).toContain("+50.0%");
+
+    // Verify ticker filter works cleanly
+    fireEvent.click(screen.getByRole("button", { name: "SPY" }));
+    expect(screen.queryByText(/LONG CALL · 6005 C/)).not.toBeInTheDocument();
+    expect(screen.getByText(/LONG PUT · 595 P/)).toBeInTheDocument();
+  });
+});

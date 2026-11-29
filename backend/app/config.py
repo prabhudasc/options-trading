@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ROOT = Path(__file__).resolve().parent.parent
+
+
+class Settings(BaseSettings):
+    """Application settings loaded exclusively from environment variables / .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=(BACKEND_ROOT / ".env", BACKEND_ROOT.parent / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # ThetaData credentials (direct connection, no local Java terminal)
+    thetadata_api_key: str = Field(default="", description="ThetaData v3 API key")
+
+    # Mode & polling cadence
+    mock_mode: bool = Field(default=True, description="Replay synthetic data outside market hours")
+    poll_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
+    mock_tick_interval_seconds: float = Field(default=2.0, ge=0.25, le=30.0)
+    tickers: str = Field(default="SPX,SPY")
+
+    # Strategy & risk gatekeeper parameters
+    spx_spread_width: float = Field(default=5.0, gt=0.0)
+    spy_spread_width: float = Field(default=1.0, gt=0.0)
+    target_delta_min: float = Field(default=0.10, gt=0.0, lt=0.50)
+    target_delta_max: float = Field(default=0.15, gt=0.0, lt=0.50)
+    max_spread_liquidity_ratio: float = Field(default=0.15, gt=0.0, le=1.0)
+    take_profit_pct: float = Field(default=0.50, gt=0.0, lt=1.0)
+    stop_loss_multiplier: float = Field(default=2.0, gt=1.0)
+
+    # Long OTM Call/Put parameters (TREND_VOLATILE high-conviction Greeks strategy)
+    long_otm_delta_min: float = Field(default=0.25, gt=0.0, lt=0.50)
+    long_otm_delta_max: float = Field(default=0.35, gt=0.0, lt=0.50)
+    long_otm_max_spread_ratio: float = Field(default=0.10, gt=0.0, le=1.0)
+    long_otm_min_conviction_score: int = Field(default=70, ge=0, le=100)
+    long_otm_max_theta_15m_pct: float = Field(default=0.08, gt=0.0, le=1.0)
+    long_otm_max_daily_trades: int = Field(default=6, ge=1, le=50)
+    long_otm_cooldown_sl_minutes: int = Field(default=15, ge=0, le=120)
+    long_otm_cooldown_tp_minutes: int = Field(default=5, ge=0, le=120)
+    long_otm_entry_start_et: str = Field(default="10:05")
+    long_otm_entry_cutoff_et: str = Field(default="15:15")
+    long_otm_min_warmup_bars: int = Field(default=20, ge=1, le=60)
+    long_otm_max_consecutive_losses: int = Field(default=2, ge=1, le=20)
+    long_otm_panic_vix1d_threshold: float = Field(default=30.0, gt=0.0)
+    long_otm_panic_min_conviction_score: int = Field(default=85, ge=0, le=100)
+    long_otm_panic_stop_loss_multiplier: float = Field(default=0.55, gt=0.0, lt=1.0)
+    long_otm_trailing_arm_multiplier: float = Field(default=1.25, gt=1.0)
+    long_otm_trailing_pullback_pct: float = Field(default=0.20, gt=0.0, lt=1.0)
+    long_otm_time_stop_minutes: int = Field(default=30, ge=0, le=240)
+    long_otm_take_profit_multiplier: float = Field(default=1.50, gt=1.0)
+    long_otm_stop_loss_multiplier: float = Field(default=0.65, gt=0.0, lt=1.0)
+    momentum_lookback_bars: int = Field(default=5, ge=1, le=60)
+
+    # Paths
+    database_path: str = Field(default="data/zero_dte.db")
+    blackouts_config_path: str = Field(default="config/blackouts.json")
+    thetadata_cache_dir: str = Field(default="data/thetadata_cache")
+
+    # Alert webhooks
+    discord_webhook_url: str = Field(default="")
+    telegram_bot_token: str = Field(default="")
+    telegram_chat_id: str = Field(default="")
+
+    # Server & CORS
+    api_host: str = Field(default="0.0.0.0")
+    api_port: int = Field(default=8000)
+    cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
+
+    @property
+    def ticker_list(self) -> List[str]:
+        return [t.strip().upper() for t in self.tickers.split(",") if t.strip()]
+
+    @property
+    def cors_origin_list(self) -> List[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def resolved_database_path(self) -> Path:
+        path = Path(self.database_path)
+        return path if path.is_absolute() else (BACKEND_ROOT / path)
+
+    @property
+    def resolved_blackouts_path(self) -> Path:
+        path = Path(self.blackouts_config_path)
+        return path if path.is_absolute() else (BACKEND_ROOT / path)
+
+    @property
+    def resolved_cache_dir(self) -> Path:
+        path = Path(self.thetadata_cache_dir)
+        return path if path.is_absolute() else (BACKEND_ROOT / path)
+
+    def spread_width_for(self, ticker: str) -> float:
+        return self.spx_spread_width if ticker.upper() == "SPX" else self.spy_spread_width
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()

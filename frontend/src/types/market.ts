@@ -1,0 +1,477 @@
+export type RegimeType = "MEAN_REVERSION" | "TREND_VOLATILE";
+export type StrategyType = "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | "LONG_CALL" | "LONG_PUT";
+export type TicketStatus = "ACTIONABLE" | "BLOCKED" | "MONITORING";
+export type TickerSymbol = "SPX" | "SPY";
+export type CandleInterval = "1m" | "5m";
+export type MockScenario =
+  | "AUTO"
+  | "MEAN_REVERSION"
+  | "TREND_VOLATILE"
+  | "OPENING_LOCKOUT"
+  | "BLACKOUT";
+
+export interface GexProfilePoint {
+  strike: number;
+  net_gex: number;
+}
+
+export interface GexMetrics {
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  profile: GexProfilePoint[];
+}
+
+export interface TradeTicket {
+  strategy: StrategyType;
+  expiration: string;
+  short_strike: number;
+  long_strike: number;
+  short_delta: number;
+  credit: number;
+  max_risk: number;
+  take_profit: number;
+  stop_loss: number;
+  status: TicketStatus;
+  conviction_score?: number | null;
+  signal_reasons?: string[];
+  panic_mode?: boolean;
+}
+
+export interface CircuitBreakerState {
+  active: boolean;
+  reason: string | null;
+}
+
+export interface MarketStatePayload {
+  timestamp: string;
+  ticker: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  regime: RegimeType;
+  gex: GexMetrics;
+  active_ticket: TradeTicket | null;
+  circuit_breaker: CircuitBreakerState;
+}
+
+export interface CandleBar {
+  time: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+export interface TrackedPosition {
+  id: number;
+  ticker: string;
+  strategy: StrategyType;
+  expiration: string;
+  short_strike: number;
+  long_strike: number;
+  short_delta: number;
+  entry_credit: number;
+  max_risk: number;
+  take_profit: number;
+  stop_loss: number;
+  current_mark: number;
+  unrealized_pnl: number;
+  pnl_pct_of_max: number;
+  status: "OPEN" | "CLOSED_TP" | "CLOSED_SL" | "CLOSED_MANUAL";
+  opened_at: string;
+  closed_at: string | null;
+}
+
+export interface AlertEvent {
+  id: number;
+  timestamp: string;
+  ticker: string;
+  event_type: "NEW_TICKET" | "EXIT_TAKE_PROFIT" | "EXIT_STOP_LOSS" | "MANUAL_CLOSE";
+  strategy: StrategyType;
+  title: string;
+  message: string;
+  details: Record<string, string | number>;
+  webhook_sent: boolean;
+}
+
+export interface EngineHealth {
+  status: string;
+  mock_mode: boolean;
+  mock_scenario: MockScenario | null;
+  tickers: string[];
+  ws_clients: number;
+  webhooks_configured: boolean;
+}
+
+export interface BlackoutWindow {
+  name: string;
+  start: string;
+  end: string;
+  enabled: boolean;
+}
+
+export interface EngineRiskConfig {
+  mock_mode: boolean;
+  poll_interval_seconds: number;
+  mock_tick_interval_seconds: number;
+  tickers: string[];
+  spx_spread_width: number;
+  spy_spread_width: number;
+  target_delta_min: number;
+  target_delta_max: number;
+  max_spread_liquidity_ratio: number;
+  take_profit_pct: number;
+  stop_loss_multiplier: number;
+  long_otm_delta_min: number;
+  long_otm_delta_max: number;
+  long_otm_take_profit_multiplier: number;
+  long_otm_stop_loss_multiplier: number;
+  opening_lockout_et: string;
+  thetadata_configured: boolean;
+  discord_configured: boolean;
+  telegram_configured: boolean;
+}
+
+export type SimSpeed = "1x" | "5x" | "15x" | "60x" | "INSTANT";
+export type SimStatus = "IDLE" | "LOADING" | "RUNNING" | "PAUSED" | "COMPLETED" | "ERROR";
+export type SimControlAction = "play" | "pause" | "reset" | "instant";
+
+export interface SimRunRecord {
+  id: number;
+  ticker: string;
+  sim_date: string;
+  interval: CandleInterval;
+  status: SimStatus;
+  total_bars: number;
+  completed_bars: number;
+  total_alerts: number;
+  tp_hits: number;
+  sl_hits: number;
+  net_pnl: number;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface SimFramePayload {
+  run_id: number;
+  status: SimStatus;
+  bar_index: number;
+  total_bars: number;
+  progress_pct: number;
+  speed: SimSpeed;
+  market_state: MarketStatePayload;
+  candle: CandleBar;
+  positions: TrackedPosition[];
+  alerts: AlertEvent[];
+  summary: SimRunRecord;
+}
+
+export interface SimRunDetail {
+  summary: SimRunRecord;
+  positions: TrackedPosition[];
+  alerts: AlertEvent[];
+  candles: CandleBar[];
+  latest_state: MarketStatePayload | null;
+}
+
+export type BacktestRegimeMode =
+  | "CALM_CONTANGO_ONLY"
+  | "TREND_VOLATILE_ONLY"
+  | "SWEET_SPOT_ONLY"
+  | "ALL_REGIMES";
+export type BacktestExitReason =
+  | "TAKE_PROFIT"
+  | "STOP_LOSS"
+  | "TRAILING_STOP"
+  | "TIME_STOP"
+  | "EOD_CLOSE";
+
+export interface BacktestIndicatorPoint {
+  time: number;
+  ema9: number;
+  ema21: number;
+  twap: number;
+}
+
+export interface BacktestSessionLevels {
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+}
+
+export interface LongOtmTradeRow {
+  ticker: string;
+  strategy: "LONG_CALL" | "LONG_PUT";
+  contract: string;
+  expiration: string;
+  strike: number;
+  delta: number;
+  ticker_price_at_alert: number;
+  entry_price: number;
+  exit_price: number;
+  profit_loss: number;
+  profit_loss_pct: number;
+  profit_loss_contract: number;
+  entry_time_et: string;
+  exit_time_et: string;
+  exit_reason: BacktestExitReason;
+  entry_epoch?: number;
+  exit_epoch?: number;
+  exit_spot?: number;
+  conviction_score?: number | null;
+  signal_reasons?: string[];
+  panic_mode?: boolean;
+  regime?: RegimeType | null;
+  sub_regime?: string | null;
+  trade_date?: string | null;
+}
+
+export interface LongOtmBacktestSummary {
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  tp_hits: number;
+  sl_hits: number;
+  trailing_stops?: number;
+  time_stops?: number;
+  eod_closes: number;
+  net_pnl: number;
+  net_pnl_contract: number;
+}
+
+export interface LongOtmBacktestResponse {
+  ticker: string;
+  sim_date: string;
+  interval: CandleInterval;
+  regime_mode: BacktestRegimeMode;
+  total_bars: number;
+  summary: LongOtmBacktestSummary;
+  trades: LongOtmTradeRow[];
+  candles?: CandleBar[];
+  indicators?: BacktestIndicatorPoint[];
+  session_levels?: BacktestSessionLevels | null;
+}
+
+export interface DailyBacktestRow {
+  date: string;
+  status: "ok" | "skipped" | "error";
+  cached: boolean;
+  reason?: string | null;
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  net_pnl: number;
+  net_pnl_contract: number;
+  cumulative_pnl: number;
+  cumulative_pnl_contract: number;
+  dominant_regime?: string | null;
+  dominant_sub_regime?: string | null;
+}
+
+export interface RegimeBreakdownRow {
+  sub_regime: string;
+  regime: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  net_pnl: number;
+  net_pnl_contract: number;
+}
+
+export interface LongOtmRangeBacktestSummary {
+  completed_days: number;
+  skipped_days: number;
+  error_days: number;
+  trading_days_with_trades: number;
+  winning_days: number;
+  losing_days: number;
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  expectancy: number;
+  max_drawdown: number;
+  max_drawdown_contract: number;
+  tp_hits: number;
+  sl_hits: number;
+  trailing_stops: number;
+  time_stops: number;
+  eod_closes: number;
+  net_pnl: number;
+  net_pnl_contract: number;
+}
+
+export type RangeBacktestStreamEvent =
+  | {
+      type: "start";
+      ticker: string;
+      start_date: string;
+      end_date: string;
+      interval: CandleInterval;
+      regime_mode: BacktestRegimeMode;
+      total_days: number;
+      dates: string[];
+    }
+  | {
+      type: "day";
+      index: number;
+      total_days: number;
+      day: DailyBacktestRow;
+      trades: LongOtmTradeRow[];
+    }
+  | {
+      type: "complete";
+      summary: LongOtmRangeBacktestSummary;
+      regime_breakdown: RegimeBreakdownRow[];
+    };
+
+export type LiveAlertStatus = "OPEN" | "CLOSED";
+export type LiveFeedMode = "THETADATA_AUTO" | "THETADATA_ON_DEMAND" | "MOCK_STANDBY";
+
+export interface LiveAlertRecord {
+  id: number;
+  trade_date: string;
+  triggered_at: string;
+  ticker: string;
+  strategy: "LONG_CALL" | "LONG_PUT";
+  contract: string;
+  expiration: string;
+  strike: number;
+  delta: number;
+  macro_regime: RegimeType;
+  sub_regime: string;
+  ticker_price_at_alert: number;
+  entry_price: number;
+  take_profit: number;
+  stop_loss: number;
+  exit_price: number | null;
+  exit_spot: number | null;
+  profit_loss: number | null;
+  profit_loss_pct: number | null;
+  profit_loss_contract: number | null;
+  exit_reason: BacktestExitReason | null;
+  closed_at: string | null;
+  conviction_score: number | null;
+  signal_reasons: string[];
+  panic_mode: boolean;
+  status: LiveAlertStatus;
+}
+
+export interface LiveTickerTelemetry {
+  ticker: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  net_gex: number;
+  macro_regime: RegimeType;
+  sub_regime: string;
+  warmup_bars: number;
+  warmup_ready: boolean;
+  greeks_tier: string | null;
+  updated_at: string;
+}
+
+export interface LiveSessionStatus {
+  active: boolean;
+  session_date: string;
+  session_window: string;
+  current_time_cst: string;
+  feed_mode: LiveFeedMode;
+  feed_active: boolean;
+  monitored_tickers: string[];
+  last_poll_at: string | null;
+  last_error: string | null;
+  tickers: Record<string, LiveTickerTelemetry>;
+}
+
+export interface LiveAlertsSummary {
+  total_alerts: number;
+  open_alerts: number;
+  closed_alerts: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  net_pnl: number;
+  net_pnl_contract: number;
+}
+
+export interface LiveAlertsSnapshotResponse {
+  session_date: string;
+  available_dates: string[];
+  status: LiveSessionStatus;
+  summary: LiveAlertsSummary;
+  alerts: LiveAlertRecord[];
+}
+
+export type LiveAlertsWsMessage =
+  | {
+      type: "snapshot";
+      session_date: string;
+      available_dates: string[];
+      status: LiveSessionStatus;
+      alerts: LiveAlertRecord[];
+    }
+  | {
+      type: "alert_created";
+      alert: LiveAlertRecord;
+      status: LiveSessionStatus;
+    }
+  | {
+      type: "alert_updated";
+      alert: LiveAlertRecord;
+      status: LiveSessionStatus;
+    }
+  | {
+      type: "status";
+      status: LiveSessionStatus;
+    };
+
+export type SimLiveAlertSpeed = "1x" | "5x" | "15x" | "60x";
+export type SimLiveAlertControlAction = "play" | "pause" | "reset";
+export type SimLiveAlertEventType =
+  | "snapshot"
+  | "tick"
+  | "alert_created"
+  | "alert_updated"
+  | "completed"
+  | "error";
+
+export interface SimLiveAlertSessionInfo {
+  session_id: string;
+  ticker: string;
+  sim_date: string;
+  status: SimStatus;
+  speed: SimLiveAlertSpeed;
+  bar_index: number;
+  total_bars: number;
+  progress_pct: number;
+  current_time_cst: string;
+}
+
+export interface SimLiveAlertFramePayload {
+  session_id: string;
+  ticker: string;
+  sim_date: string;
+  status: SimStatus;
+  speed: SimLiveAlertSpeed;
+  bar_index: number;
+  total_bars: number;
+  progress_pct: number;
+  current_time_cst: string;
+  current_timestamp: string;
+  event_type: SimLiveAlertEventType;
+  changed_alert_id: number | null;
+  error_message: string | null;
+  telemetry: LiveTickerTelemetry | null;
+  summary: LiveAlertsSummary;
+  alerts: LiveAlertRecord[];
+}

@@ -1,0 +1,719 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import date, datetime, time, timezone
+from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
+
+import polars as pl
+from fastapi import WebSocket
+
+from app.alerts import AlertDispatcher
+from app.config import Settings
+from app.db import Database
+from app.ingestion import CHAIN_SCHEMA, CandleStore, ThetaDataFeed
+from app.models import (
+    AlertEvent,
+    BacktestExitReason,
+    BlackoutWindow,
+    LiveAlertRecord,
+    LiveAlertsSummary,
+    LiveFeedMode,
+    LiveSessionStatus,
+    LiveTickerTelemetry,
+    RawMarketSnapshot,
+    TrackedPosition,
+)
+from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime
+from app.strategy import (
+    BlackoutConfigLoader,
+    IntradayContextTracker,
+    check_time_blackout_breakers,
+    evaluate_mechanical_exit,
+    format_exit_alert_copy,
+    format_ticket_alert_copy,
+    is_calm_contango_regime,
+    is_panic_volatility,
+    select_long_otm_option,
+)
+
+logger = logging.getLogger(__name__)
+
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+SESSION_START_CST = time(8, 30, 0)
+SESSION_END_CST = time(15, 0, 0)
+
+_TRIGGER_TO_REASON: dict[str, BacktestExitReason] = {
+    "EXIT_TAKE_PROFIT": "TAKE_PROFIT",
+    "EXIT_STOP_LOSS": "STOP_LOSS",
+    "EXIT_TRAILING_STOP": "TRAILING_STOP",
+    "EXIT_TIME_STOP": "TIME_STOP",
+}
+
+
+def is_active_live_session(ts_utc: datetime) -> bool:
+    """Return True iff timestamp falls inside active US trading hours (08:30–15:00 CST, Mon–Fri)."""
+    aware = ts_utc.replace(tzinfo=timezone.utc) if ts_utc.tzinfo is None else ts_utc.astimezone(timezone.utc)
+    local = aware.astimezone(CENTRAL_TZ)
+    if local.weekday() >= 5:
+        return False
+    local_t = local.time()
+    return SESSION_START_CST <= local_t < SESSION_END_CST
+
+
+def _parse_iso_epoch(ts_iso: str) -> float:
+    try:
+        dt = datetime.fromisoformat(ts_iso.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return float(dt.timestamp())
+    except ValueError:
+        return 0.0
+
+
+def compute_live_alerts_summary(alerts: list[LiveAlertRecord]) -> LiveAlertsSummary:
+    """Compute aggregate metrics for a set of live alert records (realized P&L from closed trades)."""
+    open_count = sum(1 for a in alerts if a.status == "OPEN")
+    closed = [a for a in alerts if a.status == "CLOSED" and a.profit_loss is not None]
+    wins = sum(1 for a in closed if (a.profit_loss or 0.0) > 0.0)
+    losses = sum(1 for a in closed if (a.profit_loss or 0.0) <= 0.0)
+    net_pnl = round(sum(float(a.profit_loss or 0.0) for a in closed), 2)
+    win_rate = round((wins / len(closed)) * 100.0, 1) if closed else 0.0
+    return LiveAlertsSummary(
+        total_alerts=len(alerts),
+        open_alerts=open_count,
+        closed_alerts=len(closed),
+        wins=wins,
+        losses=losses,
+        win_rate_pct=win_rate,
+        net_pnl=net_pnl,
+        net_pnl_contract=round(net_pnl * 100.0, 2),
+    )
+
+
+class LiveAlertWebSocketHub:
+    """Non-blocking WebSocket broadcaster for `/ws/live-alerts` clients."""
+
+    def __init__(self) -> None:
+        self._connections: set[WebSocket] = set()
+
+    @property
+    def client_count(self) -> int:
+        return len(self._connections)
+
+    async def connect(self, websocket: WebSocket) -> None:
+        await websocket.accept()
+        self._connections.add(websocket)
+
+    def disconnect(self, websocket: WebSocket) -> None:
+        self._connections.discard(websocket)
+
+    async def broadcast_json(self, payload: dict[str, Any]) -> None:
+        if not self._connections:
+            return
+        targets = list(self._connections)
+
+        async def _send_one(ws: WebSocket) -> Optional[WebSocket]:
+            try:
+                await asyncio.wait_for(ws.send_json(payload), timeout=2.0)
+                return None
+            except Exception:
+                return ws
+
+        results = await asyncio.gather(*(_send_one(ws) for ws in targets))
+        for dead in results:
+            if dead is not None:
+                self.disconnect(dead)
+
+
+class LiveAlertEngine:
+    """Real-time ThetaData OTM Call/Put alert engine scoped to 08:30 AM – 03:00 PM CST."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        blackouts: BlackoutConfigLoader,
+        candle_store: CandleStore,
+        alert_dispatcher: Optional[AlertDispatcher] = None,
+        on_demand_feed_factory: Optional[Callable[[], ThetaDataFeed]] = None,
+    ) -> None:
+        self._settings = settings
+        self._db = db
+        self._blackouts = blackouts
+        self._candle_store = candle_store
+        self._alerts = alert_dispatcher
+        self._on_demand_feed_factory = on_demand_feed_factory
+
+        self.ws_hub = LiveAlertWebSocketHub()
+
+        self._live_candle_store = CandleStore()
+        self._context_trackers: dict[str, IntradayContextTracker] = {}
+        self._warmup_seeded: set[tuple[str, str]] = set()
+
+        self._open_alerts: dict[int, LiveAlertRecord] = {}
+        self._open_meta: dict[int, dict[str, float]] = {}
+        self._cooldown_until: dict[str, float] = {}
+        self._daily_counts: dict[tuple[str, str], int] = {}
+        self._consecutive_losses: dict[tuple[str, str], int] = {}
+
+        self._ticker_telemetry: dict[str, LiveTickerTelemetry] = {}
+        self._last_poll_at: Optional[str] = None
+        self._last_error: Optional[str] = None
+
+        self._on_demand_enabled: bool = False
+        self._on_demand_task: Optional[asyncio.Task[None]] = None
+        self._eod_task: Optional[asyncio.Task[None]] = None
+
+    async def start(self) -> None:
+        """Rehydrate open live alerts & today's risk counters from SQLite and start EOD watchdog."""
+        open_rows = await self._db.get_open_live_alerts()
+        self._open_alerts.clear()
+        self._open_meta.clear()
+        for row in open_rows:
+            self._open_alerts[row.id] = row
+            self._open_meta[row.id] = {
+                "peak_mark": float(row.entry_price),
+                "last_mark": float(row.entry_price),
+                "last_spot": float(row.ticker_price_at_alert),
+                "opened_epoch": _parse_iso_epoch(row.triggered_at),
+            }
+
+        today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        todays_rows = await self._db.get_live_alerts(trade_date=today_cst, limit=500)
+        self._daily_counts.clear()
+        self._consecutive_losses.clear()
+        for row in sorted(todays_rows, key=lambda r: r.id):
+            key = (row.ticker.upper(), row.trade_date)
+            self._daily_counts[key] = self._daily_counts.get(key, 0) + 1
+            if row.status == "CLOSED" and row.profit_loss is not None:
+                if row.profit_loss < 0.0:
+                    self._consecutive_losses[key] = self._consecutive_losses.get(key, 0) + 1
+                else:
+                    self._consecutive_losses[key] = 0
+
+        if self._eod_task is None or self._eod_task.done():
+            self._eod_task = asyncio.create_task(self._eod_watchdog_loop(), name="live-alerts-eod-watchdog")
+
+    async def stop(self) -> None:
+        self._on_demand_enabled = False
+        for task in (self._on_demand_task, self._eod_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._on_demand_task = None
+        self._eod_task = None
+
+    def get_feed_mode(self) -> LiveFeedMode:
+        if not self._settings.mock_mode:
+            return "THETADATA_AUTO"
+        if self._on_demand_enabled:
+            return "THETADATA_ON_DEMAND"
+        return "MOCK_STANDBY"
+
+    def get_status(self, now_utc: Optional[datetime] = None) -> LiveSessionStatus:
+        ref_utc = now_utc or datetime.now(timezone.utc)
+        aware = ref_utc.replace(tzinfo=timezone.utc) if ref_utc.tzinfo is None else ref_utc.astimezone(timezone.utc)
+        local = aware.astimezone(CENTRAL_TZ)
+        feed_mode = self.get_feed_mode()
+        return LiveSessionStatus(
+            active=is_active_live_session(aware),
+            session_date=local.date().isoformat(),
+            session_window="08:30 AM – 03:00 PM CST",
+            current_time_cst=local.strftime("%H:%M:%S CST"),
+            feed_mode=feed_mode,
+            feed_active=feed_mode in ("THETADATA_AUTO", "THETADATA_ON_DEMAND"),
+            monitored_tickers=self._settings.ticker_list,
+            last_poll_at=self._last_poll_at,
+            last_error=self._last_error,
+            tickers=dict(self._ticker_telemetry),
+        )
+
+    async def set_on_demand_feed(self, enabled: bool) -> LiveSessionStatus:
+        """Start or stop on-demand real ThetaData polling when running in MOCK_MODE=true."""
+        if not self._settings.mock_mode:
+            status = self.get_status()
+            await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
+            return status
+
+        if enabled:
+            self._on_demand_enabled = True
+            self._last_error = None
+            if self._on_demand_task is None or self._on_demand_task.done():
+                self._on_demand_task = asyncio.create_task(
+                    self._on_demand_poll_loop(),
+                    name="live-alerts-thetadata-ondemand",
+                )
+        else:
+            self._on_demand_enabled = False
+            if self._on_demand_task is not None:
+                self._on_demand_task.cancel()
+                try:
+                    await self._on_demand_task
+                except asyncio.CancelledError:
+                    pass
+                self._on_demand_task = None
+
+        status = self.get_status()
+        await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
+        return status
+
+    async def _eod_watchdog_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.sleep(15.0)
+                await self.close_expired_session_alerts(datetime.now(timezone.utc))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("LiveAlerts EOD watchdog error: %s", exc)
+
+    async def _on_demand_poll_loop(self) -> None:
+        feed = (
+            self._on_demand_feed_factory()
+            if self._on_demand_feed_factory is not None
+            else ThetaDataFeed(self._settings, self._live_candle_store)
+        )
+        tickers = self._settings.ticker_list
+        logger.info("Started on-demand ThetaData Live Alerts poll loop for %s", tickers)
+
+        try:
+            while self._on_demand_enabled:
+                now_utc = datetime.now(timezone.utc)
+                local_cst = now_utc.astimezone(CENTRAL_TZ)
+                if is_active_live_session(now_utc):
+                    try:
+                        for sym in tickers:
+                            await self._ensure_warmup_seeded(sym, local_cst.date(), feed)
+                        snapshots = await feed.next_snapshots(tickers)
+                        for snap in snapshots:
+                            await self.process_snapshot(
+                                snap,
+                                greeks_tier=feed.greeks_tier,
+                            )
+                        sleep_for = self._settings.poll_interval_seconds
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self._last_error = str(exc)
+                        logger.warning("Live Alerts on-demand ThetaData poll error: %s", exc)
+                        await self.ws_hub.broadcast_json(
+                            {"type": "status", "status": self.get_status(datetime.now(timezone.utc)).model_dump()}
+                        )
+                        sleep_for = max(5.0, self._settings.poll_interval_seconds)
+                else:
+                    await self.close_expired_session_alerts(now_utc)
+                    sleep_for = 5.0
+
+                await asyncio.sleep(sleep_for)
+        except asyncio.CancelledError:
+            raise
+
+    async def _ensure_warmup_seeded(
+        self,
+        ticker: str,
+        trade_date_cst: date,
+        feed: Optional[ThetaDataFeed],
+    ) -> None:
+        t_upper = ticker.upper()
+        date_key = (t_upper, trade_date_cst.isoformat())
+        if date_key in self._warmup_seeded:
+            return
+        self._warmup_seeded.add(date_key)
+
+        tracker = self._context_trackers.get(t_upper)
+        if tracker is None:
+            tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
+            self._context_trackers[t_upper] = tracker
+
+        if tracker._bar_count >= self._settings.long_otm_min_warmup_bars or feed is None:
+            return
+
+        bars = await feed.get_intraday_ohlc_today(t_upper, trade_date_cst)
+        if not bars:
+            return
+
+        empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
+        for dt_utc, open_px, high_px, low_px, close_px in bars:
+            tracker.update(
+                timestamp_utc=dt_utc,
+                open_px=open_px,
+                high_px=high_px,
+                low_px=low_px,
+                close_px=close_px,
+                vix1d=0.0,
+                chain=empty_chain,
+            )
+            self._live_candle_store.update_tick(t_upper, dt_utc, close_px)
+
+    @staticmethod
+    def _build_temp_position(alert: LiveAlertRecord, last_mark: float) -> TrackedPosition:
+        return TrackedPosition(
+            id=alert.id,
+            ticker=alert.ticker,
+            strategy=alert.strategy,
+            expiration=alert.expiration,
+            short_strike=alert.strike,
+            long_strike=alert.strike,
+            short_delta=alert.delta,
+            entry_credit=alert.entry_price,
+            max_risk=alert.entry_price,
+            take_profit=alert.take_profit,
+            stop_loss=alert.stop_loss,
+            current_mark=last_mark,
+            unrealized_pnl=0.0,
+            pnl_pct_of_max=0.0,
+            status="OPEN",
+            opened_at=alert.triggered_at,
+            closed_at=None,
+        )
+
+    async def _finalize_alert_exit(
+        self,
+        alert: LiveAlertRecord,
+        *,
+        fill_price: float,
+        exit_spot: float,
+        exit_reason: BacktestExitReason,
+        closed_utc: datetime,
+    ) -> LiveAlertRecord:
+        exit_px = round(max(0.0, fill_price), 2)
+        pnl = round(exit_px - alert.entry_price, 2)
+        pnl_pct = round((pnl / alert.entry_price) * 100.0, 1) if alert.entry_price > 0 else 0.0
+        pnl_contract = round(pnl * 100.0, 2)
+        closed_iso = closed_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        snap_epoch = float(closed_utc.astimezone(timezone.utc).timestamp())
+
+        closed_row = await self._db.close_live_alert(
+            alert.id,
+            exit_price=exit_px,
+            exit_spot=exit_spot,
+            profit_loss=pnl,
+            profit_loss_pct=pnl_pct,
+            profit_loss_contract=pnl_contract,
+            exit_reason=exit_reason,
+            closed_at=closed_iso,
+        )
+
+        self._open_alerts.pop(alert.id, None)
+        self._open_meta.pop(alert.id, None)
+
+        cd_mins = (
+            self._settings.long_otm_cooldown_tp_minutes
+            if pnl >= 0.0
+            else self._settings.long_otm_cooldown_sl_minutes
+        )
+        self._cooldown_until[alert.ticker.upper()] = snap_epoch + cd_mins * 60.0
+        loss_key = (alert.ticker.upper(), alert.trade_date)
+        if pnl < 0.0:
+            self._consecutive_losses[loss_key] = self._consecutive_losses.get(loss_key, 0) + 1
+        else:
+            self._consecutive_losses[loss_key] = 0
+
+        if self._alerts is not None and exit_reason != "EOD_CLOSE":
+            trigger_map = {
+                "TAKE_PROFIT": "EXIT_TAKE_PROFIT",
+                "STOP_LOSS": "EXIT_STOP_LOSS",
+                "TRAILING_STOP": "EXIT_TRAILING_STOP",
+                "TIME_STOP": "EXIT_TIME_STOP",
+            }
+            trig = trigger_map.get(exit_reason, "EXIT_STOP_LOSS")
+            temp_pos = self._build_temp_position(alert, exit_px)
+            exit_title, exit_msg, exit_details = format_exit_alert_copy(
+                temp_pos, trig, exit_px, pnl, pnl_pct  # type: ignore[arg-type]
+            )
+            exit_details["live_alert_id"] = closed_row.id
+            await self._alerts.emit(
+                AlertEvent(
+                    timestamp=closed_iso,
+                    ticker=closed_row.ticker,
+                    event_type="EXIT_TAKE_PROFIT" if exit_reason in ("TAKE_PROFIT", "TRAILING_STOP") else "EXIT_STOP_LOSS",
+                    strategy=closed_row.strategy,
+                    title=exit_title,
+                    message=exit_msg,
+                    details=exit_details,
+                )
+            )
+
+        await self.ws_hub.broadcast_json(
+            {
+                "type": "alert_updated",
+                "alert": closed_row.model_dump(),
+                "status": self.get_status(closed_utc).model_dump(),
+            }
+        )
+        return closed_row
+
+    async def close_expired_session_alerts(self, now_utc: datetime) -> list[LiveAlertRecord]:
+        """Close any OPEN live alerts whose CST trading session (08:30–15:00 CST) has ended."""
+        aware = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
+        local_cst = aware.astimezone(CENTRAL_TZ)
+        local_date_str = local_cst.date().isoformat()
+        local_t = local_cst.time()
+
+        closed_items: list[LiveAlertRecord] = []
+        for alert in list(self._open_alerts.values()):
+            expired = (alert.trade_date < local_date_str) or (
+                alert.trade_date == local_date_str and local_t >= SESSION_END_CST
+            )
+            if not expired:
+                continue
+            meta = self._open_meta.get(alert.id, {})
+            last_mark = float(meta.get("last_mark", alert.entry_price))
+            last_spot = float(meta.get("last_spot", alert.ticker_price_at_alert))
+            closed_row = await self._finalize_alert_exit(
+                alert,
+                fill_price=last_mark,
+                exit_spot=last_spot,
+                exit_reason="EOD_CLOSE",
+                closed_utc=aware,
+            )
+            closed_items.append(closed_row)
+        return closed_items
+
+    async def process_snapshot(
+        self,
+        snapshot: RawMarketSnapshot,
+        blackout_windows: Optional[list[BlackoutWindow]] = None,
+        greeks_tier: Optional[str] = None,
+        warmup_feed: Optional[ThetaDataFeed] = None,
+    ) -> None:
+        """Process a live ThetaData snapshot for Live Alerts (ignores MOCK snapshots)."""
+        if snapshot.source != "THETADATA":
+            return
+
+        snap_utc = (
+            snapshot.timestamp.replace(tzinfo=timezone.utc)
+            if snapshot.timestamp.tzinfo is None
+            else snapshot.timestamp.astimezone(timezone.utc)
+        )
+        ts_iso = snap_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        snap_epoch = float(snap_utc.timestamp())
+        local_cst = snap_utc.astimezone(CENTRAL_TZ)
+        trade_date_cst = local_cst.date().isoformat()
+        t_upper = snapshot.ticker.upper()
+
+        self._last_poll_at = ts_iso
+        self._last_error = None
+
+        if warmup_feed is not None and is_active_live_session(snap_utc):
+            await self._ensure_warmup_seeded(t_upper, local_cst.date(), warmup_feed)
+
+        self._live_candle_store.update_tick(t_upper, snap_utc, snapshot.spot)
+        candles = self._live_candle_store.get_candles(t_upper, interval="1m")
+        if not candles:
+            candles = self._candle_store.get_candles(t_upper, interval="1m")
+        last_candle = candles[-1] if candles else None
+        open_px = last_candle.open if last_candle is not None else snapshot.spot
+        high_px = last_candle.high if last_candle is not None else snapshot.spot
+        low_px = last_candle.low if last_candle is not None else snapshot.spot
+
+        tracker = self._context_trackers.get(t_upper)
+        if tracker is None:
+            tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
+            self._context_trackers[t_upper] = tracker
+
+        ctx = tracker.update(
+            timestamp_utc=snap_utc,
+            open_px=open_px,
+            high_px=high_px,
+            low_px=low_px,
+            close_px=snapshot.spot,
+            vix1d=snapshot.vix1d,
+            chain=snapshot.chain,
+        )
+
+        gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
+        macro_regime = evaluate_volatility_regime(gex_metrics.net_gex, snapshot.vix, snapshot.vix1d)
+        entry_panic = is_panic_volatility(
+            snapshot.vix,
+            snapshot.vix1d,
+            self._settings.long_otm_panic_vix1d_threshold,
+        )
+        sub_regime = (
+            f"{'NEG_GEX' if gex_metrics.net_gex < 0.0 else 'POS_GEX'} + "
+            f"{'PANIC_VOL' if entry_panic else 'CALM_CONTANGO'}"
+        )
+
+        self._ticker_telemetry[t_upper] = LiveTickerTelemetry(
+            ticker=t_upper,
+            spot=round(snapshot.spot, 2),
+            vix=round(snapshot.vix, 2),
+            vix1d=round(snapshot.vix1d, 2),
+            net_gex=round(gex_metrics.net_gex, 2),
+            macro_regime=macro_regime,
+            sub_regime=sub_regime,
+            warmup_bars=ctx.bar_count,
+            warmup_ready=ctx.bar_count >= self._settings.long_otm_min_warmup_bars,
+            greeks_tier=greeks_tier,
+            updated_at=ts_iso,
+        )
+
+        emitted_alert_event = False
+
+        # 1. Reprice & evaluate exits for any OPEN live alerts on this ticker
+        open_for_ticker = [a for a in list(self._open_alerts.values()) if a.ticker == t_upper]
+        for alert in open_for_ticker:
+            meta = self._open_meta.setdefault(
+                alert.id,
+                {
+                    "peak_mark": float(alert.entry_price),
+                    "last_mark": float(alert.entry_price),
+                    "last_spot": float(alert.ticker_price_at_alert),
+                    "opened_epoch": _parse_iso_epoch(alert.triggered_at) or snap_epoch,
+                },
+            )
+            held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
+            temp_pos = self._build_temp_position(alert, float(meta["last_mark"]))
+            current_mark, trigger = evaluate_mechanical_exit(
+                temp_pos,
+                snapshot.chain,
+                peak_mark=meta["peak_mark"],
+                held_minutes=held_minutes,
+                trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
+                trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                time_stop_minutes=self._settings.long_otm_time_stop_minutes,
+            )
+            meta["peak_mark"] = max(meta["peak_mark"], current_mark)
+            meta["last_mark"] = current_mark
+            meta["last_spot"] = snapshot.spot
+
+            session_ended = (trade_date_cst > alert.trade_date) or (
+                trade_date_cst == alert.trade_date and local_cst.time() >= SESSION_END_CST
+            )
+            if trigger in _TRIGGER_TO_REASON or session_ended:
+                exit_reason: BacktestExitReason = (
+                    _TRIGGER_TO_REASON[trigger] if trigger in _TRIGGER_TO_REASON else "EOD_CLOSE"
+                )
+                # Option 1: cap limit TP fill at target price (+50%)
+                fill_price = (
+                    min(current_mark, alert.take_profit)
+                    if exit_reason == "TAKE_PROFIT"
+                    else current_mark
+                )
+                await self._finalize_alert_exit(
+                    alert,
+                    fill_price=fill_price,
+                    exit_spot=snapshot.spot,
+                    exit_reason=exit_reason,
+                    closed_utc=snap_utc,
+                )
+                emitted_alert_event = True
+
+        # 2. Scan for a new OTM LONG_CALL / LONG_PUT alert ONLY during active session (08:30–15:00 CST)
+        if is_active_live_session(snap_utc):
+            windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
+            time_cb = check_time_blackout_breakers(
+                timestamp_utc=snap_utc,
+                blackout_windows=windows,
+                simulated_et_override=snapshot.simulated_et_override,
+                force_blackout_reason=snapshot.force_blackout_reason,
+            )
+            has_open = any(a.ticker == t_upper and a.status == "OPEN" for a in self._open_alerts.values())
+            in_cooldown = snap_epoch < self._cooldown_until.get(t_upper, 0.0)
+            daily_key = (t_upper, trade_date_cst)
+            daily_count = self._daily_counts.get(daily_key, 0)
+            consecutive_losses = self._consecutive_losses.get(daily_key, 0)
+
+            if (
+                not time_cb.active
+                and not has_open
+                and not in_cooldown
+                and daily_count < self._settings.long_otm_max_daily_trades
+                and consecutive_losses < self._settings.long_otm_max_consecutive_losses
+                and is_calm_contango_regime(
+                    snapshot.vix,
+                    snapshot.vix1d,
+                    self._settings.long_otm_panic_vix1d_threshold,
+                )
+            ):
+                ticket = select_long_otm_option(
+                    chain=snapshot.chain,
+                    spot=snapshot.spot,
+                    gex=gex_metrics,
+                    momentum=ctx.momentum,
+                    delta_min=self._settings.long_otm_delta_min,
+                    delta_max=self._settings.long_otm_delta_max,
+                    max_spread_ratio=self._settings.long_otm_max_spread_ratio,
+                    take_profit_multiplier=self._settings.long_otm_take_profit_multiplier,
+                    stop_loss_multiplier=self._settings.long_otm_stop_loss_multiplier,
+                    context=ctx,
+                    timestamp_utc=snap_utc,
+                    ticker=t_upper,
+                    min_conviction_score=self._settings.long_otm_min_conviction_score,
+                    max_theta_15m_pct=self._settings.long_otm_max_theta_15m_pct,
+                    entry_start_et=self._settings.long_otm_entry_start_et,
+                    entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
+                    min_warmup_bars=self._settings.long_otm_min_warmup_bars,
+                    vix=snapshot.vix,
+                    vix1d=snapshot.vix1d,
+                    panic_vix1d_threshold=self._settings.long_otm_panic_vix1d_threshold,
+                    panic_min_conviction_score=self._settings.long_otm_panic_min_conviction_score,
+                    panic_stop_loss_multiplier=self._settings.long_otm_panic_stop_loss_multiplier,
+                )
+                if ticket is not None and ticket.strategy in ("LONG_CALL", "LONG_PUT"):
+                    opt_letter = "C" if ticket.strategy == "LONG_CALL" else "P"
+                    contract = f"{t_upper} {ticket.long_strike:g} {opt_letter}"
+                    created = await self._db.create_live_alert(
+                        trade_date=trade_date_cst,
+                        triggered_at=ts_iso,
+                        ticker=t_upper,
+                        strategy=ticket.strategy,
+                        contract=contract,
+                        expiration=ticket.expiration,
+                        strike=ticket.long_strike,
+                        delta=ticket.short_delta,
+                        macro_regime=macro_regime,
+                        sub_regime=sub_regime,
+                        ticker_price_at_alert=snapshot.spot,
+                        entry_price=ticket.max_risk,
+                        take_profit=ticket.take_profit,
+                        stop_loss=ticket.stop_loss,
+                        conviction_score=ticket.conviction_score,
+                        signal_reasons=ticket.signal_reasons,
+                        panic_mode=ticket.panic_mode,
+                    )
+                    self._open_alerts[created.id] = created
+                    self._open_meta[created.id] = {
+                        "peak_mark": float(created.entry_price),
+                        "last_mark": float(created.entry_price),
+                        "last_spot": float(created.ticker_price_at_alert),
+                        "opened_epoch": snap_epoch,
+                    }
+                    self._daily_counts[daily_key] = daily_count + 1
+
+                    if self._alerts is not None:
+                        alert_title, alert_msg, alert_details = format_ticket_alert_copy(ticket)
+                        alert_details["live_alert_id"] = created.id
+                        await self._alerts.emit(
+                            AlertEvent(
+                                timestamp=ts_iso,
+                                ticker=t_upper,
+                                event_type="NEW_TICKET",
+                                strategy=ticket.strategy,
+                                title=alert_title,
+                                message=alert_msg,
+                                details=alert_details,
+                            )
+                        )
+
+                    await self.ws_hub.broadcast_json(
+                        {
+                            "type": "alert_created",
+                            "alert": created.model_dump(),
+                            "status": self.get_status(snap_utc).model_dump(),
+                        }
+                    )
+                    emitted_alert_event = True
+
+        if not emitted_alert_event:
+            await self.ws_hub.broadcast_json(
+                {
+                    "type": "status",
+                    "status": self.get_status(snap_utc).model_dump(),
+                }
+            )
