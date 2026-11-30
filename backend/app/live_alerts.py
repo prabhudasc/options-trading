@@ -29,6 +29,7 @@ from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime
 from app.strategy import (
     BlackoutConfigLoader,
     IntradayContextTracker,
+    IntradaySignalSnapshot,
     check_time_blackout_breakers,
     evaluate_mechanical_exit,
     format_exit_alert_copy,
@@ -150,6 +151,8 @@ class LiveAlertEngine:
 
         self._live_candle_store = CandleStore()
         self._context_trackers: dict[str, IntradayContextTracker] = {}
+        self._last_bar_minute: dict[str, int] = {}
+        self._last_ctx: dict[str, IntradaySignalSnapshot] = {}
         self._warmup_seeded: set[tuple[str, str]] = set()
 
         self._open_alerts: dict[int, LiveAlertRecord] = {}
@@ -338,8 +341,10 @@ class LiveAlertEngine:
             return
 
         empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
+        last_ctx: Optional[IntradaySignalSnapshot] = None
+        last_bar_min: Optional[int] = None
         for dt_utc, open_px, high_px, low_px, close_px in bars:
-            tracker.update(
+            last_ctx = tracker.update(
                 timestamp_utc=dt_utc,
                 open_px=open_px,
                 high_px=high_px,
@@ -348,7 +353,11 @@ class LiveAlertEngine:
                 vix1d=0.0,
                 chain=empty_chain,
             )
+            last_bar_min = int(dt_utc.timestamp() // 60)
             self._live_candle_store.update_tick(t_upper, dt_utc, close_px)
+        if last_ctx is not None and last_bar_min is not None:
+            self._last_ctx[t_upper] = last_ctx
+            self._last_bar_minute[t_upper] = last_bar_min
 
     @staticmethod
     def _build_temp_position(alert: LiveAlertRecord, last_mark: float) -> TrackedPosition:
@@ -500,33 +509,40 @@ class LiveAlertEngine:
         self._last_poll_at = ts_iso
         self._last_error = None
 
-        if warmup_feed is not None and is_active_live_session(snap_utc):
+        session_active = is_active_live_session(snap_utc)
+        if warmup_feed is not None and session_active:
             await self._ensure_warmup_seeded(t_upper, local_cst.date(), warmup_feed)
-
-        self._live_candle_store.update_tick(t_upper, snap_utc, snapshot.spot)
-        candles = self._live_candle_store.get_candles(t_upper, interval="1m")
-        if not candles:
-            candles = self._candle_store.get_candles(t_upper, interval="1m")
-        last_candle = candles[-1] if candles else None
-        open_px = last_candle.open if last_candle is not None else snapshot.spot
-        high_px = last_candle.high if last_candle is not None else snapshot.spot
-        low_px = last_candle.low if last_candle is not None else snapshot.spot
 
         tracker = self._context_trackers.get(t_upper)
         if tracker is None:
             tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
             self._context_trackers[t_upper] = tracker
 
-        ctx = tracker.update(
-            timestamp_utc=snap_utc,
-            open_px=open_px,
-            high_px=high_px,
-            low_px=low_px,
-            close_px=snapshot.spot,
-            vix1d=snapshot.vix1d,
-            chain=snapshot.chain,
-        )
+        ctx: Optional[IntradaySignalSnapshot] = self._last_ctx.get(t_upper)
+        if session_active:
+            self._live_candle_store.update_tick(t_upper, snap_utc, snapshot.spot)
+            bar_min = int(snap_epoch // 60)
+            if self._last_bar_minute.get(t_upper) != bar_min or ctx is None:
+                candles = self._live_candle_store.get_candles(t_upper, interval="1m")
+                if not candles:
+                    candles = self._candle_store.get_candles(t_upper, interval="1m")
+                last_candle = candles[-1] if candles else None
+                open_px = last_candle.open if last_candle is not None else snapshot.spot
+                high_px = last_candle.high if last_candle is not None else snapshot.spot
+                low_px = last_candle.low if last_candle is not None else snapshot.spot
+                ctx = tracker.update(
+                    timestamp_utc=snap_utc,
+                    open_px=open_px,
+                    high_px=high_px,
+                    low_px=low_px,
+                    close_px=snapshot.spot,
+                    vix1d=snapshot.vix1d,
+                    chain=snapshot.chain,
+                )
+                self._last_ctx[t_upper] = ctx
+                self._last_bar_minute[t_upper] = bar_min
 
+        warmup_bars = tracker._bar_count
         gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
         macro_regime = evaluate_volatility_regime(gex_metrics.net_gex, snapshot.vix, snapshot.vix1d)
         entry_panic = is_panic_volatility(
@@ -547,8 +563,8 @@ class LiveAlertEngine:
             net_gex=round(gex_metrics.net_gex, 2),
             macro_regime=macro_regime,
             sub_regime=sub_regime,
-            warmup_bars=ctx.bar_count,
-            warmup_ready=ctx.bar_count >= self._settings.long_otm_min_warmup_bars,
+            warmup_bars=warmup_bars,
+            warmup_ready=warmup_bars >= self._settings.long_otm_min_warmup_bars,
             greeks_tier=greeks_tier,
             updated_at=ts_iso,
         )
@@ -605,7 +621,7 @@ class LiveAlertEngine:
                 emitted_alert_event = True
 
         # 2. Scan for a new OTM LONG_CALL / LONG_PUT alert ONLY during active session (08:30–15:00 CST)
-        if is_active_live_session(snap_utc):
+        if session_active and ctx is not None:
             windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
             time_cb = check_time_blackout_breakers(
                 timestamp_utc=snap_utc,

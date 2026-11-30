@@ -708,7 +708,7 @@ class ThetaDataFeed:
                             expiration=exp_dt,
                         )
                     except Exception as exc:
-                        if self._is_no_data_error(exc):
+                        if self._is_no_data_error(exc) or self._is_permission_denied(exc):
                             oi_df = pl.DataFrame()
                         else:
                             raise
