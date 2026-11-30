@@ -116,3 +116,56 @@ export function formatCstFullDateTime(iso: string | null | undefined): string {
   const hour = parts.hour === "24" ? "00" : parts.hour;
   return `${parts.year}-${parts.month}-${parts.day} ${hour}:${parts.minute}:${parts.second} ${DISPLAY_TZ_LABEL}`;
 }
+
+export const SESSION_START_SEC_CST = 8 * 3600 + 30 * 60;
+export const SESSION_END_SEC_CST = 15 * 3600;
+export const SESSION_SPAN_SEC_CST = SESSION_END_SEC_CST - SESSION_START_SEC_CST;
+
+export function getCstSessionProgressPct(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) {
+    return null;
+  }
+  const parts = Object.fromEntries(
+    FULL_DATETIME_PARTS_FORMATTER.formatToParts(dt)
+      .filter((p) => p.type !== "literal")
+      .map((p) => [p.type, p.value])
+  );
+  const rawHour = Number(parts.hour);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(parts.minute);
+  const second = Number(parts.second);
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || !Number.isFinite(second)) {
+    return null;
+  }
+  const secOfDay = hour * 3600 + minute * 60 + second;
+  const rawPct = ((secOfDay - SESSION_START_SEC_CST) / SESSION_SPAN_SEC_CST) * 100;
+  return Math.min(100, Math.max(0, Number(rawPct.toFixed(2))));
+}
+
+export function formatDurationHeld(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined
+): string {
+  if (!startIso || !endIso) return "—";
+  const startMs = new Date(startIso).getTime();
+  const endMs = new Date(endIso).getTime();
+  if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
+    return "—";
+  }
+  const totalSec = Math.max(0, Math.round((endMs - startMs) / 1000));
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours === 0) {
+    return secs === 0 ? `${mins}m` : `${mins}m ${String(secs).padStart(2, "0")}s`;
+  }
+  if (secs === 0) {
+    return `${hours}h ${String(mins).padStart(2, "0")}m`;
+  }
+  return `${hours}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
+}

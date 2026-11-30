@@ -142,7 +142,7 @@ describe("SimulatedLiveAlertsPage", () => {
       updated_at: "2026-11-23T15:25:00Z",
     };
 
-    // 1. Emit alert_created -> table shows all 8 headers & OPEN row with blank '—' Exit Price / Profit / Loss
+    // 1. Emit alert_created -> table shows all 11 headers, OPEN row with Exit Price/Exit Time/P&L blank '—', live-counting Time Held
     act(() => {
       ws.emitJson({
         session_id: "sim12345",
@@ -180,7 +180,10 @@ describe("SimulatedLiveAlertsPage", () => {
       "Macro Regime",
       "Ticker Price at Alert",
       "Entry Price",
+      "Entry Time",
       "Exit Price",
+      "Exit Time",
+      "Time Held",
       "Profit / Loss",
     ]) {
       expect(await screen.findByRole("columnheader", { name: col })).toBeInTheDocument();
@@ -188,9 +191,44 @@ describe("SimulatedLiveAlertsPage", () => {
 
     const row = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const cells = Array.from(row.querySelectorAll("td"));
-    expect(cells).toHaveLength(8);
-    expect(cells[6].textContent?.trim()).toBe("—");
+    expect(cells).toHaveLength(11);
+    expect(cells[6].textContent?.trim()).toBe("09:25:00 CST");
     expect(cells[7].textContent?.trim()).toBe("—");
+    expect(cells[8].textContent?.trim()).toBe("—");
+    expect(cells[9].textContent?.trim()).toBe("0s");
+    expect(cells[10].textContent?.trim()).toBe("—");
+
+    // 1b. Emit a tick 3 minutes later while still OPEN -> Time Held counts live to 3m
+    act(() => {
+      ws.emitJson({
+        session_id: "sim12345",
+        ticker: "SPX",
+        sim_date: "2026-11-23",
+        status: "RUNNING",
+        speed: "5x",
+        bar_index: 24,
+        total_bars: 30,
+        progress_pct: 80.0,
+        current_time_cst: "09:28:00 CST",
+        current_timestamp: "2026-11-23T15:28:00Z",
+        event_type: "tick",
+        changed_alert_id: null,
+        error_message: null,
+        telemetry,
+        summary: {
+          total_alerts: 1,
+          open_alerts: 1,
+          closed_alerts: 0,
+          wins: 0,
+          losses: 0,
+          win_rate_pct: 0,
+          net_pnl: 0,
+          net_pnl_contract: 0,
+        },
+        alerts: [openAlert],
+      });
+    });
+    expect(Array.from(row.querySelectorAll("td"))[9].textContent?.trim()).toBe("3m");
 
     // 2. Click 15x while running -> sends control request with action=play and speed=15x
     fireEvent.click(screen.getByRole("button", { name: "15x" }));
@@ -204,7 +242,7 @@ describe("SimulatedLiveAlertsPage", () => {
       );
     });
 
-    // 3. Emit alert_updated -> Exit Price & Profit / Loss auto-populate in place
+    // 3. Emit alert_updated -> Exit Price, Exit Time, locked Time Held & Profit / Loss auto-populate in place + SessionTimeBar markers
     act(() => {
       ws.emitJson({
         session_id: "sim12345",
@@ -249,9 +287,15 @@ describe("SimulatedLiveAlertsPage", () => {
 
     const updatedRow = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const updatedCells = Array.from(updatedRow.querySelectorAll("td"));
-    expect(updatedCells[6].textContent).toContain("$6.00");
-    expect(updatedCells[6].textContent).toContain("TP");
-    expect(updatedCells[7].textContent).toContain("+$2.00");
-    expect(updatedCells[7].textContent).toContain("+50.0%");
+    expect(updatedCells[7].textContent).toContain("$6.00");
+    expect(updatedCells[7].textContent).toContain("TP");
+    expect(updatedCells[8].textContent?.trim()).toBe("09:30:00 CST");
+    expect(updatedCells[9].textContent?.trim()).toBe("5m");
+    expect(updatedCells[10].textContent).toContain("+$2.00");
+    expect(updatedCells[10].textContent).toContain("+50.0%");
+
+    const timeBar = screen.getByTestId("session-time-bar");
+    expect(timeBar.querySelectorAll('[data-marker="entry"]')).toHaveLength(1);
+    expect(timeBar.querySelectorAll('[data-marker="exit"]')).toHaveLength(1);
   });
 });

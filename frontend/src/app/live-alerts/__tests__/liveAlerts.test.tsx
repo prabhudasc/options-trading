@@ -129,7 +129,7 @@ describe("LiveAlertsPage", () => {
 
     render(<LiveAlertsPage />);
 
-    // Verify all 8 exact table headers
+    // Verify all 11 exact table headers
     for (const col of [
       "Date",
       "Ticker",
@@ -137,20 +137,26 @@ describe("LiveAlertsPage", () => {
       "Macro Regime",
       "Ticker Price at Alert",
       "Entry Price",
+      "Entry Time",
       "Exit Price",
+      "Exit Time",
+      "Time Held",
       "Profit / Loss",
     ]) {
       expect(await screen.findByRole("columnheader", { name: col })).toBeInTheDocument();
     }
 
-    // OPEN alert populates entry fields, keeps Exit Price & Profit / Loss as '—'
+    // OPEN alert populates entry fields & Time Held, keeps Exit Price, Exit Time & Profit / Loss as '—'
     expect(screen.getByText("$5,985.40")).toBeInTheDocument();
     expect(screen.getByText("$4.00")).toBeInTheDocument();
     const row1 = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const cells1 = Array.from(row1.querySelectorAll("td"));
-    expect(cells1).toHaveLength(8);
-    expect(cells1[6].textContent?.trim()).toBe("—");
+    expect(cells1).toHaveLength(11);
+    expect(cells1[6].textContent).toContain("CST");
     expect(cells1[7].textContent?.trim()).toBe("—");
+    expect(cells1[8].textContent?.trim()).toBe("—");
+    expect(cells1[9].textContent?.trim()).not.toBe("—");
+    expect(cells1[10].textContent?.trim()).toBe("—");
 
     // Simulate WS alert_created for SPY followed by WS alert_updated closing SPX
     await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
@@ -221,10 +227,16 @@ describe("LiveAlertsPage", () => {
 
     const updatedSpxRow = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const updatedCells = Array.from(updatedSpxRow.querySelectorAll("td"));
-    expect(updatedCells[6].textContent).toContain("$6.00");
-    expect(updatedCells[6].textContent).toContain("TP");
-    expect(updatedCells[7].textContent).toContain("+$2.00");
-    expect(updatedCells[7].textContent).toContain("+50.0%");
+    expect(updatedCells[7].textContent).toContain("$6.00");
+    expect(updatedCells[7].textContent).toContain("TP");
+    expect(updatedCells[8].textContent).toContain("CST");
+    expect(updatedCells[9].textContent?.trim()).toBe("10m");
+    expect(updatedCells[10].textContent).toContain("+$2.00");
+    expect(updatedCells[10].textContent).toContain("+50.0%");
+
+    const timeBar = screen.getByTestId("session-time-bar");
+    expect(timeBar.querySelectorAll('[data-marker="entry"]')).toHaveLength(2);
+    expect(timeBar.querySelectorAll('[data-marker="exit"]')).toHaveLength(1);
 
     // Verify ticker filter works cleanly
     fireEvent.click(screen.getByRole("button", { name: "SPY" }));

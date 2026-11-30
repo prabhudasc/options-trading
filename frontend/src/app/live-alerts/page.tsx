@@ -12,9 +12,11 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
+import { SessionTimeBar } from "@/components/SessionTimeBar";
 import {
   formatCstClock,
   formatCstFullDateTime,
+  formatDurationHeld,
   getTodayCstDate,
 } from "@/lib/timezone";
 import type {
@@ -297,23 +299,32 @@ export default function LiveAlertsPage() {
       "Macro Regime",
       "Ticker Price at Alert",
       "Entry Price",
+      "Entry Time",
       "Exit Price",
+      "Exit Time",
+      "Time Held",
       "Profit / Loss",
     ];
-    const rows = filteredAlerts.map((a) => [
-      csvCell(formatCstFullDateTime(a.triggered_at)),
-      csvCell(`${a.ticker} (${a.contract})`),
-      csvCell(a.sub_regime),
-      csvCell(a.macro_regime),
-      csvCell(a.ticker_price_at_alert.toFixed(2)),
-      csvCell(a.entry_price.toFixed(2)),
-      csvCell(a.status === "CLOSED" && a.exit_price !== null ? a.exit_price.toFixed(2) : ""),
-      csvCell(
-        a.status === "CLOSED" && a.profit_loss !== null && a.profit_loss_pct !== null
-          ? `${a.profit_loss >= 0 ? "+" : "-"}$${Math.abs(a.profit_loss).toFixed(2)} (${a.profit_loss_pct >= 0 ? "+" : ""}${a.profit_loss_pct.toFixed(1)}%)`
-          : ""
-      ),
-    ]);
+    const rows = filteredAlerts.map((a) => {
+      const isClosed = a.status === "CLOSED" && a.exit_price !== null;
+      return [
+        csvCell(formatCstFullDateTime(a.triggered_at)),
+        csvCell(`${a.ticker} (${a.contract})`),
+        csvCell(a.sub_regime),
+        csvCell(a.macro_regime),
+        csvCell(a.ticker_price_at_alert.toFixed(2)),
+        csvCell(a.entry_price.toFixed(2)),
+        csvCell(formatCstClock(a.triggered_at, true)),
+        csvCell(isClosed ? (a.exit_price ?? 0).toFixed(2) : ""),
+        csvCell(isClosed && a.closed_at ? formatCstClock(a.closed_at, true) : ""),
+        csvCell(formatDurationHeld(a.triggered_at, isClosed ? a.closed_at : clockIso)),
+        csvCell(
+          isClosed && a.profit_loss !== null && a.profit_loss_pct !== null
+            ? `${a.profit_loss >= 0 ? "+" : "-"}$${Math.abs(a.profit_loss).toFixed(2)} (${a.profit_loss_pct >= 0 ? "+" : ""}${a.profit_loss_pct.toFixed(1)}%)`
+            : ""
+        ),
+      ];
+    });
     const csv = [headers.join(","), ...rows.map((r) => r.join(","))].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -415,7 +426,7 @@ export default function LiveAlertsPage() {
       </div>
 
       {/* Live ThetaData Greeks Telemetry Strip */}
-      <section className="rounded-lg border border-slate-800/90 bg-[#0b111b] px-4 py-2.5">
+      <section className="rounded-lg border border-slate-800/90 bg-[#0b111b] px-4 py-2.5 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] font-bold tracking-wider text-slate-400 uppercase">
@@ -463,6 +474,19 @@ export default function LiveAlertsPage() {
               Last poll: {formatCstClock(status.last_poll_at, true)}
             </span>
           )}
+        </div>
+
+        <div className="border-t border-slate-800/70 pt-2">
+          <SessionTimeBar
+            currentTimestamp={isViewingToday ? clockIso : null}
+            currentTimeCst={
+              isViewingToday
+                ? status?.current_time_cst || formatCstClock(clockIso, true)
+                : "15:00:00 CST"
+            }
+            alerts={filteredAlerts}
+            overrideProgressPct={isViewingToday ? null : 100}
+          />
         </div>
       </section>
 
@@ -636,7 +660,10 @@ export default function LiveAlertsPage() {
                   <th className="px-4 py-2.5">Macro Regime</th>
                   <th className="px-4 py-2.5">Ticker Price at Alert</th>
                   <th className="px-4 py-2.5">Entry Price</th>
+                  <th className="px-4 py-2.5">Entry Time</th>
                   <th className="px-4 py-2.5">Exit Price</th>
+                  <th className="px-4 py-2.5">Exit Time</th>
+                  <th className="px-4 py-2.5">Time Held</th>
                   <th className="px-4 py-2.5 text-right">Profit / Loss</th>
                 </tr>
               </thead>
@@ -730,7 +757,12 @@ export default function LiveAlertsPage() {
                         </div>
                       </td>
 
-                      {/* 7. Exit Price (blank '—' until closed) */}
+                      {/* 7. Entry Time */}
+                      <td className="px-4 py-3 whitespace-nowrap text-slate-200">
+                        {formatCstClock(row.triggered_at, true)}
+                      </td>
+
+                      {/* 8. Exit Price (blank '—' until closed) */}
                       <td className="px-4 py-3 whitespace-nowrap">
                         {isOpen ? (
                           <span className="text-slate-500">—</span>
@@ -748,7 +780,32 @@ export default function LiveAlertsPage() {
                         )}
                       </td>
 
-                      {/* 8. Profit / Loss (blank '—' until closed) */}
+                      {/* 9. Exit Time (blank '—' until closed) */}
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {isOpen || !row.closed_at ? (
+                          <span className="text-slate-500">—</span>
+                        ) : (
+                          <span className="text-slate-200">
+                            {formatCstClock(row.closed_at, true)}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* 10. Time Held (live-counting while OPEN) */}
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`font-semibold ${
+                            isOpen ? "text-sky-300" : "text-slate-200"
+                          }`}
+                        >
+                          {formatDurationHeld(
+                            row.triggered_at,
+                            isOpen ? clockIso : row.closed_at
+                          )}
+                        </span>
+                      </td>
+
+                      {/* 11. Profit / Loss (blank '—' until closed) */}
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         {isOpen || row.profit_loss === null ? (
                           <span className="text-slate-500">—</span>
