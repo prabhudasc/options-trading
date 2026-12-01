@@ -13,6 +13,7 @@ from app.alerts import AlertDispatcher
 from app.config import Settings
 from app.db import Database
 from app.ingestion import CHAIN_SCHEMA, CandleStore, ThetaDataFeed
+from app.live_ticks import LiveTickRecorder
 from app.models import (
     AlertEvent,
     BacktestExitReason,
@@ -150,6 +151,7 @@ class LiveAlertEngine:
         self.ws_hub = LiveAlertWebSocketHub()
 
         self._live_candle_store = CandleStore()
+        self._tick_recorder = LiveTickRecorder(settings.resolved_live_ticks_dir)
         self._context_trackers: dict[str, IntradayContextTracker] = {}
         self._last_bar_minute: dict[str, int] = {}
         self._last_ctx: dict[str, IntradaySignalSnapshot] = {}
@@ -169,12 +171,19 @@ class LiveAlertEngine:
         self._on_demand_task: Optional[asyncio.Task[None]] = None
         self._eod_task: Optional[asyncio.Task[None]] = None
 
+    @property
+    def allowed_tickers(self) -> set[str]:
+        return set(self._settings.live_alert_ticker_list)
+
     async def start(self) -> None:
         """Rehydrate open live alerts & today's risk counters from SQLite and start EOD watchdog."""
+        allowed = self.allowed_tickers
         open_rows = await self._db.get_open_live_alerts()
         self._open_alerts.clear()
         self._open_meta.clear()
         for row in open_rows:
+            if row.ticker.upper() not in allowed:
+                continue
             self._open_alerts[row.id] = row
             self._open_meta[row.id] = {
                 "peak_mark": float(row.entry_price),
@@ -188,6 +197,8 @@ class LiveAlertEngine:
         self._daily_counts.clear()
         self._consecutive_losses.clear()
         for row in sorted(todays_rows, key=lambda r: r.id):
+            if row.ticker.upper() not in allowed:
+                continue
             key = (row.ticker.upper(), row.trade_date)
             self._daily_counts[key] = self._daily_counts.get(key, 0) + 1
             if row.status == "CLOSED" and row.profit_loss is not None:
@@ -230,10 +241,12 @@ class LiveAlertEngine:
             current_time_cst=local.strftime("%H:%M:%S CST"),
             feed_mode=feed_mode,
             feed_active=feed_mode in ("THETADATA_AUTO", "THETADATA_ON_DEMAND"),
-            monitored_tickers=self._settings.ticker_list,
+            monitored_tickers=self._settings.live_alert_ticker_list,
             last_poll_at=self._last_poll_at,
             last_error=self._last_error,
-            tickers=dict(self._ticker_telemetry),
+            tickers={
+                k: v for k, v in self._ticker_telemetry.items() if k in self.allowed_tickers
+            },
         )
 
     async def set_on_demand_feed(self, enabled: bool) -> LiveSessionStatus:
@@ -281,7 +294,7 @@ class LiveAlertEngine:
             if self._on_demand_feed_factory is not None
             else ThetaDataFeed(self._settings, self._live_candle_store)
         )
-        tickers = self._settings.ticker_list
+        tickers = self._settings.live_alert_ticker_list
         logger.info("Started on-demand ThetaData Live Alerts poll loop for %s", tickers)
 
         try:
@@ -494,6 +507,8 @@ class LiveAlertEngine:
         """Process a live ThetaData snapshot for Live Alerts (ignores MOCK snapshots)."""
         if snapshot.source != "THETADATA":
             return
+        if snapshot.ticker.upper() not in self.allowed_tickers:
+            return
 
         snap_utc = (
             snapshot.timestamp.replace(tzinfo=timezone.utc)
@@ -510,6 +525,25 @@ class LiveAlertEngine:
         self._last_error = None
 
         session_active = is_active_live_session(snap_utc)
+        if session_active:
+            try:
+                active_contracts = [
+                    (a.expiration, float(a.strike), "C" if a.strategy == "LONG_CALL" else "P")
+                    for a in self._open_alerts.values()
+                    if a.ticker == t_upper and a.status == "OPEN"
+                ]
+                self._tick_recorder.record_snapshot(
+                    ticker=t_upper,
+                    trade_date_cst=trade_date_cst,
+                    snap_utc=snap_utc,
+                    spot=snapshot.spot,
+                    vix=snapshot.vix,
+                    vix1d=snapshot.vix1d,
+                    chain=snapshot.chain,
+                    active_contracts=active_contracts,
+                )
+            except Exception as exc:
+                logger.debug("Live tick recorder skipped snapshot: %s", exc)
         if warmup_feed is not None and session_active:
             await self._ensure_warmup_seeded(t_upper, local_cst.date(), warmup_feed)
 

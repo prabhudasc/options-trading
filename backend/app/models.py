@@ -407,11 +407,26 @@ class LiveAlertsSnapshotResponse(BaseModel):
     alerts: list[LiveAlertRecord] = Field(default_factory=list)
 
 
+class LiveAlertsHistoryDatesResponse(BaseModel):
+    available_dates: list[str] = Field(default_factory=list)
+    latest_date: Optional[str] = None
+
+
+class LiveAlertsHistoryResponse(BaseModel):
+    session_date: str
+    ticker: str
+    available_dates: list[str] = Field(default_factory=list)
+    summary: LiveAlertsSummary
+    alerts: list[LiveAlertRecord] = Field(default_factory=list)
+
+
 class LiveFeedToggleRequest(BaseModel):
     enabled: bool
 
 
 SimLiveAlertSpeed = Literal["1x", "5x", "15x", "60x"]
+SimLiveAlertResolution = Literal["5s", "15s", "1m"]
+SimLiveAlertDataSource = Literal["HISTORICAL", "RECORDED_LIVE"]
 SimLiveAlertControlAction = Literal["play", "pause", "reset"]
 SimLiveAlertEventType = Literal[
     "snapshot",
@@ -427,6 +442,7 @@ class SimLiveAlertStartRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     date: str = Field(description="Historical trading date in YYYY-MM-DD format")
     speed: SimLiveAlertSpeed = "5x"
+    resolution: SimLiveAlertResolution = "5s"
 
 
 class SimLiveAlertControlRequest(BaseModel):
@@ -440,6 +456,8 @@ class SimLiveAlertSessionInfo(BaseModel):
     sim_date: str
     status: SimStatus
     speed: SimLiveAlertSpeed
+    resolution: SimLiveAlertResolution = "5s"
+    data_source: SimLiveAlertDataSource = "HISTORICAL"
     bar_index: int
     total_bars: int
     progress_pct: float
@@ -452,6 +470,8 @@ class SimLiveAlertFramePayload(BaseModel):
     sim_date: str
     status: SimStatus
     speed: SimLiveAlertSpeed
+    resolution: SimLiveAlertResolution = "5s"
+    data_source: SimLiveAlertDataSource = "HISTORICAL"
     bar_index: int
     total_bars: int
     progress_pct: float

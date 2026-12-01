@@ -80,18 +80,25 @@ describe("SimulatedLiveAlertsPage", () => {
 
     render(<SimulatedLiveAlertsPage />);
 
-    // Verify all 4 replay speeds exist
+    // Verify all 3 replay resolutions (5s default) and all 4 replay speeds exist
+    for (const res of ["5s", "15s", "1m"]) {
+      expect(screen.getByRole("button", { name: res })).toBeInTheDocument();
+    }
     for (const spd of ["1x", "5x", "15x", "60x"]) {
       expect(screen.getByRole("button", { name: spd })).toBeInTheDocument();
     }
 
-    // Start simulation
+    // Select 15s resolution, then start simulation and assert request payload includes resolution: "15s"
+    fireEvent.click(screen.getByRole("button", { name: "15s" }));
     fireEvent.click(screen.getByRole("button", { name: /Start Simulation/i }));
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
         expect.stringContaining("/api/simulated-live-alerts/start"),
-        expect.objectContaining({ method: "POST" })
+        expect.objectContaining({
+          method: "POST",
+          body: expect.stringContaining('"resolution":"15s"'),
+        })
       );
       expect(MockWebSocket.instances.length).toBeGreaterThan(0);
     });
@@ -183,6 +190,7 @@ describe("SimulatedLiveAlertsPage", () => {
       "Entry Time",
       "Exit Price",
       "Exit Time",
+      "Ticker Price at Exit",
       "Time Held",
       "Profit / Loss",
     ]) {
@@ -191,12 +199,13 @@ describe("SimulatedLiveAlertsPage", () => {
 
     const row = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const cells = Array.from(row.querySelectorAll("td"));
-    expect(cells).toHaveLength(11);
+    expect(cells).toHaveLength(12);
     expect(cells[6].textContent?.trim()).toBe("09:25:00 CST");
     expect(cells[7].textContent?.trim()).toBe("—");
     expect(cells[8].textContent?.trim()).toBe("—");
-    expect(cells[9].textContent?.trim()).toBe("0s");
-    expect(cells[10].textContent?.trim()).toBe("—");
+    expect(cells[9].textContent?.trim()).toBe("—");
+    expect(cells[10].textContent?.trim()).toBe("0s");
+    expect(cells[11].textContent?.trim()).toBe("—");
 
     // 1b. Emit a tick 3 minutes later while still OPEN -> Time Held counts live to 3m
     act(() => {
@@ -228,7 +237,7 @@ describe("SimulatedLiveAlertsPage", () => {
         alerts: [openAlert],
       });
     });
-    expect(Array.from(row.querySelectorAll("td"))[9].textContent?.trim()).toBe("3m");
+    expect(Array.from(row.querySelectorAll("td"))[10].textContent?.trim()).toBe("3m");
 
     // 2. Click 15x while running -> sends control request with action=play and speed=15x
     fireEvent.click(screen.getByRole("button", { name: "15x" }));
@@ -290,12 +299,41 @@ describe("SimulatedLiveAlertsPage", () => {
     expect(updatedCells[7].textContent).toContain("$6.00");
     expect(updatedCells[7].textContent).toContain("TP");
     expect(updatedCells[8].textContent?.trim()).toBe("09:30:00 CST");
-    expect(updatedCells[9].textContent?.trim()).toBe("5m");
-    expect(updatedCells[10].textContent).toContain("+$2.00");
-    expect(updatedCells[10].textContent).toContain("+50.0%");
+    expect(updatedCells[9].textContent?.trim()).toBe("$6,012.00");
+    expect(updatedCells[10].textContent?.trim()).toBe("5m");
+    expect(updatedCells[11].textContent).toContain("+$2.00");
+    expect(updatedCells[11].textContent).toContain("+50.0%");
 
     const timeBar = screen.getByTestId("session-time-bar");
     expect(timeBar.querySelectorAll('[data-marker="entry"]')).toHaveLength(1);
     expect(timeBar.querySelectorAll('[data-marker="exit"]')).toHaveLength(1);
+  });
+
+  it("displays 5s RECORDED LIVE indicator when session uses recorded live ticks", async () => {
+    const startResponse = {
+      session_id: "rec999",
+      ticker: "SPX",
+      sim_date: "2026-11-23",
+      status: "RUNNING",
+      speed: "5x",
+      resolution: "5s",
+      data_source: "RECORDED_LIVE",
+      bar_index: 0,
+      total_bars: 10,
+      progress_pct: 0,
+      current_time_cst: "09:05:00 CST",
+    };
+
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => startResponse,
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    render(<SimulatedLiveAlertsPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Start Simulation/i }));
+
+    expect(await screen.findByText("5s · RECORDED LIVE")).toBeInTheDocument();
   });
 });

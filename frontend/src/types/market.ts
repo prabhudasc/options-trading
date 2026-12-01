@@ -412,6 +412,19 @@ export interface LiveAlertsSnapshotResponse {
   alerts: LiveAlertRecord[];
 }
 
+export interface LiveAlertsHistoryDatesResponse {
+  available_dates: string[];
+  latest_date: string | null;
+}
+
+export interface LiveAlertsHistoryResponse {
+  session_date: string;
+  ticker: string;
+  available_dates: string[];
+  summary: LiveAlertsSummary;
+  alerts: LiveAlertRecord[];
+}
+
 export type LiveAlertsWsMessage =
   | {
       type: "snapshot";
@@ -436,6 +449,8 @@ export type LiveAlertsWsMessage =
     };
 
 export type SimLiveAlertSpeed = "1x" | "5x" | "15x" | "60x";
+export type SimLiveAlertResolution = "5s" | "15s" | "1m";
+export type SimLiveAlertDataSource = "HISTORICAL" | "RECORDED_LIVE";
 export type SimLiveAlertControlAction = "play" | "pause" | "reset";
 export type SimLiveAlertEventType =
   | "snapshot"
@@ -451,6 +466,8 @@ export interface SimLiveAlertSessionInfo {
   sim_date: string;
   status: SimStatus;
   speed: SimLiveAlertSpeed;
+  resolution?: SimLiveAlertResolution;
+  data_source?: SimLiveAlertDataSource;
   bar_index: number;
   total_bars: number;
   progress_pct: number;
@@ -463,6 +480,8 @@ export interface SimLiveAlertFramePayload {
   sim_date: string;
   status: SimStatus;
   speed: SimLiveAlertSpeed;
+  resolution?: SimLiveAlertResolution;
+  data_source?: SimLiveAlertDataSource;
   bar_index: number;
   total_bars: number;
   progress_pct: number;

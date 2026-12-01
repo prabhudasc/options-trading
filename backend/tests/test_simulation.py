@@ -1366,3 +1366,129 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         assert breakdown[0]["sub_regime"] == "NEG_GEX + CALM_CONTANGO"
         assert breakdown[0]["trades"] == 4
         assert breakdown[0]["net_pnl"] == 1.40
+
+
+class _SpySubMinuteThetaClient(_FakeThetaClient):
+    """Records intervals & strike_range passed to ThetaData endpoints for 5s vs 1m loader verification."""
+
+    def __init__(self) -> None:
+        super().__init__(empty_data=False)
+        self.calls: list[tuple[str, str, int | None]] = []
+
+    def index_history_ohlc(self, symbol: str, start_date: date, end_date: date, interval: str = "1m", **kwargs) -> pl.DataFrame:
+        self.calls.append((f"index_history_ohlc:{symbol}", interval, None))
+        if interval == "5s":
+            d = start_date.isoformat()
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T10:05:00.000", f"{d}T10:05:05.000", f"{d}T10:05:10.000"],
+                    "open": [5985.0, 5987.0, 5989.0],
+                    "high": [5985.5, 5988.25, 5989.5],
+                    "low": [5984.5, 5986.5, 5988.5],
+                    "close": [5985.2, 5987.4, 5989.1],
+                }
+            )
+        return super().index_history_ohlc(symbol, start_date, end_date, interval=interval, **kwargs)
+
+    def option_history_quote(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+        self.calls.append(("option_history_quote", interval, kwargs.get("strike")))
+        d = date.isoformat()
+        return pl.DataFrame(
+            {
+                "timestamp": [f"{d}T10:05:00.000", f"{d}T10:05:05.000"],
+                "bid": [4.90, 5.70],
+                "ask": [5.10, 5.90],
+            }
+        )
+
+    def index_history_price(self, symbol: str, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+        self.calls.append((f"index_history_price:{symbol}", interval, None))
+        d = date.isoformat()
+        if interval == "5s" and symbol == "SPX":
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T10:05:00.000", f"{d}T10:05:05.000", f"{d}T10:05:10.000"],
+                    "price": [5985.0, 5987.0, 5989.0],
+                }
+            )
+        if interval == "5s":
+            val = 14.20 if symbol == "VIX" else 12.80
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T10:05:00.000", f"{d}T10:05:05.000", f"{d}T10:05:10.000"],
+                    "price": [val, val + 0.02, val + 0.04],
+                }
+            )
+        return super().index_history_price(symbol, interval=interval, date=date, **kwargs)
+
+    def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+        self.calls.append(("option_history_greeks_all", interval, kwargs.get("strike_range")))
+        if expiration != date:
+            return pl.DataFrame()
+        d = date.isoformat()
+        return pl.DataFrame(
+            [
+                {
+                    "timestamp": f"{d}T10:05:00.000",
+                    "strike": 6005.0,
+                    "right": "call",
+                    "bid": 4.9,
+                    "ask": 5.1,
+                    "delta": 0.30,
+                    "gamma": 0.005,
+                    "implied_vol": 0.14,
+                }
+            ]
+        )
+
+
+def test_loader_5s_point_in_time_alignment_and_strike_range(tmp_path: Path) -> None:
+    import asyncio as _asyncio
+
+    settings = Settings(
+        thetadata_api_key="test-key",
+        mock_mode=True,
+        database_path=str(tmp_path / "sim_5s.db"),
+        thetadata_cache_dir=str(tmp_path / "cache_5s"),
+    )
+    spy = _SpySubMinuteThetaClient()
+    loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: spy)
+
+    ds_5s = _asyncio.run(loader.load_day("SPX", "2026-11-25", "5s"))
+    assert ds_5s.interval == "5s"
+    assert len(ds_5s.bars) == 3
+    assert [int(b.timestamp_utc.timestamp()) for b in ds_5s.bars] == [
+        int(ds_5s.bars[0].timestamp_utc.timestamp()),
+        int(ds_5s.bars[0].timestamp_utc.timestamp()) + 5,
+        int(ds_5s.bars[0].timestamp_utc.timestamp()) + 10,
+    ]
+    # 5s uses index_history_ohlc(5s) preserving true high/low while keeping point-in-time spot = candle.open
+    assert ds_5s.bars[1].spot == 5987.0
+    assert ds_5s.bars[1].candle.open == 5987.0
+    assert ds_5s.bars[1].candle.high == 5988.25
+    assert ds_5s.bars[1].candle.low == 5986.5
+    assert ("index_history_ohlc:SPX", "5s", None) in spy.calls
+    assert ("index_history_price:VIX", "5s", None) in spy.calls
+    assert ("index_history_price:VIX1D", "5s", None) in spy.calls
+    assert ("option_history_greeks_all", "1m", 30) in spy.calls
+    assert not any(c[0] == "option_history_greeks_all" and c[1] == "5s" for c in spy.calls)
+
+    # Delta-Gamma Taylor repricing increases 6005 C mid cleanly across +$2 and +$4 intrabar moves
+    mid_0 = float(ds_5s.bars[0].chain.filter(pl.col("strike") == 6005.0).select("mid").item())
+    mid_1 = float(ds_5s.bars[1].chain.filter(pl.col("strike") == 6005.0).select("mid").item())
+    mid_2 = float(ds_5s.bars[2].chain.filter(pl.col("strike") == 6005.0).select("mid").item())
+    assert mid_0 == 5.0
+    assert mid_1 == 5.61
+    assert mid_2 == 6.24
+
+    # Single-strike 5s contract quote loader fetches and caches cleanly
+    quotes = _asyncio.run(loader.load_contract_quotes_5s("SPX", date(2026, 11, 25), "2026-11-25", 6005.0, "C"))
+    assert len(quotes) == 2
+    assert quotes[int(ds_5s.bars[1].timestamp_utc.timestamp())] == 5.80
+    assert ("option_history_quote", "5s", "6005") in spy.calls
+
+    spy.calls.clear()
+    ds_1m = _asyncio.run(loader.load_day("SPX", "2026-11-25", "1m"))
+    assert ds_1m.interval == "1m"
+    assert ("index_history_ohlc:SPX", "1m", None) in spy.calls
+    assert ("option_history_greeks_all", "1m", 30) in spy.calls

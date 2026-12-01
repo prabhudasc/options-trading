@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     poll_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
     mock_tick_interval_seconds: float = Field(default=2.0, ge=0.25, le=30.0)
     tickers: str = Field(default="SPX,SPY")
+    live_alert_tickers: str = Field(
+        default="SPX",
+        description="Comma-separated tickers monitored by Live Alerts",
+    )
 
     # Strategy & risk gatekeeper parameters
     spx_spread_width: float = Field(default=5.0, gt=0.0)
@@ -64,6 +68,7 @@ class Settings(BaseSettings):
     database_path: str = Field(default="data/zero_dte.db")
     blackouts_config_path: str = Field(default="config/blackouts.json")
     thetadata_cache_dir: str = Field(default="data/thetadata_cache")
+    live_ticks_dir: str = Field(default="data/live_ticks")
 
     # Alert webhooks
     discord_webhook_url: str = Field(default="")
@@ -78,6 +83,10 @@ class Settings(BaseSettings):
     @property
     def ticker_list(self) -> List[str]:
         return [t.strip().upper() for t in self.tickers.split(",") if t.strip()]
+
+    @property
+    def live_alert_ticker_list(self) -> List[str]:
+        return [t.strip().upper() for t in self.live_alert_tickers.split(",") if t.strip()]
 
     @property
     def cors_origin_list(self) -> List[str]:
@@ -96,6 +105,11 @@ class Settings(BaseSettings):
     @property
     def resolved_cache_dir(self) -> Path:
         path = Path(self.thetadata_cache_dir)
+        return path if path.is_absolute() else (BACKEND_ROOT / path)
+
+    @property
+    def resolved_live_ticks_dir(self) -> Path:
+        path = Path(self.live_ticks_dir)
         return path if path.is_absolute() else (BACKEND_ROOT / path)
 
     def spread_width_for(self, ticker: str) -> float:

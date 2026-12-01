@@ -6,6 +6,7 @@ import {
   Briefcase,
   CalendarRange,
   FastForward,
+  History,
   PlayCircle,
   Radio,
   Settings,
@@ -61,6 +62,14 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/simulated-live-alerts",
         icon: FastForward,
         description: "Replay a historical trading day at 1x–60x to watch Live Alerts open and close",
+      },
+      {
+        id: "live-alerts-history",
+        label: "Live Alerts History",
+        shortLabel: "History",
+        href: "/live-alerts-history",
+        icon: History,
+        description: "Query archived daily Live Alerts directly from SQLite by date and ticker",
       },
       {
         id: "gex",

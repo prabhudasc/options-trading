@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS live_alert_trades (
 
 CREATE INDEX IF NOT EXISTS idx_live_alert_trades_date ON live_alert_trades(trade_date);
 CREATE INDEX IF NOT EXISTS idx_live_alert_trades_status ON live_alert_trades(status);
+CREATE INDEX IF NOT EXISTS idx_live_alert_trades_date_ticker ON live_alert_trades(trade_date, ticker);
 """
 
 

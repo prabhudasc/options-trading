@@ -27,7 +27,9 @@ import type {
   LiveTickerTelemetry,
   RegimeType,
   SimLiveAlertControlAction,
+  SimLiveAlertDataSource,
   SimLiveAlertFramePayload,
+  SimLiveAlertResolution,
   SimLiveAlertSessionInfo,
   SimLiveAlertSpeed,
   SimStatus,
@@ -35,6 +37,11 @@ import type {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const SPEEDS: SimLiveAlertSpeed[] = ["1x", "5x", "15x", "60x"];
+const RESOLUTIONS: { value: SimLiveAlertResolution; label: string; hint: string }[] = [
+  { value: "5s", label: "5s", hint: "5s (Live Parity)" },
+  { value: "15s", label: "15s", hint: "15s (Balanced)" },
+  { value: "1m", label: "1m", hint: "1m (Fast)" },
+];
 
 function resolveSimLiveAlertsWsUrl(sessionId: string): string {
   const custom = process.env.NEXT_PUBLIC_WS_URL;
@@ -115,6 +122,8 @@ export default function SimulatedLiveAlertsPage() {
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     getLastTradingDayBefore(getTodayCstDate())
   );
+  const [selectedResolution, setSelectedResolution] = useState<SimLiveAlertResolution>("5s");
+  const [dataSource, setDataSource] = useState<SimLiveAlertDataSource>("HISTORICAL");
   const [selectedSpeed, setSelectedSpeed] = useState<SimLiveAlertSpeed>("5x");
 
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -171,6 +180,12 @@ export default function SimulatedLiveAlertsPage() {
           const frame: SimLiveAlertFramePayload = JSON.parse(event.data);
           setStatus(frame.status);
           setSelectedSpeed(frame.speed);
+          if (frame.resolution) {
+            setSelectedResolution(frame.resolution);
+          }
+          if (frame.data_source) {
+            setDataSource(frame.data_source);
+          }
           setBarIndex(frame.bar_index);
           setTotalBars(frame.total_bars);
           setProgressPct(frame.progress_pct);
@@ -226,6 +241,7 @@ export default function SimulatedLiveAlertsPage() {
 
     setError(null);
     setStatus("LOADING");
+    setDataSource("HISTORICAL");
     setAlerts([]);
     setSummary(EMPTY_SUMMARY);
     setTelemetry(null);
@@ -244,6 +260,7 @@ export default function SimulatedLiveAlertsPage() {
           ticker: cleanedTicker,
           date: selectedDate,
           speed: selectedSpeed,
+          resolution: selectedResolution,
         }),
       });
 
@@ -262,6 +279,12 @@ export default function SimulatedLiveAlertsPage() {
       setSessionId(info.session_id);
       setStatus(info.status);
       setSelectedSpeed(info.speed);
+      if (info.resolution) {
+        setSelectedResolution(info.resolution);
+      }
+      if (info.data_source) {
+        setDataSource(info.data_source);
+      }
       setBarIndex(info.bar_index);
       setTotalBars(info.total_bars);
       setProgressPct(info.progress_pct);
@@ -332,6 +355,7 @@ export default function SimulatedLiveAlertsPage() {
       "Entry Time",
       "Exit Price",
       "Exit Time",
+      "Ticker Price at Exit",
       "Time Held",
       "Profit / Loss",
     ];
@@ -347,6 +371,7 @@ export default function SimulatedLiveAlertsPage() {
         csvCell(formatCstClock(a.triggered_at, true)),
         csvCell(isClosed ? (a.exit_price ?? 0).toFixed(2) : ""),
         csvCell(isClosed && a.closed_at ? formatCstClock(a.closed_at, true) : ""),
+        csvCell(isClosed && a.exit_spot !== null ? a.exit_spot.toFixed(2) : ""),
         csvCell(
           formatDurationHeld(
             a.triggered_at,
@@ -400,6 +425,26 @@ export default function SimulatedLiveAlertsPage() {
             >
               {isRunning && <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />}
               {status}
+            </span>
+            <span
+              title={
+                dataSource === "RECORDED_LIVE"
+                  ? "Replaying exact recorded Live Alerts ticks"
+                  : undefined
+              }
+              className={`rounded-full border px-2 py-0.5 font-mono-num text-[10px] font-bold uppercase ${
+                dataSource === "RECORDED_LIVE"
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                  : selectedResolution === "5s"
+                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                    : "border-slate-700 bg-slate-800/70 text-slate-300"
+              }`}
+            >
+              {dataSource === "RECORDED_LIVE"
+                ? "5s · RECORDED LIVE"
+                : selectedResolution === "5s"
+                  ? "5s · LIVE PARITY"
+                  : selectedResolution}
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
@@ -486,6 +531,35 @@ export default function SimulatedLiveAlertsPage() {
                 onChange={setSelectedDate}
                 disabled={isLoading}
               />
+            </div>
+
+            {/* Tick Resolution Selector */}
+            <div>
+              <span className="mb-1 block text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+                Resolution
+              </span>
+              <div
+                role="group"
+                aria-label="Resolution"
+                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+              >
+                {RESOLUTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={opt.hint}
+                    disabled={isLoading}
+                    onClick={() => setSelectedResolution(opt.value)}
+                    className={`rounded px-2.5 py-1.5 font-mono-num text-xs font-bold transition-colors disabled:opacity-60 ${
+                      selectedResolution === opt.value
+                        ? "bg-sky-500/20 text-sky-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Replay Speed Selector */}
@@ -718,6 +792,7 @@ export default function SimulatedLiveAlertsPage() {
                   <th className="px-4 py-2.5">Entry Time</th>
                   <th className="px-4 py-2.5">Exit Price</th>
                   <th className="px-4 py-2.5">Exit Time</th>
+                  <th className="px-4 py-2.5">Ticker Price at Exit</th>
                   <th className="px-4 py-2.5">Time Held</th>
                   <th className="px-4 py-2.5 text-right">Profit / Loss</th>
                 </tr>
@@ -855,7 +930,19 @@ export default function SimulatedLiveAlertsPage() {
                         )}
                       </td>
 
-                      {/* 10. Time Held */}
+                      {/* 10. Ticker Price at Exit */}
+                      <td className="px-4 py-3 font-semibold text-slate-100 whitespace-nowrap">
+                        {isOpen || row.exit_spot === null ? (
+                          <span className="font-normal text-slate-500">—</span>
+                        ) : (
+                          `$${row.exit_spot.toLocaleString("en-US", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}`
+                        )}
+                      </td>
+
+                      {/* 11. Time Held */}
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span
                           className={`font-semibold ${
@@ -869,7 +956,7 @@ export default function SimulatedLiveAlertsPage() {
                         </span>
                       </td>
 
-                      {/* 11. Profit / Loss */}
+                      {/* 12. Profit / Loss */}
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         {isOpen || row.profit_loss === null ? (
                           <span className="text-slate-500">—</span>

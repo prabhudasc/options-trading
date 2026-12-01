@@ -5,7 +5,7 @@ import json
 import logging
 from collections import deque
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -27,6 +27,8 @@ from app.models import (
     AlertEvent,
     BlackoutWindow,
     CandleBar,
+    LiveAlertsHistoryDatesResponse,
+    LiveAlertsHistoryResponse,
     LiveAlertsSnapshotResponse,
     LiveFeedToggleRequest,
     LiveSessionStatus,
@@ -612,7 +614,12 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
         session_date = (date_str or "").strip() or today_cst
-        alerts = await rt.db.get_live_alerts(trade_date=session_date, ticker=ticker)
+        allowed = rt.live_alerts.allowed_tickers
+        alerts = [
+            a
+            for a in await rt.db.get_live_alerts(trade_date=session_date, ticker=ticker)
+            if a.ticker.upper() in allowed
+        ]
         db_dates = await rt.db.get_live_alert_dates()
         available_dates = [today_cst, *[d for d in db_dates if d != today_cst]]
         if session_date not in available_dates:
@@ -621,6 +628,59 @@ def create_app(
             session_date=session_date,
             available_dates=available_dates,
             status=rt.live_alerts.get_status(),
+            summary=compute_live_alerts_summary(alerts),
+            alerts=alerts,
+        )
+
+    @app.get("/api/live-alerts/history/dates", response_model=LiveAlertsHistoryDatesResponse)
+    async def get_live_alerts_history_dates() -> LiveAlertsHistoryDatesResponse:
+        rt: EngineRuntime = app.state.runtime
+        db_dates = await rt.db.get_live_alert_dates(limit=365)
+        return LiveAlertsHistoryDatesResponse(
+            available_dates=db_dates,
+            latest_date=db_dates[0] if db_dates else None,
+        )
+
+    @app.get("/api/live-alerts/history", response_model=LiveAlertsHistoryResponse)
+    async def get_live_alerts_history(
+        date_str: Optional[str] = Query(default=None, alias="date"),
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> LiveAlertsHistoryResponse:
+        rt: EngineRuntime = app.state.runtime
+        today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        db_dates = await rt.db.get_live_alert_dates(limit=365)
+
+        cleaned_date = (date_str or "").strip()
+        if cleaned_date:
+            if len(cleaned_date) != 10:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid date format. Expected YYYY-MM-DD.",
+                )
+            try:
+                date.fromisoformat(cleaned_date)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid date format. Expected YYYY-MM-DD.",
+                ) from exc
+            session_date = cleaned_date
+        else:
+            session_date = db_dates[0] if db_dates else today_cst
+
+        norm_ticker = ticker.strip().upper()
+        if not norm_ticker:
+            raise HTTPException(status_code=400, detail="Ticker symbol is required.")
+
+        alerts = await rt.db.get_live_alerts(
+            trade_date=session_date,
+            ticker=norm_ticker,
+            limit=500,
+        )
+        return LiveAlertsHistoryResponse(
+            session_date=session_date,
+            ticker=norm_ticker,
+            available_dates=db_dates,
             summary=compute_live_alerts_summary(alerts),
             alerts=alerts,
         )
@@ -636,7 +696,12 @@ def create_app(
         await rt.live_alerts.ws_hub.connect(websocket)
         try:
             today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
-            today_alerts = await rt.db.get_live_alerts(trade_date=today_cst)
+            allowed = rt.live_alerts.allowed_tickers
+            today_alerts = [
+                a
+                for a in await rt.db.get_live_alerts(trade_date=today_cst)
+                if a.ticker.upper() in allowed
+            ]
             db_dates = await rt.db.get_live_alert_dates()
             available_dates = [today_cst, *[d for d in db_dates if d != today_cst]]
             await websocket.send_json(
@@ -663,6 +728,7 @@ def create_app(
                 ticker=req.ticker,
                 date_str=req.date,
                 speed=req.speed,
+                resolution=req.resolution,
             )
         except SimulationDataError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

@@ -55,7 +55,7 @@ describe("LiveAlertsPage", () => {
       current_time_cst: "09:42:15 CST",
       feed_mode: "THETADATA_AUTO",
       feed_active: true,
-      monitored_tickers: ["SPX", "SPY"],
+      monitored_tickers: ["SPX"],
       last_poll_at: `${todayStr}T15:42:15Z`,
       last_error: null,
       tickers: {
@@ -129,7 +129,7 @@ describe("LiveAlertsPage", () => {
 
     render(<LiveAlertsPage />);
 
-    // Verify all 11 exact table headers
+    // Verify all 12 exact table headers
     for (const col of [
       "Date",
       "Ticker",
@@ -140,23 +140,25 @@ describe("LiveAlertsPage", () => {
       "Entry Time",
       "Exit Price",
       "Exit Time",
+      "Ticker Price at Exit",
       "Time Held",
       "Profit / Loss",
     ]) {
       expect(await screen.findByRole("columnheader", { name: col })).toBeInTheDocument();
     }
 
-    // OPEN alert populates entry fields & Time Held, keeps Exit Price, Exit Time & Profit / Loss as '—'
+    // OPEN alert populates entry fields & Time Held, keeps Exit Price, Exit Time, Ticker Price at Exit & Profit / Loss as '—'
     expect(screen.getByText("$5,985.40")).toBeInTheDocument();
     expect(screen.getByText("$4.00")).toBeInTheDocument();
     const row1 = screen.getByText(/LONG CALL · 6005 C/).closest("tr")!;
     const cells1 = Array.from(row1.querySelectorAll("td"));
-    expect(cells1).toHaveLength(11);
+    expect(cells1).toHaveLength(12);
     expect(cells1[6].textContent).toContain("CST");
     expect(cells1[7].textContent?.trim()).toBe("—");
     expect(cells1[8].textContent?.trim()).toBe("—");
-    expect(cells1[9].textContent?.trim()).not.toBe("—");
-    expect(cells1[10].textContent?.trim()).toBe("—");
+    expect(cells1[9].textContent?.trim()).toBe("—");
+    expect(cells1[10].textContent?.trim()).not.toBe("—");
+    expect(cells1[11].textContent?.trim()).toBe("—");
 
     // Simulate WS alert_created for SPY followed by WS alert_updated closing SPX
     await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0));
@@ -177,18 +179,18 @@ describe("LiveAlertsPage", () => {
           id: 2,
           trade_date: todayStr,
           triggered_at: `${todayStr}T15:40:00Z`,
-          ticker: "SPY",
+          ticker: "SPX",
           strategy: "LONG_PUT",
-          contract: "SPY 595 P",
+          contract: "SPX 5950 P",
           expiration: todayStr,
-          strike: 595,
+          strike: 5950,
           delta: -0.29,
           macro_regime: "MEAN_REVERSION",
           sub_regime: "POS_GEX + CALM_CONTANGO",
-          ticker_price_at_alert: 598.1,
-          entry_price: 2.2,
-          take_profit: 3.3,
-          stop_loss: 1.43,
+          ticker_price_at_alert: 5981.0,
+          entry_price: 3.2,
+          take_profit: 4.8,
+          stop_loss: 2.08,
           exit_price: null,
           exit_spot: null,
           profit_loss: null,
@@ -204,7 +206,7 @@ describe("LiveAlertsPage", () => {
       });
     });
 
-    expect(await screen.findByText(/LONG PUT · 595 P/)).toBeInTheDocument();
+    expect(await screen.findByText(/LONG PUT · 5950 P/)).toBeInTheDocument();
 
     // Update SPX alert as CLOSED TP (+50% cap: $6.00, +$2.00)
     act(() => {
@@ -230,17 +232,19 @@ describe("LiveAlertsPage", () => {
     expect(updatedCells[7].textContent).toContain("$6.00");
     expect(updatedCells[7].textContent).toContain("TP");
     expect(updatedCells[8].textContent).toContain("CST");
-    expect(updatedCells[9].textContent?.trim()).toBe("10m");
-    expect(updatedCells[10].textContent).toContain("+$2.00");
-    expect(updatedCells[10].textContent).toContain("+50.0%");
+    expect(updatedCells[9].textContent?.trim()).toBe("$6,012.00");
+    expect(updatedCells[10].textContent?.trim()).toBe("10m");
+    expect(updatedCells[11].textContent).toContain("+$2.00");
+    expect(updatedCells[11].textContent).toContain("+50.0%");
 
     const timeBar = screen.getByTestId("session-time-bar");
     expect(timeBar.querySelectorAll('[data-marker="entry"]')).toHaveLength(2);
     expect(timeBar.querySelectorAll('[data-marker="exit"]')).toHaveLength(1);
 
-    // Verify ticker filter works cleanly
-    fireEvent.click(screen.getByRole("button", { name: "SPY" }));
-    expect(screen.queryByText(/LONG CALL · 6005 C/)).not.toBeInTheDocument();
-    expect(screen.getByText(/LONG PUT · 595 P/)).toBeInTheDocument();
+    // Verify SPY ticker filter is absent and SPX filter retains both SPX alerts
+    expect(screen.queryByRole("button", { name: "SPY" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "SPX" }));
+    expect(screen.getByText(/LONG CALL · 6005 C/)).toBeInTheDocument();
+    expect(screen.getByText(/LONG PUT · 5950 P/)).toBeInTheDocument();
   });
 });

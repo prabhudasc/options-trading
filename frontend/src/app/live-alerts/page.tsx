@@ -262,7 +262,7 @@ export default function LiveAlertsPage() {
   };
 
   const tickerButtons = useMemo(() => {
-    const base = new Set<string>(status?.monitored_tickers ?? ["SPX", "SPY"]);
+    const base = new Set<string>(status?.monitored_tickers ?? ["SPX"]);
     for (const a of alerts) base.add(a.ticker);
     return ["ALL", ...Array.from(base)];
   }, [status?.monitored_tickers, alerts]);
@@ -302,6 +302,7 @@ export default function LiveAlertsPage() {
       "Entry Time",
       "Exit Price",
       "Exit Time",
+      "Ticker Price at Exit",
       "Time Held",
       "Profit / Loss",
     ];
@@ -317,6 +318,7 @@ export default function LiveAlertsPage() {
         csvCell(formatCstClock(a.triggered_at, true)),
         csvCell(isClosed ? (a.exit_price ?? 0).toFixed(2) : ""),
         csvCell(isClosed && a.closed_at ? formatCstClock(a.closed_at, true) : ""),
+        csvCell(isClosed && a.exit_spot !== null ? a.exit_spot.toFixed(2) : ""),
         csvCell(formatDurationHeld(a.triggered_at, isClosed ? a.closed_at : clockIso)),
         csvCell(
           isClosed && a.profit_loss !== null && a.profit_loss_pct !== null
@@ -663,6 +665,7 @@ export default function LiveAlertsPage() {
                   <th className="px-4 py-2.5">Entry Time</th>
                   <th className="px-4 py-2.5">Exit Price</th>
                   <th className="px-4 py-2.5">Exit Time</th>
+                  <th className="px-4 py-2.5">Ticker Price at Exit</th>
                   <th className="px-4 py-2.5">Time Held</th>
                   <th className="px-4 py-2.5 text-right">Profit / Loss</th>
                 </tr>
@@ -791,7 +794,19 @@ export default function LiveAlertsPage() {
                         )}
                       </td>
 
-                      {/* 10. Time Held (live-counting while OPEN) */}
+                      {/* 10. Ticker Price at Exit (blank '—' until closed) */}
+                      <td className="px-4 py-3 font-semibold text-slate-100 whitespace-nowrap">
+                        {isOpen || row.exit_spot === null ? (
+                          <span className="font-normal text-slate-500">—</span>
+                        ) : (
+                          `$${row.exit_spot.toLocaleString("en-US", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}`
+                        )}
+                      </td>
+
+                      {/* 11. Time Held (live-counting while OPEN) */}
                       <td className="px-4 py-3 whitespace-nowrap">
                         <span
                           className={`font-semibold ${
@@ -805,7 +820,7 @@ export default function LiveAlertsPage() {
                         </span>
                       </td>
 
-                      {/* 11. Profit / Loss (blank '—' until closed) */}
+                      {/* 12. Profit / Loss (blank '—' until closed) */}
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         {isOpen || row.profit_loss === null ? (
                           <span className="text-slate-500">—</span>

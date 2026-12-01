@@ -36,6 +36,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "mock_mode": True,
         "mock_tick_interval_seconds": 0.3,
         "database_path": str(tmp_path / "live_alerts_test.db"),
+        "live_ticks_dir": str(tmp_path / "live_ticks"),
         "discord_webhook_url": "",
         "telegram_bot_token": "",
         "telegram_chat_id": "",
@@ -129,6 +130,24 @@ def test_live_alert_engine_lifecycle_tp_cap_and_session_gates(tmp_path: Path) ->
                 blackout_windows=[],
                 greeks_tier="all",
             )
+            assert await db.get_live_alerts(trade_date=trade_date_str) == []
+
+            # 2b. Disallowed tickers (e.g. SPY) must be excluded from Live Alerts
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=start_cst.astimezone(timezone.utc),
+                    ticker="SPY",
+                    spot=598.5,
+                    vix=16.5,
+                    vix1d=13.0,
+                    chain=_build_bullish_chain(trade_date_str, 598.5, call_mid=4.0),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            assert "SPY" not in engine.get_status().tickers
+            assert engine.get_status().monitored_tickers == ["SPX"]
             assert await db.get_live_alerts(trade_date=trade_date_str) == []
 
             # 3. Feed 25 warming 1m bars of steadily rising spot with realistic candle range (mom_atr ~ 1.8)
@@ -226,15 +245,15 @@ def test_close_expired_session_alerts_at_3pm_cst(tmp_path: Path) -> None:
         open_row = await db.create_live_alert(
             trade_date="2026-11-23",
             triggered_at="2026-11-23T19:00:00Z",  # 13:00 CST
-            ticker="SPY",
+            ticker="SPX",
             strategy="LONG_PUT",
-            contract="SPY 595 P",
+            contract="SPX 5950 P",
             expiration="2026-11-23",
-            strike=595.0,
+            strike=5950.0,
             delta=-0.30,
             macro_regime="TREND_VOLATILE",
             sub_regime="NEG_GEX + CALM_CONTANGO",
-            ticker_price_at_alert=598.40,
+            ticker_price_at_alert=5984.0,
             entry_price=2.50,
             take_profit=3.75,
             stop_loss=1.63,
@@ -243,7 +262,7 @@ def test_close_expired_session_alerts_at_3pm_cst(tmp_path: Path) -> None:
         try:
             # Update simulated last mark to 2.95 before EOD
             engine._open_meta[open_row.id]["last_mark"] = 2.95
-            engine._open_meta[open_row.id]["last_spot"] = 597.10
+            engine._open_meta[open_row.id]["last_spot"] = 5971.0
 
             eod_utc = datetime(2026, 11, 23, 15, 0, 5, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
             closed_list = await engine.close_expired_session_alerts(eod_utc)
@@ -282,9 +301,27 @@ def test_live_alerts_rest_and_websocket_endpoints(tmp_path: Path) -> None:
             stop_loss=2.6,
         )
         today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         await db.create_live_alert(
             trade_date=today_cst,
-            triggered_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            triggered_at=now_iso,
+            ticker="SPX",
+            strategy="LONG_PUT",
+            contract="SPX 5950 P",
+            expiration=today_cst,
+            strike=5950.0,
+            delta=-0.30,
+            macro_regime="MEAN_REVERSION",
+            sub_regime="POS_GEX + CALM_CONTANGO",
+            ticker_price_at_alert=5982.0,
+            entry_price=3.6,
+            take_profit=5.4,
+            stop_loss=2.34,
+        )
+        # Seed a SPY row as well to ensure Live Alerts excludes SPY from REST and WS outputs
+        await db.create_live_alert(
+            trade_date=today_cst,
+            triggered_at=now_iso,
             ticker="SPY",
             strategy="LONG_PUT",
             contract="SPY 595 P",
@@ -305,15 +342,16 @@ def test_live_alerts_rest_and_websocket_endpoints(tmp_path: Path) -> None:
 
     app = create_app(settings)
     with TestClient(app) as client:
-        # 1. Default GET /api/live-alerts loads today CST & available dates
+        # 1. Default GET /api/live-alerts loads today CST & excludes SPY
         res_today = client.get("/api/live-alerts")
         assert res_today.status_code == 200
         body_today = res_today.json()
         assert body_today["status"]["feed_mode"] == "MOCK_STANDBY"
+        assert body_today["status"]["monitored_tickers"] == ["SPX"]
         assert body_today["status"]["session_window"] == "08:30 AM – 03:00 PM CST"
         assert "2026-11-20" in body_today["available_dates"]
         assert len(body_today["alerts"]) == 1
-        assert body_today["alerts"][0]["ticker"] == "SPY"
+        assert body_today["alerts"][0]["ticker"] == "SPX"
         assert body_today["alerts"][0]["exit_price"] is None
         assert body_today["alerts"][0]["profit_loss"] is None
 
@@ -325,12 +363,12 @@ def test_live_alerts_rest_and_websocket_endpoints(tmp_path: Path) -> None:
         assert len(hist["alerts"]) == 1
         assert hist["alerts"][0]["ticker"] == "SPX"
 
-        # 3. WS /ws/live-alerts sends immediate snapshot
+        # 3. WS /ws/live-alerts sends immediate snapshot excluding SPY
         with client.websocket_connect("/ws/live-alerts") as ws:
             snap_msg = ws.receive_json()
         assert snap_msg["type"] == "snapshot"
         assert len(snap_msg["alerts"]) == 1
-        assert snap_msg["alerts"][0]["ticker"] == "SPY"
+        assert snap_msg["alerts"][0]["ticker"] == "SPX"
 
         # 4. Toggle on-demand feed off cleanly (never invokes live network while off; stop is immediate)
         res_off = client.post("/api/live-alerts/feed", json={"enabled": False})
@@ -444,3 +482,436 @@ def test_simulated_live_alerts_replay_progression_and_isolation(tmp_path: Path) 
         )
         assert ctrl_res.status_code == 200
         assert ctrl_res.json()["speed"] == "15x"
+
+
+class _Fake5sLiveParityLoader:
+    """5-second sub-minute dataset testing mid-minute entry (:25) and mid-minute TP (:30)."""
+
+    async def load_day(self, ticker: str, date_str: str, interval: str) -> HistoricalDayDataset:
+        from datetime import date as date_cls
+
+        sim_date = date_cls.fromisoformat(date_str)
+        start_cst = datetime(sim_date.year, sim_date.month, sim_date.day, 9, 5, 0, tzinfo=CENTRAL_TZ)
+        bars: list[HistoricalBarSlice] = []
+        # 22 minutes at 5s intervals (264 ticks): first 20 mins warm up CandleStore & tracker
+        total_ticks = 22 * 12
+        for i in range(total_ticks):
+            bar_utc = (start_cst + timedelta(seconds=i * 5)).astimezone(timezone.utc)
+            minute_idx = i // 12
+            sec_in_min = (i % 12) * 5
+            if minute_idx <= 14:
+                # Alternating swings during warmup keep 1-tick ATR14 ~ 2.0
+                base_px = round(5980.0 + (minute_idx // 2) * 0.80 + (3.00 if minute_idx % 2 == 1 else 0.0), 2)
+            elif minute_idx <= 20:
+                # Smooth +0.60/min ramp into minute 20 -> mom ~ +3.00, ATR ~ 1.7 -> ~1.76 ATR
+                base_px = round(5985.60 + (minute_idx - 14) * 0.60, 2)
+            else:
+                base_px = 5989.60
+            if minute_idx == 20:
+                # 09:25 CST: minute-open passes EMA/momentum, liquidity clears mid-minute at :25
+                spot_px = round(base_px + (0.20 if sec_in_min >= 25 else 0.0), 2)
+            else:
+                spot_px = base_px
+            vix1d_px = round(14.5 - minute_idx * 0.04, 2)
+            call_mid = 7.20 if (minute_idx == 21 and sec_in_min == 30) else 4.00
+            chain = _build_bullish_chain(date_str, spot_px, call_mid=call_mid)
+            if (minute_idx == 19) or (minute_idx == 20 and sec_in_min < 25):
+                # Widen 6005 C spread prior to 09:25:25 CST so entry must trigger mid-minute at :25Z
+                chain = chain.with_columns(
+                    pl.when((pl.col("strike") == 6005.0) & (pl.col("right") == "C"))
+                    .then(3.20)
+                    .otherwise(pl.col("bid"))
+                    .alias("bid"),
+                    pl.when((pl.col("strike") == 6005.0) & (pl.col("right") == "C"))
+                    .then(4.80)
+                    .otherwise(pl.col("ask"))
+                    .alias("ask"),
+                )
+            epoch = int(bar_utc.timestamp())
+            bars.append(
+                HistoricalBarSlice(
+                    timestamp_utc=bar_utc,
+                    candle=CandleBar(time=epoch, open=spot_px, high=spot_px, low=spot_px, close=spot_px),
+                    spot=spot_px,
+                    vix=17.0,
+                    vix1d=vix1d_px,
+                    chain=chain,
+                )
+            )
+        return HistoricalDayDataset(
+            ticker=ticker.upper(),
+            sim_date=sim_date,
+            interval="5s",
+            bars=bars,
+        )
+
+
+def test_simulated_live_alerts_5s_live_parity_intrabar_tp_and_mid_minute_entry(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings, sim_loader=_Fake5sLiveParityLoader())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        start_res = client.post(
+            "/api/simulated-live-alerts/start",
+            json={"ticker": "SPX", "date": "2026-11-23", "speed": "60x", "resolution": "5s"},
+        )
+        assert start_res.status_code == 200
+        start_body = start_res.json()
+        session_id = start_body["session_id"]
+        assert start_body["resolution"] == "5s"
+        assert start_body["total_bars"] == 264
+
+        frames: list[dict[str, Any]] = []
+        with client.websocket_connect(f"/ws/simulated-live-alerts/{session_id}") as ws:
+            for _ in range(300):
+                frame = ws.receive_json()
+                frames.append(frame)
+                if frame["status"] == "COMPLETED":
+                    break
+
+        assert frames[-1]["status"] == "COMPLETED"
+        assert frames[-1]["resolution"] == "5s"
+        assert frames[-1]["bar_index"] == 264
+
+        created_frames = [f for f in frames if f["event_type"] == "alert_created"]
+        updated_frames = [f for f in frames if f["event_type"] == "alert_updated"]
+        assert len(created_frames) == 1
+        assert len(updated_frames) == 1
+
+        opened_alert = created_frames[0]["alerts"][0]
+        assert opened_alert["triggered_at"].endswith(":25Z")
+        assert created_frames[0]["telemetry"]["warmup_bars"] == 21
+
+        # Intrabar +80% spike at :30Z (capped at +50% Option 1 TP = $6.00) must close at :30Z
+        closed_alert = updated_frames[0]["alerts"][0]
+        assert closed_alert["status"] == "CLOSED"
+        assert closed_alert["exit_reason"] == "TAKE_PROFIT"
+        assert closed_alert["closed_at"].endswith(":30Z")
+        assert closed_alert["exit_price"] == 6.00
+        assert closed_alert["profit_loss"] == 2.00
+
+        # Reset must clear sub-minute CandleStore & bar_minute tracker cleanly
+        ctrl_res = client.post(
+            f"/api/simulated-live-alerts/{session_id}/control",
+            json={"action": "reset"},
+        )
+        assert ctrl_res.status_code == 200
+        replay_sess = app.state.runtime.simulation.get_live_alert_session(session_id)
+        assert replay_sess is not None
+        assert replay_sess.resolution == "5s"
+
+
+class _Fake5sWithRealQuotesLoader:
+    """5s loader whose base 1m chain stays below TP while real 5s quotes + OHLC low hit +50% TP."""
+
+    async def load_day(self, ticker: str, date_str: str, interval: str) -> HistoricalDayDataset:
+        from datetime import date as date_cls
+
+        sim_date = date_cls.fromisoformat(date_str)
+        start_cst = datetime(sim_date.year, sim_date.month, sim_date.day, 9, 5, 0, tzinfo=CENTRAL_TZ)
+        bars: list[HistoricalBarSlice] = []
+        total_ticks = 22 * 12
+        for i in range(total_ticks):
+            bar_utc = (start_cst + timedelta(seconds=i * 5)).astimezone(timezone.utc)
+            minute_idx = i // 12
+            sec_in_min = (i % 12) * 5
+            if minute_idx <= 14:
+                base_px = round(5980.0 + (minute_idx // 2) * 0.80 + (3.00 if minute_idx % 2 == 1 else 0.0), 2)
+            elif minute_idx <= 20:
+                base_px = round(5985.60 + (minute_idx - 14) * 0.60, 2)
+            else:
+                base_px = 5989.60
+            spot_px = round(base_px + (0.20 if minute_idx == 20 and sec_in_min >= 25 else 0.0), 2)
+            # Intrabar high spike at minute 21 :30 (+6.0 pts high while open stays flat)
+            high_px = round(spot_px + (6.0 if (minute_idx == 21 and sec_in_min == 30) else 0.0), 2)
+            vix1d_px = round(14.5 - minute_idx * 0.04, 2)
+            chain = _build_bullish_chain(date_str, spot_px, call_mid=4.00)
+            epoch = int(bar_utc.timestamp())
+            bars.append(
+                HistoricalBarSlice(
+                    timestamp_utc=bar_utc,
+                    candle=CandleBar(time=epoch, open=spot_px, high=high_px, low=spot_px, close=spot_px),
+                    spot=spot_px,
+                    vix=17.0,
+                    vix1d=vix1d_px,
+                    chain=chain,
+                )
+            )
+        return HistoricalDayDataset(ticker=ticker.upper(), sim_date=sim_date, interval="5s", bars=bars)
+
+    async def load_contract_quotes_5s(
+        self, ticker: str, sim_date: Any, expiration: str, strike: float, right: str
+    ) -> dict[int, float]:
+        start_cst = datetime(sim_date.year, sim_date.month, sim_date.day, 9, 5, 0, tzinfo=CENTRAL_TZ)
+        # Real 5s quote at minute 21 :30 jumps to $5.60 (still < $6.00 TP on open alone),
+        # and combined with 5s candle.high (+6.0 pts * delta 0.30 = +1.80) reaches $7.40 >= $6.00 TP!
+        spike_utc = (start_cst + timedelta(minutes=21, seconds=30)).astimezone(timezone.utc)
+        return {int(spike_utc.timestamp()): 5.60}
+
+
+def test_simulated_live_alerts_5s_real_contract_quotes_and_intrabar_high_tp(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    app = create_app(settings, sim_loader=_Fake5sWithRealQuotesLoader())  # type: ignore[arg-type]
+
+    with TestClient(app) as client:
+        start_res = client.post(
+            "/api/simulated-live-alerts/start",
+            json={"ticker": "SPX", "date": "2026-11-23", "speed": "60x", "resolution": "5s"},
+        )
+        assert start_res.status_code == 200
+        start_body = start_res.json()
+        assert start_body["data_source"] == "HISTORICAL"
+        session_id = start_body["session_id"]
+
+        frames: list[dict[str, Any]] = []
+        with client.websocket_connect(f"/ws/simulated-live-alerts/{session_id}") as ws:
+            for _ in range(320):
+                frame = ws.receive_json()
+                frames.append(frame)
+                if frame["status"] == "COMPLETED":
+                    break
+
+        updated_frames = [f for f in frames if f["event_type"] == "alert_updated"]
+        assert len(updated_frames) == 1
+        closed = updated_frames[0]["alerts"][0]
+        assert closed["exit_reason"] == "TAKE_PROFIT"
+        assert closed["closed_at"].endswith(":30Z")
+        assert closed["exit_price"] == 6.00
+        assert closed["exit_spot"] == 5995.60
+
+
+def test_live_tick_recorder_and_exact_recorded_live_replay(tmp_path: Path) -> None:
+    async def _seed_live() -> dict[str, Any]:
+        settings = _make_settings(
+            tmp_path,
+            live_alert_tickers="SPX",
+            long_otm_entry_start_et="10:05",
+            live_ticks_dir=str(tmp_path / "live_ticks"),
+        )
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        try:
+            start_cst = datetime(2026, 11, 23, 9, 5, 0, tzinfo=CENTRAL_TZ)
+            # Run 25 minutes + TP exit ticks with realistic warmup ATR (~1.7)
+            for i in range(28):
+                ts_utc = (start_cst + timedelta(minutes=i)).astimezone(timezone.utc)
+                if i <= 14:
+                    spot_px = round(5980.0 + (i // 2) * 0.80 + (3.00 if i % 2 == 1 else 0.0), 2)
+                else:
+                    spot_px = round(5985.60 + (i - 14) * 0.60, 2)
+                vix1d_px = round(14.5 - i * 0.04, 2)
+                call_mid = 7.20 if i >= 26 else 4.00
+                snap = RawMarketSnapshot(
+                    ticker="SPX",
+                    timestamp=ts_utc,
+                    spot=spot_px,
+                    vix=17.0,
+                    vix1d=vix1d_px,
+                    chain=_build_bullish_chain("2026-11-23", spot_px, call_mid=call_mid),
+                    source="THETADATA",
+                )
+                await engine.process_snapshot(snap)
+            rows = await db.get_live_alerts(trade_date="2026-11-23")
+            assert len(rows) == 1
+            return rows[0].model_dump()
+        finally:
+            await engine.stop()
+            await db.close()
+
+    live_alert = asyncio.run(_seed_live())
+
+    ticks_file = tmp_path / "live_ticks" / "SPX_2026-11-23_ticks.jsonl"
+    chains_file = tmp_path / "live_ticks" / "SPX_2026-11-23_chains.jsonl"
+    assert ticks_file.exists() and ticks_file.stat().st_size > 0
+    assert chains_file.exists() and chains_file.stat().st_size > 0
+
+    # Even with an empty/failing historical loader, SimulationManager replays recorded live ticks identically
+    settings = _make_settings(
+        tmp_path,
+        live_alert_tickers="SPX",
+        long_otm_entry_start_et="10:05",
+        live_ticks_dir=str(tmp_path / "live_ticks"),
+    )
+    app = create_app(settings, sim_loader=_FakeSimulatedLiveAlertsLoader())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        res = client.post(
+            "/api/simulated-live-alerts/start",
+            json={"ticker": "SPX", "date": "2026-11-23", "speed": "60x", "resolution": "5s"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["data_source"] == "RECORDED_LIVE"
+        assert body["total_bars"] == 28
+        sid = body["session_id"]
+
+        frames: list[dict[str, Any]] = []
+        with client.websocket_connect(f"/ws/simulated-live-alerts/{sid}") as ws:
+            for _ in range(60):
+                frame = ws.receive_json()
+                frames.append(frame)
+                if frame["status"] == "COMPLETED":
+                    break
+
+        assert frames[-1]["status"] == "COMPLETED"
+        assert frames[-1]["data_source"] == "RECORDED_LIVE"
+        sim_alerts = frames[-1]["alerts"]
+        assert len(sim_alerts) == 1
+        sim_alert = sim_alerts[0]
+        assert sim_alert["triggered_at"] == live_alert["triggered_at"]
+        assert sim_alert["closed_at"] == live_alert["closed_at"]
+        assert sim_alert["contract"] == live_alert["contract"]
+        assert sim_alert["entry_price"] == live_alert["entry_price"]
+        assert sim_alert["exit_price"] == live_alert["exit_price"]
+        assert sim_alert["exit_reason"] == live_alert["exit_reason"]
+        assert sim_alert["profit_loss"] == live_alert["profit_loss"]
+
+
+def test_live_alerts_history_endpoints_and_db_index(tmp_path: Path) -> None:
+    db_path = tmp_path / "live_history_test.db"
+
+    async def _seed_history() -> None:
+        db = Database(db_path)
+        await db.init()
+        try:
+            conn = db._require_conn()
+            cur = await conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_live_alert_trades_date_ticker'"
+            )
+            idx_row = await cur.fetchone()
+            assert idx_row is not None
+
+            # Seed Nov 30 SPX (closed win) + SPY (closed loss) and Nov 28 SPX
+            spx_row = await db.create_live_alert(
+                trade_date="2026-11-30",
+                triggered_at="2026-11-30T15:10:00Z",
+                ticker="SPX",
+                strategy="LONG_CALL",
+                contract="SPX 6010 C",
+                expiration="2026-11-30",
+                strike=6010.0,
+                delta=0.31,
+                macro_regime="TREND_VOLATILE",
+                sub_regime="NEG_GEX + CALM_CONTANGO",
+                ticker_price_at_alert=6001.25,
+                entry_price=4.0,
+                take_profit=6.0,
+                stop_loss=2.6,
+                conviction_score=84,
+                signal_reasons=["EMA9/21/50", "Mom +1.5ATR"],
+                panic_mode=False,
+            )
+            await db.close_live_alert(
+                spx_row.id,
+                exit_price=6.0,
+                exit_spot=6014.5,
+                profit_loss=2.0,
+                profit_loss_pct=50.0,
+                profit_loss_contract=200.0,
+                exit_reason="TAKE_PROFIT",
+                closed_at="2026-11-30T15:24:00Z",
+            )
+
+            spy_row = await db.create_live_alert(
+                trade_date="2026-11-30",
+                triggered_at="2026-11-30T15:30:00Z",
+                ticker="SPY",
+                strategy="LONG_PUT",
+                contract="SPY 598 P",
+                expiration="2026-11-30",
+                strike=598.0,
+                delta=-0.29,
+                macro_regime="TREND_VOLATILE",
+                sub_regime="NEG_GEX + CALM_CONTANGO",
+                ticker_price_at_alert=600.1,
+                entry_price=1.5,
+                take_profit=2.25,
+                stop_loss=0.98,
+                conviction_score=76,
+                signal_reasons=["Breakdown"],
+                panic_mode=False,
+            )
+            await db.close_live_alert(
+                spy_row.id,
+                exit_price=0.98,
+                exit_spot=601.2,
+                profit_loss=-0.52,
+                profit_loss_pct=-34.7,
+                profit_loss_contract=-52.0,
+                exit_reason="STOP_LOSS",
+                closed_at="2026-11-30T15:40:00Z",
+            )
+
+            await db.create_live_alert(
+                trade_date="2026-11-28",
+                triggered_at="2026-11-28T15:05:00Z",
+                ticker="SPX",
+                strategy="LONG_CALL",
+                contract="SPX 5990 C",
+                expiration="2026-11-28",
+                strike=5990.0,
+                delta=0.28,
+                macro_regime="MEAN_REVERSION",
+                sub_regime="POS_GEX + CALM_CONTANGO",
+                ticker_price_at_alert=5980.0,
+                entry_price=3.5,
+                take_profit=5.25,
+                stop_loss=2.28,
+                conviction_score=78,
+                signal_reasons=["Rebound"],
+                panic_mode=False,
+            )
+        finally:
+            await db.close()
+
+    asyncio.run(_seed_history())
+
+    settings = _make_settings(
+        tmp_path,
+        database_path=str(db_path),
+        live_alert_tickers="SPX",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        dates_res = client.get("/api/live-alerts/history/dates")
+        assert dates_res.status_code == 200
+        dates_body = dates_res.json()
+        assert dates_body["latest_date"] == "2026-11-30"
+        assert dates_body["available_dates"] == ["2026-11-30", "2026-11-28"]
+
+        spx_res = client.get("/api/live-alerts/history?date=2026-11-30&ticker=SPX")
+        assert spx_res.status_code == 200
+        spx_body = spx_res.json()
+        assert spx_body["session_date"] == "2026-11-30"
+        assert spx_body["ticker"] == "SPX"
+        assert spx_body["summary"]["total_alerts"] == 1
+        assert spx_body["summary"]["wins"] == 1
+        assert spx_body["summary"]["net_pnl_contract"] == 200.0
+        assert spx_body["alerts"][0]["contract"] == "SPX 6010 C"
+        assert spx_body["alerts"][0]["exit_spot"] == 6014.5
+
+        # Historical SPY rows remain queryable even when live_alert_tickers='SPX'
+        spy_res = client.get("/api/live-alerts/history?date=2026-11-30&ticker=SPY")
+        assert spy_res.status_code == 200
+        spy_body = spy_res.json()
+        assert spy_body["ticker"] == "SPY"
+        assert spy_body["summary"]["total_alerts"] == 1
+        assert spy_body["summary"]["losses"] == 1
+        assert spy_body["summary"]["net_pnl_contract"] == -52.0
+        assert spy_body["alerts"][0]["contract"] == "SPY 598 P"
+
+        # Empty date returns empty list and zeroed summary
+        empty_res = client.get("/api/live-alerts/history?date=2026-11-25&ticker=SPX")
+        assert empty_res.status_code == 200
+        empty_body = empty_res.json()
+        assert empty_body["alerts"] == []
+        assert empty_body["summary"]["total_alerts"] == 0
+
+        # Malformed date returns HTTP 400
+        bad_res = client.get("/api/live-alerts/history?date=2026-11-30T00:00:00&ticker=SPX")
+        assert bad_res.status_code == 400
+

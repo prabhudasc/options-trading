@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+import time as time_mod
 import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
 from collections.abc import AsyncIterator
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from statistics import median
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Awaitable, Callable, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -20,8 +21,9 @@ from fastapi import WebSocket
 from app.bs_math import bs_gamma_from_iv, bs_implied_vol_and_greeks, time_to_expiry_years
 from app.config import Settings
 from app.db import Database
-from app.ingestion import CHAIN_SCHEMA, is_thetadata_no_data_error, resolve_candidate_expirations
+from app.ingestion import CHAIN_SCHEMA, CandleStore, is_thetadata_no_data_error, resolve_candidate_expirations
 from app.live_alerts import compute_live_alerts_summary
+from app.live_ticks import has_recorded_live_day, load_recorded_live_slices
 from app.models import (
     AlertEvent,
     BacktestExitReason,
@@ -42,8 +44,10 @@ from app.models import (
     SimFramePayload,
     SimInterval,
     SimLiveAlertControlAction,
+    SimLiveAlertDataSource,
     SimLiveAlertEventType,
     SimLiveAlertFramePayload,
+    SimLiveAlertResolution,
     SimLiveAlertSessionInfo,
     SimLiveAlertSpeed,
     SimRunDetail,
@@ -56,6 +60,7 @@ from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime
 from app.strategy import (
     BlackoutConfigLoader,
     IntradayContextTracker,
+    IntradaySignalSnapshot,
     check_circuit_breakers,
     check_time_blackout_breakers,
     compute_position_pnl,
@@ -81,6 +86,14 @@ SPEED_DELAY_SECONDS: dict[SimSpeed, float] = {
     "15x": 1.0 / 15.0,
     "60x": 1.0 / 60.0,
     "INSTANT": 0.0,
+}
+
+ReplayInterval = Literal["5s", "15s", "1m", "5m"]
+_INTERVAL_SECONDS: dict[str, int] = {
+    "5s": 5,
+    "15s": 15,
+    "1m": 60,
+    "5m": 300,
 }
 
 INDEX_TICKERS = frozenset({"SPX", "NDX", "RUT", "XSP", "DJX", "OEX", "VIX"})
@@ -115,7 +128,7 @@ class HistoricalBarSlice:
 class HistoricalDayDataset:
     ticker: str
     sim_date: date
-    interval: SimInterval
+    interval: ReplayInterval
     bars: list[HistoricalBarSlice]
 
 
@@ -377,8 +390,9 @@ class ThetaDataHistoricalLoader:
         self._cache_dir = settings.resolved_cache_dir
         # Remember highest permitted ThetaData Greeks tier so denied endpoints are not retried
         self._greeks_tier: str = "all"
+        self._contract_quote_cache: dict[tuple[str, str, str, float, str], dict[int, float]] = {}
 
-    def _cache_entry_dir(self, ticker: str, sim_date: date, interval: SimInterval) -> Path:
+    def _cache_entry_dir(self, ticker: str, sim_date: date, interval: ReplayInterval) -> Path:
         return self._cache_dir / f"{ticker}_{sim_date.isoformat()}_{interval}"
 
     @staticmethod
@@ -391,29 +405,53 @@ class ThetaDataHistoricalLoader:
         return False
 
     @staticmethod
+    def _reprice_chain_delta_gamma(base_chain: pl.DataFrame, delta_spot: float) -> pl.DataFrame:
+        """Reprice 1m base option quotes and deltas intrabar across a sub-minute spot delta via Delta-Gamma Taylor approximation."""
+        if abs(delta_spot) < 0.01 or base_chain.is_empty():
+            return base_chain
+        return (
+            base_chain.with_columns(
+                (pl.col("mid") + pl.col("delta") * delta_spot + 0.5 * pl.col("gamma") * (delta_spot * delta_spot))
+                .clip(lower_bound=0.05)
+                .alias("_new_mid"),
+                (pl.col("ask") - pl.col("bid")).clip(lower_bound=0.05).alias("_spr"),
+                pl.when(pl.col("right") == "C")
+                .then((pl.col("delta") + pl.col("gamma") * delta_spot).clip(0.001, 0.999))
+                .otherwise((pl.col("delta") + pl.col("gamma") * delta_spot).clip(-0.999, -0.001))
+                .alias("delta"),
+            )
+            .with_columns(
+                pl.col("_new_mid").round(2).alias("mid"),
+                (pl.col("_new_mid") - 0.5 * pl.col("_spr")).clip(lower_bound=0.05).round(2).alias("bid"),
+                (pl.col("_new_mid") + 0.5 * pl.col("_spr")).clip(lower_bound=0.05).round(2).alias("ask"),
+            )
+            .drop(["_new_mid", "_spr"])
+        )
+
+    @classmethod
     def _build_dataset_from_frames(
+        cls,
         ticker: str,
         sim_date: date,
-        interval: SimInterval,
+        interval: ReplayInterval,
         timeline: pl.DataFrame,
         all_chains: pl.DataFrame,
     ) -> HistoricalDayDataset:
+        is_sub_minute = _INTERVAL_SECONDS.get(interval, 60) < 60
         chains_by_epoch: dict[int, pl.DataFrame] = {}
         if not all_chains.is_empty():
             for part in all_chains.partition_by("bar_epoch", as_dict=False):
                 epoch_key = int(part.select(pl.col("bar_epoch").first()).item())
-                chains_by_epoch[epoch_key] = part.select(list(CHAIN_SCHEMA.keys()))
+                bucket_key = (epoch_key // 60) * 60 if is_sub_minute else epoch_key
+                chains_by_epoch[bucket_key] = part.select(list(CHAIN_SCHEMA.keys()))
 
         empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
         bars: list[HistoricalBarSlice] = []
         last_chain = empty_chain
+        min_open_spot: dict[int, float] = {}
 
         for row in timeline.iter_rows(named=True):
             epoch = int(row["bar_epoch"])
-            chain_slice = chains_by_epoch.get(epoch, last_chain)
-            if not chain_slice.is_empty():
-                last_chain = chain_slice
-
             candle = CandleBar(
                 time=epoch,
                 open=round(float(row["open"]), 2),
@@ -421,11 +459,26 @@ class ThetaDataHistoricalLoader:
                 low=round(float(row["low"]), 2),
                 close=round(float(row["close"]), 2),
             )
+            if is_sub_minute:
+                min_epoch = (epoch // 60) * 60
+                if min_epoch not in min_open_spot:
+                    min_open_spot[min_epoch] = candle.open
+                base_chain = chains_by_epoch.get(min_epoch, last_chain)
+                if not base_chain.is_empty():
+                    last_chain = base_chain
+                chain_slice = cls._reprice_chain_delta_gamma(
+                    base_chain, candle.open - min_open_spot[min_epoch]
+                )
+            else:
+                chain_slice = chains_by_epoch.get(epoch, last_chain)
+                if not chain_slice.is_empty():
+                    last_chain = chain_slice
+
             bars.append(
                 HistoricalBarSlice(
                     timestamp_utc=datetime.fromtimestamp(epoch, tz=timezone.utc),
                     candle=candle,
-                    spot=candle.close,
+                    spot=candle.open if is_sub_minute else candle.close,
                     vix=round(float(row["vix"]), 2),
                     vix1d=round(float(row["vix1d"]), 2),
                     chain=chain_slice,
@@ -439,7 +492,7 @@ class ThetaDataHistoricalLoader:
             bars=bars,
         )
 
-    def is_day_cached(self, ticker: str, date_str: str, interval: SimInterval) -> bool:
+    def is_day_cached(self, ticker: str, date_str: str, interval: ReplayInterval) -> bool:
         """Return True when both bars.parquet and chains.parquet exist locally for ticker/date/interval."""
         try:
             t_upper, sim_date = self._validate_inputs(ticker, date_str)
@@ -452,7 +505,7 @@ class ThetaDataHistoricalLoader:
         self,
         ticker: str,
         sim_date: date,
-        interval: SimInterval,
+        interval: ReplayInterval,
     ) -> Optional[HistoricalDayDataset]:
         entry_dir = self._cache_entry_dir(ticker, sim_date, interval)
         bars_path = entry_dir / "bars.parquet"
@@ -480,7 +533,7 @@ class ThetaDataHistoricalLoader:
         self,
         ticker: str,
         sim_date: date,
-        interval: SimInterval,
+        interval: ReplayInterval,
         timeline: pl.DataFrame,
         all_chains: pl.DataFrame,
     ) -> None:
@@ -533,9 +586,10 @@ class ThetaDataHistoricalLoader:
         root: str,
         exp_dt: date,
         sim_date: date,
-        interval: SimInterval,
+        interval: ReplayInterval,
         bucket_sec: int,
         spot_by_epoch: dict[int, float],
+        strike_range: int = 30,
     ) -> Optional[pl.DataFrame]:
         """Fetch historical option Greeks adapting automatically to Pro / Standard / Value / Quote tiers."""
         tiers = ["all", "first_and_second", "first_plus_bs", "quote_plus_bs"]
@@ -554,7 +608,7 @@ class ThetaDataHistoricalLoader:
                         right="both",
                         start_time="09:30:00",
                         end_time="16:00:00",
-                        strike_range=30,
+                        strike_range=strike_range,
                     )
                     if raw is None or raw.is_empty():
                         return None
@@ -571,7 +625,7 @@ class ThetaDataHistoricalLoader:
                         right="both",
                         start_time="09:30:00",
                         end_time="16:00:00",
-                        strike_range=30,
+                        strike_range=strike_range,
                     )
                     if first_df is None or first_df.is_empty():
                         return None
@@ -584,7 +638,7 @@ class ThetaDataHistoricalLoader:
                         right="both",
                         start_time="09:30:00",
                         end_time="16:00:00",
-                        strike_range=30,
+                        strike_range=strike_range,
                     )
                     self._greeks_tier = "first_and_second"
                     if second_df is None or second_df.is_empty() or "gamma" not in second_df.columns:
@@ -620,7 +674,7 @@ class ThetaDataHistoricalLoader:
                         right="both",
                         start_time="09:30:00",
                         end_time="16:00:00",
-                        strike_range=30,
+                        strike_range=strike_range,
                     )
                     if first_df is None or first_df.is_empty():
                         return None
@@ -636,17 +690,29 @@ class ThetaDataHistoricalLoader:
                     if not spot_by_epoch and "bid" in f_norm.columns and "ask" in f_norm.columns:
                         local_spots = _derive_spot_by_epoch_from_parity(f_norm, exp_dt)
                     iv_col = "implied_vol" if "implied_vol" in f_norm.columns else ("iv" if "iv" in f_norm.columns else None)
+                    ep_list = f_norm.get_column("bar_epoch").to_list()
+                    strike_list = f_norm.get_column("strike").to_list()
+                    upx_list = (
+                        f_norm.get_column("underlying_price").to_list()
+                        if "underlying_price" in f_norm.columns
+                        else [None] * len(ep_list)
+                    )
+                    iv_list = (
+                        f_norm.get_column(iv_col).to_list()
+                        if iv_col is not None
+                        else [None] * len(ep_list)
+                    )
                     gammas: list[float] = []
-                    for row in f_norm.iter_rows(named=True):
-                        ep = int(row["bar_epoch"])
+                    for ep_raw, strike_raw, upx_raw, iv_raw in zip(ep_list, strike_list, upx_list, iv_list):
+                        ep = int(ep_raw)
                         spot_val = (
-                            float(row.get("underlying_price") or 0.0)
+                            float(upx_raw or 0.0)
                             or spot_by_epoch.get(ep, 0.0)
                             or local_spots.get(ep, 0.0)
                         )
-                        iv_val = float(row[iv_col]) if (iv_col and row[iv_col] is not None) else 0.15
+                        iv_val = float(iv_raw) if iv_raw is not None else 0.15
                         t_yr = time_to_expiry_years(ep, exp_dt)
-                        gammas.append(round(bs_gamma_from_iv(spot_val, float(row["strike"]), t_yr, iv_val), 6))
+                        gammas.append(round(bs_gamma_from_iv(spot_val, float(strike_raw), t_yr, iv_val), 6))
                     return f_norm.with_columns(pl.Series("gamma", gammas, dtype=pl.Float64))
 
                 if tier == "quote_plus_bs":
@@ -659,7 +725,7 @@ class ThetaDataHistoricalLoader:
                         right="both",
                         start_time="09:30:00",
                         end_time="16:00:00",
-                        strike_range=30,
+                        strike_range=strike_range,
                     )
                     if quote_df is None or quote_df.is_empty():
                         return None
@@ -680,13 +746,20 @@ class ThetaDataHistoricalLoader:
                     ivs: list[float] = []
                     deltas: list[float] = []
                     gammas_q: list[float] = []
-                    for row in q_norm.iter_rows(named=True):
-                        ep = int(row["bar_epoch"])
+                    ep_list = q_norm.get_column("bar_epoch").to_list()
+                    strike_list = q_norm.get_column("strike").to_list()
+                    right_list = q_norm.get_column("right").to_list()
+                    bid_list = q_norm.get_column("bid").to_list()
+                    ask_list = q_norm.get_column("ask").to_list()
+                    for ep_raw, strike_raw, right_raw, bid_raw, ask_raw in zip(
+                        ep_list, strike_list, right_list, bid_list, ask_list
+                    ):
+                        ep = int(ep_raw)
                         spot_val = spot_by_epoch.get(ep, 0.0) or local_spots_q.get(ep, 0.0)
-                        mid_px = 0.5 * (float(row["bid"]) + float(row["ask"]))
+                        mid_px = 0.5 * (float(bid_raw) + float(ask_raw))
                         t_yr = time_to_expiry_years(ep, exp_dt)
                         iv_v, d_v, g_v = bs_implied_vol_and_greeks(
-                            mid_px, spot_val, float(row["strike"]), t_yr, str(row["right"])
+                            mid_px, spot_val, float(strike_raw), t_yr, str(right_raw)
                         )
                         ivs.append(round(iv_v, 4))
                         deltas.append(round(d_v, 4))
@@ -761,7 +834,7 @@ class ThetaDataHistoricalLoader:
 
         return t_upper, sim_date
 
-    def _fetch_sync(self, ticker: str, sim_date: date, interval: SimInterval) -> HistoricalDayDataset:
+    def _fetch_sync(self, ticker: str, sim_date: date, interval: ReplayInterval) -> HistoricalDayDataset:
         try:
             client = self._create_client()
         except Exception as exc:
@@ -770,12 +843,19 @@ class ThetaDataHistoricalLoader:
                 status_code=502,
             ) from exc
 
-        bucket_sec = 300 if interval == "5m" else 60
+        bucket_sec = _INTERVAL_SECONDS.get(interval, 60)
+        is_sub_minute = bucket_sec < 60
+        chain_interval: ReplayInterval = "1m" if is_sub_minute else interval
+        chain_bucket_sec = 60 if is_sub_minute else bucket_sec
+        strike_range = 30
 
-        # 1. Underlying historical OHLC (09:30 - 16:00 ET)
-        #    For equities/ETFs, gracefully fall back to Put-Call Parity if Stock OHLC is unavailable/denied.
+        # 1. Underlying historical bars/ticks (09:30 - 16:00 ET)
+        #    Sub-minute replay prefers index_history_ohlc(5s/15s) to preserve real intrabar high/low extremes,
+        #    falling back to index_history_price if OHLC is unavailable.
         ohlc_raw: Optional[pl.DataFrame] = None
+        ohlc_df: Optional[pl.DataFrame] = None
         if ticker in INDEX_TICKERS:
+            ohlc_exc: Optional[Exception] = None
             try:
                 ohlc_raw = client.index_history_ohlc(
                     symbol=ticker,
@@ -786,24 +866,68 @@ class ThetaDataHistoricalLoader:
                     end_time="16:00:00",
                 )
             except Exception as exc:
-                if self._is_no_data_error(exc):
-                    raise SimulationDataError(
-                        f"No ThetaData historical {ticker} price bars found for {sim_date.isoformat()}. "
-                        "The date may be a market holiday or outside your ThetaData subscription tier.",
-                        status_code=400,
-                    ) from exc
-                if self._is_permission_denied(exc):
-                    raise SimulationDataError(
-                        f"ThetaData denied access (PERMISSION_DENIED) to historical {ticker} OHLC bars on "
-                        f"{sim_date.isoformat()}. Verify your ThetaData Index subscription tier covers {ticker}.",
-                        status_code=403,
-                    ) from exc
-                raise SimulationDataError(
-                    f"ThetaData failed to fetch historical {ticker} OHLC for {sim_date.isoformat()}: {exc}",
-                    status_code=502,
-                ) from exc
+                ohlc_exc = exc
+                ohlc_raw = None
 
-            if ohlc_raw is None or ohlc_raw.is_empty():
+            if (ohlc_raw is None or ohlc_raw.is_empty()) and is_sub_minute:
+                try:
+                    price_raw = client.index_history_price(
+                        symbol=ticker,
+                        interval=interval,
+                        date=sim_date,
+                        start_time="09:30:00",
+                        end_time="16:00:00",
+                    )
+                    if price_raw is not None and not price_raw.is_empty():
+                        pcol = _extract_price_column(price_raw)
+                        ohlc_df = (
+                            _normalize_timestamp_column(price_raw, sim_date)
+                            .select(
+                                ((pl.col("bar_epoch") // bucket_sec) * bucket_sec).alias("bar_epoch"),
+                                pl.col(pcol).cast(pl.Float64).fill_nan(None).alias("_px"),
+                            )
+                            .filter(pl.col("_px").is_finite() & (pl.col("_px") > 0.0))
+                            .group_by("bar_epoch")
+                            .agg(pl.col("_px").last())
+                            .sort("bar_epoch")
+                            .select(
+                                pl.col("bar_epoch"),
+                                pl.col("_px").alias("open"),
+                                pl.col("_px").alias("high"),
+                                pl.col("_px").alias("low"),
+                                pl.col("_px").alias("close"),
+                            )
+                        )
+                        if ohlc_df.is_empty():
+                            ohlc_df = None
+                except Exception as price_exc:
+                    logger.info(
+                        "index_history_price(%s, %s) fallback unavailable on %s (%s)",
+                        ticker,
+                        interval,
+                        sim_date.isoformat(),
+                        price_exc,
+                    )
+                    ohlc_df = None
+
+            if ohlc_df is None and (ohlc_raw is None or ohlc_raw.is_empty()):
+                if ohlc_exc is not None:
+                    if self._is_no_data_error(ohlc_exc):
+                        raise SimulationDataError(
+                            f"No ThetaData historical {ticker} price bars found for {sim_date.isoformat()}. "
+                            "The date may be a market holiday or outside your ThetaData subscription tier.",
+                            status_code=400,
+                        ) from ohlc_exc
+                    if self._is_permission_denied(ohlc_exc):
+                        raise SimulationDataError(
+                            f"ThetaData denied access (PERMISSION_DENIED) to historical {ticker} OHLC bars on "
+                            f"{sim_date.isoformat()}. Verify your ThetaData Index subscription tier covers {ticker}.",
+                            status_code=403,
+                        ) from ohlc_exc
+                    raise SimulationDataError(
+                        f"ThetaData failed to fetch historical {ticker} OHLC for {sim_date.isoformat()}: {ohlc_exc}",
+                        status_code=502,
+                    ) from ohlc_exc
                 raise SimulationDataError(
                     f"No ThetaData historical {ticker} price bars found for {sim_date.isoformat()}. "
                     "The date may be a market holiday or outside your ThetaData subscription tier.",
@@ -827,8 +951,7 @@ class ThetaDataHistoricalLoader:
                 )
                 ohlc_raw = None
 
-        ohlc_df: Optional[pl.DataFrame] = None
-        if ohlc_raw is not None and not ohlc_raw.is_empty():
+        if ohlc_df is None and ohlc_raw is not None and not ohlc_raw.is_empty():
             ohlc_df = (
                 _normalize_timestamp_column(ohlc_raw, sim_date)
                 .with_columns(
@@ -884,7 +1007,7 @@ class ThetaDataHistoricalLoader:
                 return (
                     _normalize_timestamp_column(df, sim_date)
                     .select(
-                        pl.col("bar_epoch"),
+                        ((pl.col("bar_epoch") // bucket_sec) * bucket_sec).alias("bar_epoch"),
                         pl.col(pcol).cast(pl.Float64).fill_nan(None).alias(col_alias),
                     )
                     .filter(pl.col(col_alias).is_finite() & (pl.col(col_alias) > 0.0))
@@ -921,199 +1044,226 @@ class ThetaDataHistoricalLoader:
                 status_code=400,
             )
 
-        # 3. Historical Option Greeks + NBBO Quotes + Open Interest
-        spot_by_epoch: dict[int, float] = (
-            {
-                int(r["bar_epoch"]): float(r["close"])
-                for r in ohlc_df.select(["bar_epoch", "close"]).iter_rows(named=True)
-            }
-            if ohlc_df is not None
-            else {}
-        )
-        option_roots = INDEX_OPTION_ROOTS.get(ticker, (ticker,))
-        candidate_expirations = self._resolve_candidate_expirations(client, option_roots, sim_date)
-        chain_frames: list[pl.DataFrame] = []
-        loaded_expirations = 0
-
-        for exp_dt in candidate_expirations:
-            exp_str = exp_dt.isoformat()
-            greeks_raw: Optional[pl.DataFrame] = None
-            used_root = option_roots[0]
-
-            for root in option_roots:
+        # 3. Historical Option Greeks + NBBO Quotes + Open Interest (always 1m for sub-minute hybrid repricing)
+        all_chains: Optional[pl.DataFrame] = None
+        if is_sub_minute:
+            cached_1m_chains = self._cache_entry_dir(ticker, sim_date, "1m") / "chains.parquet"
+            if cached_1m_chains.exists():
                 try:
-                    candidate = self._fetch_expiration_greeks_tier_aware(
-                        client=client,
-                        root=root,
-                        exp_dt=exp_dt,
-                        sim_date=sim_date,
-                        interval=interval,
-                        bucket_sec=bucket_sec,
-                        spot_by_epoch=spot_by_epoch,
-                    )
-                    if candidate is not None and not candidate.is_empty():
-                        greeks_raw = candidate
-                        used_root = root
-                        break
-                except SimulationDataError:
-                    if root == option_roots[-1]:
-                        raise
-                except Exception as exc:
-                    if self._is_no_data_error(exc):
+                    cached_df = pl.read_parquet(cached_1m_chains)
+                    if not cached_df.is_empty():
                         logger.info(
-                            "ThetaData returned no historical Greeks for %s exp %s on %s; skipping root",
-                            root,
-                            exp_str,
+                            "Reusing local 1m chains cache for sub-minute hybrid replay (%s %s %s)",
+                            ticker,
                             sim_date.isoformat(),
+                            interval,
                         )
-                        continue
-                    if root == option_roots[-1]:
-                        raise SimulationDataError(
-                            f"ThetaData failed to fetch historical option Greeks for {root} exp {exp_str} "
-                            f"on {sim_date.isoformat()}: {exc}",
-                            status_code=502,
-                        ) from exc
-
-            if greeks_raw is None or greeks_raw.is_empty():
-                continue
-
-            if "bar_epoch" not in greeks_raw.columns:
-                g_base = _normalize_timestamp_column(greeks_raw, sim_date).with_columns(
-                    ((pl.col("bar_epoch") // bucket_sec) * bucket_sec).alias("bar_epoch")
-                )
-            else:
-                g_base = greeks_raw
-
-            g_norm = g_base.with_columns(
-                pl.lit(exp_str).alias("expiration"),
-                pl.col("strike").cast(pl.Float64),
-                pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
-                pl.col("delta").cast(pl.Float64),
-                pl.col("gamma").cast(pl.Float64),
-                (
-                    pl.col("implied_vol").cast(pl.Float64)
-                    if "implied_vol" in g_base.columns
-                    else (
-                        pl.col("iv").cast(pl.Float64)
-                        if "iv" in g_base.columns
-                        else pl.lit(0.15)
-                    )
-                ).alias("iv"),
-            )
-
-            # Join historical quotes if bid/ask not already included in Greeks frame
-            if "bid" in g_norm.columns and "ask" in g_norm.columns:
-                g_with_quotes = g_norm.with_columns(
-                    pl.col("bid").cast(pl.Float64),
-                    pl.col("ask").cast(pl.Float64),
-                )
-            else:
-                try:
-                    quotes_raw: Optional[pl.DataFrame] = client.option_history_quote(
-                        symbol=used_root,
-                        expiration=exp_dt,
-                        interval=interval,
-                        date=sim_date,
-                        strike="*",
-                        right="both",
-                        start_time="09:30:00",
-                        end_time="16:00:00",
-                        strike_range=30,
-                    )
+                        all_chains = cached_df
                 except Exception as exc:
-                    if self._is_no_data_error(exc):
-                        quotes_raw = None
-                    else:
-                        raise SimulationDataError(
-                            f"ThetaData failed to fetch historical option quotes for {used_root} exp {exp_str}: {exc}",
-                            status_code=502,
-                        ) from exc
+                    logger.warning("Failed reading 1m chains cache %s: %s", cached_1m_chains, exc)
 
-                if quotes_raw is None or quotes_raw.is_empty():
+        if all_chains is None:
+            if is_sub_minute and ohlc_df is not None:
+                chain_spot_by_epoch: dict[int, float] = {
+                    int(r["min_epoch"]): float(r["open"])
+                    for r in ohlc_df.with_columns(((pl.col("bar_epoch") // 60) * 60).alias("min_epoch"))
+                    .group_by("min_epoch")
+                    .agg(pl.col("open").first())
+                    .iter_rows(named=True)
+                }
+            elif ohlc_df is not None:
+                chain_spot_by_epoch = {
+                    int(r["bar_epoch"]): float(r["close"])
+                    for r in ohlc_df.select(["bar_epoch", "close"]).iter_rows(named=True)
+                }
+            else:
+                chain_spot_by_epoch = {}
+
+            option_roots = INDEX_OPTION_ROOTS.get(ticker, (ticker,))
+            candidate_expirations = self._resolve_candidate_expirations(client, option_roots, sim_date)
+            chain_frames: list[pl.DataFrame] = []
+            loaded_expirations = 0
+
+            for exp_dt in candidate_expirations:
+                exp_str = exp_dt.isoformat()
+                greeks_raw: Optional[pl.DataFrame] = None
+                used_root = option_roots[0]
+
+                for root in option_roots:
+                    try:
+                        candidate = self._fetch_expiration_greeks_tier_aware(
+                            client=client,
+                            root=root,
+                            exp_dt=exp_dt,
+                            sim_date=sim_date,
+                            interval=chain_interval,
+                            bucket_sec=chain_bucket_sec,
+                            spot_by_epoch=chain_spot_by_epoch,
+                            strike_range=strike_range,
+                        )
+                        if candidate is not None and not candidate.is_empty():
+                            greeks_raw = candidate
+                            used_root = root
+                            break
+                    except SimulationDataError:
+                        if root == option_roots[-1]:
+                            raise
+                    except Exception as exc:
+                        if self._is_no_data_error(exc):
+                            logger.info(
+                                "ThetaData returned no historical Greeks for %s exp %s on %s; skipping root",
+                                root,
+                                exp_str,
+                                sim_date.isoformat(),
+                            )
+                            continue
+                        if root == option_roots[-1]:
+                            raise SimulationDataError(
+                                f"ThetaData failed to fetch historical option Greeks for {root} exp {exp_str} "
+                                f"on {sim_date.isoformat()}: {exc}",
+                                status_code=502,
+                            ) from exc
+
+                if greeks_raw is None or greeks_raw.is_empty():
                     continue
 
-                q_norm = (
-                    _normalize_timestamp_column(quotes_raw, sim_date)
-                    .with_columns(
-                        ((pl.col("bar_epoch") // bucket_sec) * bucket_sec).alias("bar_epoch"),
-                        pl.col("strike").cast(pl.Float64),
-                        pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                if "bar_epoch" not in greeks_raw.columns:
+                    g_base = _normalize_timestamp_column(greeks_raw, sim_date).with_columns(
+                        ((pl.col("bar_epoch") // chain_bucket_sec) * chain_bucket_sec).alias("bar_epoch")
+                    )
+                else:
+                    g_base = greeks_raw
+
+                g_norm = g_base.with_columns(
+                    pl.lit(exp_str).alias("expiration"),
+                    pl.col("strike").cast(pl.Float64),
+                    pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                    pl.col("delta").cast(pl.Float64),
+                    pl.col("gamma").cast(pl.Float64),
+                    (
+                        pl.col("implied_vol").cast(pl.Float64)
+                        if "implied_vol" in g_base.columns
+                        else (
+                            pl.col("iv").cast(pl.Float64)
+                            if "iv" in g_base.columns
+                            else pl.lit(0.15)
+                        )
+                    ).alias("iv"),
+                )
+
+                # Join historical quotes if bid/ask not already included in Greeks frame
+                if "bid" in g_norm.columns and "ask" in g_norm.columns:
+                    g_with_quotes = g_norm.with_columns(
                         pl.col("bid").cast(pl.Float64),
                         pl.col("ask").cast(pl.Float64),
                     )
-                    .group_by(["bar_epoch", "strike", "right"])
-                    .agg(pl.col("bid").last(), pl.col("ask").last())
-                )
-                g_with_quotes = g_norm.join(q_norm, on=["bar_epoch", "strike", "right"], how="inner")
-
-            # Fetch start-of-day Open Interest for GEX calculation
-            try:
-                oi_raw: Optional[pl.DataFrame] = client.option_history_open_interest(
-                    symbol=used_root,
-                    expiration=exp_dt,
-                    date=sim_date,
-                    strike="*",
-                    right="both",
-                )
-            except Exception as exc:
-                if self._is_no_data_error(exc):
-                    oi_raw = None
                 else:
-                    raise SimulationDataError(
-                        f"ThetaData failed to fetch historical open interest for {used_root} exp {exp_str}: {exc}",
-                        status_code=502,
-                    ) from exc
+                    try:
+                        quotes_raw: Optional[pl.DataFrame] = client.option_history_quote(
+                            symbol=used_root,
+                            expiration=exp_dt,
+                            interval=chain_interval,
+                            date=sim_date,
+                            strike="*",
+                            right="both",
+                            start_time="09:30:00",
+                            end_time="16:00:00",
+                            strike_range=strike_range,
+                        )
+                    except Exception as exc:
+                        if self._is_no_data_error(exc):
+                            quotes_raw = None
+                        else:
+                            raise SimulationDataError(
+                                f"ThetaData failed to fetch historical option quotes for {used_root} exp {exp_str}: {exc}",
+                                status_code=502,
+                            ) from exc
 
-            if oi_raw is not None and not oi_raw.is_empty() and "open_interest" in oi_raw.columns:
-                oi_norm = (
-                    oi_raw.select(
-                        pl.col("strike").cast(pl.Float64),
-                        pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
-                        pl.col("open_interest").cast(pl.Float64),
+                    if quotes_raw is None or quotes_raw.is_empty():
+                        continue
+
+                    q_norm = (
+                        _normalize_timestamp_column(quotes_raw, sim_date)
+                        .with_columns(
+                            ((pl.col("bar_epoch") // chain_bucket_sec) * chain_bucket_sec).alias("bar_epoch"),
+                            pl.col("strike").cast(pl.Float64),
+                            pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                            pl.col("bid").cast(pl.Float64),
+                            pl.col("ask").cast(pl.Float64),
+                        )
+                        .group_by(["bar_epoch", "strike", "right"])
+                        .agg(pl.col("bid").last(), pl.col("ask").last())
                     )
-                    .group_by(["strike", "right"])
-                    .agg(pl.col("open_interest").last())
-                )
-                merged = g_with_quotes.join(oi_norm, on=["strike", "right"], how="left").with_columns(
-                    pl.col("open_interest").fill_null(0.0)
-                )
-            else:
-                merged = g_with_quotes.with_columns(pl.lit(0.0).alias("open_interest"))
+                    g_with_quotes = g_norm.join(q_norm, on=["bar_epoch", "strike", "right"], how="inner")
 
-            merged = (
-                merged.with_columns(
-                    pl.col("bid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
-                    pl.col("ask").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
-                    pl.col("delta").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
-                    pl.col("gamma").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
-                    pl.col("iv").cast(pl.Float64).fill_nan(0.15).fill_null(0.15),
-                    pl.col("open_interest").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
-                )
-                .with_columns(((pl.col("bid") + pl.col("ask")) / 2.0).alias("mid"))
-                .group_by(["bar_epoch", "expiration", "strike", "right"])
-                .agg(
-                    pl.col("bid").last(),
-                    pl.col("ask").last(),
-                    pl.col("mid").last(),
-                    pl.col("delta").last(),
-                    pl.col("gamma").last(),
-                    pl.col("iv").last(),
-                    pl.col("open_interest").last(),
-                )
-            )
-            chain_frames.append(merged)
-            loaded_expirations += 1
-            if loaded_expirations >= 2:
-                break
+                # Fetch start-of-day Open Interest for GEX calculation
+                try:
+                    oi_raw: Optional[pl.DataFrame] = client.option_history_open_interest(
+                        symbol=used_root,
+                        expiration=exp_dt,
+                        date=sim_date,
+                        strike="*",
+                        right="both",
+                    )
+                except Exception as exc:
+                    if self._is_no_data_error(exc):
+                        oi_raw = None
+                    else:
+                        raise SimulationDataError(
+                            f"ThetaData failed to fetch historical open interest for {used_root} exp {exp_str}: {exc}",
+                            status_code=502,
+                        ) from exc
 
-        if not chain_frames:
-            raise SimulationDataError(
-                f"ThetaData returned no 0DTE/1DTE historical option chain Greeks for {ticker} on {sim_date.isoformat()}. "
-                "Verify your ThetaData subscription includes historical Option Greeks.",
-                status_code=400,
-            )
+                if oi_raw is not None and not oi_raw.is_empty() and "open_interest" in oi_raw.columns:
+                    oi_norm = (
+                        oi_raw.select(
+                            pl.col("strike").cast(pl.Float64),
+                            pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                            pl.col("open_interest").cast(pl.Float64),
+                        )
+                        .group_by(["strike", "right"])
+                        .agg(pl.col("open_interest").last())
+                    )
+                    merged = g_with_quotes.join(oi_norm, on=["strike", "right"], how="left").with_columns(
+                        pl.col("open_interest").fill_null(0.0)
+                    )
+                else:
+                    merged = g_with_quotes.with_columns(pl.lit(0.0).alias("open_interest"))
 
-        all_chains = pl.concat(chain_frames)
+                merged = (
+                    merged.with_columns(
+                        pl.col("bid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                        pl.col("ask").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                        pl.col("delta").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                        pl.col("gamma").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                        pl.col("iv").cast(pl.Float64).fill_nan(0.15).fill_null(0.15),
+                        pl.col("open_interest").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                    )
+                    .with_columns(((pl.col("bid") + pl.col("ask")) / 2.0).alias("mid"))
+                    .group_by(["bar_epoch", "expiration", "strike", "right"])
+                    .agg(
+                        pl.col("bid").last(),
+                        pl.col("ask").last(),
+                        pl.col("mid").last(),
+                        pl.col("delta").last(),
+                        pl.col("gamma").last(),
+                        pl.col("iv").last(),
+                        pl.col("open_interest").last(),
+                    )
+                )
+                chain_frames.append(merged)
+                loaded_expirations += 1
+                if loaded_expirations >= 2:
+                    break
+
+            if not chain_frames:
+                raise SimulationDataError(
+                    f"ThetaData returned no 0DTE/1DTE historical option chain Greeks for {ticker} on {sim_date.isoformat()}. "
+                    "Verify your ThetaData subscription includes historical Option Greeks.",
+                    status_code=400,
+                )
+
+            all_chains = pl.concat(chain_frames)
 
         # Derive synthetic OHLC bars via Put-Call Parity if Stock OHLC was unavailable
         if ohlc_df is None or ohlc_df.is_empty():
@@ -1168,7 +1318,7 @@ class ThetaDataHistoricalLoader:
                 logger.warning("Failed to persist ThetaData cache to disk: %s", exc)
         return dataset
 
-    async def load_day(self, ticker: str, date_str: str, interval: SimInterval) -> HistoricalDayDataset:
+    async def load_day(self, ticker: str, date_str: str, interval: ReplayInterval) -> HistoricalDayDataset:
         t_upper, sim_date = self._validate_inputs(ticker, date_str)
         cache_key = (t_upper, sim_date.isoformat(), interval)
 
@@ -1200,6 +1350,123 @@ class ThetaDataHistoricalLoader:
         if len(self._cache) > self._cache_size:
             self._cache.popitem(last=False)
         return dataset
+
+    def load_contract_quotes_5s_sync(
+        self,
+        ticker: str,
+        sim_date: date,
+        expiration: str,
+        strike: float,
+        right: str,
+    ) -> dict[int, float]:
+        """Fetch and disk-cache 5s ThetaData NBBO mid quotes for a single opened option contract."""
+        t_upper = ticker.strip().upper()
+        exp_str = str(expiration).strip()
+        r_norm = right.strip().upper()[:1]
+        strike_val = round(float(strike), 2)
+        cache_key = (t_upper, sim_date.isoformat(), exp_str, strike_val, r_norm)
+
+        if cache_key in self._contract_quote_cache:
+            return self._contract_quote_cache[cache_key]
+
+        strike_label = str(int(strike_val)) if strike_val.is_integer() else f"{strike_val:g}"
+        cache_dir = self._cache_entry_dir(t_upper, sim_date, "5s")
+        cache_file = cache_dir / f"quote_{exp_str}_{strike_label}_{r_norm}.parquet"
+        if cache_file.exists():
+            try:
+                q_cached = pl.read_parquet(cache_file)
+                if not q_cached.is_empty():
+                    mapping = {
+                        int(r["bar_epoch"]): float(r["mid"])
+                        for r in q_cached.select(["bar_epoch", "mid"]).iter_rows(named=True)
+                    }
+                    self._contract_quote_cache[cache_key] = mapping
+                    return mapping
+            except Exception as exc:
+                logger.warning("Failed reading cached 5s contract quote %s: %s", cache_file, exc)
+
+        if not self._settings.thetadata_api_key.strip():
+            return {}
+
+        try:
+            exp_dt = date.fromisoformat(exp_str)
+            client = self._create_client()
+        except Exception as exc:
+            logger.debug("Unable to fetch 5s contract quotes for %s %s: %s", t_upper, strike_label, exc)
+            return {}
+
+        right_param = "call" if r_norm == "C" else "put"
+        option_roots = INDEX_OPTION_ROOTS.get(t_upper, (t_upper,))
+        q_norm: Optional[pl.DataFrame] = None
+
+        for root in option_roots:
+            try:
+                raw = client.option_history_quote(
+                    symbol=root,
+                    expiration=exp_dt,
+                    interval="5s",
+                    date=sim_date,
+                    strike=strike_label,
+                    right=right_param,
+                    start_time="09:30:00",
+                    end_time="16:00:00",
+                )
+                if raw is None or raw.is_empty():
+                    continue
+                q_norm = (
+                    _normalize_timestamp_column(raw, sim_date)
+                    .with_columns(
+                        ((pl.col("bar_epoch") // 5) * 5).alias("bar_epoch"),
+                        pl.col("bid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                        pl.col("ask").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                    )
+                    .filter((pl.col("ask") >= pl.col("bid")) & ((pl.col("bid") > 0.0) | (pl.col("ask") > 0.0)))
+                    .with_columns(((pl.col("bid") + pl.col("ask")) / 2.0).round(2).alias("mid"))
+                    .group_by("bar_epoch")
+                    .agg(pl.col("mid").last())
+                    .sort("bar_epoch")
+                )
+                if not q_norm.is_empty():
+                    break
+            except Exception as exc:
+                logger.debug("option_history_quote(5s, %s %s%s) error: %s", root, strike_label, r_norm, exc)
+
+        if q_norm is None or q_norm.is_empty():
+            self._contract_quote_cache[cache_key] = {}
+            return {}
+
+        if self._should_persist_to_disk(sim_date):
+            try:
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = cache_file.with_suffix(".parquet.tmp")
+                q_norm.select(["bar_epoch", "mid"]).write_parquet(tmp_path)
+                os.replace(tmp_path, cache_file)
+            except Exception as exc:
+                logger.warning("Failed persisting 5s contract quotes %s: %s", cache_file, exc)
+
+        mapping = {
+            int(r["bar_epoch"]): float(r["mid"])
+            for r in q_norm.select(["bar_epoch", "mid"]).iter_rows(named=True)
+        }
+        self._contract_quote_cache[cache_key] = mapping
+        return mapping
+
+    async def load_contract_quotes_5s(
+        self,
+        ticker: str,
+        sim_date: date,
+        expiration: str,
+        strike: float,
+        right: str,
+    ) -> dict[int, float]:
+        return await asyncio.to_thread(
+            self.load_contract_quotes_5s_sync,
+            ticker,
+            sim_date,
+            expiration,
+            strike,
+            right,
+        )
 
 
 class SimulationSession:
@@ -1725,12 +1992,25 @@ class LiveAlertReplaySession:
         settings: Settings,
         blackouts: BlackoutConfigLoader,
         speed: SimLiveAlertSpeed = "5x",
+        resolution: Optional[SimLiveAlertResolution] = None,
+        data_source: SimLiveAlertDataSource = "HISTORICAL",
+        contract_quote_loader: Optional[
+            Callable[[str, date, str, float, str], Awaitable[dict[int, float]]]
+        ] = None,
     ) -> None:
         self.session_id = session_id
         self.dataset = dataset
         self._settings = settings
         self._blackouts = blackouts
         self.speed: SimLiveAlertSpeed = speed
+        derived_res: SimLiveAlertResolution = (
+            dataset.interval if dataset.interval in ("5s", "15s", "1m") else "1m"  # type: ignore[assignment]
+        )
+        self.resolution: SimLiveAlertResolution = resolution if resolution is not None else derived_res
+        self.data_source: SimLiveAlertDataSource = data_source
+        self._contract_quote_loader = contract_quote_loader
+        self._bucket_sec: int = _INTERVAL_SECONDS.get(self.dataset.interval, 60)
+        self._is_sub_minute: bool = self._bucket_sec < 60
 
         self.status: SimStatus = "RUNNING"
         self.bar_index: int = 0
@@ -1738,9 +2018,13 @@ class LiveAlertReplaySession:
         self.latest_frame: Optional[SimLiveAlertFramePayload] = None
 
         self._tracker = IntradayContextTracker(momentum_lookback=settings.momentum_lookback_bars)
+        self._live_candle_store = CandleStore()
+        self._last_bar_minute: Optional[int] = None
+        self._last_ctx: Optional[IntradaySignalSnapshot] = None
         self._alerts: list[LiveAlertRecord] = []
         self._open_alert: Optional[LiveAlertRecord] = None
         self._open_meta: dict[str, float] = {}
+        self._open_contract_quotes: dict[int, float] = {}
         self._next_alert_id: int = 1
         self._cooldown_until_epoch: float = 0.0
         self._daily_trades: int = 0
@@ -1792,6 +2076,8 @@ class LiveAlertReplaySession:
             sim_date=self.dataset.sim_date.isoformat(),
             status=self.status,
             speed=self.speed,
+            resolution=self.resolution,
+            data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
             progress_pct=progress,
@@ -1821,6 +2107,8 @@ class LiveAlertReplaySession:
             sim_date=self.dataset.sim_date.isoformat(),
             status=self.status,
             speed=self.speed,
+            resolution=self.resolution,
+            data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
             progress_pct=progress,
@@ -1864,11 +2152,15 @@ class LiveAlertReplaySession:
             self._alerts = []
             self._open_alert = None
             self._open_meta = {}
+            self._open_contract_quotes = {}
             self._next_alert_id = 1
             self._cooldown_until_epoch = 0.0
             self._daily_trades = 0
             self._consecutive_losses = 0
             self._tracker.reset()
+            self._live_candle_store = CandleStore()
+            self._last_bar_minute = None
+            self._last_ctx = None
             reset_frame = self.build_snapshot_frame("snapshot")
             self.latest_frame = reset_frame
             await self._broadcast_frame(reset_frame)
@@ -1943,15 +2235,38 @@ class LiveAlertReplaySession:
         time_cst_label = local_cst.strftime("%H:%M:%S CST")
         ticker = self.dataset.ticker
 
-        ctx = self._tracker.update(
-            timestamp_utc=bar.timestamp_utc,
-            open_px=bar.candle.open,
-            high_px=bar.candle.high,
-            low_px=bar.candle.low,
-            close_px=bar.spot,
-            vix1d=bar.vix1d,
-            chain=bar.chain,
-        )
+        if self._is_sub_minute:
+            # Mirror LiveAlertEngine: update CandleStore on every tick, advance IntradayContextTracker once per minute
+            self._live_candle_store.update_tick(ticker, bar.timestamp_utc, bar.spot)
+            bar_min = int(bar_epoch // 60)
+            ctx: Optional[IntradaySignalSnapshot] = self._last_ctx
+            if self._last_bar_minute != bar_min or ctx is None:
+                candles = self._live_candle_store.get_candles(ticker, interval="1m")
+                last_candle = candles[-1] if candles else None
+                open_px = last_candle.open if last_candle is not None else bar.spot
+                high_px = last_candle.high if last_candle is not None else bar.spot
+                low_px = last_candle.low if last_candle is not None else bar.spot
+                ctx = self._tracker.update(
+                    timestamp_utc=bar.timestamp_utc,
+                    open_px=open_px,
+                    high_px=high_px,
+                    low_px=low_px,
+                    close_px=bar.spot,
+                    vix1d=bar.vix1d,
+                    chain=bar.chain,
+                )
+                self._last_ctx = ctx
+                self._last_bar_minute = bar_min
+        else:
+            ctx = self._tracker.update(
+                timestamp_utc=bar.timestamp_utc,
+                open_px=bar.candle.open,
+                high_px=bar.candle.high,
+                low_px=bar.candle.low,
+                close_px=bar.spot,
+                vix1d=bar.vix1d,
+                chain=bar.chain,
+            )
 
         gex_metrics = compute_gex_metrics(bar.chain, bar.spot)
         macro_regime = evaluate_volatility_regime(gex_metrics.net_gex, bar.vix, bar.vix1d)
@@ -1987,18 +2302,71 @@ class LiveAlertReplaySession:
             open_alert = self._open_alert
             held_minutes = max(0.0, (bar_epoch - self._open_meta["opened_epoch"]) / 60.0)
             temp_pos = self._build_temp_position(open_alert, self._open_meta["last_mark"])
+            opt_r = "C" if open_alert.strategy == "LONG_CALL" else "P"
+            exit_chain = bar.chain
+            real_mid: Optional[float] = None
+            if self._open_contract_quotes:
+                real_mid = self._open_contract_quotes.get((int(bar_epoch) // 5) * 5)
+                if real_mid is not None and real_mid > 0.0 and not exit_chain.is_empty():
+                    exit_chain = exit_chain.with_columns(
+                        pl.when(
+                            (pl.col("expiration") == open_alert.expiration)
+                            & (pl.col("right").str.to_uppercase().str.slice(0, 1) == opt_r)
+                            & (pl.col("strike") == open_alert.strike)
+                        )
+                        .then(pl.lit(float(real_mid)))
+                        .otherwise(pl.col("mid"))
+                        .alias("mid")
+                    )
+
             current_mark, trigger = evaluate_mechanical_exit(
                 temp_pos,
-                bar.chain,
+                exit_chain,
                 peak_mark=self._open_meta["peak_mark"],
                 held_minutes=held_minutes,
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
+            exit_spot_val = round(bar.spot, 2)
+
+            # Evaluate intrabar favorable high/low extreme inside sub-minute OHLC bars
+            if (
+                trigger is None
+                and self._is_sub_minute
+                and self.data_source == "HISTORICAL"
+                and not exit_chain.is_empty()
+            ):
+                favorable_spot = (
+                    bar.candle.low if open_alert.strategy == "LONG_PUT" else bar.candle.high
+                )
+                d_s = favorable_spot - bar.spot
+                if (open_alert.strategy == "LONG_PUT" and d_s < -0.01) or (
+                    open_alert.strategy == "LONG_CALL" and d_s > 0.01
+                ):
+                    leg_df = exit_chain.filter(
+                        (pl.col("expiration") == open_alert.expiration)
+                        & (pl.col("right").str.to_uppercase().str.slice(0, 1) == opt_r)
+                        & (pl.col("strike") == open_alert.strike)
+                    )
+                    if not leg_df.is_empty():
+                        leg_row = leg_df.row(0, named=True)
+                        base_mid = float(real_mid if (real_mid is not None and real_mid > 0.0) else leg_row["mid"])
+                        d_val = float(leg_row["delta"])
+                        g_val = float(leg_row["gamma"])
+                        intrabar_peak = round(
+                            max(0.05, base_mid + d_val * d_s + 0.5 * g_val * d_s * d_s),
+                            2,
+                        )
+                        self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], intrabar_peak)
+                        if intrabar_peak >= open_alert.take_profit:
+                            current_mark = intrabar_peak
+                            trigger = "EXIT_TAKE_PROFIT"
+                            exit_spot_val = round(favorable_spot, 2)
+
             self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], current_mark)
             self._open_meta["last_mark"] = current_mark
-            self._open_meta["last_spot"] = bar.spot
+            self._open_meta["last_spot"] = exit_spot_val
 
             if trigger in self._TRIGGER_TO_REASON or is_last_bar:
                 exit_reason: BacktestExitReason = (
@@ -2018,7 +2386,7 @@ class LiveAlertReplaySession:
                 closed_alert = open_alert.model_copy(
                     update={
                         "exit_price": exit_px,
-                        "exit_spot": round(bar.spot, 2),
+                        "exit_spot": exit_spot_val,
                         "profit_loss": pnl,
                         "profit_loss_pct": pnl_pct,
                         "profit_loss_contract": pnl_contract,
@@ -2034,6 +2402,7 @@ class LiveAlertReplaySession:
 
                 self._open_alert = None
                 self._open_meta = {}
+                self._open_contract_quotes = {}
                 cd_mins = (
                     self._settings.long_otm_cooldown_tp_minutes
                     if pnl >= 0.0
@@ -2146,6 +2515,8 @@ class LiveAlertReplaySession:
             sim_date=self.dataset.sim_date.isoformat(),
             status=self.status,
             speed=self.speed,
+            resolution=self.resolution,
+            data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
             progress_pct=progress,
@@ -2167,6 +2538,7 @@ class LiveAlertReplaySession:
             blackout_windows = await self._blackouts.get_windows()
             if self.bar_index == 0:
                 await asyncio.sleep(0.03)
+            last_tick_broadcast = 0.0
             while self.bar_index < total and not self._stop_requested:
                 await self._play_event.wait()
                 if self._stop_requested:
@@ -2175,11 +2547,46 @@ class LiveAlertReplaySession:
                 bar = self.dataset.bars[self.bar_index]
                 is_last = (self.bar_index + 1) >= total
                 frame = self._step_bar(bar, blackout_windows, is_last_bar=is_last)
-                await self._broadcast_frame(frame)
+
+                if (
+                    frame.event_type == "alert_created"
+                    and self._is_sub_minute
+                    and self.data_source == "HISTORICAL"
+                    and self._contract_quote_loader is not None
+                    and self._open_alert is not None
+                ):
+                    try:
+                        opt_r = "C" if self._open_alert.strategy == "LONG_CALL" else "P"
+                        self._open_contract_quotes = await self._contract_quote_loader(
+                            self.dataset.ticker,
+                            self.dataset.sim_date,
+                            self._open_alert.expiration,
+                            float(self._open_alert.strike),
+                            opt_r,
+                        )
+                    except Exception as exc:
+                        logger.debug("Sub-minute contract quote hydration failed: %s", exc)
+                        self._open_contract_quotes = {}
+
+                now_mono = time_mod.monotonic()
+                should_broadcast = (
+                    not self._is_sub_minute
+                    or frame.event_type != "tick"
+                    or is_last
+                    or (now_mono - last_tick_broadcast) >= 0.05
+                )
+                if should_broadcast:
+                    await self._broadcast_frame(frame)
+                    last_tick_broadcast = now_mono
 
                 if not is_last:
-                    delay = SPEED_DELAY_SECONDS.get(self.speed, 0.2)
-                    await asyncio.sleep(delay)
+                    base_delay = SPEED_DELAY_SECONDS.get(self.speed, 0.2)
+                    delay = base_delay * (self._bucket_sec / 60.0) if self._is_sub_minute else base_delay
+                    if self._is_sub_minute and self.speed == "60x":
+                        if should_broadcast or (self.bar_index % 20 == 0):
+                            await asyncio.sleep(0)
+                    elif delay > 0.0:
+                        await asyncio.sleep(delay)
 
             if not self._stop_requested and self.bar_index >= total:
                 self.status = "COMPLETED"
@@ -2290,8 +2697,63 @@ class SimulationManager:
         ticker: str,
         date_str: str,
         speed: SimLiveAlertSpeed = "5x",
+        resolution: SimLiveAlertResolution = "5s",
     ) -> SimLiveAlertSessionInfo:
-        dataset = await self._loader.load_day(ticker, date_str, "1m")
+        t_upper = ticker.strip().upper()
+        if not TICKER_PATTERN.fullmatch(t_upper):
+            raise SimulationDataError(
+                f"Invalid ticker symbol '{ticker}'. Enter a valid equity, ETF, or index ticker (e.g. SPX, SPY, TSLA).",
+                status_code=400,
+            )
+        try:
+            sim_date = date.fromisoformat(date_str)
+        except ValueError as exc:
+            raise SimulationDataError(
+                f"Invalid date '{date_str}'. Expected YYYY-MM-DD format.",
+                status_code=400,
+            ) from exc
+
+        data_source: SimLiveAlertDataSource = "HISTORICAL"
+        dataset: Optional[HistoricalDayDataset] = None
+        ticks_dir = self._settings.resolved_live_ticks_dir
+
+        if resolution == "5s" and has_recorded_live_day(ticks_dir, t_upper, sim_date.isoformat()):
+            rec_slices = await asyncio.to_thread(
+                load_recorded_live_slices,
+                ticks_dir,
+                t_upper,
+                sim_date.isoformat(),
+                ThetaDataHistoricalLoader._reprice_chain_delta_gamma,
+            )
+            if rec_slices:
+                bars = [
+                    HistoricalBarSlice(
+                        timestamp_utc=ts_utc,
+                        candle=CandleBar(
+                            time=int(ts_utc.timestamp()),
+                            open=spot,
+                            high=spot,
+                            low=spot,
+                            close=spot,
+                        ),
+                        spot=spot,
+                        vix=vix,
+                        vix1d=vix1d,
+                        chain=chain_df,
+                    )
+                    for ts_utc, spot, vix, vix1d, chain_df in rec_slices
+                ]
+                dataset = HistoricalDayDataset(
+                    ticker=t_upper,
+                    sim_date=sim_date,
+                    interval="5s",
+                    bars=bars,
+                )
+                data_source = "RECORDED_LIVE"
+
+        if dataset is None:
+            dataset = await self._loader.load_day(ticker, date_str, resolution)
+
         # Keep memory bounded by stopping oldest replay session when exceeding 5 active sessions
         while len(self._live_alert_sessions) >= 5:
             oldest_key = next(iter(self._live_alert_sessions))
@@ -2305,6 +2767,9 @@ class SimulationManager:
             settings=self._settings,
             blackouts=self._blackouts,
             speed=speed,
+            resolution=resolution,
+            data_source=data_source,
+            contract_quote_loader=getattr(self._loader, "load_contract_quotes_5s", None),
         )
         self._live_alert_sessions[session_id] = replay
         replay.start()
