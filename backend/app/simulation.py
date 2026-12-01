@@ -21,7 +21,15 @@ from fastapi import WebSocket
 from app.bs_math import bs_gamma_from_iv, bs_implied_vol_and_greeks, time_to_expiry_years
 from app.config import Settings
 from app.db import Database
-from app.ingestion import CHAIN_SCHEMA, CandleStore, is_thetadata_no_data_error, resolve_candidate_expirations
+from app.ingestion import (
+    CHAIN_SCHEMA,
+    CandleStore,
+    get_shared_theta_client,
+    is_thetadata_no_data_error,
+    is_thetadata_session_error,
+    reset_shared_theta_client,
+    resolve_candidate_expirations,
+)
 from app.live_alerts import compute_live_alerts_summary
 from app.live_ticks import has_recorded_live_day, load_recorded_live_slices
 from app.models import (
@@ -796,12 +804,7 @@ class ThetaDataHistoricalLoader:
     def _create_client(self) -> Any:
         if self._client_factory is not None:
             return self._client_factory()
-        from thetadata import ThetaClient
-
-        return ThetaClient(
-            api_key=self._settings.thetadata_api_key.strip(),
-            dataframe_type="polars",
-        )
+        return get_shared_theta_client(self._settings.thetadata_api_key)
 
     def _validate_inputs(self, ticker: str, date_str: str) -> tuple[str, date]:
         t_upper = ticker.strip().upper()
@@ -835,13 +838,39 @@ class ThetaDataHistoricalLoader:
         return t_upper, sim_date
 
     def _fetch_sync(self, ticker: str, sim_date: date, interval: ReplayInterval) -> HistoricalDayDataset:
-        try:
-            client = self._create_client()
-        except Exception as exc:
-            raise SimulationDataError(
-                f"Failed to initialize ThetaData client: {exc}",
-                status_code=502,
-            ) from exc
+        for attempt in range(2):
+            try:
+                client = self._create_client()
+            except Exception as exc:
+                raise SimulationDataError(
+                    f"Failed to initialize ThetaData client: {exc}",
+                    status_code=502,
+                ) from exc
+            try:
+                return self._fetch_sync_with_client(client, ticker, sim_date, interval)
+            except Exception as exc:
+                is_session_err = is_thetadata_session_error(exc) or (
+                    exc.__cause__ is not None and is_thetadata_session_error(exc.__cause__)
+                )
+                if is_session_err:
+                    if self._client_factory is None:
+                        reset_shared_theta_client(expected_client=client)
+                        if attempt == 0:
+                            logger.warning(
+                                "ThetaData historical session invalidated; resetting shared client and retrying"
+                            )
+                            continue
+                raise
+
+        raise RuntimeError("Unreachable fetch retry exit")
+
+    def _fetch_sync_with_client(
+        self,
+        client: Any,
+        ticker: str,
+        sim_date: date,
+        interval: ReplayInterval,
+    ) -> HistoricalDayDataset:
 
         bucket_sec = _INTERVAL_SECONDS.get(interval, 60)
         is_sub_minute = bucket_sec < 60
@@ -901,6 +930,8 @@ class ThetaDataHistoricalLoader:
                         if ohlc_df.is_empty():
                             ohlc_df = None
                 except Exception as price_exc:
+                    if is_thetadata_session_error(price_exc):
+                        raise
                     logger.info(
                         "index_history_price(%s, %s) fallback unavailable on %s (%s)",
                         ticker,
@@ -943,6 +974,8 @@ class ThetaDataHistoricalLoader:
                     end_time="16:00:00",
                 )
             except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    raise
                 logger.info(
                     "stock_history_ohlc unavailable for %s on %s (%s); will derive price via Put-Call Parity",
                     ticker,
@@ -998,6 +1031,8 @@ class ThetaDataHistoricalLoader:
                     end_time="16:00:00",
                 )
             except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    raise
                 logger.warning("index_history_price(%s) failed for %s: %s", sym, sim_date, exc)
 
             def _clean(df: Optional[pl.DataFrame]) -> pl.DataFrame:
@@ -1429,6 +1464,10 @@ class ThetaDataHistoricalLoader:
                 if not q_norm.is_empty():
                     break
             except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    if self._client_factory is None:
+                        reset_shared_theta_client(expected_client=client)
+                    break
                 logger.debug("option_history_quote(5s, %s %s%s) error: %s", root, strike_label, r_norm, exc)
 
         if q_norm is None or q_norm.is_empty():

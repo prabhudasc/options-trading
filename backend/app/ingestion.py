@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import random
+import threading
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
 from typing import Any, Callable, Optional
@@ -18,6 +19,65 @@ from app.models import CandleBar, MockScenario, RawMarketSnapshot
 logger = logging.getLogger(__name__)
 
 EASTERN_TZ = ZoneInfo("America/New_York")
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+MARKET_POLL_START_CST = time(8, 25, 0)
+MARKET_POLL_END_CST = time(15, 5, 0)
+
+_THETA_CLIENT_LOCK = threading.Lock()
+_SHARED_THETA_CLIENT: Optional[Any] = None
+_SHARED_THETA_API_KEY: Optional[str] = None
+
+
+def is_live_market_hours(now_utc: Optional[datetime] = None) -> bool:
+    """Return True during Mon-Fri 08:25-15:05 CST live ThetaData polling window."""
+    ref = now_utc or datetime.now(timezone.utc)
+    aware = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
+    local = aware.astimezone(CENTRAL_TZ)
+    if local.weekday() >= 5:
+        return False
+    return MARKET_POLL_START_CST <= local.time() <= MARKET_POLL_END_CST
+
+
+def is_thetadata_session_error(exc: Exception) -> bool:
+    """Return True when ThetaData reports an expired or superseded session ID."""
+    msg = str(exc).upper()
+    return "UNAUTHENTICATED" in msg or "INVALID SESSION ID" in msg
+
+
+def get_shared_theta_client(api_key: str) -> Any:
+    """Return a single process-wide ThetaClient instance to avoid kicking active sessions."""
+    global _SHARED_THETA_CLIENT, _SHARED_THETA_API_KEY
+    key = api_key.strip()
+    with _THETA_CLIENT_LOCK:
+        if _SHARED_THETA_CLIENT is None or _SHARED_THETA_API_KEY != key:
+            from thetadata import ThetaClient  # imported lazily to avoid startup overhead in mock mode
+
+            kwargs: dict[str, object] = {"dataframe_type": "polars"}
+            if key:
+                kwargs["api_key"] = key
+            _SHARED_THETA_CLIENT = ThetaClient(**kwargs)
+            _SHARED_THETA_API_KEY = key
+        return _SHARED_THETA_CLIENT
+
+
+def reset_shared_theta_client(expected_client: Optional[Any] = None) -> None:
+    """Clear the cached shared ThetaClient (best-effort close) so the next call reconnects."""
+    global _SHARED_THETA_CLIENT, _SHARED_THETA_API_KEY
+    old_client: Optional[Any] = None
+    with _THETA_CLIENT_LOCK:
+        if _SHARED_THETA_CLIENT is not None and (
+            expected_client is None or _SHARED_THETA_CLIENT is expected_client
+        ):
+            old_client = _SHARED_THETA_CLIENT
+            _SHARED_THETA_CLIENT = None
+            _SHARED_THETA_API_KEY = None
+    if old_client is not None:
+        close_fn = getattr(old_client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 CHAIN_SCHEMA = {
     "expiration": pl.Utf8,
@@ -144,6 +204,8 @@ def resolve_candidate_expirations(
                         if parsed:
                             return sorted(parsed)[:2]
             except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    raise
                 logger.debug("option_list_expirations(%s) unavailable: %s", root, exc)
 
     # Fallback: base_date + next N weekdays (handles multi-day holiday gaps cleanly)
@@ -426,9 +488,15 @@ class MockMarketFeed:
 class ThetaDataFeed:
     """Direct-connection ThetaData v3 Polars feed (no local Java terminal required)."""
 
-    def __init__(self, settings: Settings, candle_store: CandleStore) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        candle_store: CandleStore,
+        client_factory: Optional[Callable[[], Any]] = None,
+    ) -> None:
         self._settings = settings
         self._candle_store = candle_store
+        self._client_factory = client_factory
         self._client = None
         self._oi_cache: dict[tuple[str, str], tuple[datetime, pl.DataFrame]] = {}
         self._oi_ttl = timedelta(minutes=15)
@@ -547,6 +615,9 @@ class ThetaDataFeed:
                         pl.Series("gamma", gammas_q, dtype=pl.Float64),
                     )
             except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    self._reset_client(client)
+                    raise
                 if self._is_no_data_error(exc):
                     logger.info(
                         "Live ThetaData snapshot returned no Greeks for %s exp %s",
@@ -562,13 +633,17 @@ class ThetaDataFeed:
 
     def _ensure_client(self):
         if self._client is None:
-            from thetadata import ThetaClient  # imported lazily to avoid startup overhead in mock mode
-
-            kwargs: dict[str, object] = {"dataframe_type": "polars"}
-            if self._settings.thetadata_api_key:
-                kwargs["api_key"] = self._settings.thetadata_api_key
-            self._client = ThetaClient(**kwargs)
+            if self._client_factory is not None:
+                self._client = self._client_factory()
+            else:
+                self._client = get_shared_theta_client(self._settings.thetadata_api_key)
         return self._client
+
+    def _reset_client(self, client: Any) -> None:
+        if self._client_factory is None:
+            reset_shared_theta_client(expected_client=client)
+        if self._client is client:
+            self._client = None
 
     @staticmethod
     def _extract_last_price(df: pl.DataFrame) -> float:
@@ -591,6 +666,9 @@ class ThetaDataFeed:
         try:
             return self._extract_last_price(client.index_snapshot_price(symbol=symbol))
         except Exception as exc:
+            if is_thetadata_session_error(exc):
+                self._reset_client(client)
+                raise
             logger.warning("ThetaData index_snapshot_price(%s) unavailable: %s", symbol, exc)
             return 0.0
 
@@ -644,9 +722,18 @@ class ThetaDataFeed:
                 try:
                     spot = self._extract_last_price(client.stock_snapshot_quote(symbol=t_upper))
                 except Exception as exc:
+                    if is_thetadata_session_error(exc):
+                        self._reset_client(client)
+                        raise
                     logger.info("stock_snapshot_quote(%s) unavailable (%s); trying Put-Call Parity", t_upper, exc)
 
-            candidate_expirations = self._resolve_live_expirations(client, option_root, exp0)
+            try:
+                candidate_expirations = self._resolve_live_expirations(client, option_root, exp0)
+            except Exception as exc:
+                if is_thetadata_session_error(exc):
+                    self._reset_client(client)
+                raise
+
             if spot <= 0.0 and candidate_expirations:
                 first_exp = candidate_expirations[0]
                 try:
@@ -660,6 +747,9 @@ class ThetaDataFeed:
                         prefetched_quotes[first_exp] = q_first
                         spot = self._derive_spot_from_option_quotes(q_first)
                 except Exception as exc:
+                    if is_thetadata_session_error(exc):
+                        self._reset_client(client)
+                        raise
                     logger.debug("Fallback option quote spot derivation failed for %s: %s", t_upper, exc)
 
             if spot <= 0.0:
@@ -681,6 +771,9 @@ class ThetaDataFeed:
                             right="both",
                         )
                 except Exception as exc:
+                    if is_thetadata_session_error(exc):
+                        self._reset_client(client)
+                        raise
                     if self._is_no_data_error(exc):
                         logger.info(
                             "Live ThetaData snapshot returned no quotes for %s exp %s; skipping",
@@ -708,6 +801,9 @@ class ThetaDataFeed:
                             expiration=exp_dt,
                         )
                     except Exception as exc:
+                        if is_thetadata_session_error(exc):
+                            self._reset_client(client)
+                            raise
                         if self._is_no_data_error(exc) or self._is_permission_denied(exc):
                             oi_df = pl.DataFrame()
                         else:
@@ -775,6 +871,7 @@ class ThetaDataFeed:
     ) -> list[tuple[datetime, float, float, float, float]]:
         """Best-effort fetch of today's 1m OHLC bars from ThetaData for mid-session EMA warmup."""
         t_upper = ticker.strip().upper()
+        client = None
         try:
             client = self._ensure_client()
             if t_upper in {"SPX", "NDX", "RUT", "XSP", "DJX", "OEX", "VIX"}:
@@ -795,6 +892,8 @@ class ThetaDataFeed:
                     end_time="16:00:00",
                 )
         except Exception as exc:
+            if client is not None and is_thetadata_session_error(exc):
+                self._reset_client(client)
             logger.info("ThetaData intraday warmup OHLC unavailable for %s (%s): %s", t_upper, trade_date, exc)
             return []
 
@@ -887,10 +986,14 @@ class IngestionWorker:
         settings: Settings,
         candle_store: CandleStore,
         output_queue: asyncio.Queue[RawMarketSnapshot],
+        *,
+        now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        live_feed: Optional[ThetaDataFeed] = None,
     ) -> None:
         self._settings = settings
         self._candle_store = candle_store
         self._queue = output_queue
+        self._now_fn = now_fn
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
 
@@ -899,7 +1002,7 @@ class IngestionWorker:
             self._live_feed: Optional[ThetaDataFeed] = None
         else:
             self._mock_feed = None
-            self._live_feed = ThetaDataFeed(settings, candle_store)
+            self._live_feed = live_feed if live_feed is not None else ThetaDataFeed(settings, candle_store)
 
     @property
     def mock_feed(self) -> Optional[MockMarketFeed]:
@@ -955,7 +1058,25 @@ class IngestionWorker:
             interval,
         )
 
+        paused_for_after_hours = False
         while not self._stop_event.is_set():
+            if self._mock_feed is None and self._live_feed is not None:
+                if not is_live_market_hours(self._now_fn()):
+                    if not paused_for_after_hours:
+                        logger.info(
+                            "Market closed (outside 08:25–15:05 CST Mon–Fri); pausing live ThetaData polling until next session"
+                        )
+                        paused_for_after_hours = True
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=30.0)
+                    except asyncio.TimeoutError:
+                        continue
+                    continue
+                if paused_for_after_hours:
+                    logger.info("Market hours active; resuming live ThetaData polling")
+                    paused_for_after_hours = False
+
+            wait_timeout = interval
             try:
                 if self._mock_feed is not None:
                     snapshots = await self._mock_feed.next_snapshots(tickers)
@@ -969,9 +1090,17 @@ class IngestionWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.exception("IngestionWorker error during fetch: %s", exc)
+                if is_thetadata_session_error(exc):
+                    wait_timeout = max(15.0, interval)
+                    logger.warning(
+                        "ThetaData session invalidated (%s); client reset, retrying after %.0fs backoff",
+                        exc,
+                        wait_timeout,
+                    )
+                else:
+                    logger.exception("IngestionWorker error during fetch: %s", exc)
 
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_timeout)
             except asyncio.TimeoutError:
                 continue

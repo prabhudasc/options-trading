@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     mock_mode: bool = Field(default=True, description="Replay synthetic data outside market hours")
     poll_interval_seconds: float = Field(default=5.0, ge=1.0, le=60.0)
     mock_tick_interval_seconds: float = Field(default=2.0, ge=0.25, le=30.0)
-    tickers: str = Field(default="SPX,SPY")
+    tickers: str = Field(default="SPX")
     live_alert_tickers: str = Field(
         default="SPX",
         description="Comma-separated tickers monitored by Live Alerts",
