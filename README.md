@@ -32,27 +32,27 @@ A decoupled, real-time quantitative options microstructure engine and institutio
 Launch both the FastAPI backend and Next.js frontend together with a single script (auto-bootstraps `backend/.env`, Python venv, and `node_modules` if missing, and cleanly stops both on `Ctrl+C`):
 
 ```powershell
-.\start.ps1
+.\scripts\start.ps1
 ```
 
-Or double-click `start.bat`. If `8000` or `3000` are already in use, the script automatically selects the next available free ports and wires CORS/WebSocket URLs to match. You can also specify preferred starting ports explicitly:
+Or double-click `scripts\start.bat`. If `8000` or `3000` are already in use, the script automatically selects the next available free ports and wires CORS/WebSocket URLs to match. You can also specify preferred starting ports explicitly:
 
 ```powershell
-.\start.ps1 -BackendPort 8010 -FrontendPort 3005
+.\scripts\start.ps1 -BackendPort 8010 -FrontendPort 3005
 ```
 
 Optional flags: `-Prod` (uses `next start` production server), `-NoBrowser` (don't auto-open browser).
 
-To stop both services from another terminal (or double-click `stop.bat`):
+To stop both services from another terminal (or double-click `scripts\stop.bat`):
 
 ```powershell
-.\stop.ps1
+.\scripts\stop.ps1
 ```
 
-To restart cleanly (`stop.bat` followed by `start.bat`):
+To restart cleanly (`scripts\stop.bat` followed by `scripts\start.bat`):
 
 ```powershell
-.\restart.bat
+.\scripts\restart.bat
 ```
 
 ### Manual Setup (Two Terminals)

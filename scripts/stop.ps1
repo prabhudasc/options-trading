@@ -4,13 +4,14 @@
     Only terminates processes owned by this project (never touches unrelated apps on other ports).
 
 .EXAMPLE
-    .\stop.ps1
+    .\scripts\stop.ps1
 #>
 [CmdletBinding()]
 param()
 
 $ErrorActionPreference = "SilentlyContinue"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
 $PidFile = Join-Path $RepoRoot ".running-pids.json"
 $StoppedAny = $false
 

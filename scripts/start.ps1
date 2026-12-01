@@ -3,9 +3,9 @@
     Starts both the FastAPI backend and Next.js frontend for the SPX/SPY 0DTE & 1DTE Quant Options Engine.
 
 .EXAMPLE
-    .\start.ps1
-    .\start.ps1 -BackendPort 8010 -FrontendPort 3005
-    .\start.ps1 -Prod -NoBrowser
+    .\scripts\start.ps1
+    .\scripts\start.ps1 -BackendPort 8010 -FrontendPort 3005
+    .\scripts\start.ps1 -Prod -NoBrowser
 #>
 [CmdletBinding()]
 param(
@@ -16,7 +16,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $ScriptDir
 $BackendDir = Join-Path $RepoRoot "backend"
 $FrontendDir = Join-Path $RepoRoot "frontend"
 
