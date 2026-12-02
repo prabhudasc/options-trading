@@ -247,4 +247,80 @@ describe("LiveAlertsPage", () => {
     expect(screen.getByText(/LONG CALL · 6005 C/)).toBeInTheDocument();
     expect(screen.getByText(/LONG PUT · 5950 P/)).toBeInTheDocument();
   });
+
+  it("renders 3-way execution mode toggle (HYBRID default) and switches mode via REST endpoint", async () => {
+    const todayStr = getTodayCstDate();
+    const baseStatus = {
+      active: true,
+      session_date: todayStr,
+      session_window: "08:30 AM – 03:00 PM CST",
+      current_time_cst: "09:42:15 CST",
+      feed_mode: "THETADATA_AUTO",
+      feed_active: true,
+      execution_mode: "HYBRID",
+      monitored_tickers: ["SPX"],
+      last_poll_at: null,
+      last_error: null,
+      tickers: {},
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/live-alerts/execution-mode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : { mode: "PURE_1M" };
+        return {
+          ok: true,
+          json: async () => ({ ...baseStatus, execution_mode: body.mode }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          session_date: todayStr,
+          available_dates: [todayStr],
+          status: baseStatus,
+          summary: {
+            total_alerts: 0,
+            open_alerts: 0,
+            closed_alerts: 0,
+            wins: 0,
+            losses: 0,
+            win_rate_pct: 0,
+            net_pnl: 0,
+            net_pnl_contract: 0,
+          },
+          alerts: [],
+        }),
+      };
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    render(<LiveAlertsPage />);
+
+    const group = await screen.findByRole("group", { name: "Execution Mode" });
+    expect(group).toBeInTheDocument();
+    const hybridBtn = screen.getByRole("button", { name: "Hybrid 1m/5s" });
+    const pure1mBtn = screen.getByRole("button", { name: "Pure 1m" });
+    const live5sBtn = screen.getByRole("button", { name: "Live 5s" });
+
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(pure1mBtn).toHaveAttribute("aria-pressed", "false");
+    expect(live5sBtn).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(pure1mBtn);
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/api/live-alerts/execution-mode"),
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ mode: "PURE_1M" }),
+        })
+      );
+      expect(pure1mBtn).toHaveAttribute("aria-pressed", "true");
+      expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
+    });
+  });
 });

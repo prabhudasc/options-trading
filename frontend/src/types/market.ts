@@ -189,6 +189,7 @@ export type BacktestExitReason =
   | "TRAILING_STOP"
   | "TIME_STOP"
   | "EOD_CLOSE";
+export type BacktestExecutionMode = "HYBRID" | "PURE_1M";
 
 export interface BacktestIndicatorPoint {
   time: number;
@@ -249,6 +250,7 @@ export interface LongOtmBacktestResponse {
   sim_date: string;
   interval: CandleInterval;
   regime_mode: BacktestRegimeMode;
+  execution_mode?: BacktestExecutionMode;
   total_bars: number;
   summary: LongOtmBacktestSummary;
   trades: LongOtmTradeRow[];
@@ -318,6 +320,7 @@ export type RangeBacktestStreamEvent =
       end_date: string;
       interval: CandleInterval;
       regime_mode: BacktestRegimeMode;
+      execution_mode?: BacktestExecutionMode;
       total_days: number;
       dates: string[];
     }
@@ -336,6 +339,7 @@ export type RangeBacktestStreamEvent =
 
 export type LiveAlertStatus = "OPEN" | "CLOSED";
 export type LiveFeedMode = "THETADATA_AUTO" | "THETADATA_ON_DEMAND" | "MOCK_STANDBY";
+export type LiveAlertExecutionMode = "HYBRID" | "PURE_1M" | "LIVE_5S";
 
 export interface LiveAlertRecord {
   id: number;
@@ -387,6 +391,7 @@ export interface LiveSessionStatus {
   current_time_cst: string;
   feed_mode: LiveFeedMode;
   feed_active: boolean;
+  execution_mode?: LiveAlertExecutionMode;
   monitored_tickers: string[];
   last_poll_at: string | null;
   last_error: string | null;

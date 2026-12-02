@@ -18,6 +18,7 @@ from app.models import (
     AlertEvent,
     BacktestExitReason,
     BlackoutWindow,
+    LiveAlertExecutionMode,
     LiveAlertRecord,
     LiveAlertsSummary,
     LiveFeedMode,
@@ -155,7 +156,12 @@ class LiveAlertEngine:
         self._context_trackers: dict[str, IntradayContextTracker] = {}
         self._last_bar_minute: dict[str, int] = {}
         self._last_ctx: dict[str, IntradaySignalSnapshot] = {}
+        self._forming_bar_minute: dict[str, int] = {}
+        self._forming_vix1d: dict[str, float] = {}
+        self._forming_chain: dict[str, pl.DataFrame] = {}
+        self._forming_ts: dict[str, datetime] = {}
         self._warmup_seeded: set[tuple[str, str]] = set()
+        self._execution_mode: LiveAlertExecutionMode = settings.live_alert_execution_mode
 
         self._open_alerts: dict[int, LiveAlertRecord] = {}
         self._open_meta: dict[int, dict[str, float]] = {}
@@ -174,6 +180,10 @@ class LiveAlertEngine:
     @property
     def allowed_tickers(self) -> set[str]:
         return set(self._settings.live_alert_ticker_list)
+
+    @property
+    def execution_mode(self) -> LiveAlertExecutionMode:
+        return self._execution_mode
 
     async def start(self) -> None:
         """Rehydrate open live alerts & today's risk counters from SQLite and start EOD watchdog."""
@@ -241,6 +251,7 @@ class LiveAlertEngine:
             current_time_cst=local.strftime("%H:%M:%S CST"),
             feed_mode=feed_mode,
             feed_active=feed_mode in ("THETADATA_AUTO", "THETADATA_ON_DEMAND"),
+            execution_mode=self._execution_mode,
             monitored_tickers=self._settings.live_alert_ticker_list,
             last_poll_at=self._last_poll_at,
             last_error=self._last_error,
@@ -274,6 +285,14 @@ class LiveAlertEngine:
                     pass
                 self._on_demand_task = None
 
+        status = self.get_status()
+        await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
+        return status
+
+    async def set_execution_mode(self, mode: LiveAlertExecutionMode) -> LiveSessionStatus:
+        """Switch Live Alerts execution cadence (HYBRID, PURE_1M, LIVE_5S) without resetting session state."""
+        self._execution_mode = mode
+        logger.info("Live Alerts execution mode set to %s", mode)
         status = self.get_status()
         await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
         return status
@@ -354,9 +373,13 @@ class LiveAlertEngine:
             return
 
         empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
+        current_bar_min = int(datetime.now(timezone.utc).timestamp() // 60)
         last_ctx: Optional[IntradaySignalSnapshot] = None
         last_bar_min: Optional[int] = None
         for dt_utc, open_px, high_px, low_px, close_px in bars:
+            bar_min = int(dt_utc.timestamp() // 60)
+            if bar_min >= current_bar_min:
+                continue
             last_ctx = tracker.update(
                 timestamp_utc=dt_utc,
                 open_px=open_px,
@@ -366,7 +389,7 @@ class LiveAlertEngine:
                 vix1d=0.0,
                 chain=empty_chain,
             )
-            last_bar_min = int(dt_utc.timestamp() // 60)
+            last_bar_min = bar_min
             self._live_candle_store.update_tick(t_upper, dt_utc, close_px)
         if last_ctx is not None and last_bar_min is not None:
             self._last_ctx[t_upper] = last_ctx
@@ -553,28 +576,64 @@ class LiveAlertEngine:
             self._context_trackers[t_upper] = tracker
 
         ctx: Optional[IntradaySignalSnapshot] = self._last_ctx.get(t_upper)
+        bar_closed = False
+        mode = self._execution_mode
         if session_active:
             self._live_candle_store.update_tick(t_upper, snap_utc, snapshot.spot)
             bar_min = int(snap_epoch // 60)
-            if self._last_bar_minute.get(t_upper) != bar_min or ctx is None:
-                candles = self._live_candle_store.get_candles(t_upper, interval="1m")
-                if not candles:
-                    candles = self._candle_store.get_candles(t_upper, interval="1m")
-                last_candle = candles[-1] if candles else None
-                open_px = last_candle.open if last_candle is not None else snapshot.spot
-                high_px = last_candle.high if last_candle is not None else snapshot.spot
-                low_px = last_candle.low if last_candle is not None else snapshot.spot
-                ctx = tracker.update(
-                    timestamp_utc=snap_utc,
-                    open_px=open_px,
-                    high_px=high_px,
-                    low_px=low_px,
-                    close_px=snapshot.spot,
-                    vix1d=snapshot.vix1d,
-                    chain=snapshot.chain,
-                )
-                self._last_ctx[t_upper] = ctx
-                self._last_bar_minute[t_upper] = bar_min
+
+            if mode == "LIVE_5S":
+                if self._last_bar_minute.get(t_upper) != bar_min or ctx is None:
+                    candles = self._live_candle_store.get_candles(t_upper, interval="1m")
+                    if not candles:
+                        candles = self._candle_store.get_candles(t_upper, interval="1m")
+                    last_candle = candles[-1] if candles else None
+                    open_px = last_candle.open if last_candle is not None else snapshot.spot
+                    high_px = last_candle.high if last_candle is not None else snapshot.spot
+                    low_px = last_candle.low if last_candle is not None else snapshot.spot
+                    ctx = tracker.update(
+                        timestamp_utc=snap_utc,
+                        open_px=open_px,
+                        high_px=high_px,
+                        low_px=low_px,
+                        close_px=snapshot.spot,
+                        vix1d=snapshot.vix1d,
+                        chain=snapshot.chain,
+                    )
+                    self._last_ctx[t_upper] = ctx
+                    self._last_bar_minute[t_upper] = bar_min
+                bar_closed = True
+            else:
+                prev_forming = self._forming_bar_minute.get(t_upper)
+                if prev_forming is not None and bar_min > prev_forming:
+                    candles = self._live_candle_store.get_candles(t_upper, interval="1m")
+                    target_bucket = prev_forming * 60
+                    completed = next((c for c in reversed(candles) if c.time == target_bucket), None)
+                    if completed is None:
+                        fallback_candles = self._candle_store.get_candles(t_upper, interval="1m")
+                        completed = next((c for c in reversed(fallback_candles) if c.time == target_bucket), None)
+                    if completed is not None and self._last_bar_minute.get(t_upper) != prev_forming:
+                        ctx = tracker.update(
+                            timestamp_utc=self._forming_ts.get(t_upper, snap_utc),
+                            open_px=completed.open,
+                            high_px=completed.high,
+                            low_px=completed.low,
+                            close_px=completed.close,
+                            vix1d=self._forming_vix1d.get(t_upper, snapshot.vix1d),
+                            chain=self._forming_chain.get(t_upper, snapshot.chain),
+                        )
+                        self._last_ctx[t_upper] = ctx
+                        self._last_bar_minute[t_upper] = prev_forming
+                        bar_closed = True
+
+            # Always keep forming-bar buffer synchronized so mid-session mode switches are seamless
+            self._forming_bar_minute[t_upper] = bar_min
+            self._forming_vix1d[t_upper] = snapshot.vix1d
+            self._forming_chain[t_upper] = snapshot.chain
+            self._forming_ts[t_upper] = snap_utc
+
+        allow_mechanical_exits = True if mode in ("HYBRID", "LIVE_5S") else bar_closed
+        allow_entry_scan = True if mode == "LIVE_5S" else bar_closed
 
         warmup_bars = tracker._bar_count
         gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
@@ -617,6 +676,12 @@ class LiveAlertEngine:
                     "opened_epoch": _parse_iso_epoch(alert.triggered_at) or snap_epoch,
                 },
             )
+            session_ended = (trade_date_cst > alert.trade_date) or (
+                trade_date_cst == alert.trade_date and local_cst.time() >= SESSION_END_CST
+            )
+            if not (allow_mechanical_exits or session_ended):
+                continue
+
             held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
             temp_pos = self._build_temp_position(alert, float(meta["last_mark"]))
             current_mark, trigger = evaluate_mechanical_exit(
@@ -632,9 +697,6 @@ class LiveAlertEngine:
             meta["last_mark"] = current_mark
             meta["last_spot"] = snapshot.spot
 
-            session_ended = (trade_date_cst > alert.trade_date) or (
-                trade_date_cst == alert.trade_date and local_cst.time() >= SESSION_END_CST
-            )
             if trigger in _TRIGGER_TO_REASON or session_ended:
                 exit_reason: BacktestExitReason = (
                     _TRIGGER_TO_REASON[trigger] if trigger in _TRIGGER_TO_REASON else "EOD_CLOSE"
@@ -655,7 +717,7 @@ class LiveAlertEngine:
                 emitted_alert_event = True
 
         # 2. Scan for a new OTM LONG_CALL / LONG_PUT alert ONLY during active session (08:30–15:00 CST)
-        if session_active and ctx is not None:
+        if session_active and ctx is not None and allow_entry_scan:
             windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
             time_cb = check_time_blackout_breakers(
                 timestamp_utc=snap_utc,

@@ -34,6 +34,7 @@ from app.live_alerts import compute_live_alerts_summary
 from app.live_ticks import has_recorded_live_day, load_recorded_live_slices
 from app.models import (
     AlertEvent,
+    BacktestExecutionMode,
     BacktestExitReason,
     BacktestIndicatorPoint,
     BacktestRegimeMode,
@@ -2834,6 +2835,7 @@ class SimulationManager:
         date_str: str,
         interval: SimInterval = "1m",
         regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY",
+        execution_mode: BacktestExecutionMode = "PURE_1M",
         include_series: bool = True,
     ) -> LongOtmBacktestResponse:
         """Run an isolated high-conviction OTM Buy Call / Buy Put backtest via ThetaData."""
@@ -2907,6 +2909,37 @@ class SimulationManager:
             "EXIT_TIME_STOP": "TIME_STOP",
         }
 
+        def _close_open_trade(
+            fill_price: float,
+            exit_time_str: str,
+            exit_reason: BacktestExitReason,
+            exit_epoch_int: int,
+            exit_spot_px: float,
+            exit_ts_epoch: float,
+        ) -> None:
+            nonlocal open_trade, cooldown_until_epoch, consecutive_losses
+            assert open_trade is not None
+            row = _build_closed_row(
+                open_trade,
+                fill_price,
+                exit_time_str,
+                exit_reason,
+                exit_epoch_int,
+                exit_spot_px,
+            )
+            closed_rows.append(row)
+            open_trade = None
+            cd_mins = (
+                self._settings.long_otm_cooldown_tp_minutes
+                if row.profit_loss >= 0
+                else self._settings.long_otm_cooldown_sl_minutes
+            )
+            cooldown_until_epoch = exit_ts_epoch + cd_mins * 60.0
+            if row.profit_loss < 0:
+                consecutive_losses += 1
+            else:
+                consecutive_losses = 0
+
         last_et_time = "15:00 CST"
         last_bar_epoch = 0
         last_spot = 0.0
@@ -2919,6 +2952,112 @@ class SimulationManager:
             last_et_time = bar_et_str
             last_bar_epoch = bar.candle.time
             last_spot = round(bar.spot, 2)
+
+            # 1. Reprice active OTM position (+50% TP / -35% SL / Trailing Lock / 30m Time Stop)
+            if open_trade is not None:
+                pos: TrackedPosition = open_trade["pos"]
+                q5s: dict[int, float] = open_trade.get("q5s") or {}
+                q5s_keys: list[int] = open_trade.get("q5s_keys") or []
+                if execution_mode == "HYBRID" and interval == "1m" and q5s:
+                    last_checked = float(open_trade.get("last_checked_epoch", open_trade["opened_epoch"]))
+                    for ep in q5s_keys:
+                        if ep <= last_checked:
+                            continue
+                        if ep > bar_epoch:
+                            break
+                        mark = max(0.0, round(float(q5s[ep]), 2))
+                        held_minutes = max(0.0, (ep - open_trade["opened_epoch"]) / 60.0)
+                        trig_reason: Optional[BacktestExitReason] = None
+                        fill_price = mark
+                        if mark >= pos.take_profit:
+                            trig_reason = "TAKE_PROFIT"
+                            fill_price = min(mark, pos.take_profit)
+                        elif mark <= pos.stop_loss:
+                            trig_reason = "STOP_LOSS"
+                        else:
+                            effective_peak = max(open_trade["peak_mark"], mark)
+                            if (
+                                pos.entry_credit > 0.0
+                                and effective_peak >= pos.entry_credit * self._settings.long_otm_trailing_arm_multiplier
+                            ):
+                                trail_stop = round(
+                                    max(
+                                        pos.entry_credit * 1.05,
+                                        effective_peak * (1.0 - self._settings.long_otm_trailing_pullback_pct),
+                                    ),
+                                    2,
+                                )
+                                if mark <= trail_stop:
+                                    trig_reason = "TRAILING_STOP"
+                            if (
+                                trig_reason is None
+                                and self._settings.long_otm_time_stop_minutes > 0
+                                and held_minutes >= float(self._settings.long_otm_time_stop_minutes)
+                                and mark < pos.entry_credit
+                            ):
+                                trig_reason = "TIME_STOP"
+
+                        open_trade["peak_mark"] = max(open_trade["peak_mark"], mark)
+                        pnl, pnl_pct = compute_position_pnl(pos, mark)
+                        pos = pos.model_copy(
+                            update={
+                                "current_mark": mark,
+                                "unrealized_pnl": pnl,
+                                "pnl_pct_of_max": pnl_pct,
+                            }
+                        )
+                        open_trade["pos"] = pos
+                        if trig_reason is not None:
+                            exit_time_cst = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ).strftime(
+                                "%H:%M:%S CST"
+                            )
+                            _close_open_trade(
+                                fill_price,
+                                exit_time_cst,
+                                trig_reason,
+                                int(ep),
+                                bar.spot,
+                                float(ep),
+                            )
+                            break
+                    if open_trade is not None:
+                        open_trade["last_checked_epoch"] = bar_epoch
+                else:
+                    held_minutes = max(0.0, (bar_epoch - open_trade["opened_epoch"]) / 60.0)
+                    current_mark, trigger = evaluate_mechanical_exit(
+                        pos,
+                        bar.chain,
+                        peak_mark=open_trade["peak_mark"],
+                        held_minutes=held_minutes,
+                        trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
+                        trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                        time_stop_minutes=self._settings.long_otm_time_stop_minutes,
+                    )
+                    open_trade["peak_mark"] = max(open_trade["peak_mark"], current_mark)
+                    if trigger in trigger_to_reason:
+                        exit_reason = trigger_to_reason[trigger]
+                        fill_price = (
+                            min(current_mark, pos.take_profit)
+                            if trigger == "EXIT_TAKE_PROFIT"
+                            else current_mark
+                        )
+                        _close_open_trade(
+                            fill_price,
+                            bar_et_str,
+                            exit_reason,
+                            bar.candle.time,
+                            bar.spot,
+                            bar_epoch,
+                        )
+                    else:
+                        pnl, pnl_pct = compute_position_pnl(pos, current_mark)
+                        open_trade["pos"] = pos.model_copy(
+                            update={
+                                "current_mark": current_mark,
+                                "unrealized_pnl": pnl,
+                                "pnl_pct_of_max": pnl_pct,
+                            }
+                        )
 
             ctx = tracker.update(
                 timestamp_utc=bar.timestamp_utc,
@@ -2952,57 +3091,6 @@ class SimulationManager:
                 timestamp_utc=bar.timestamp_utc,
                 blackout_windows=blackout_windows,
             )
-
-            # 1. Reprice active OTM position (+50% TP / -35% SL / Trailing Lock / 30m Time Stop)
-            if open_trade is not None:
-                pos: TrackedPosition = open_trade["pos"]
-                held_minutes = max(0.0, (bar_epoch - open_trade["opened_epoch"]) / 60.0)
-                current_mark, trigger = evaluate_mechanical_exit(
-                    pos,
-                    bar.chain,
-                    peak_mark=open_trade["peak_mark"],
-                    held_minutes=held_minutes,
-                    trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
-                    trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
-                    time_stop_minutes=self._settings.long_otm_time_stop_minutes,
-                )
-                open_trade["peak_mark"] = max(open_trade["peak_mark"], current_mark)
-                if trigger in trigger_to_reason:
-                    exit_reason = trigger_to_reason[trigger]
-                    fill_price = (
-                        min(current_mark, pos.take_profit)
-                        if trigger == "EXIT_TAKE_PROFIT"
-                        else current_mark
-                    )
-                    row = _build_closed_row(
-                        open_trade,
-                        fill_price,
-                        bar_et_str,
-                        exit_reason,
-                        bar.candle.time,
-                        bar.spot,
-                    )
-                    closed_rows.append(row)
-                    open_trade = None
-                    cd_mins = (
-                        self._settings.long_otm_cooldown_tp_minutes
-                        if row.profit_loss >= 0
-                        else self._settings.long_otm_cooldown_sl_minutes
-                    )
-                    cooldown_until_epoch = bar_epoch + cd_mins * 60.0
-                    if row.profit_loss < 0:
-                        consecutive_losses += 1
-                    else:
-                        consecutive_losses = 0
-                else:
-                    pnl, pnl_pct = compute_position_pnl(pos, current_mark)
-                    open_trade["pos"] = pos.model_copy(
-                        update={
-                            "current_mark": current_mark,
-                            "unrealized_pnl": pnl,
-                            "pnl_pct_of_max": pnl_pct,
-                        }
-                    )
 
             # 2. Scan for high-conviction OTM LONG_CALL / LONG_PUT only (single pos + cooldown + 2-loss halt)
             if regime_mode == "ALL_REGIMES":
@@ -3064,6 +3152,16 @@ class SimulationManager:
                         f"{'NEG_GEX' if gex_metrics.net_gex < 0.0 else 'POS_GEX'} + "
                         f"{'PANIC_VOL' if entry_panic else 'CALM_CONTANGO'}"
                     )
+                    opt_letter = "C" if ticket.strategy == "LONG_CALL" else "P"
+                    q5s_map: dict[int, float] = {}
+                    if execution_mode == "HYBRID" and interval == "1m":
+                        q5s_map = await self._loader.load_contract_quotes_5s(
+                            dataset.ticker,
+                            dataset.sim_date,
+                            ticket.expiration,
+                            ticket.long_strike,
+                            opt_letter,
+                        )
                     open_trade = {
                         "pos": TrackedPosition(
                             id=len(closed_rows) + 1,
@@ -3088,6 +3186,9 @@ class SimulationManager:
                         "entry_epoch": bar.candle.time,
                         "peak_mark": ticket.max_risk,
                         "opened_epoch": bar_epoch,
+                        "last_checked_epoch": bar_epoch,
+                        "q5s": q5s_map,
+                        "q5s_keys": sorted(q5s_map.keys()) if q5s_map else [],
                         "conviction_score": ticket.conviction_score,
                         "signal_reasons": ticket.signal_reasons,
                         "panic_mode": ticket.panic_mode,
@@ -3136,6 +3237,7 @@ class SimulationManager:
             sim_date=dataset.sim_date.isoformat(),
             interval=interval,
             regime_mode=regime_mode,
+            execution_mode=execution_mode,
             total_bars=len(dataset.bars),
             summary=LongOtmBacktestSummary(
                 total_trades=total_trades,
@@ -3218,6 +3320,7 @@ class SimulationManager:
         dates: list[date],
         interval: SimInterval = "1m",
         regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY",
+        execution_mode: BacktestExecutionMode = "PURE_1M",
     ) -> AsyncIterator[dict[str, Any]]:
         """Execute high-conviction OTM backtests day-by-day, streaming NDJSON progress & aggregate metrics."""
         yield {
@@ -3227,6 +3330,7 @@ class SimulationManager:
             "end_date": dates[-1].isoformat(),
             "interval": interval,
             "regime_mode": regime_mode,
+            "execution_mode": execution_mode,
             "total_days": len(dates),
             "dates": [d.isoformat() for d in dates],
         }
@@ -3249,6 +3353,7 @@ class SimulationManager:
                     date_str=d_str,
                     interval=interval,
                     regime_mode=regime_mode,
+                    execution_mode=execution_mode,
                     include_series=False,
                 )
                 completed_days += 1

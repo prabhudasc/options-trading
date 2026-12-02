@@ -203,6 +203,13 @@ describe("WeeklyMonthlyOtmBacktestPage", () => {
     expect(screen.getByRole("button", { name: "1M (20D)" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "3M (65D)" })).toBeInTheDocument();
 
+    const execGroup = screen.getByRole("group", { name: "Execution Mode" });
+    expect(execGroup).toBeInTheDocument();
+    const hybridBtn = screen.getByRole("button", { name: "Hybrid 1m/5s" });
+    const pureBtn = screen.getByRole("button", { name: "Pure 1m" });
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(pureBtn).toHaveAttribute("aria-pressed", "false");
+
     fireEvent.click(screen.getByRole("button", { name: "1M (20D)" }));
     fireEvent.click(screen.getByRole("button", { name: "Run Range Backtest" }));
 
@@ -214,9 +221,14 @@ describe("WeeklyMonthlyOtmBacktestPage", () => {
       expect.stringContaining("/api/backtest/long-otm/range-stream"),
       expect.objectContaining({
         method: "POST",
-        body: expect.stringContaining('"regime_mode":"CALM_CONTANGO_ONLY"'),
+        body: expect.stringContaining('"execution_mode":"HYBRID"'),
       })
     );
+
+    // Switch execution mode to Pure 1m cleanly
+    fireEvent.click(pureBtn);
+    expect(pureBtn).toHaveAttribute("aria-pressed", "true");
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "false");
 
     // Scorecard, Equity chart, Regime breakdown, Daily P&L, and Trades table columns
     expect(screen.getByText("Daily P&L Breakdown")).toBeInTheDocument();

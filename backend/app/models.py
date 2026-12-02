@@ -191,6 +191,7 @@ class SimRunDetail(BaseModel):
 
 BacktestRegimeMode = Literal["CALM_CONTANGO_ONLY", "TREND_VOLATILE_ONLY", "SWEET_SPOT_ONLY", "ALL_REGIMES"]
 BacktestExitReason = Literal["TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP", "TIME_STOP", "EOD_CLOSE"]
+BacktestExecutionMode = Literal["HYBRID", "PURE_1M"]
 
 
 class LongOtmBacktestRequest(BaseModel):
@@ -198,6 +199,7 @@ class LongOtmBacktestRequest(BaseModel):
     date: str = Field(description="Historical trading date in YYYY-MM-DD format")
     interval: SimInterval = "1m"
     regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY"
+    execution_mode: BacktestExecutionMode = "PURE_1M"
 
 
 class BacktestIndicatorPoint(BaseModel):
@@ -259,6 +261,7 @@ class LongOtmBacktestResponse(BaseModel):
     sim_date: str
     interval: SimInterval
     regime_mode: BacktestRegimeMode
+    execution_mode: BacktestExecutionMode = "PURE_1M"
     total_bars: int
     summary: LongOtmBacktestSummary
     trades: list[LongOtmTradeRow]
@@ -273,6 +276,7 @@ class LongOtmRangeBacktestRequest(BaseModel):
     end_date: str = Field(description="Range end trading date in YYYY-MM-DD format")
     interval: SimInterval = "1m"
     regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY"
+    execution_mode: BacktestExecutionMode = "PURE_1M"
 
 
 class DailyBacktestRow(BaseModel):
@@ -330,6 +334,7 @@ class LongOtmRangeBacktestSummary(BaseModel):
 
 LiveAlertStatus = Literal["OPEN", "CLOSED"]
 LiveFeedMode = Literal["THETADATA_AUTO", "THETADATA_ON_DEMAND", "MOCK_STANDBY"]
+LiveAlertExecutionMode = Literal["HYBRID", "PURE_1M", "LIVE_5S"]
 
 
 class LiveAlertRecord(BaseModel):
@@ -382,6 +387,7 @@ class LiveSessionStatus(BaseModel):
     current_time_cst: str
     feed_mode: LiveFeedMode
     feed_active: bool
+    execution_mode: LiveAlertExecutionMode = "HYBRID"
     monitored_tickers: list[str] = Field(default_factory=list)
     last_poll_at: Optional[str] = None
     last_error: Optional[str] = None
@@ -422,6 +428,10 @@ class LiveAlertsHistoryResponse(BaseModel):
 
 class LiveFeedToggleRequest(BaseModel):
     enabled: bool
+
+
+class LiveExecutionModeRequest(BaseModel):
+    mode: LiveAlertExecutionMode
 
 
 SimLiveAlertSpeed = Literal["1x", "5x", "15x", "60x"]

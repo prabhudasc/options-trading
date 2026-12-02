@@ -30,6 +30,7 @@ from app.models import (
     LiveAlertsHistoryDatesResponse,
     LiveAlertsHistoryResponse,
     LiveAlertsSnapshotResponse,
+    LiveExecutionModeRequest,
     LiveFeedToggleRequest,
     LiveSessionStatus,
     LongOtmBacktestRequest,
@@ -690,6 +691,11 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return await rt.live_alerts.set_on_demand_feed(req.enabled)
 
+    @app.post("/api/live-alerts/execution-mode", response_model=LiveSessionStatus)
+    async def set_live_alerts_execution_mode(req: LiveExecutionModeRequest) -> LiveSessionStatus:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.live_alerts.set_execution_mode(req.mode)
+
     @app.websocket("/ws/live-alerts")
     async def live_alerts_ws(websocket: WebSocket) -> None:
         rt: EngineRuntime = app.state.runtime
@@ -835,6 +841,7 @@ def create_app(
                 date_str=req.date,
                 interval=req.interval,
                 regime_mode=req.regime_mode,
+                execution_mode=req.execution_mode,
             )
         except SimulationDataError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -857,6 +864,7 @@ def create_app(
                 dates=weekdays,
                 interval=req.interval,
                 regime_mode=req.regime_mode,
+                execution_mode=req.execution_mode,
             ):
                 yield json.dumps(event) + "\n"
 

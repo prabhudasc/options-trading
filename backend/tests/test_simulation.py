@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from datetime import date
 from datetime import date as date_cls
@@ -1492,3 +1493,109 @@ def test_loader_5s_point_in_time_alignment_and_strike_range(tmp_path: Path) -> N
     assert ds_1m.interval == "1m"
     assert ("index_history_ohlc:SPX", "1m", None) in spy.calls
     assert ("option_history_greeks_all", "1m", 30) in spy.calls
+
+
+class _Hybrid5sBacktestClient(_FakeLongOtmThetaClient):
+    """Fake client where 6005 C hits +50% TP at 10:06:15 intra-minute (5s) then pulls back by 10:07:00 (1m)."""
+
+    def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+        df = super().option_history_greeks_all(symbol, expiration, interval=interval, date=date, **kwargs)
+        if df.is_empty():
+            return df
+        # Remove the 10:20 1m TP spike so PURE_1M misses the intra-minute TP completely
+        d = date.isoformat()
+        return df.with_columns(
+            pl.when((pl.col("timestamp") == f"{d}T10:20:00.000") & (pl.col("strike") == 6005.0))
+            .then(4.15)
+            .otherwise(pl.col("bid"))
+            .alias("bid"),
+            pl.when((pl.col("timestamp") == f"{d}T10:20:00.000") & (pl.col("strike") == 6005.0))
+            .then(4.25)
+            .otherwise(pl.col("ask"))
+            .alias("ask"),
+        )
+
+    def option_history_quote(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+        d = date.isoformat()
+        if interval == "5s" and str(kwargs.get("strike")) == "6005" and str(kwargs.get("right")) == "call":
+            return pl.DataFrame(
+                {
+                    "timestamp": [
+                        f"{d}T10:05:30.000",
+                        f"{d}T10:06:15.000",  # +56% intra-minute TP spike ($7.80 mid -> capped at $7.50 TP)
+                        f"{d}T10:07:00.000",
+                    ],
+                    "bid": [5.10, 7.75, 4.90],
+                    "ask": [5.20, 7.85, 5.00],
+                }
+            )
+        return pl.DataFrame()
+
+
+def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None:
+    settings = Settings(
+        thetadata_api_key="test-key",
+        mock_mode=True,
+        tickers="",
+        database_path=str(tmp_path / "sim_hybrid.db"),
+        thetadata_cache_dir=str(tmp_path / "cache_hybrid"),
+    )
+    loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _Hybrid5sBacktestClient())
+    app = create_app(settings, sim_loader=loader)
+    with TestClient(app) as client:
+        # 1. PURE_1M misses the 10:06:15 intra-minute TP spike
+        pure_res = client.post(
+            "/api/backtest/long-otm",
+            json={
+                "ticker": "SPX",
+                "date": "2026-11-25",
+                "interval": "1m",
+                "regime_mode": "TREND_VOLATILE_ONLY",
+                "execution_mode": "PURE_1M",
+            },
+        )
+        assert pure_res.status_code == 200, pure_res.text
+        pure_data = pure_res.json()
+        assert pure_data["execution_mode"] == "PURE_1M"
+        assert pure_data["summary"]["tp_hits"] == 0
+
+        # 2. HYBRID catches the 10:06:15 real 5s TP spike (capped at $7.50) -> profit +$2.50 (+50%)
+        hyb_res = client.post(
+            "/api/backtest/long-otm",
+            json={
+                "ticker": "SPX",
+                "date": "2026-11-25",
+                "interval": "1m",
+                "regime_mode": "TREND_VOLATILE_ONLY",
+                "execution_mode": "HYBRID",
+            },
+        )
+        assert hyb_res.status_code == 200, hyb_res.text
+        hyb_data = hyb_res.json()
+        assert hyb_data["execution_mode"] == "HYBRID"
+        assert hyb_data["summary"]["tp_hits"] == 1
+        call_trade = next(t for t in hyb_data["trades"] if t["contract"] == "SPX 6005 C")
+        assert call_trade["exit_reason"] == "TAKE_PROFIT"
+        assert call_trade["exit_price"] == 7.5
+        assert call_trade["profit_loss"] == 2.5
+
+        # 3. Range stream forwards execution_mode="HYBRID" and emits the same TP trade
+        range_res = client.post(
+            "/api/backtest/long-otm/range-stream",
+            json={
+                "ticker": "SPX",
+                "start_date": "2026-11-25",
+                "end_date": "2026-11-25",
+                "interval": "1m",
+                "regime_mode": "TREND_VOLATILE_ONLY",
+                "execution_mode": "HYBRID",
+            },
+        )
+        assert range_res.status_code == 200
+        events = [json.loads(line) for line in range_res.text.splitlines() if line.strip()]
+        assert events[0]["type"] == "start"
+        assert events[0]["execution_mode"] == "HYBRID"
+        day_ev = next(e for e in events if e["type"] == "day")
+        assert day_ev["trades"][0]["exit_reason"] == "TAKE_PROFIT"
+        assert day_ev["trades"][0]["exit_price"] == 7.5
+

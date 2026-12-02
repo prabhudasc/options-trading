@@ -196,11 +196,11 @@ def test_live_alert_engine_lifecycle_tp_cap_and_session_gates(tmp_path: Path) ->
             assert created_frames[0]["alert"]["exit_price"] is None
             assert created_frames[0]["alert"]["profit_loss"] is None
 
-            # 4. Next ThetaData snapshot: option spikes to $7.20 (+80%), above TP $6.00 (+50%)
+            # 4. Next completed 1m close after warmup loop: option spikes to $7.20 (+80%), above TP $6.00 (+50%)
             # Option 1 must cap fill at take_profit = $6.00
             exit_cst = datetime.fromisoformat(open_alert.triggered_at.replace("Z", "+00:00")).astimezone(
                 CENTRAL_TZ
-            ) + timedelta(minutes=3)
+            ) + timedelta(minutes=5)
             exit_snap = RawMarketSnapshot(
                 timestamp=exit_cst.astimezone(timezone.utc),
                 ticker="SPX",
@@ -686,6 +686,7 @@ def test_live_tick_recorder_and_exact_recorded_live_replay(tmp_path: Path) -> No
             tmp_path,
             live_alert_tickers="SPX",
             long_otm_entry_start_et="10:05",
+            live_alert_execution_mode="LIVE_5S",
             live_ticks_dir=str(tmp_path / "live_ticks"),
         )
         db = Database(settings.resolved_database_path)
@@ -914,4 +915,202 @@ def test_live_alerts_history_endpoints_and_db_index(tmp_path: Path) -> None:
         # Malformed date returns HTTP 400
         bad_res = client.get("/api/live-alerts/history?date=2026-11-30T00:00:00&ticker=SPX")
         assert bad_res.status_code == 400
+
+
+def test_live_alert_execution_modes_hybrid_pure1m_and_api_toggle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        settings = _make_settings(
+            tmp_path,
+            long_otm_entry_start_et="10:05",
+            long_otm_cooldown_tp_minutes=5,
+        )
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        try:
+            assert engine.execution_mode == "HYBRID"
+            assert engine.get_status().execution_mode == "HYBRID"
+
+            trade_date_str = "2026-11-23"  # Monday
+            start_cst = datetime(2026, 11, 23, 9, 5, 0, tzinfo=CENTRAL_TZ)
+
+            # Seed 20 warmup minutes using non-trending flat oscillation (no entry yet)
+            for i in range(21):
+                for sec in (0, 30):
+                    ts = (start_cst + timedelta(minutes=i, seconds=sec)).astimezone(timezone.utc)
+                    spot_px = 5980.0 + (2.0 if i % 2 == 1 else 0.0) + (0.2 if sec else 0.0)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=spot_px,
+                            vix=17.0,
+                            vix1d=14.2,
+                            chain=_build_bullish_chain(trade_date_str, spot_px, call_mid=4.0),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+            assert await db.get_live_alerts(trade_date=trade_date_str) == []
+
+            # Feed a strong bullish rally inside minute 21 (9:26 CST): must NOT fire mid-minute in HYBRID!
+            for sec, spot_px in ((0, 5982.0), (15, 5984.5), (45, 5986.5)):
+                ts = (start_cst + timedelta(minutes=21, seconds=sec)).astimezone(timezone.utc)
+                await engine.process_snapshot(
+                    RawMarketSnapshot(
+                        timestamp=ts,
+                        ticker="SPX",
+                        spot=spot_px,
+                        vix=17.0,
+                        vix1d=13.5,
+                        chain=_build_bullish_chain(trade_date_str, spot_px, call_mid=4.0),
+                        source="THETADATA",
+                    ),
+                    blackout_windows=[],
+                    greeks_tier="all",
+                )
+            assert await db.get_live_alerts(trade_date=trade_date_str) == []
+
+            # Rollover tick into minute 22 closes minute 21 -> HYBRID entry triggers immediately!
+            ts_open = (start_cst + timedelta(minutes=22, seconds=0)).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=ts_open,
+                    ticker="SPX",
+                    spot=5987.0,
+                    vix=17.0,
+                    vix1d=13.4,
+                    chain=_build_bullish_chain(trade_date_str, 5987.0, call_mid=4.0),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            alerts = await db.get_live_alerts(trade_date=trade_date_str)
+            assert len(alerts) == 1
+            assert alerts[0].status == "OPEN"
+
+            # Intra-minute +15s TP spike must exit immediately in HYBRID (capped at $6.00 TP)
+            ts_tp = ts_open + timedelta(seconds=15)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=ts_tp,
+                    ticker="SPX",
+                    spot=5995.0,
+                    vix=17.0,
+                    vix1d=13.3,
+                    chain=_build_bullish_chain(trade_date_str, 5995.0, call_mid=7.10),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            alerts = await db.get_live_alerts(trade_date=trade_date_str)
+            assert alerts[0].status == "CLOSED"
+            assert alerts[0].exit_reason == "TAKE_PROFIT"
+            assert alerts[0].exit_price == 6.00
+
+            # Switch to PURE_1M -> preserves counts & warmup, ignores mid-minute SL dip that recovers
+            status_pure = await engine.set_execution_mode("PURE_1M")
+            assert status_pure.execution_mode == "PURE_1M"
+
+            # Advance past 5m win cooldown (expired at min 27 + 15s) cleanly above 5995.0 into minute 28 close
+            for m in range(23, 29):
+                for sec in (0, 30):
+                    ts = (start_cst + timedelta(minutes=m, seconds=sec)).astimezone(timezone.utc)
+                    spot_px = 5995.2 + (m - 23) * 0.8 + (0.5 if sec else 0.0)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=spot_px,
+                            vix=17.0,
+                            vix1d=13.2 - (m - 23) * 0.05,
+                            chain=_build_bullish_chain(trade_date_str, spot_px, call_mid=4.0),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+            alerts = sorted(await db.get_live_alerts(trade_date=trade_date_str), key=lambda a: a.id)
+            assert len(alerts) == 2
+            second_open = alerts[1]
+            assert second_open.status == "OPEN"
+            open_min_epoch = int(datetime.fromisoformat(second_open.triggered_at.replace("Z", "+00:00")).timestamp() // 60) * 60
+            open_min_dt = datetime.fromtimestamp(open_min_epoch, tz=timezone.utc)
+
+            # Intra-minute SL dip (+15s) followed by recovery (+45s) -> stays OPEN in PURE_1M
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=open_min_dt + timedelta(seconds=15),
+                    ticker="SPX",
+                    spot=5982.0,
+                    vix=17.0,
+                    vix1d=13.1,
+                    chain=_build_bullish_chain(trade_date_str, 5982.0, call_mid=2.20),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=open_min_dt + timedelta(seconds=45),
+                    ticker="SPX",
+                    spot=5988.0,
+                    vix=17.0,
+                    vix1d=12.9,
+                    chain=_build_bullish_chain(trade_date_str, 5988.0, call_mid=4.20),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            mid_check = sorted(await db.get_live_alerts(trade_date=trade_date_str), key=lambda a: a.id)[1]
+            assert mid_check.status == "OPEN"
+
+            # Next minute close below SL triggers STOP_LOSS in PURE_1M
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=open_min_dt + timedelta(minutes=1),
+                    ticker="SPX",
+                    spot=5981.0,
+                    vix=17.0,
+                    vix1d=13.4,
+                    chain=_build_bullish_chain(trade_date_str, 5981.0, call_mid=2.20),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            final_second = sorted(await db.get_live_alerts(trade_date=trade_date_str), key=lambda a: a.id)[1]
+            assert final_second.status == "CLOSED"
+            assert final_second.exit_reason == "STOP_LOSS"
+        finally:
+            await engine.stop()
+            await db.close()
+
+    asyncio.run(_run())
+
+    # REST endpoint & validation check
+    app = create_app(_make_settings(tmp_path, database_path=str(tmp_path / "api_mode_test.db")))
+    with TestClient(app) as client:
+        snap = client.get("/api/live-alerts")
+        assert snap.status_code == 200
+        assert snap.json()["status"]["execution_mode"] == "HYBRID"
+
+        for target_mode in ("PURE_1M", "LIVE_5S", "HYBRID"):
+            res = client.post("/api/live-alerts/execution-mode", json={"mode": target_mode})
+            assert res.status_code == 200
+            assert res.json()["execution_mode"] == target_mode
+            assert client.get("/api/live-alerts").json()["status"]["execution_mode"] == target_mode
+
+        bad = client.post("/api/live-alerts/execution-mode", json={"mode": "INVALID_MODE"})
+        assert bad.status_code == 422
+
 

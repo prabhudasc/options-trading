@@ -152,8 +152,14 @@ describe("OtmBacktestPage", () => {
     const dateTrigger = screen.getByRole("button", { name: "Select trading date" });
     expect(dateTrigger).toBeInTheDocument();
 
-    // Verify the Calm Contango default regime mode button is rendered and sent on submit
+    // Verify the Calm Contango default regime mode and Hybrid 1m/5s default execution mode buttons are rendered and sent on submit
     expect(screen.getByRole("button", { name: "Calm Contango" })).toBeInTheDocument();
+    const execGroup = screen.getByRole("group", { name: "Execution Mode" });
+    expect(execGroup).toBeInTheDocument();
+    const hybridBtn = screen.getByRole("button", { name: "Hybrid 1m/5s" });
+    const pureBtn = screen.getByRole("button", { name: "Pure 1m" });
+    expect(hybridBtn).toHaveAttribute("aria-pressed", "true");
+    expect(pureBtn).toHaveAttribute("aria-pressed", "false");
 
     // Run simulation
     fireEvent.click(screen.getByRole("button", { name: "Run Simulation" }));
@@ -164,9 +170,22 @@ describe("OtmBacktestPage", () => {
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/backtest/long-otm"),
       expect.objectContaining({
-        body: expect.stringContaining('"regime_mode":"CALM_CONTANGO_ONLY"'),
+        body: expect.stringContaining('"execution_mode":"HYBRID"'),
       })
     );
+
+    // Switch to Pure 1m and verify payload updates
+    fireEvent.click(pureBtn);
+    expect(pureBtn).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Run Simulation" }));
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/api/backtest/long-otm"),
+        expect.objectContaining({
+          body: expect.stringContaining('"execution_mode":"PURE_1M"'),
+        })
+      );
+    });
 
     // Verify the exact 6 requested columns including Regime
     expect(screen.getByRole("columnheader", { name: "Ticker" })).toBeInTheDocument();

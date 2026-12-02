@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     live_alert_tickers: str = Field(
         default="SPX",
         description="Comma-separated tickers monitored by Live Alerts",
+    )
+    live_alert_execution_mode: Literal["HYBRID", "PURE_1M", "LIVE_5S"] = Field(
+        default="HYBRID",
+        description="Live Alerts execution cadence: HYBRID (1m entry / 5s exit), PURE_1M (1m/1m), LIVE_5S (5s/5s)",
     )
 
     # Strategy & risk gatekeeper parameters

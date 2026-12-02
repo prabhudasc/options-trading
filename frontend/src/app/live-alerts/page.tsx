@@ -21,6 +21,7 @@ import {
 } from "@/lib/timezone";
 import type {
   BacktestExitReason,
+  LiveAlertExecutionMode,
   LiveAlertRecord,
   LiveAlertsSnapshotResponse,
   LiveAlertsWsMessage,
@@ -29,6 +30,32 @@ import type {
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+const EXECUTION_MODES: {
+  value: LiveAlertExecutionMode;
+  label: string;
+  title: string;
+  activeCls: string;
+}[] = [
+  {
+    value: "HYBRID",
+    label: "Hybrid 1m/5s",
+    title: "Completed 1m entries · 5s exit monitoring (Recommended)",
+    activeCls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  },
+  {
+    value: "PURE_1M",
+    label: "Pure 1m",
+    title: "Completed 1m entries · 1m exit monitoring",
+    activeCls: "bg-sky-500/20 text-sky-300 border-sky-500/40",
+  },
+  {
+    value: "LIVE_5S",
+    label: "Live 5s",
+    title: "5s entries · 5s exit monitoring (Legacy)",
+    activeCls: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+  },
+];
 
 function resolveLiveAlertsWsUrl(): string {
   const custom = process.env.NEXT_PUBLIC_WS_URL;
@@ -99,6 +126,7 @@ export default function LiveAlertsPage() {
   const [wsState, setWsState] = useState<"connecting" | "connected" | "reconnecting">("connecting");
   const [loading, setLoading] = useState<boolean>(true);
   const [togglingFeed, setTogglingFeed] = useState<boolean>(false);
+  const [togglingMode, setTogglingMode] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [clockIso, setClockIso] = useState<string>(() => new Date().toISOString());
 
@@ -261,6 +289,29 @@ export default function LiveAlertsPage() {
     }
   };
 
+  const handleChangeExecutionMode = async (mode: LiveAlertExecutionMode) => {
+    const activeMode: LiveAlertExecutionMode = status?.execution_mode ?? "HYBRID";
+    if (activeMode === mode || togglingMode) return;
+    setTogglingMode(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/live-alerts/execution-mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to change execution mode (HTTP ${res.status})`);
+      }
+      const nextStatus: LiveSessionStatus = await res.json();
+      setStatus(nextStatus);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to switch execution mode.");
+    } finally {
+      setTogglingMode(false);
+    }
+  };
+
   const tickerButtons = useMemo(() => {
     const base = new Set<string>(status?.monitored_tickers ?? ["SPX"]);
     for (const a of alerts) base.add(a.ticker);
@@ -374,6 +425,32 @@ export default function LiveAlertsPage() {
 
         {/* Live Feed & WebSocket Pills */}
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Execution Mode"
+            className="flex items-center rounded border border-slate-800 bg-[#0b111b] p-0.5 font-mono-num text-[11px]"
+          >
+            {EXECUTION_MODES.map((opt) => {
+              const currentMode: LiveAlertExecutionMode = status?.execution_mode ?? "HYBRID";
+              const isSelected = currentMode === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  title={opt.title}
+                  disabled={togglingMode}
+                  aria-pressed={isSelected}
+                  onClick={() => handleChangeExecutionMode(opt.value)}
+                  className={`rounded border px-2 py-0.5 font-semibold transition-colors disabled:opacity-60 ${
+                    isSelected ? opt.activeCls : "border-transparent text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="rounded border border-slate-800 bg-[#0b111b] px-2.5 py-1 font-mono-num text-[11px] text-slate-300">
             {status?.current_time_cst || formatCstClock(clockIso, true)}
           </div>

@@ -14,6 +14,7 @@ import { BacktestChart } from "@/components/BacktestChart";
 import { TradingDatePicker, getLastTradingDayBefore } from "@/components/TradingDatePicker";
 import { formatTradeTimeCst } from "@/lib/timezone";
 import type {
+  BacktestExecutionMode,
   BacktestExitReason,
   BacktestRegimeMode,
   LongOtmBacktestResponse,
@@ -82,6 +83,7 @@ export default function OtmBacktestPage() {
     getLastTradingDayBefore(new Date().toISOString().slice(0, 10))
   );
   const [regimeMode, setRegimeMode] = useState<BacktestRegimeMode>("CALM_CONTANGO_ONLY");
+  const [executionMode, setExecutionMode] = useState<BacktestExecutionMode>("HYBRID");
 
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -109,6 +111,7 @@ export default function OtmBacktestPage() {
           date: selectedDate,
           interval: "1m",
           regime_mode: regimeMode,
+          execution_mode: executionMode,
         }),
       });
 
@@ -299,6 +302,47 @@ export default function OtmBacktestPage() {
                   }`}
                 >
                   All Regimes
+                </button>
+              </div>
+            </div>
+
+            {/* Execution Mode Toggle */}
+            <div>
+              <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                Execution Mode
+              </span>
+              <div
+                role="group"
+                aria-label="Execution Mode"
+                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={executionMode === "HYBRID"}
+                  title="Completed 1m entries · Real 5s exit monitoring"
+                  onClick={() => setExecutionMode("HYBRID")}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    executionMode === "HYBRID"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Hybrid 1m/5s
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={executionMode === "PURE_1M"}
+                  title="Completed 1m entries · 1m bar exit monitoring (fastest)"
+                  onClick={() => setExecutionMode("PURE_1M")}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    executionMode === "PURE_1M"
+                      ? "bg-sky-500/20 text-sky-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Pure 1m
                 </button>
               </div>
             </div>
