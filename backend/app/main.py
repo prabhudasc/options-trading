@@ -33,6 +33,7 @@ from app.models import (
     LiveExecutionModeRequest,
     LiveFeedToggleRequest,
     LiveSessionStatus,
+    LiveStrategyModeRequest,
     LongOtmBacktestRequest,
     LongOtmBacktestResponse,
     LongOtmRangeBacktestRequest,
@@ -65,6 +66,7 @@ from app.strategy import (
     format_ticket_alert_copy,
     is_calm_contango_regime,
     is_long_option_strategy,
+    is_long_otm_regime_allowed,
     select_credit_spread,
     select_long_otm_option,
 )
@@ -263,7 +265,10 @@ class EngineRuntime:
         daily_key = (snapshot.ticker, et_date_str)
         active_ticket = None
         if not time_cb.active:
-            if is_calm_contango_regime(
+            if is_long_otm_regime_allowed(
+                self.settings.long_otm_default_regime_mode,
+                regime,
+                gex_metrics.net_gex,
                 snapshot.vix,
                 snapshot.vix1d,
                 self.settings.long_otm_panic_vix1d_threshold,
@@ -298,6 +303,8 @@ class EngineRuntime:
                         ticker=snapshot.ticker,
                         min_conviction_score=self.settings.long_otm_min_conviction_score,
                         max_theta_15m_pct=self.settings.long_otm_max_theta_15m_pct,
+                        max_mom_atr=self.settings.long_otm_max_mom_atr,
+                        max_twap_em_ratio=self.settings.long_otm_max_twap_em_ratio,
                         entry_start_et=self.settings.long_otm_entry_start_et,
                         entry_cutoff_et=self.settings.long_otm_entry_cutoff_et,
                         min_warmup_bars=self.settings.long_otm_min_warmup_bars,
@@ -420,6 +427,7 @@ class EngineRuntime:
                 held_minutes=held_minutes,
                 trailing_arm_multiplier=self.settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self.settings.long_otm_trailing_pullback_pct,
+                trailing_floor_multiplier=self.settings.long_otm_trailing_floor_multiplier,
                 time_stop_minutes=self.settings.long_otm_time_stop_minutes,
             )
             meta["peak_mark"] = max(meta["peak_mark"], current_mark)
@@ -428,7 +436,9 @@ class EngineRuntime:
             if trigger in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TRAILING_STOP", "EXIT_TIME_STOP"):
                 fill_mark = (
                     min(current_mark, pos.take_profit)
-                    if is_long_option_strategy(pos.strategy) and trigger == "EXIT_TAKE_PROFIT"
+                    if is_long_option_strategy(pos.strategy)
+                    and trigger == "EXIT_TAKE_PROFIT"
+                    and pos.take_profit > 0.0
                     else current_mark
                 )
                 exit_pnl, exit_pct = compute_position_pnl(pos, fill_mark)
@@ -696,6 +706,11 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return await rt.live_alerts.set_execution_mode(req.mode)
 
+    @app.post("/api/live-alerts/strategy-mode", response_model=LiveSessionStatus)
+    async def set_live_alerts_strategy_mode(req: LiveStrategyModeRequest) -> LiveSessionStatus:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.live_alerts.set_strategy_mode(req.mode)
+
     @app.websocket("/ws/live-alerts")
     async def live_alerts_ws(websocket: WebSocket) -> None:
         rt: EngineRuntime = app.state.runtime
@@ -805,10 +820,19 @@ def create_app(
             "max_spread_liquidity_ratio": s.max_spread_liquidity_ratio,
             "take_profit_pct": s.take_profit_pct,
             "stop_loss_multiplier": s.stop_loss_multiplier,
+            "long_otm_default_regime_mode": s.long_otm_default_regime_mode,
             "long_otm_delta_min": s.long_otm_delta_min,
             "long_otm_delta_max": s.long_otm_delta_max,
+            "long_otm_max_mom_atr": s.long_otm_max_mom_atr,
+            "long_otm_max_twap_em_ratio": s.long_otm_max_twap_em_ratio,
+            "long_otm_entry_cutoff_et": s.long_otm_entry_cutoff_et,
             "long_otm_take_profit_multiplier": s.long_otm_take_profit_multiplier,
             "long_otm_stop_loss_multiplier": s.long_otm_stop_loss_multiplier,
+            "long_otm_trailing_arm_multiplier": s.long_otm_trailing_arm_multiplier,
+            "long_otm_trailing_pullback_pct": s.long_otm_trailing_pullback_pct,
+            "long_otm_trailing_floor_multiplier": s.long_otm_trailing_floor_multiplier,
+            "live_alert_strategy_mode": s.live_alert_strategy_mode,
+            "ic_wing_width": s.ic_wing_width,
             "opening_lockout_et": "08:30–09:00 AM CST",
             "thetadata_configured": bool(s.thetadata_api_key.strip()),
             "discord_configured": bool(s.discord_webhook_url),
@@ -842,6 +866,7 @@ def create_app(
                 interval=req.interval,
                 regime_mode=req.regime_mode,
                 execution_mode=req.execution_mode,
+                strategy_mode=req.strategy_mode,
             )
         except SimulationDataError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
@@ -865,6 +890,7 @@ def create_app(
                 interval=req.interval,
                 regime_mode=req.regime_mode,
                 execution_mode=req.execution_mode,
+                strategy_mode=req.strategy_mode,
             ):
                 yield json.dumps(event) + "\n"
 

@@ -20,6 +20,7 @@ import {
   getTodayCstDate,
 } from "@/lib/timezone";
 import type {
+  AlertStrategyMode,
   BacktestExitReason,
   LiveAlertExecutionMode,
   LiveAlertRecord,
@@ -30,6 +31,26 @@ import type {
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+const STRATEGY_MODES: {
+  value: AlertStrategyMode;
+  label: string;
+  title: string;
+  activeCls: string;
+}[] = [
+  {
+    value: "IRON_CONDOR",
+    label: "Iron Condor",
+    title: "2-Tranche 10w 0DTE Cash-Settled Iron Condor (09:45 + 12:45 CST, Hold to 15:00 CST)",
+    activeCls: "bg-indigo-500/25 text-indigo-200 border-indigo-500/40",
+  },
+  {
+    value: "LONG_OTM",
+    label: "Long OTM",
+    title: "C6-SL30 25–35Δ OTM Long Call / Long Put (09:05–11:00 CST · POS_GEX · Uncapped Trail +45% / -30% SL)",
+    activeCls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+  },
+];
 
 const EXECUTION_MODES: {
   value: LiveAlertExecutionMode;
@@ -105,6 +126,9 @@ function formatExitBadge(reason: BacktestExitReason | null) {
   if (reason === "STOP_LOSS") {
     return { label: "SL", cls: "bg-rose-500/20 text-rose-300 border-rose-500/40" };
   }
+  if (reason === "EXPIRATION") {
+    return { label: "EXP", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40" };
+  }
   return { label: "EOD", cls: "bg-slate-700/60 text-slate-300 border-slate-600" };
 }
 
@@ -127,6 +151,7 @@ export default function LiveAlertsPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [togglingFeed, setTogglingFeed] = useState<boolean>(false);
   const [togglingMode, setTogglingMode] = useState<boolean>(false);
+  const [togglingStrategy, setTogglingStrategy] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [clockIso, setClockIso] = useState<string>(() => new Date().toISOString());
 
@@ -312,6 +337,29 @@ export default function LiveAlertsPage() {
     }
   };
 
+  const handleChangeStrategyMode = async (mode: AlertStrategyMode) => {
+    const activeStrat: AlertStrategyMode = status?.strategy_mode ?? "IRON_CONDOR";
+    if (activeStrat === mode || togglingStrategy) return;
+    setTogglingStrategy(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/live-alerts/strategy-mode`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to change strategy mode (HTTP ${res.status})`);
+      }
+      const nextStatus: LiveSessionStatus = await res.json();
+      setStatus(nextStatus);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to switch strategy mode.");
+    } finally {
+      setTogglingStrategy(false);
+    }
+  };
+
   const tickerButtons = useMemo(() => {
     const base = new Set<string>(status?.monitored_tickers ?? ["SPX"]);
     for (const a of alerts) base.add(a.ticker);
@@ -392,6 +440,7 @@ export default function LiveAlertsPage() {
 
   const telemetryEntries = Object.values(status?.tickers ?? {});
   const isViewingToday = selectedDate === todayDate;
+  const activeStrategyMode: AlertStrategyMode = status?.strategy_mode ?? "IRON_CONDOR";
 
   return (
     <div className="space-y-4">
@@ -419,7 +468,9 @@ export default function LiveAlertsPage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Real-time ThetaData Greeks OTM Buy Call &amp; Put engine · Triggered entries populate immediately and auto-fill Exit Price &amp; P/L upon exit
+            {activeStrategyMode === "IRON_CONDOR"
+              ? "Real-time 0DTE 2-Tranche 10-Wide Cash-Settled Iron Condor (09:45 + 12:45 CST · Hold to 15:00 CST · FOMC Blackout)"
+              : "Real-time ThetaData Greeks OTM Buy Call & Put engine · Triggered entries populate immediately and auto-fill Exit Price & P/L upon exit"}
           </p>
         </div>
 
@@ -427,20 +478,19 @@ export default function LiveAlertsPage() {
         <div className="flex flex-wrap items-center gap-2">
           <div
             role="group"
-            aria-label="Execution Mode"
+            aria-label="Strategy Mode"
             className="flex items-center rounded border border-slate-800 bg-[#0b111b] p-0.5 font-mono-num text-[11px]"
           >
-            {EXECUTION_MODES.map((opt) => {
-              const currentMode: LiveAlertExecutionMode = status?.execution_mode ?? "HYBRID";
-              const isSelected = currentMode === opt.value;
+            {STRATEGY_MODES.map((opt) => {
+              const isSelected = activeStrategyMode === opt.value;
               return (
                 <button
                   key={opt.value}
                   type="button"
                   title={opt.title}
-                  disabled={togglingMode}
+                  disabled={togglingStrategy}
                   aria-pressed={isSelected}
-                  onClick={() => handleChangeExecutionMode(opt.value)}
+                  onClick={() => handleChangeStrategyMode(opt.value)}
                   className={`rounded border px-2 py-0.5 font-semibold transition-colors disabled:opacity-60 ${
                     isSelected ? opt.activeCls : "border-transparent text-slate-400 hover:text-slate-200"
                   }`}
@@ -450,6 +500,41 @@ export default function LiveAlertsPage() {
               );
             })}
           </div>
+
+          {activeStrategyMode === "IRON_CONDOR" ? (
+            <span
+              title="Iron Condor holds until 15:00 CST European cash settlement"
+              className="rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 font-mono-num text-[11px] font-semibold text-indigo-200"
+            >
+              Hold 15:00 CST · 10w
+            </span>
+          ) : (
+            <div
+              role="group"
+              aria-label="Execution Mode"
+              className="flex items-center rounded border border-slate-800 bg-[#0b111b] p-0.5 font-mono-num text-[11px]"
+            >
+              {EXECUTION_MODES.map((opt) => {
+                const currentMode: LiveAlertExecutionMode = status?.execution_mode ?? "HYBRID";
+                const isSelected = currentMode === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    title={opt.title}
+                    disabled={togglingMode}
+                    aria-pressed={isSelected}
+                    onClick={() => handleChangeExecutionMode(opt.value)}
+                    className={`rounded border px-2 py-0.5 font-semibold transition-colors disabled:opacity-60 ${
+                      isSelected ? opt.activeCls : "border-transparent text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           <div className="rounded border border-slate-800 bg-[#0b111b] px-2.5 py-1 font-mono-num text-[11px] text-slate-300">
             {status?.current_time_cst || formatCstClock(clockIso, true)}
@@ -750,6 +835,7 @@ export default function LiveAlertsPage() {
               <tbody className="divide-y divide-slate-800/60 font-mono-num">
                 {filteredAlerts.map((row) => {
                   const isOpen = row.status === "OPEN" || row.exit_price === null;
+                  const isIc = row.strategy === "IRON_CONDOR";
                   const isCall = row.strategy === "LONG_CALL";
                   const macroBadge = formatMacroRegimeBadge(row.macro_regime);
                   const subCls = formatSubRegimeBadge(row.sub_regime);
@@ -786,12 +872,16 @@ export default function LiveAlertsPage() {
                           <span className="font-bold text-white">{row.ticker}</span>
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                              isCall
-                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              isIc
+                                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                                : isCall
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
                             }`}
                           >
-                            {isCall ? "LONG CALL" : "LONG PUT"} · {row.strike} {isCall ? "C" : "P"}
+                            {isIc
+                              ? `IRON CONDOR · ${row.contract.replace(/^[A-Z]+\s+/, "")}`
+                              : `${isCall ? "LONG CALL" : "LONG PUT"} · ${row.strike} ${isCall ? "C" : "P"}`}
                           </span>
                         </div>
                         {row.signal_reasons.length > 0 && (
@@ -833,7 +923,11 @@ export default function LiveAlertsPage() {
                           ${row.entry_price.toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          TP ${row.take_profit.toFixed(2)} · SL ${row.stop_loss.toFixed(2)}
+                          {isIc
+                            ? `Credit · Max Risk $${Math.max(0, row.stop_loss - row.entry_price).toFixed(2)}`
+                            : row.take_profit > 0
+                              ? `TP $${row.take_profit.toFixed(2)} · SL $${row.stop_loss.toFixed(2)}`
+                              : `Trail +45% · SL $${row.stop_loss.toFixed(2)}`}
                         </div>
                       </td>
 

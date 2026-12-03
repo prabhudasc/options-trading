@@ -152,6 +152,18 @@ describe("OtmBacktestPage", () => {
     const dateTrigger = screen.getByRole("button", { name: "Select trading date" });
     expect(dateTrigger).toBeInTheDocument();
 
+    // Verify Strategy Mode defaults to Iron Condor (0DTE), then switch to Long OTM to verify Execution Mode & OTM flow
+    const stratGroup = screen.getByRole("group", { name: "Strategy Mode" });
+    expect(stratGroup).toBeInTheDocument();
+    const icStratBtn = screen.getByRole("button", { name: "Iron Condor (0DTE)" });
+    const otmStratBtn = screen.getByRole("button", { name: "Long OTM" });
+    expect(icStratBtn).toHaveAttribute("aria-pressed", "true");
+    expect(otmStratBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Hold to 15:00 CST · 10w")).toBeInTheDocument();
+
+    fireEvent.click(otmStratBtn);
+    expect(otmStratBtn).toHaveAttribute("aria-pressed", "true");
+
     // Verify the Calm Contango default regime mode and Hybrid 1m/5s default execution mode buttons are rendered and sent on submit
     expect(screen.getByRole("button", { name: "Calm Contango" })).toBeInTheDocument();
     const execGroup = screen.getByRole("group", { name: "Execution Mode" });
@@ -167,6 +179,12 @@ describe("OtmBacktestPage", () => {
     await waitFor(() => {
       expect(screen.getByText("50.0%")).toBeInTheDocument();
     });
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/backtest/long-otm"),
+      expect.objectContaining({
+        body: expect.stringContaining('"strategy_mode":"LONG_OTM"'),
+      })
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/backtest/long-otm"),
       expect.objectContaining({

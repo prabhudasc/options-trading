@@ -35,6 +35,22 @@ class Settings(BaseSettings):
         default="HYBRID",
         description="Live Alerts execution cadence: HYBRID (1m entry / 5s exit), PURE_1M (1m/1m), LIVE_5S (5s/5s)",
     )
+    live_alert_strategy_mode: Literal["IRON_CONDOR", "LONG_OTM"] = Field(
+        default="IRON_CONDOR",
+        description="Live Alerts strategy mode: IRON_CONDOR (2-tranche 10w cash-settled) or LONG_OTM",
+    )
+
+    # 2-Tranche Cash-Settled 0DTE Iron Condor parameters (10-wide SPX wings, <= $1,000 max risk/ct)
+    ic_wing_width: float = Field(default=10.0, gt=0.0)
+    ic_morning_entry_cst: str = Field(default="09:45")
+    ic_morning_delta_min: float = Field(default=0.10, gt=0.0, lt=0.50)
+    ic_morning_delta_max: float = Field(default=0.15, gt=0.0, lt=0.50)
+    ic_afternoon_entry_cst: str = Field(default="12:45")
+    ic_afternoon_delta_min: float = Field(default=0.12, gt=0.0, lt=0.50)
+    ic_afternoon_delta_max: float = Field(default=0.18, gt=0.0, lt=0.50)
+    ic_entry_window_minutes: int = Field(default=4, ge=1, le=30)
+    ic_min_side_credit: float = Field(default=0.25, gt=0.0)
+    ic_fee_per_leg: float = Field(default=1.30, ge=0.0)
 
     # Strategy & risk gatekeeper parameters
     spx_spread_width: float = Field(default=5.0, gt=0.0)
@@ -45,27 +61,45 @@ class Settings(BaseSettings):
     take_profit_pct: float = Field(default=0.50, gt=0.0, lt=1.0)
     stop_loss_multiplier: float = Field(default=2.0, gt=1.0)
 
-    # Long OTM Call/Put parameters (TREND_VOLATILE high-conviction Greeks strategy)
+    # Long OTM Call/Put parameters (C6-SL30: POS_GEX Launch Hygiene + Uncapped Convexity)
+    long_otm_default_regime_mode: Literal[
+        "POS_GEX_ONLY",
+        "CALM_CONTANGO_ONLY",
+        "TREND_VOLATILE_ONLY",
+        "SWEET_SPOT_ONLY",
+        "ALL_REGIMES",
+    ] = Field(
+        default="POS_GEX_ONLY",
+        description="Default volatility/GEX regime gate for Long OTM (POS_GEX_ONLY = Net GEX > 0)",
+    )
     long_otm_delta_min: float = Field(default=0.25, gt=0.0, lt=0.50)
     long_otm_delta_max: float = Field(default=0.35, gt=0.0, lt=0.50)
     long_otm_max_spread_ratio: float = Field(default=0.10, gt=0.0, le=1.0)
     long_otm_min_conviction_score: int = Field(default=70, ge=0, le=100)
     long_otm_max_theta_15m_pct: float = Field(default=0.08, gt=0.0, le=1.0)
+    long_otm_max_mom_atr: float = Field(default=2.2, gt=0.0, le=10.0)
+    long_otm_max_twap_em_ratio: float = Field(default=0.25, gt=0.0, le=5.0)
     long_otm_max_daily_trades: int = Field(default=6, ge=1, le=50)
     long_otm_cooldown_sl_minutes: int = Field(default=15, ge=0, le=120)
     long_otm_cooldown_tp_minutes: int = Field(default=5, ge=0, le=120)
     long_otm_entry_start_et: str = Field(default="10:05")
-    long_otm_entry_cutoff_et: str = Field(default="15:15")
+    long_otm_entry_cutoff_et: str = Field(default="12:00")
     long_otm_min_warmup_bars: int = Field(default=20, ge=1, le=60)
     long_otm_max_consecutive_losses: int = Field(default=2, ge=1, le=20)
     long_otm_panic_vix1d_threshold: float = Field(default=30.0, gt=0.0)
     long_otm_panic_min_conviction_score: int = Field(default=85, ge=0, le=100)
-    long_otm_panic_stop_loss_multiplier: float = Field(default=0.55, gt=0.0, lt=1.0)
-    long_otm_trailing_arm_multiplier: float = Field(default=1.25, gt=1.0)
+    long_otm_panic_stop_loss_multiplier: float = Field(default=0.70, gt=0.0, lt=1.0)
+    long_otm_trailing_arm_multiplier: float = Field(default=1.45, gt=1.0)
     long_otm_trailing_pullback_pct: float = Field(default=0.20, gt=0.0, lt=1.0)
+    long_otm_trailing_floor_multiplier: float = Field(default=1.20, gt=1.0)
     long_otm_time_stop_minutes: int = Field(default=30, ge=0, le=240)
-    long_otm_take_profit_multiplier: float = Field(default=1.50, gt=1.0)
-    long_otm_stop_loss_multiplier: float = Field(default=0.65, gt=0.0, lt=1.0)
+    long_otm_take_profit_multiplier: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="0.0 = Uncapped runner via trailing stop; >1.0 sets a hard TP ceiling",
+    )
+    long_otm_stop_loss_multiplier: float = Field(default=0.70, gt=0.0, lt=1.0)
+    long_otm_fee_per_leg: float = Field(default=1.30, ge=0.0)
     momentum_lookback_bars: int = Field(default=5, ge=1, le=60)
 
     # Paths

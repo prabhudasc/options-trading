@@ -34,6 +34,7 @@ from app.live_alerts import compute_live_alerts_summary
 from app.live_ticks import has_recorded_live_day, load_recorded_live_slices
 from app.models import (
     AlertEvent,
+    AlertStrategyMode,
     BacktestExecutionMode,
     BacktestExitReason,
     BacktestIndicatorPoint,
@@ -72,15 +73,21 @@ from app.strategy import (
     IntradaySignalSnapshot,
     check_circuit_breakers,
     check_time_blackout_breakers,
+    compute_iron_condor_settlement,
     compute_position_pnl,
     evaluate_mechanical_exit,
     format_exit_alert_copy,
     format_ticket_alert_copy,
     is_calm_contango_regime,
+    is_fomc_decision_date,
     is_long_option_strategy,
+    is_long_otm_regime_allowed,
     is_panic_volatility,
+    is_pos_gex_regime,
     is_sweet_spot_regime,
+    parse_hhmm_minutes,
     select_credit_spread,
+    select_iron_condor,
     select_long_otm_option,
 )
 
@@ -446,7 +453,8 @@ class ThetaDataHistoricalLoader:
         timeline: pl.DataFrame,
         all_chains: pl.DataFrame,
     ) -> HistoricalDayDataset:
-        is_sub_minute = _INTERVAL_SECONDS.get(interval, 60) < 60
+        bucket_sec = _INTERVAL_SECONDS.get(interval, 60)
+        is_sub_minute = bucket_sec < 60
         chains_by_epoch: dict[int, pl.DataFrame] = {}
         if not all_chains.is_empty():
             for part in all_chains.partition_by("bar_epoch", as_dict=False):
@@ -454,12 +462,27 @@ class ThetaDataHistoricalLoader:
                 bucket_key = (epoch_key // 60) * 60 if is_sub_minute else epoch_key
                 chains_by_epoch[bucket_key] = part.select(list(CHAIN_SCHEMA.keys()))
 
+        timeline_rows = list(timeline.iter_rows(named=True))
+        vix_by_epoch: dict[int, tuple[float, float]] = {
+            int(r["bar_epoch"]): (round(float(r["vix"]), 2), round(float(r["vix1d"]), 2))
+            for r in timeline_rows
+        }
+        # ThetaData 1m/5m OHLC rows are stamped at bar START while option quotes/VIX are point-in-time.
+        # Pair each completed OHLC bar [T, T+bucket_sec) with the chain/VIX at bar CLOSE (T+bucket_sec)
+        # whenever consecutive bars exist, eliminating 60s/300s look-ahead bias in backtests & replay.
+        has_close_aligned_chains = (
+            (not is_sub_minute)
+            and bool(chains_by_epoch)
+            and any((int(r["bar_epoch"]) + bucket_sec) in chains_by_epoch for r in timeline_rows)
+        )
+        max_chain_epoch = max(chains_by_epoch) if chains_by_epoch else None
+
         empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
         bars: list[HistoricalBarSlice] = []
         last_chain = empty_chain
         min_open_spot: dict[int, float] = {}
 
-        for row in timeline.iter_rows(named=True):
+        for row in timeline_rows:
             epoch = int(row["bar_epoch"])
             candle = CandleBar(
                 time=epoch,
@@ -478,18 +501,36 @@ class ThetaDataHistoricalLoader:
                 chain_slice = cls._reprice_chain_delta_gamma(
                     base_chain, candle.open - min_open_spot[min_epoch]
                 )
+                slice_epoch = epoch
+                vix_val = round(float(row["vix"]), 2)
+                vix1d_val = round(float(row["vix1d"]), 2)
+            elif has_close_aligned_chains:
+                close_epoch = epoch + bucket_sec
+                if max_chain_epoch is not None and close_epoch > max_chain_epoch:
+                    continue
+                chain_slice = chains_by_epoch.get(close_epoch, last_chain)
+                if not chain_slice.is_empty():
+                    last_chain = chain_slice
+                vix_val, vix1d_val = vix_by_epoch.get(
+                    close_epoch,
+                    (round(float(row["vix"]), 2), round(float(row["vix1d"]), 2)),
+                )
+                slice_epoch = close_epoch
             else:
                 chain_slice = chains_by_epoch.get(epoch, last_chain)
                 if not chain_slice.is_empty():
                     last_chain = chain_slice
+                vix_val = round(float(row["vix"]), 2)
+                vix1d_val = round(float(row["vix1d"]), 2)
+                slice_epoch = epoch
 
             bars.append(
                 HistoricalBarSlice(
-                    timestamp_utc=datetime.fromtimestamp(epoch, tz=timezone.utc),
+                    timestamp_utc=datetime.fromtimestamp(slice_epoch, tz=timezone.utc),
                     candle=candle,
                     spot=candle.open if is_sub_minute else candle.close,
-                    vix=round(float(row["vix"]), 2),
-                    vix1d=round(float(row["vix1d"]), 2),
+                    vix=vix_val,
+                    vix1d=vix1d_val,
                     chain=chain_slice,
                 )
             )
@@ -1734,6 +1775,7 @@ class SimulationSession:
                 held_minutes=held_minutes,
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
             meta["peak_mark"] = max(meta["peak_mark"], current_mark)
@@ -1742,7 +1784,9 @@ class SimulationSession:
             if trigger in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TRAILING_STOP", "EXIT_TIME_STOP"):
                 exit_mark = (
                     min(current_mark, pos.take_profit)
-                    if trigger == "EXIT_TAKE_PROFIT" and is_long_option_strategy(pos.strategy)
+                    if trigger == "EXIT_TAKE_PROFIT"
+                    and is_long_option_strategy(pos.strategy)
+                    and pos.take_profit > 0.0
                     else current_mark
                 )
                 unrealized_pnl, pnl_pct = compute_position_pnl(pos, exit_mark)
@@ -1809,11 +1853,14 @@ class SimulationSession:
                 await self._db.update_sim_position_mark(pos.id, current_mark, unrealized_pnl, pnl_pct)
 
         # 4. Exact production Dual-Regime Strategy Selection (Tier 1):
-        #    Evaluate OTM Long Call/Put breakouts across Calm Contango (POS_GEX & NEG_GEX),
+        #    Evaluate OTM Long Call/Put breakouts (C6-SL30: default POS_GEX_ONLY),
         #    falling back to 10-15 delta Credit Spreads in MEAN_REVERSION when no OTM triggers.
         active_ticket = None
         if not time_cb.active:
-            if is_calm_contango_regime(
+            if is_long_otm_regime_allowed(
+                self._settings.long_otm_default_regime_mode,
+                regime,
+                gex_metrics.net_gex,
                 bar.vix,
                 bar.vix1d,
                 self._settings.long_otm_panic_vix1d_threshold,
@@ -1842,6 +1889,8 @@ class SimulationSession:
                         ticker=ticker,
                         min_conviction_score=self._settings.long_otm_min_conviction_score,
                         max_theta_15m_pct=self._settings.long_otm_max_theta_15m_pct,
+                        max_mom_atr=self._settings.long_otm_max_mom_atr,
+                        max_twap_em_ratio=self._settings.long_otm_max_twap_em_ratio,
                         entry_start_et=self._settings.long_otm_entry_start_et,
                         entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
                         min_warmup_bars=min_warmup,
@@ -2286,6 +2335,10 @@ class LiveAlertReplaySession:
                 open_px = last_candle.open if last_candle is not None else bar.spot
                 high_px = last_candle.high if last_candle is not None else bar.spot
                 low_px = last_candle.low if last_candle is not None else bar.spot
+                if len(candles) >= 2 and open_px == round(float(bar.spot), 2):
+                    open_px = candles[-2].close
+                    high_px = max(high_px, open_px)
+                    low_px = min(low_px, open_px)
                 ctx = self._tracker.update(
                     timestamp_utc=bar.timestamp_utc,
                     open_px=open_px,
@@ -2366,6 +2419,7 @@ class LiveAlertReplaySession:
                 held_minutes=held_minutes,
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
             exit_spot_val = round(bar.spot, 2)
@@ -2399,7 +2453,7 @@ class LiveAlertReplaySession:
                             2,
                         )
                         self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], intrabar_peak)
-                        if intrabar_peak >= open_alert.take_profit:
+                        if open_alert.take_profit > 0.0 and intrabar_peak >= open_alert.take_profit:
                             current_mark = intrabar_peak
                             trigger = "EXIT_TAKE_PROFIT"
                             exit_spot_val = round(favorable_spot, 2)
@@ -2412,10 +2466,9 @@ class LiveAlertReplaySession:
                 exit_reason: BacktestExitReason = (
                     self._TRIGGER_TO_REASON[trigger] if trigger in self._TRIGGER_TO_REASON else "EOD_CLOSE"
                 )
-                # Option 1: cap limit TP fill at +50% target
                 fill_price = (
                     min(current_mark, open_alert.take_profit)
-                    if exit_reason == "TAKE_PROFIT"
+                    if exit_reason == "TAKE_PROFIT" and open_alert.take_profit > 0.0
                     else current_mark
                 )
                 exit_px = round(max(0.0, fill_price), 2)
@@ -2469,7 +2522,10 @@ class LiveAlertReplaySession:
             and bar_epoch >= self._cooldown_until_epoch
             and self._daily_trades < self._settings.long_otm_max_daily_trades
             and self._consecutive_losses < self._settings.long_otm_max_consecutive_losses
-            and is_calm_contango_regime(
+            and is_long_otm_regime_allowed(
+                self._settings.long_otm_default_regime_mode,
+                macro_regime,
+                gex_metrics.net_gex,
                 bar.vix,
                 bar.vix1d,
                 self._settings.long_otm_panic_vix1d_threshold,
@@ -2490,6 +2546,8 @@ class LiveAlertReplaySession:
                 ticker=ticker,
                 min_conviction_score=self._settings.long_otm_min_conviction_score,
                 max_theta_15m_pct=self._settings.long_otm_max_theta_15m_pct,
+                max_mom_atr=self._settings.long_otm_max_mom_atr,
+                max_twap_em_ratio=self._settings.long_otm_max_twap_em_ratio,
                 entry_start_et=self._settings.long_otm_entry_start_et,
                 entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
                 min_warmup_bars=self._settings.long_otm_min_warmup_bars,
@@ -2829,19 +2887,303 @@ class SimulationManager:
             return None
         return await replay.apply_control(action, speed=speed)
 
+    async def _run_iron_condor_backtest(
+        self,
+        dataset: HistoricalDayDataset,
+        sim_date_iso: str,
+        interval: SimInterval,
+        regime_mode: BacktestRegimeMode,
+        execution_mode: BacktestExecutionMode,
+        blackout_windows: list,
+        include_series: bool,
+    ) -> LongOtmBacktestResponse:
+        """Run 2-tranche (Morning + Afternoon) 10-wide 0DTE Cash-Settled Iron Condor backtest."""
+        tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
+        morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+        afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
+        window_mins = max(1, int(self._settings.ic_entry_window_minutes))
+        skip_fomc = is_fomc_decision_date(sim_date_iso)
+
+        candles_out: list[CandleBar] = []
+        indicators_out: list[BacktestIndicatorPoint] = []
+        cw_samples: list[float] = []
+        pw_samples: list[float] = []
+        flip_samples: list[float] = []
+
+        open_tranches: list[dict[str, Any]] = []
+        fired_tranches: set[str] = set()
+        last_cst_str = "15:00 CST"
+        last_bar_epoch = 0
+        last_spot = 0.0
+
+        for idx, bar in enumerate(dataset.bars):
+            if idx > 0 and idx % 25 == 0:
+                await asyncio.sleep(0)
+
+            bar_epoch = float(bar.timestamp_utc.timestamp())
+            local_cst = bar.timestamp_utc.astimezone(CENTRAL_TZ)
+            mins_cst = local_cst.hour * 60 + local_cst.minute
+            bar_cst_str = local_cst.strftime("%H:%M CST")
+            last_cst_str = bar_cst_str
+            last_bar_epoch = int(bar_epoch)
+            last_spot = round(bar.spot, 2)
+
+            if include_series:
+                ctx = tracker.update(
+                    timestamp_utc=bar.timestamp_utc,
+                    open_px=bar.candle.open,
+                    high_px=bar.candle.high,
+                    low_px=bar.candle.low,
+                    close_px=bar.spot,
+                    vix1d=bar.vix1d,
+                    chain=bar.chain,
+                )
+                candles_out.append(bar.candle)
+                indicators_out.append(
+                    BacktestIndicatorPoint(
+                        time=bar.candle.time,
+                        ema9=round(ctx.ema9, 2),
+                        ema21=round(ctx.ema21, 2),
+                        twap=round(ctx.twap, 2),
+                    )
+                )
+
+            in_morning = (
+                "MORNING" not in fired_tranches
+                and morning_min <= mins_cst < (morning_min + window_mins)
+            )
+            in_afternoon = (
+                "AFTERNOON" not in fired_tranches
+                and afternoon_min <= mins_cst < (afternoon_min + window_mins)
+            )
+
+            need_gex = include_series or in_morning or in_afternoon
+            if not need_gex:
+                continue
+
+            gex_metrics = compute_gex_metrics(bar.chain, bar.spot)
+            if include_series and gex_metrics.net_gex != 0.0 and gex_metrics.call_wall > 0.0:
+                cw_samples.append(gex_metrics.call_wall)
+                pw_samples.append(gex_metrics.put_wall)
+                flip_samples.append(gex_metrics.gamma_flip)
+
+            if skip_fomc or not (in_morning or in_afternoon):
+                continue
+
+            time_cb = check_time_blackout_breakers(
+                timestamp_utc=bar.timestamp_utc,
+                blackout_windows=blackout_windows,
+            )
+            if time_cb.active:
+                continue
+
+            regime = evaluate_volatility_regime(gex_metrics.net_gex, bar.vix, bar.vix1d)
+            entry_panic = is_panic_volatility(
+                bar.vix, bar.vix1d, self._settings.long_otm_panic_vix1d_threshold
+            )
+            entry_sub_regime = (
+                f"{'NEG_GEX' if gex_metrics.net_gex < 0.0 else 'POS_GEX'} + "
+                f"{'PANIC_VOL' if entry_panic else 'CALM_CONTANGO'}"
+            )
+
+            for tranche_name, active, d_min, d_max, entry_lbl in (
+                (
+                    "MORNING",
+                    in_morning,
+                    self._settings.ic_morning_delta_min,
+                    self._settings.ic_morning_delta_max,
+                    self._settings.ic_morning_entry_cst,
+                ),
+                (
+                    "AFTERNOON",
+                    in_afternoon,
+                    self._settings.ic_afternoon_delta_min,
+                    self._settings.ic_afternoon_delta_max,
+                    self._settings.ic_afternoon_entry_cst,
+                ),
+            ):
+                if not active:
+                    continue
+                # Regime gate: Morning requires Calm Contango (VIX1D < VIX & < 26); Afternoon allows non-crisis (< 30)
+                if regime_mode == "ALL_REGIMES":
+                    allowed = True
+                elif regime_mode == "POS_GEX_ONLY":
+                    allowed = is_pos_gex_regime(gex_metrics.net_gex)
+                elif regime_mode == "SWEET_SPOT_ONLY":
+                    allowed = is_sweet_spot_regime(
+                        gex_metrics.net_gex,
+                        bar.vix,
+                        bar.vix1d,
+                        self._settings.long_otm_panic_vix1d_threshold,
+                    )
+                elif regime_mode == "TREND_VOLATILE_ONLY":
+                    allowed = regime == "TREND_VOLATILE"
+                else:
+                    if tranche_name == "MORNING":
+                        allowed = bar.vix1d < bar.vix and bar.vix1d < 26.0
+                    else:
+                        allowed = bar.vix1d < self._settings.long_otm_panic_vix1d_threshold
+                if not allowed:
+                    continue
+
+                setup = select_iron_condor(
+                    chain=bar.chain,
+                    spot=bar.spot,
+                    ticker=dataset.ticker,
+                    tranche=tranche_name,  # type: ignore[arg-type]
+                    wing_width=self._settings.ic_wing_width,
+                    delta_min=d_min,
+                    delta_max=d_max,
+                    min_side_credit=self._settings.ic_min_side_credit,
+                    entry_label=entry_lbl,
+                )
+                if setup is None:
+                    continue
+                fired_tranches.add(tranche_name)
+                open_tranches.append(
+                    {
+                        "setup": setup,
+                        "entry_spot": round(bar.spot, 2),
+                        "entry_time_et": bar_cst_str,
+                        "entry_epoch": int(bar_epoch),
+                        "regime": regime,
+                        "sub_regime": entry_sub_regime,
+                        "panic_mode": entry_panic,
+                    }
+                )
+
+        # Cash-settle all opened tranches at 15:00 CST final RTH print (zero exit slippage/fees)
+        closed_rows: list[LongOtmTradeRow] = []
+        entry_fees = 4.0 * float(self._settings.ic_fee_per_leg)
+        for item in open_tranches:
+            setup = item["setup"]
+            settle_val = compute_iron_condor_settlement(
+                setup.put_short_strike,
+                setup.put_long_strike,
+                setup.call_short_strike,
+                setup.call_long_strike,
+                last_spot,
+            )
+            pnl = round(setup.total_credit_mid - settle_val, 2)
+            pnl_pct = round((pnl / setup.max_risk) * 100.0, 1) if setup.max_risk > 0 else 0.0
+            est_net_contract = round(
+                (setup.total_credit_limit - settle_val) * 100.0 - entry_fees,
+                2,
+            )
+            closed_rows.append(
+                LongOtmTradeRow(
+                    ticker=dataset.ticker,
+                    strategy="IRON_CONDOR",
+                    contract=setup.contract,
+                    expiration=setup.expiration,
+                    strike=setup.put_short_strike,
+                    delta=setup.put_short_delta,
+                    ticker_price_at_alert=item["entry_spot"],
+                    entry_price=setup.total_credit_mid,
+                    exit_price=settle_val,
+                    profit_loss=pnl,
+                    profit_loss_pct=pnl_pct,
+                    profit_loss_contract=round(pnl * 100.0, 2),
+                    estimated_net_pnl_contract=est_net_contract,
+                    max_risk_contract=round(setup.max_risk * 100.0, 2),
+                    entry_time_et=item["entry_time_et"],
+                    exit_time_et=last_cst_str,
+                    exit_reason="EXPIRATION",
+                    entry_epoch=item["entry_epoch"],
+                    exit_epoch=last_bar_epoch,
+                    exit_spot=last_spot,
+                    conviction_score=None,
+                    signal_reasons=setup.signal_reasons,
+                    panic_mode=item["panic_mode"],
+                    regime=item["regime"],
+                    sub_regime=item["sub_regime"],
+                    trade_date=sim_date_iso,
+                )
+            )
+
+        session_levels = (
+            BacktestSessionLevels(
+                call_wall=round(float(median(cw_samples)), 2),
+                put_wall=round(float(median(pw_samples)), 2),
+                gamma_flip=round(float(median(flip_samples)), 2),
+            )
+            if (include_series and cw_samples)
+            else None
+        )
+
+        total_trades = len(closed_rows)
+        wins = sum(1 for r in closed_rows if r.profit_loss > 0)
+        losses = sum(1 for r in closed_rows if r.profit_loss < 0)
+        win_rate = round((wins / total_trades) * 100.0, 1) if total_trades > 0 else 0.0
+        net_pnl = round(sum(r.profit_loss for r in closed_rows), 2)
+        net_pnl_contract = round(sum(r.profit_loss_contract for r in closed_rows), 2)
+        est_net_total = round(
+            sum(float(r.estimated_net_pnl_contract or 0.0) for r in closed_rows), 2
+        )
+
+        return LongOtmBacktestResponse(
+            ticker=dataset.ticker,
+            sim_date=sim_date_iso,
+            interval=interval,
+            regime_mode=regime_mode,
+            execution_mode=execution_mode,
+            strategy_mode="IRON_CONDOR",
+            total_bars=len(dataset.bars),
+            summary=LongOtmBacktestSummary(
+                total_trades=total_trades,
+                wins=wins,
+                losses=losses,
+                win_rate_pct=win_rate,
+                tp_hits=0,
+                sl_hits=0,
+                trailing_stops=0,
+                time_stops=0,
+                eod_closes=total_trades,
+                net_pnl=net_pnl,
+                net_pnl_contract=net_pnl_contract,
+                estimated_net_pnl_contract=est_net_total,
+            ),
+            trades=closed_rows,
+            candles=candles_out,
+            indicators=indicators_out,
+            session_levels=session_levels,
+        )
+
     async def run_long_otm_backtest(
         self,
         ticker: str,
         date_str: str,
         interval: SimInterval = "1m",
-        regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY",
+        regime_mode: Optional[BacktestRegimeMode] = None,
         execution_mode: BacktestExecutionMode = "PURE_1M",
+        strategy_mode: AlertStrategyMode = "LONG_OTM",
         include_series: bool = True,
     ) -> LongOtmBacktestResponse:
-        """Run an isolated high-conviction OTM Buy Call / Buy Put backtest via ThetaData."""
+        """Run an isolated 0DTE Iron Condor or Long OTM backtest via ThetaData."""
+        resolved_regime_mode: BacktestRegimeMode = (
+            regime_mode
+            if regime_mode is not None
+            else (
+                "CALM_CONTANGO_ONLY"
+                if strategy_mode == "IRON_CONDOR"
+                else self._settings.long_otm_default_regime_mode  # type: ignore[assignment]
+            )
+        )
+        regime_mode = resolved_regime_mode
         dataset = await self._loader.load_day(ticker, date_str, interval)
         sim_date_iso = dataset.sim_date.isoformat()
         blackout_windows = await self._blackouts.get_windows()
+
+        if strategy_mode == "IRON_CONDOR":
+            return await self._run_iron_condor_backtest(
+                dataset=dataset,
+                sim_date_iso=sim_date_iso,
+                interval=interval,
+                regime_mode=regime_mode,
+                execution_mode=execution_mode,
+                blackout_windows=blackout_windows,
+                include_series=include_series,
+            )
 
         tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
         min_warmup = (
@@ -2860,9 +3202,36 @@ class SimulationManager:
         pw_samples: list[float] = []
         flip_samples: list[float] = []
 
+        def _extract_leg_bid_ask(
+            chain_df: pl.DataFrame,
+            exp_str: str,
+            right_letter: str,
+            strike_px: float,
+        ) -> Optional[tuple[float, float]]:
+            if chain_df.is_empty():
+                return None
+            leg = (
+                chain_df.with_columns(
+                    pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
+                )
+                .filter(
+                    (pl.col("expiration") == exp_str)
+                    & (pl.col("norm_right") == right_letter)
+                    & (pl.col("strike") == strike_px)
+                )
+            )
+            if leg.is_empty():
+                return None
+            bid_v = max(0.0, round(float(leg.select(pl.col("bid").last()).item() or 0.0), 2))
+            ask_v = max(bid_v, round(float(leg.select(pl.col("ask").last()).item() or bid_v), 2))
+            return bid_v, ask_v
+
+        rt_fees_contract = 2.0 * float(self._settings.long_otm_fee_per_leg)
+
         def _build_closed_row(
             state: dict[str, Any],
             exit_price: float,
+            exit_bid: float,
             exit_time_et: str,
             exit_reason: BacktestExitReason,
             exit_epoch: int,
@@ -2873,6 +3242,8 @@ class SimulationManager:
             exit_px = round(exit_price, 2)
             pnl = round(exit_px - entry_price, 2)
             pnl_pct = round((pnl / entry_price) * 100.0, 1) if entry_price > 0 else 0.0
+            est_exit = exit_px if exit_reason == "TAKE_PROFIT" else round(max(0.0, exit_bid), 2)
+            est_net_contract = round((est_exit - entry_price) * 100.0 - rt_fees_contract, 2)
             opt_letter = "C" if pos.strategy == "LONG_CALL" else "P"
             strike_fmt = f"{pos.long_strike:g}"
             return LongOtmTradeRow(
@@ -2888,6 +3259,8 @@ class SimulationManager:
                 profit_loss=pnl,
                 profit_loss_pct=pnl_pct,
                 profit_loss_contract=round(pnl * 100.0, 2),
+                estimated_net_pnl_contract=est_net_contract,
+                max_risk_contract=round(entry_price * 100.0, 2),
                 entry_time_et=state["entry_time_et"],
                 exit_time_et=exit_time_et,
                 exit_reason=exit_reason,
@@ -2911,6 +3284,7 @@ class SimulationManager:
 
         def _close_open_trade(
             fill_price: float,
+            exit_bid: float,
             exit_time_str: str,
             exit_reason: BacktestExitReason,
             exit_epoch_int: int,
@@ -2922,6 +3296,7 @@ class SimulationManager:
             row = _build_closed_row(
                 open_trade,
                 fill_price,
+                exit_bid,
                 exit_time_str,
                 exit_reason,
                 exit_epoch_int,
@@ -2950,12 +3325,16 @@ class SimulationManager:
             bar_epoch = float(bar.timestamp_utc.timestamp())
             bar_et_str = bar.timestamp_utc.astimezone(CENTRAL_TZ).strftime("%H:%M CST")
             last_et_time = bar_et_str
-            last_bar_epoch = bar.candle.time
+            last_bar_epoch = int(bar_epoch)
             last_spot = round(bar.spot, 2)
 
-            # 1. Reprice active OTM position (+50% TP / -35% SL / Trailing Lock / 30m Time Stop)
+            # 1. Reprice active OTM position (Uncapped Convexity Trail / -30% SL / 30m Time Stop)
             if open_trade is not None:
                 pos: TrackedPosition = open_trade["pos"]
+                opt_r = "C" if pos.strategy == "LONG_CALL" else "P"
+                bar_ba = _extract_leg_bid_ask(bar.chain, pos.expiration, opt_r, pos.long_strike)
+                if bar_ba is not None:
+                    open_trade["last_bid"] = bar_ba[0]
                 q5s: dict[int, float] = open_trade.get("q5s") or {}
                 q5s_keys: list[int] = open_trade.get("q5s_keys") or []
                 if execution_mode == "HYBRID" and interval == "1m" and q5s:
@@ -2969,7 +3348,7 @@ class SimulationManager:
                         held_minutes = max(0.0, (ep - open_trade["opened_epoch"]) / 60.0)
                         trig_reason: Optional[BacktestExitReason] = None
                         fill_price = mark
-                        if mark >= pos.take_profit:
+                        if pos.take_profit > 0.0 and mark >= pos.take_profit:
                             trig_reason = "TAKE_PROFIT"
                             fill_price = min(mark, pos.take_profit)
                         elif mark <= pos.stop_loss:
@@ -2982,7 +3361,7 @@ class SimulationManager:
                             ):
                                 trail_stop = round(
                                     max(
-                                        pos.entry_credit * 1.05,
+                                        pos.entry_credit * self._settings.long_otm_trailing_floor_multiplier,
                                         effective_peak * (1.0 - self._settings.long_otm_trailing_pullback_pct),
                                     ),
                                     2,
@@ -3011,8 +3390,14 @@ class SimulationManager:
                             exit_time_cst = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ).strftime(
                                 "%H:%M:%S CST"
                             )
+                            est_bid_5s = (
+                                fill_price
+                                if trig_reason == "TAKE_PROFIT"
+                                else max(0.0, round(fill_price - 0.5 * float(open_trade.get("entry_spread", 0.15)), 2))
+                            )
                             _close_open_trade(
                                 fill_price,
+                                est_bid_5s,
                                 exit_time_cst,
                                 trig_reason,
                                 int(ep),
@@ -3031,6 +3416,7 @@ class SimulationManager:
                         held_minutes=held_minutes,
                         trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                         trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                        trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
                         time_stop_minutes=self._settings.long_otm_time_stop_minutes,
                     )
                     open_trade["peak_mark"] = max(open_trade["peak_mark"], current_mark)
@@ -3038,11 +3424,17 @@ class SimulationManager:
                         exit_reason = trigger_to_reason[trigger]
                         fill_price = (
                             min(current_mark, pos.take_profit)
-                            if trigger == "EXIT_TAKE_PROFIT"
+                            if trigger == "EXIT_TAKE_PROFIT" and pos.take_profit > 0.0
                             else current_mark
+                        )
+                        exit_bid_1m = (
+                            fill_price
+                            if exit_reason == "TAKE_PROFIT"
+                            else float(open_trade.get("last_bid", max(0.0, fill_price - 0.5 * float(open_trade.get("entry_spread", 0.15)))))
                         )
                         _close_open_trade(
                             fill_price,
+                            exit_bid_1m,
                             bar_et_str,
                             exit_reason,
                             bar.candle.time,
@@ -3093,23 +3485,14 @@ class SimulationManager:
             )
 
             # 2. Scan for high-conviction OTM LONG_CALL / LONG_PUT only (single pos + cooldown + 2-loss halt)
-            if regime_mode == "ALL_REGIMES":
-                regime_allowed = True
-            elif regime_mode == "CALM_CONTANGO_ONLY":
-                regime_allowed = is_calm_contango_regime(
-                    bar.vix,
-                    bar.vix1d,
-                    self._settings.long_otm_panic_vix1d_threshold,
-                )
-            elif regime_mode == "SWEET_SPOT_ONLY":
-                regime_allowed = is_sweet_spot_regime(
-                    gex_metrics.net_gex,
-                    bar.vix,
-                    bar.vix1d,
-                    self._settings.long_otm_panic_vix1d_threshold,
-                )
-            else:
-                regime_allowed = regime == "TREND_VOLATILE"
+            regime_allowed = is_long_otm_regime_allowed(
+                regime_mode,
+                regime,
+                gex_metrics.net_gex,
+                bar.vix,
+                bar.vix1d,
+                self._settings.long_otm_panic_vix1d_threshold,
+            )
 
             if (
                 open_trade is None
@@ -3134,6 +3517,8 @@ class SimulationManager:
                     ticker=dataset.ticker,
                     min_conviction_score=self._settings.long_otm_min_conviction_score,
                     max_theta_15m_pct=self._settings.long_otm_max_theta_15m_pct,
+                    max_mom_atr=self._settings.long_otm_max_mom_atr,
+                    max_twap_em_ratio=self._settings.long_otm_max_twap_em_ratio,
                     entry_start_et=self._settings.long_otm_entry_start_et,
                     entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
                     min_warmup_bars=min_warmup,
@@ -3153,6 +3538,9 @@ class SimulationManager:
                         f"{'PANIC_VOL' if entry_panic else 'CALM_CONTANGO'}"
                     )
                     opt_letter = "C" if ticket.strategy == "LONG_CALL" else "P"
+                    entry_ba = _extract_leg_bid_ask(bar.chain, ticket.expiration, opt_letter, ticket.long_strike)
+                    entry_spread = round(max(0.0, entry_ba[1] - entry_ba[0]), 2) if entry_ba is not None else 0.15
+                    entry_bid = entry_ba[0] if entry_ba is not None else max(0.0, round(ticket.max_risk - 0.5 * entry_spread, 2))
                     q5s_map: dict[int, float] = {}
                     if execution_mode == "HYBRID" and interval == "1m":
                         q5s_map = await self._loader.load_contract_quotes_5s(
@@ -3183,10 +3571,12 @@ class SimulationManager:
                         ),
                         "alert_spot": round(bar.spot, 2),
                         "entry_time_et": bar_et_str,
-                        "entry_epoch": bar.candle.time,
+                        "entry_epoch": int(bar_epoch),
                         "peak_mark": ticket.max_risk,
                         "opened_epoch": bar_epoch,
                         "last_checked_epoch": bar_epoch,
+                        "entry_spread": entry_spread,
+                        "last_bid": entry_bid,
                         "q5s": q5s_map,
                         "q5s_keys": sorted(q5s_map.keys()) if q5s_map else [],
                         "conviction_score": ticket.conviction_score,
@@ -3199,10 +3589,16 @@ class SimulationManager:
         # 3. Mark any remaining open trade to market at EOD close (16:00 ET)
         if open_trade is not None:
             pos = open_trade["pos"]
+            eod_bid = (
+                max(0.0, round(pos.current_mark - 0.5 * float(open_trade.get("entry_spread", 0.15)), 2))
+                if (execution_mode == "HYBRID" and open_trade.get("q5s"))
+                else float(open_trade.get("last_bid", pos.current_mark))
+            )
             closed_rows.append(
                 _build_closed_row(
                     open_trade,
                     pos.current_mark,
+                    eod_bid,
                     last_et_time,
                     "EOD_CLOSE",
                     last_bar_epoch,
@@ -3231,6 +3627,9 @@ class SimulationManager:
         eod_closes = sum(1 for r in closed_rows if r.exit_reason == "EOD_CLOSE")
         net_pnl = round(sum(r.profit_loss for r in closed_rows), 2)
         net_pnl_contract = round(sum(r.profit_loss_contract for r in closed_rows), 2)
+        est_net_total = round(
+            sum(float(r.estimated_net_pnl_contract or 0.0) for r in closed_rows), 2
+        )
 
         return LongOtmBacktestResponse(
             ticker=dataset.ticker,
@@ -3238,6 +3637,7 @@ class SimulationManager:
             interval=interval,
             regime_mode=regime_mode,
             execution_mode=execution_mode,
+            strategy_mode="LONG_OTM",
             total_bars=len(dataset.bars),
             summary=LongOtmBacktestSummary(
                 total_trades=total_trades,
@@ -3251,6 +3651,7 @@ class SimulationManager:
                 eod_closes=eod_closes,
                 net_pnl=net_pnl,
                 net_pnl_contract=net_pnl_contract,
+                estimated_net_pnl_contract=est_net_total,
             ),
             trades=closed_rows,
             candles=candles_out,
@@ -3319,10 +3720,21 @@ class SimulationManager:
         ticker: str,
         dates: list[date],
         interval: SimInterval = "1m",
-        regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY",
+        regime_mode: Optional[BacktestRegimeMode] = None,
         execution_mode: BacktestExecutionMode = "PURE_1M",
+        strategy_mode: AlertStrategyMode = "LONG_OTM",
     ) -> AsyncIterator[dict[str, Any]]:
-        """Execute high-conviction OTM backtests day-by-day, streaming NDJSON progress & aggregate metrics."""
+        """Execute 0DTE Iron Condor or Long OTM backtests day-by-day, streaming NDJSON progress & aggregate metrics."""
+        resolved_regime_mode: BacktestRegimeMode = (
+            regime_mode
+            if regime_mode is not None
+            else (
+                "CALM_CONTANGO_ONLY"
+                if strategy_mode == "IRON_CONDOR"
+                else self._settings.long_otm_default_regime_mode  # type: ignore[assignment]
+            )
+        )
+        regime_mode = resolved_regime_mode
         yield {
             "type": "start",
             "ticker": ticker,
@@ -3331,6 +3743,7 @@ class SimulationManager:
             "interval": interval,
             "regime_mode": regime_mode,
             "execution_mode": execution_mode,
+            "strategy_mode": strategy_mode,
             "total_days": len(dates),
             "dates": [d.isoformat() for d in dates],
         }
@@ -3354,6 +3767,7 @@ class SimulationManager:
                     interval=interval,
                     regime_mode=regime_mode,
                     execution_mode=execution_mode,
+                    strategy_mode=strategy_mode,
                     include_series=False,
                 )
                 completed_days += 1
@@ -3381,6 +3795,7 @@ class SimulationManager:
                     win_rate_pct=res.summary.win_rate_pct,
                     net_pnl=day_net,
                     net_pnl_contract=round(day_net * 100.0, 2),
+                    estimated_net_pnl_contract=res.summary.estimated_net_pnl_contract,
                     cumulative_pnl=cum_pnl,
                     cumulative_pnl_contract=round(cum_pnl * 100.0, 2),
                     dominant_regime=dom_regime,
@@ -3443,6 +3858,17 @@ class SimulationManager:
                 max_dd = dd
         max_dd = round(max_dd, 2)
 
+        est_net_vals = [
+            float(t.estimated_net_pnl_contract)
+            for t in all_trades
+            if t.estimated_net_pnl_contract is not None
+        ]
+        est_net_total = (
+            round(sum(est_net_vals), 2)
+            if (strategy_mode == "IRON_CONDOR" or est_net_vals)
+            else None
+        )
+
         ok_with_trades = [d for d in daily_rows if d.status == "ok" and d.total_trades > 0]
         summary = LongOtmRangeBacktestSummary(
             completed_days=completed_days,
@@ -3463,9 +3889,12 @@ class SimulationManager:
             sl_hits=sum(1 for t in all_trades if t.exit_reason == "STOP_LOSS"),
             trailing_stops=sum(1 for t in all_trades if t.exit_reason == "TRAILING_STOP"),
             time_stops=sum(1 for t in all_trades if t.exit_reason == "TIME_STOP"),
-            eod_closes=sum(1 for t in all_trades if t.exit_reason == "EOD_CLOSE"),
+            eod_closes=sum(
+                1 for t in all_trades if t.exit_reason in ("EOD_CLOSE", "EXPIRATION")
+            ),
             net_pnl=net_pnl,
             net_pnl_contract=net_pnl_contract,
+            estimated_net_pnl_contract=est_net_total,
         )
 
         grouped: dict[str, list[LongOtmTradeRow]] = defaultdict(list)

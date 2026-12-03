@@ -49,6 +49,14 @@ def test_mock_mode_ws_contract_and_rest_endpoints(tmp_path: Path) -> None:
         assert cfg_data["spx_spread_width"] == 5.0
         assert cfg_data["spy_spread_width"] == 1.0
         assert cfg_data["max_spread_liquidity_ratio"] == 0.15
+        assert cfg_data["long_otm_default_regime_mode"] == "POS_GEX_ONLY"
+        assert cfg_data["long_otm_take_profit_multiplier"] == 0.0
+        assert cfg_data["long_otm_stop_loss_multiplier"] == 0.70
+        assert cfg_data["long_otm_trailing_arm_multiplier"] == 1.45
+        assert cfg_data["long_otm_trailing_floor_multiplier"] == 1.20
+        assert cfg_data["long_otm_max_twap_em_ratio"] == 0.25
+        assert cfg_data["long_otm_max_mom_atr"] == 2.2
+        assert cfg_data["long_otm_entry_cutoff_et"] == "12:00"
         for forbidden in ("thetadata_api_key", "discord_webhook_url", "telegram_bot_token", "telegram_chat_id"):
             assert forbidden not in cfg_data
 

@@ -14,6 +14,7 @@ import { BacktestChart } from "@/components/BacktestChart";
 import { TradingDatePicker, getLastTradingDayBefore } from "@/components/TradingDatePicker";
 import { formatTradeTimeCst } from "@/lib/timezone";
 import type {
+  AlertStrategyMode,
   BacktestExecutionMode,
   BacktestExitReason,
   BacktestRegimeMode,
@@ -70,6 +71,12 @@ function formatExitBadge(reason: BacktestExitReason) {
       cls: "bg-rose-500/20 text-rose-300 border-rose-500/40",
     };
   }
+  if (reason === "EXPIRATION") {
+    return {
+      label: "EXP",
+      cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
+    };
+  }
   return {
     label: "EOD",
     cls: "bg-slate-700/60 text-slate-300 border-slate-600",
@@ -82,6 +89,7 @@ export default function OtmBacktestPage() {
   const [selectedDate, setSelectedDate] = useState<string>(() =>
     getLastTradingDayBefore(new Date().toISOString().slice(0, 10))
   );
+  const [strategyMode, setStrategyMode] = useState<AlertStrategyMode>("IRON_CONDOR");
   const [regimeMode, setRegimeMode] = useState<BacktestRegimeMode>("CALM_CONTANGO_ONLY");
   const [executionMode, setExecutionMode] = useState<BacktestExecutionMode>("HYBRID");
 
@@ -112,6 +120,7 @@ export default function OtmBacktestPage() {
           interval: "1m",
           regime_mode: regimeMode,
           execution_mode: executionMode,
+          strategy_mode: strategyMode,
         }),
       });
 
@@ -201,10 +210,14 @@ export default function OtmBacktestPage() {
         <div>
           <h1 className="flex items-center gap-2 text-base font-bold tracking-wider text-white uppercase">
             <Zap className="h-4 w-4 text-emerald-400" />
-            OTM Buy Call &amp; Buy Put Backtest
+            {strategyMode === "IRON_CONDOR"
+              ? "0DTE Iron Condor Backtest"
+              : "OTM Buy Call & Buy Put Backtest"}
           </h1>
           <p className="text-xs text-slate-400">
-            ThetaData historical backtest exclusively for 25–35Δ high-conviction OTM Long Calls &amp; Long Puts (+50% TP / -35% SL / Trail / Time Stop)
+            {strategyMode === "IRON_CONDOR"
+              ? "2-Tranche 10-Wide Cash-Settled Iron Condor (Morning 09:45 CST · 10–15Δ + Afternoon 12:45 CST · 12–18Δ · Hold to 15:00 CST · FOMC Blackout)"
+              : "C6-SL30 25–35Δ Long Calls & Long Puts (09:05–11:00 CST · TWAP ≤ 0.25 EM · Mom ≤ 2.2 ATR · POS_GEX · Uncapped Trail +45%/+20% Floor · -30% SL)"}
           </p>
         </div>
       </div>
@@ -216,6 +229,51 @@ export default function OtmBacktestPage() {
           className="flex flex-wrap items-end justify-between gap-3"
         >
           <div className="flex flex-wrap items-end gap-3">
+            {/* Strategy Mode Toggle */}
+            <div>
+              <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                Strategy
+              </span>
+              <div
+                role="group"
+                aria-label="Strategy Mode"
+                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={strategyMode === "IRON_CONDOR"}
+                  onClick={() => {
+                    setStrategyMode("IRON_CONDOR");
+                    setRegimeMode("CALM_CONTANGO_ONLY");
+                  }}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    strategyMode === "IRON_CONDOR"
+                      ? "bg-indigo-500/25 text-indigo-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Iron Condor (0DTE)
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={strategyMode === "LONG_OTM"}
+                  onClick={() => {
+                    setStrategyMode("LONG_OTM");
+                    setRegimeMode("POS_GEX_ONLY");
+                  }}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    strategyMode === "LONG_OTM"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Long OTM
+                </button>
+              </div>
+            </div>
+
             {/* Ticker Text Box */}
             <div>
               <label
@@ -259,6 +317,17 @@ export default function OtmBacktestPage() {
                 Regime Filter
               </label>
               <div className="flex flex-wrap rounded-md border border-slate-800 bg-[#070b11] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setRegimeMode("POS_GEX_ONLY")}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    regimeMode === "POS_GEX_ONLY"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  POS_GEX (Net GEX &gt; 0)
+                </button>
                 <button
                   type="button"
                   onClick={() => setRegimeMode("CALM_CONTANGO_ONLY")}
@@ -306,46 +375,57 @@ export default function OtmBacktestPage() {
               </div>
             </div>
 
-            {/* Execution Mode Toggle */}
-            <div>
-              <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
-                Execution Mode
-              </span>
-              <div
-                role="group"
-                aria-label="Execution Mode"
-                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
-              >
-                <button
-                  type="button"
-                  disabled={loading}
-                  aria-pressed={executionMode === "HYBRID"}
-                  title="Completed 1m entries · Real 5s exit monitoring"
-                  onClick={() => setExecutionMode("HYBRID")}
-                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                    executionMode === "HYBRID"
-                      ? "bg-emerald-500/20 text-emerald-300"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Hybrid 1m/5s
-                </button>
-                <button
-                  type="button"
-                  disabled={loading}
-                  aria-pressed={executionMode === "PURE_1M"}
-                  title="Completed 1m entries · 1m bar exit monitoring (fastest)"
-                  onClick={() => setExecutionMode("PURE_1M")}
-                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                    executionMode === "PURE_1M"
-                      ? "bg-sky-500/20 text-sky-300"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Pure 1m
-                </button>
+            {/* Execution Mode Toggle (Long OTM) or Settlement Info (Iron Condor) */}
+            {strategyMode === "IRON_CONDOR" ? (
+              <div>
+                <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  Settlement
+                </span>
+                <div className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 font-mono-num text-[11px] font-semibold text-indigo-200">
+                  Hold to 15:00 CST · 10w
+                </div>
               </div>
-            </div>
+            ) : (
+              <div>
+                <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  Execution Mode
+                </span>
+                <div
+                  role="group"
+                  aria-label="Execution Mode"
+                  className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+                >
+                  <button
+                    type="button"
+                    disabled={loading}
+                    aria-pressed={executionMode === "HYBRID"}
+                    title="Completed 1m entries · Real 5s exit monitoring"
+                    onClick={() => setExecutionMode("HYBRID")}
+                    className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                      executionMode === "HYBRID"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Hybrid 1m/5s
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    aria-pressed={executionMode === "PURE_1M"}
+                    title="Completed 1m entries · 1m bar exit monitoring (fastest)"
+                    onClick={() => setExecutionMode("PURE_1M")}
+                    className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                      executionMode === "PURE_1M"
+                        ? "bg-sky-500/20 text-sky-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Pure 1m
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -425,32 +505,50 @@ export default function OtmBacktestPage() {
             <div className="font-mono-num text-[11px] text-slate-400">
               {summary.net_pnl >= 0 ? "+" : "-"}${Math.abs(summary.net_pnl).toFixed(2)} / option
             </div>
+            {summary.estimated_net_pnl_contract != null && (
+              <div
+                className={`font-mono-num text-[11px] font-semibold ${
+                  summary.estimated_net_pnl_contract >= 0 ? "text-emerald-300" : "text-rose-300"
+                }`}
+              >
+                Est. Net: {summary.estimated_net_pnl_contract >= 0 ? "+" : "-"}$
+                {Math.abs(summary.estimated_net_pnl_contract).toFixed(2)}
+              </div>
+            )}
           </div>
 
           <div className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-3.5 flex flex-col justify-between">
             <div>
               <div className="text-[10px] font-semibold text-slate-500 uppercase">
-                Exits (TP / Trail / SL / Time)
+                {result.strategy_mode === "IRON_CONDOR"
+                  ? "Cash Settlement (15:00 CST)"
+                  : "Exits (TP / Trail / SL / Time)"}
               </div>
-              <div className="font-mono-num mt-1 text-lg font-bold">
-                <span className="text-emerald-400">{summary.tp_hits} TP</span>
-                {(summary.trailing_stops ?? 0) > 0 && (
-                  <>
-                    <span className="text-slate-600"> / </span>
-                    <span className="text-sky-400">{summary.trailing_stops} TR</span>
-                  </>
-                )}
-                <span className="text-slate-600"> / </span>
-                <span className="text-rose-400">{summary.sl_hits} SL</span>
-                {(summary.time_stops ?? 0) > 0 && (
-                  <>
-                    <span className="text-slate-600"> / </span>
-                    <span className="text-amber-400">{summary.time_stops} TM</span>
-                  </>
-                )}
-                <span className="text-slate-600"> / </span>
-                <span className="text-slate-300">{summary.eod_closes} EOD</span>
-              </div>
+              {result.strategy_mode === "IRON_CONDOR" ? (
+                <div className="font-mono-num mt-1 text-lg font-bold text-indigo-300">
+                  {summary.eod_closes} EXP
+                </div>
+              ) : (
+                <div className="font-mono-num mt-1 text-lg font-bold">
+                  <span className="text-emerald-400">{summary.tp_hits} TP</span>
+                  {(summary.trailing_stops ?? 0) > 0 && (
+                    <>
+                      <span className="text-slate-600"> / </span>
+                      <span className="text-sky-400">{summary.trailing_stops} TR</span>
+                    </>
+                  )}
+                  <span className="text-slate-600"> / </span>
+                  <span className="text-rose-400">{summary.sl_hits} SL</span>
+                  {(summary.time_stops ?? 0) > 0 && (
+                    <>
+                      <span className="text-slate-600"> / </span>
+                      <span className="text-amber-400">{summary.time_stops} TM</span>
+                    </>
+                  )}
+                  <span className="text-slate-600"> / </span>
+                  <span className="text-slate-300">{summary.eod_closes} EOD</span>
+                </div>
+              )}
             </div>
             {result.trades.length > 0 && (
               <button
@@ -509,13 +607,15 @@ export default function OtmBacktestPage() {
                 No OTM Buy Call or Buy Put triggers fired on {result.sim_date}.
               </div>
               <p className="max-w-md text-slate-500">
-                {result.regime_mode === "CALM_CONTANGO_ONLY"
-                  ? "This session had no Calm Contango (VIX1D < VIX & VIX1D < 30) high-conviction setups after 09:05 AM CST. Switch to 'All Regimes' to test panic-volatility sessions."
-                  : result.regime_mode === "SWEET_SPOT_ONLY"
-                    ? "This session had no Negative Net GEX + Calm Contango (VIX1D < VIX & VIX1D < 30) setups after 09:05 AM CST. Switch to 'Calm Contango' or 'All Regimes' to inspect all trades."
-                    : result.regime_mode === "TREND_VOLATILE_ONLY"
-                      ? "This session stayed in MEAN_REVERSION (positive Net GEX & VIX contango) or lacked momentum breakouts. Switch Regime Filter to 'Calm Contango' or 'All Regimes' to test directional triggers across the full day."
-                      : "No liquid 25–35Δ high-conviction contracts aligned with intraday structure during the 09:05–14:15 CST window."}
+                {result.regime_mode === "POS_GEX_ONLY"
+                  ? "This session had no Positive Net GEX (Net GEX > 0) C6-SL30 launch setups during 09:05–11:00 CST. Switch to 'All Regimes' to inspect NEG_GEX sessions."
+                  : result.regime_mode === "CALM_CONTANGO_ONLY"
+                    ? "This session had no Calm Contango (VIX1D < VIX & VIX1D < 30) high-conviction setups during 09:05–11:00 CST. Switch to 'All Regimes' to test panic-volatility sessions."
+                    : result.regime_mode === "SWEET_SPOT_ONLY"
+                      ? "This session had no Negative Net GEX + Calm Contango setups during 09:05–11:00 CST. Switch to 'POS_GEX' or 'All Regimes' to inspect all trades."
+                      : result.regime_mode === "TREND_VOLATILE_ONLY"
+                        ? "This session stayed in MEAN_REVERSION (positive Net GEX & VIX contango) or lacked momentum breakouts. Switch Regime Filter to 'POS_GEX' or 'All Regimes' to test directional triggers."
+                        : "No liquid 25–35Δ high-conviction contracts aligned with TWAP ≤ 0.25 EM & Mom ≤ 2.2 ATR during the 09:05–11:00 CST window."}
               </p>
             </div>
           ) : (
@@ -535,6 +635,7 @@ export default function OtmBacktestPage() {
                   const isWin = trade.profit_loss >= 0;
                   const badge = formatExitBadge(trade.exit_reason);
                   const regimeBadge = formatRegimeBadge(trade.regime, trade.sub_regime);
+                  const isIc = trade.strategy === "IRON_CONDOR";
                   const isCall = trade.strategy === "LONG_CALL";
                   const isSelected = selectedTradeIndex === idx;
 
@@ -556,12 +657,16 @@ export default function OtmBacktestPage() {
                           <span className="font-bold text-white">{trade.ticker}</span>
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                              isCall
-                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              isIc
+                                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                                : isCall
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
                             }`}
                           >
-                            {trade.strike} {isCall ? "C" : "P"}
+                            {isIc
+                              ? `IC · ${trade.contract.replace(/^[A-Z]+\s+/, "")}`
+                              : `${trade.strike} ${isCall ? "C" : "P"}`}
                           </span>
                           {trade.conviction_score != null && (
                             <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
@@ -652,6 +757,12 @@ export default function OtmBacktestPage() {
                           {trade.profit_loss_contract >= 0 ? "+" : "-"}$
                           {Math.abs(trade.profit_loss_contract).toFixed(0)} / contract
                         </div>
+                        {trade.estimated_net_pnl_contract != null && (
+                          <div className="text-[10px] text-slate-500">
+                            Est. Net: {trade.estimated_net_pnl_contract >= 0 ? "+" : "-"}$
+                            {Math.abs(trade.estimated_net_pnl_contract).toFixed(0)}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

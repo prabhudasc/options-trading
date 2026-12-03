@@ -65,6 +65,9 @@ function formatExitBadge(reason: BacktestExitReason | null) {
   if (reason === "STOP_LOSS") {
     return { label: "SL", cls: "bg-rose-500/20 text-rose-300 border-rose-500/40" };
   }
+  if (reason === "EXPIRATION") {
+    return { label: "EXP", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40" };
+  }
   return { label: "EOD", cls: "bg-slate-700/60 text-slate-300 border-slate-600" };
 }
 
@@ -514,6 +517,7 @@ export default function LiveAlertsHistoryPage() {
               <tbody className="divide-y divide-slate-800/60 font-mono-num">
                 {alerts.map((row) => {
                   const isOpen = row.status === "OPEN" || row.exit_price === null;
+                  const isIc = row.strategy === "IRON_CONDOR";
                   const isCall = row.strategy === "LONG_CALL";
                   const macroBadge = formatMacroRegimeBadge(row.macro_regime);
                   const subCls = formatSubRegimeBadge(row.sub_regime);
@@ -550,12 +554,16 @@ export default function LiveAlertsHistoryPage() {
                           <span className="font-bold text-white">{row.ticker}</span>
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                              isCall
-                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              isIc
+                                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                                : isCall
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
                             }`}
                           >
-                            {isCall ? "LONG CALL" : "LONG PUT"} · {row.strike} {isCall ? "C" : "P"}
+                            {isIc
+                              ? `IRON CONDOR · ${row.contract.replace(/^[A-Z]+\s+/, "")}`
+                              : `${isCall ? "LONG CALL" : "LONG PUT"} · ${row.strike} ${isCall ? "C" : "P"}`}
                           </span>
                         </div>
                         {row.signal_reasons.length > 0 && (
@@ -597,7 +605,11 @@ export default function LiveAlertsHistoryPage() {
                           ${row.entry_price.toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          TP ${row.take_profit.toFixed(2)} · SL ${row.stop_loss.toFixed(2)}
+                          {isIc
+                            ? `Credit · Max Risk $${Math.max(0, row.stop_loss - row.entry_price).toFixed(2)}`
+                            : row.take_profit > 0
+                              ? `TP $${row.take_profit.toFixed(2)} · SL $${row.stop_loss.toFixed(2)}`
+                              : `Trail +45% · SL $${row.stop_loss.toFixed(2)}`}
                         </div>
                       </td>
 

@@ -111,6 +111,9 @@ function exitMarkerMeta(reason: BacktestExitReason, pnl: number): { color: strin
   if (reason === "STOP_LOSS") {
     return { color: "#f43f5e", text: `SL ${pnlStr}` };
   }
+  if (reason === "EXPIRATION") {
+    return { color: pnl >= 0 ? "#818cf8" : "#f43f5e", text: `EXP ${pnlStr}` };
+  }
   return { color: "#94a3b8", text: `EOD ${pnlStr}` };
 }
 
@@ -125,6 +128,7 @@ export function buildTradeMarkers(
   const staged: Array<{ timeNum: number; order: number; marker: SeriesMarker<Time> }> = [];
 
   trades.forEach((trade, idx) => {
+    const isIc = trade.strategy === "IRON_CONDOR";
     const isCall = trade.strategy === "LONG_CALL";
     const isSelected = selectedTradeIndex === idx;
     const entryEpoch = trade.entry_epoch ?? 0;
@@ -136,14 +140,23 @@ export function buildTradeMarkers(
       staged.push({
         timeNum: entryTime,
         order: 0,
-        marker: {
-          time: entryTime as UTCTimestamp,
-          position: isCall ? "belowBar" : "aboveBar",
-          shape: isCall ? "arrowUp" : "arrowDown",
-          color: isCall ? "#10b981" : "#f43f5e",
-          size: isSelected ? 2 : 1,
-          text: `${isCall ? "CALL" : "PUT"} ${trade.strike}${scoreSuffix}`,
-        },
+        marker: isIc
+          ? {
+              time: entryTime as UTCTimestamp,
+              position: "belowBar",
+              shape: "circle",
+              color: "#818cf8",
+              size: isSelected ? 2 : 1,
+              text: `IC ${trade.contract.replace(/^[A-Z]+\s+/, "")}`,
+            }
+          : {
+              time: entryTime as UTCTimestamp,
+              position: isCall ? "belowBar" : "aboveBar",
+              shape: isCall ? "arrowUp" : "arrowDown",
+              color: isCall ? "#10b981" : "#f43f5e",
+              size: isSelected ? 2 : 1,
+              text: `${isCall ? "CALL" : "PUT"} ${trade.strike}${scoreSuffix}`,
+            },
       });
     }
 
@@ -155,8 +168,11 @@ export function buildTradeMarkers(
         order: 1,
         marker: {
           time: exitTime as UTCTimestamp,
-          position: isCall ? "aboveBar" : "belowBar",
-          shape: trade.exit_reason === "EOD_CLOSE" ? "square" : "circle",
+          position: isIc || isCall ? "aboveBar" : "belowBar",
+          shape:
+            trade.exit_reason === "EOD_CLOSE" || trade.exit_reason === "EXPIRATION"
+              ? "square"
+              : "circle",
           color: meta.color,
           size: isSelected ? 2 : 1,
           text: meta.text,

@@ -8,7 +8,8 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 RegimeType = Literal["MEAN_REVERSION", "TREND_VOLATILE"]
-StrategyType = Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "LONG_CALL", "LONG_PUT"]
+StrategyType = Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "LONG_CALL", "LONG_PUT", "IRON_CONDOR"]
+AlertStrategyMode = Literal["IRON_CONDOR", "LONG_OTM"]
 TicketStatus = Literal["ACTIONABLE", "BLOCKED", "MONITORING"]
 PositionStatus = Literal["OPEN", "CLOSED_TP", "CLOSED_SL", "CLOSED_MANUAL"]
 MockScenario = Literal[
@@ -189,8 +190,14 @@ class SimRunDetail(BaseModel):
     latest_state: Optional[MarketStatePayload] = None
 
 
-BacktestRegimeMode = Literal["CALM_CONTANGO_ONLY", "TREND_VOLATILE_ONLY", "SWEET_SPOT_ONLY", "ALL_REGIMES"]
-BacktestExitReason = Literal["TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP", "TIME_STOP", "EOD_CLOSE"]
+BacktestRegimeMode = Literal[
+    "POS_GEX_ONLY",
+    "CALM_CONTANGO_ONLY",
+    "TREND_VOLATILE_ONLY",
+    "SWEET_SPOT_ONLY",
+    "ALL_REGIMES",
+]
+BacktestExitReason = Literal["TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP", "TIME_STOP", "EOD_CLOSE", "EXPIRATION"]
 BacktestExecutionMode = Literal["HYBRID", "PURE_1M"]
 
 
@@ -198,8 +205,9 @@ class LongOtmBacktestRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     date: str = Field(description="Historical trading date in YYYY-MM-DD format")
     interval: SimInterval = "1m"
-    regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY"
+    regime_mode: Optional[BacktestRegimeMode] = None
     execution_mode: BacktestExecutionMode = "PURE_1M"
+    strategy_mode: AlertStrategyMode = "LONG_OTM"
 
 
 class BacktestIndicatorPoint(BaseModel):
@@ -217,7 +225,7 @@ class BacktestSessionLevels(BaseModel):
 
 class LongOtmTradeRow(BaseModel):
     ticker: str
-    strategy: Literal["LONG_CALL", "LONG_PUT"]
+    strategy: Literal["LONG_CALL", "LONG_PUT", "IRON_CONDOR"]
     contract: str
     expiration: str
     strike: float
@@ -228,6 +236,8 @@ class LongOtmTradeRow(BaseModel):
     profit_loss: float
     profit_loss_pct: float
     profit_loss_contract: float
+    estimated_net_pnl_contract: Optional[float] = None
+    max_risk_contract: Optional[float] = None
     entry_time_et: str
     exit_time_et: str
     exit_reason: BacktestExitReason
@@ -254,6 +264,7 @@ class LongOtmBacktestSummary(BaseModel):
     eod_closes: int
     net_pnl: float
     net_pnl_contract: float
+    estimated_net_pnl_contract: Optional[float] = None
 
 
 class LongOtmBacktestResponse(BaseModel):
@@ -262,6 +273,7 @@ class LongOtmBacktestResponse(BaseModel):
     interval: SimInterval
     regime_mode: BacktestRegimeMode
     execution_mode: BacktestExecutionMode = "PURE_1M"
+    strategy_mode: AlertStrategyMode = "LONG_OTM"
     total_bars: int
     summary: LongOtmBacktestSummary
     trades: list[LongOtmTradeRow]
@@ -275,8 +287,9 @@ class LongOtmRangeBacktestRequest(BaseModel):
     start_date: str = Field(description="Range start trading date in YYYY-MM-DD format")
     end_date: str = Field(description="Range end trading date in YYYY-MM-DD format")
     interval: SimInterval = "1m"
-    regime_mode: BacktestRegimeMode = "CALM_CONTANGO_ONLY"
+    regime_mode: Optional[BacktestRegimeMode] = None
     execution_mode: BacktestExecutionMode = "PURE_1M"
+    strategy_mode: AlertStrategyMode = "LONG_OTM"
 
 
 class DailyBacktestRow(BaseModel):
@@ -290,6 +303,7 @@ class DailyBacktestRow(BaseModel):
     win_rate_pct: float = 0.0
     net_pnl: float = 0.0
     net_pnl_contract: float = 0.0
+    estimated_net_pnl_contract: Optional[float] = None
     cumulative_pnl: float = 0.0
     cumulative_pnl_contract: float = 0.0
     dominant_regime: Optional[str] = None
@@ -330,6 +344,7 @@ class LongOtmRangeBacktestSummary(BaseModel):
     eod_closes: int
     net_pnl: float
     net_pnl_contract: float
+    estimated_net_pnl_contract: Optional[float] = None
 
 
 LiveAlertStatus = Literal["OPEN", "CLOSED"]
@@ -342,7 +357,7 @@ class LiveAlertRecord(BaseModel):
     trade_date: str
     triggered_at: str
     ticker: str
-    strategy: Literal["LONG_CALL", "LONG_PUT"]
+    strategy: Literal["LONG_CALL", "LONG_PUT", "IRON_CONDOR"]
     contract: str
     expiration: str
     strike: float
@@ -388,6 +403,7 @@ class LiveSessionStatus(BaseModel):
     feed_mode: LiveFeedMode
     feed_active: bool
     execution_mode: LiveAlertExecutionMode = "HYBRID"
+    strategy_mode: AlertStrategyMode = "IRON_CONDOR"
     monitored_tickers: list[str] = Field(default_factory=list)
     last_poll_at: Optional[str] = None
     last_error: Optional[str] = None
@@ -432,6 +448,10 @@ class LiveFeedToggleRequest(BaseModel):
 
 class LiveExecutionModeRequest(BaseModel):
     mode: LiveAlertExecutionMode
+
+
+class LiveStrategyModeRequest(BaseModel):
+    mode: AlertStrategyMode
 
 
 SimLiveAlertSpeed = Literal["1x", "5x", "15x", "60x"]

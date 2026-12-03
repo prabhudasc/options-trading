@@ -127,18 +127,27 @@ export default function RiskBlackoutsPage() {
               </span>
             </div>
             <div className="flex items-center justify-between px-4 py-3">
-              <span className="text-slate-400">Long OTM Call/Put (Trend Volatile)</span>
+              <span className="text-slate-400">Long OTM Call/Put (C6-SL30 · POS_GEX)</span>
               <span className="font-mono-num font-semibold text-slate-200">
                 <span className="text-sky-300">
                   {engineConfig
                     ? `${Math.round(engineConfig.long_otm_delta_min * 100)}–${Math.round(
                         engineConfig.long_otm_delta_max * 100
                       )}Δ`
-                    : "20–35Δ"}
+                    : "25–35Δ"}
                 </span>{" "}
                 •{" "}
-                <span className="text-emerald-400">+50% TP</span> /{" "}
-                <span className="text-rose-400">-35% SL</span>
+                <span className="text-emerald-400">
+                  {engineConfig && engineConfig.long_otm_take_profit_multiplier > 1
+                    ? `+${Math.round((engineConfig.long_otm_take_profit_multiplier - 1) * 100)}% TP`
+                    : "Uncapped Trail (+45% / +20% floor)"}
+                </span>{" "}
+                /{" "}
+                <span className="text-rose-400">
+                  {engineConfig
+                    ? `-${Math.round((1 - engineConfig.long_otm_stop_loss_multiplier) * 100)}% SL`
+                    : "-30% SL"}
+                </span>
               </span>
             </div>
           </div>

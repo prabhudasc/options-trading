@@ -364,16 +364,17 @@ def test_simulation_sanitizes_nan_vix1d_without_emitting_json_null(tmp_path: Pat
 
 
 class _FakeLongOtmThetaClient(_FakeThetaClient):
-    """Simulates a full TREND_VOLATILE session with warmup, 1 LONG_CALL (+50% TP), and 1 LONG_PUT (-35% SL)."""
+    """Simulates a full TREND_VOLATILE session with warmup, 1 uncapped LONG_CALL runner (TRAILING_STOP), and 1 LONG_PUT (-30% SL)."""
 
     @staticmethod
     def _timeline_specs() -> list[tuple[str, float, float]]:
-        # 24 bars:
-        # 09:42..09:59 (18 bars): flat warmup around 5985.0 (high 5986, low 5984)
-        # 10:00..10:04 (5 bars): gradual lift -> triggers high-conviction LONG_CALL at 10:04 (close=5992.0)
-        # 10:15: 6005 C hits 7.60 >= 7.50 TP -> EXIT_TAKE_PROFIT
-        # 10:22..10:34 (5 bars): transition downward below EMA9/21/50 & TWAP -> triggers LONG_PUT at 10:35 (close=5978.0)
-        # 10:45: 5970 P drops to 3.20 <= 3.25 SL -> EXIT_STOP_LOSS
+        # 31 bars:
+        # 09:42..09:59 (18 bars): flat warmup around 5985.0 (high 5987, low 5983 -> ATR14 ~ 4.0)
+        # 10:00..10:05 (3 bars): gradual lift -> triggers high-conviction LONG_CALL at 10:05 (close=5992.0, mom=+7.0 ~ +1.7 ATR)
+        # 10:20: 6005 C spikes to 10.00 (+100%, uncapped -> arms +45% trailing stop, trail floor = 8.00)
+        # 10:23: 6005 C pulls back to 7.90 (<= 8.00 trail) -> EXIT_TRAILING_STOP (+$2.90, +58.0%)
+        # 10:26..10:35 (6 bars): transition downward below EMA9/21/50 & TWAP -> triggers LONG_PUT at 10:35 (close=5978.0, mom=-8.0 ~ -1.8 ATR)
+        # 10:42: 5970 P drops to 3.20 <= 3.50 (-30% SL) -> EXIT_STOP_LOSS
         return [
             ("09:42", 5985.0, 5985.0),
             ("09:43", 5985.0, 5985.0),
@@ -395,16 +396,16 @@ class _FakeLongOtmThetaClient(_FakeThetaClient):
             ("09:59", 5985.0, 5985.0),
             ("10:00", 5985.5, 5986.2),
             ("10:02", 5986.5, 5988.0),
-            ("10:05", 5988.0, 5992.0),  # Spot 5992 > EMA9 > EMA21 > TWAP, mom=+7.0 -> LONG_CALL 6005 C @ 5.00
-            ("10:20", 5993.0, 5997.0),  # 6005 C hits 7.60 >= TP 7.50 -> TAKE_PROFIT
-            ("10:23", 5992.0, 5991.0),  # Pullback begins
-            ("10:26", 5990.0, 5987.0),  # 5 bars prior to 10:35 -> mom = 5978 - 5987 = -9.0 (-2.3 ATR)
-            ("10:27", 5987.0, 5986.5),  # Crosses below EMA9
-            ("10:29", 5986.5, 5986.0),  # Stabilizes near EMA21
+            ("10:05", 5988.0, 5992.0),  # Spot 5992 > EMA9 > EMA21 > TWAP, mom=+7.0 (~1.7 ATR) -> LONG_CALL 6005 C @ 5.00
+            ("10:20", 5993.0, 5997.0),  # 6005 C hits 10.00 (+100%, uncapped -> arms trail @ 8.00)
+            ("10:23", 5992.0, 5991.0),  # 6005 C pulls back to 7.90 (<= 8.00) -> TRAILING_STOP
+            ("10:26", 5990.0, 5986.0),  # 5 bars prior to 10:35 -> mom = 5978 - 5986 = -8.0 (~-1.8 ATR)
+            ("10:27", 5987.0, 5986.0),  # Crosses below EMA9
+            ("10:29", 5986.5, 5985.5),  # Stabilizes near EMA21
             ("10:31", 5986.0, 5984.5),  # Crosses below EMA21 & TWAP
             ("10:33", 5984.0, 5982.0),  # Steady downtrend
-            ("10:35", 5981.0, 5978.0),  # Spot 5978 < EMA9 < EMA21 < TWAP, mom=-9 (-2.3 ATR) -> LONG_PUT 5970 P @ 5.00
-            ("10:42", 5979.0, 5983.0),  # 5970 P drops to 3.20 <= SL 3.25 -> STOP_LOSS
+            ("10:35", 5981.0, 5978.0),  # Spot 5978 < EMA9 < EMA21 < TWAP, mom=-8 (-1.8 ATR) -> LONG_PUT 5970 P @ 5.00
+            ("10:42", 5979.0, 5983.0),  # 5970 P drops to 3.20 <= SL 3.50 (-30%) -> STOP_LOSS
             ("10:50", 5984.0, 5984.5),  # Flat/cooldown quiet
         ]
 
@@ -414,8 +415,8 @@ class _FakeLongOtmThetaClient(_FakeThetaClient):
         timestamps = [f"{d}T{t}:00.000" for t, _, _ in specs]
         opens = [o for _, o, _ in specs]
         closes = [c for _, _, c in specs]
-        highs = [max(o, c) + 1.0 for _, o, c in specs]
-        lows = [min(o, c) - 1.0 for _, o, c in specs]
+        highs = [max(o, c) + 2.0 for _, o, c in specs]
+        lows = [min(o, c) - 2.0 for _, o, c in specs]
         return pl.DataFrame(
             {
                 "timestamp": timestamps,
@@ -444,20 +445,25 @@ class _FakeLongOtmThetaClient(_FakeThetaClient):
             return pl.DataFrame()
         d = date.isoformat()
         specs = self._timeline_specs()
+        chain_times = sorted({t for t, _, _ in specs} | {"10:06", "10:21", "10:24", "10:36", "10:43", "10:51"})
         rows: list[dict] = []
-        for t_str, _, close_px in specs:
+        for t_str in chain_times:
             ts = f"{d}T{t_str}:00.000"
-            if t_str == "10:05":
+            # Chains align at bar CLOSE (T+1m): 10:05 -> 10:06, 10:20 -> 10:21 (peak 10.00), 10:23 -> 10:24 (trail 7.90)
+            if t_str == "10:06":
                 c_6005_mid, c_6005_delta = 5.00, 0.28
-            elif t_str == "10:20":
-                c_6005_mid, c_6005_delta = 7.60, 0.42
+            elif t_str == "10:21":
+                c_6005_mid, c_6005_delta = 10.00, 0.48
+            elif t_str == "10:24":
+                c_6005_mid, c_6005_delta = 7.90, 0.40
             else:
-                # Warmup / post-exit: outside entry delta band (0.25-0.35) or after TP
+                # Warmup / post-exit: outside entry delta band (0.25-0.35) or after exit
                 c_6005_mid, c_6005_delta = 4.20, 0.19
 
-            if t_str == "10:35":
+            # 10:35 bar -> 10:36 chain, 10:42 bar -> 10:43 chain
+            if t_str == "10:36":
                 p_5970_mid, p_5970_delta = 5.00, -0.28
-            elif t_str == "10:42":
+            elif t_str == "10:43":
                 p_5970_mid, p_5970_delta = 3.20, -0.16
             else:
                 p_5970_mid, p_5970_delta = 3.80, -0.18
@@ -518,23 +524,28 @@ def test_long_otm_backtest_endpoint_returns_only_long_calls_and_puts(tmp_path: P
         assert data["ticker"] == "SPX"
         assert data["total_bars"] == 31
         assert data["summary"]["total_trades"] == 2
-        assert data["summary"]["tp_hits"] == 1
+        assert data["summary"]["tp_hits"] == 0
+        assert data["summary"]["trailing_stops"] == 1
         assert data["summary"]["sl_hits"] == 1
         assert data["summary"]["win_rate_pct"] == 50.0
-        assert data["summary"]["net_pnl"] == 0.70  # +2.50 (capped at +50% TP limit) - 1.80
-        assert data["summary"]["net_pnl_contract"] == 70.0
+        assert data["summary"]["net_pnl"] == 1.10  # +2.90 (uncapped runner trail) - 1.80 (-30% SL)
+        assert data["summary"]["net_pnl_contract"] == 110.0
+        # Est. Net (Limit-Mid entry, Bid exit - $2.60/ct fees): (+282.40) + (-187.60) = +94.80
+        assert data["summary"]["estimated_net_pnl_contract"] == 94.80
 
         trades = data["trades"]
         assert len(trades) == 2
         assert trades[0]["strategy"] == "LONG_CALL"
         assert trades[0]["ticker_price_at_alert"] == 5992.0
         assert trades[0]["entry_price"] == 5.00
-        assert trades[0]["exit_price"] == 7.50
-        assert trades[0]["profit_loss"] == 2.50
-        assert trades[0]["profit_loss_pct"] == 50.0
-        assert trades[0]["exit_reason"] == "TAKE_PROFIT"
-        assert trades[0]["entry_time_et"] == "09:05 CST"
-        assert trades[0]["exit_time_et"] == "09:20 CST"
+        assert trades[0]["exit_price"] == 7.90
+        assert trades[0]["profit_loss"] == 2.90
+        assert trades[0]["profit_loss_pct"] == 58.0
+        assert trades[0]["exit_reason"] == "TRAILING_STOP"
+        assert trades[0]["entry_time_et"] == "09:06 CST"
+        assert trades[0]["exit_time_et"] == "09:24 CST"
+        assert trades[0]["estimated_net_pnl_contract"] == 282.40
+        assert trades[0]["max_risk_contract"] == 500.0
         assert trades[0]["conviction_score"] >= 70
         assert len(trades[0]["signal_reasons"]) >= 1
         assert trades[0]["regime"] == "TREND_VOLATILE"
@@ -546,6 +557,8 @@ def test_long_otm_backtest_endpoint_returns_only_long_calls_and_puts(tmp_path: P
         assert trades[1]["exit_price"] == 3.20
         assert trades[1]["profit_loss"] == -1.80
         assert trades[1]["exit_reason"] == "STOP_LOSS"
+        assert trades[1]["estimated_net_pnl_contract"] == -187.60
+        assert trades[1]["max_risk_contract"] == 500.0
         assert trades[1]["conviction_score"] >= 70
 
         # Verify chart candles, indicators, session levels, and trade epoch/spot coordinates
@@ -557,6 +570,15 @@ def test_long_otm_backtest_endpoint_returns_only_long_calls_and_puts(tmp_path: P
             assert t["entry_epoch"] > 0
             assert t["exit_epoch"] >= t["entry_epoch"]
             assert t["exit_spot"] > 0.0
+
+        # POS_GEX_ONLY (default) strictly blocks negative-GEX sessions -> 0 trades
+        resp_pos = client.post(
+            "/api/backtest/long-otm",
+            json={"ticker": "SPX", "date": "2026-11-25", "interval": "1m"},
+        )
+        assert resp_pos.status_code == 200, resp_pos.text
+        assert resp_pos.json()["regime_mode"] == "POS_GEX_ONLY"
+        assert resp_pos.json()["summary"]["total_trades"] == 0
 
         # Confirm zero writes to live SQLite tables
         assert client.get("/api/positions").json() == []
@@ -737,13 +759,13 @@ def test_simulation_uses_option_list_expirations_to_skip_holidays(tmp_path: Path
 
 
 class _DisciplineCheckThetaClient(_FakeThetaClient):
-    """Tests single-position enforcement (no strike ladders), 15m post-SL cooldown, and 15:15 ET cutoff."""
+    """Tests single-position enforcement (no strike ladders), 15m post-SL cooldown, and 12:00 ET (11:00 CST) cutoff."""
 
     @staticmethod
     def _specs() -> list[tuple[str, float, float]]:
         # 20 bars warmup -> 10:05 open LONG_CALL 6005 C -> 10:06 would open 6010 C (must block single-pos)
-        # -> 10:10 stops out (-35% SL) -> 10:15/10:20 signals inside 15m cooldown (blocked!)
-        # -> 15:20 after 15:15 cutoff (blocked!)
+        # -> 10:10 stops out (-30% SL) -> 10:18 signal inside 15m cooldown (blocked!)
+        # -> 12:05 after 12:00 ET (11:00 CST) cutoff (blocked!)
         return [
             ("09:42", 5985.0, 5985.0),
             ("09:43", 5985.0, 5985.0),
@@ -769,7 +791,7 @@ class _DisciplineCheckThetaClient(_FakeThetaClient):
             ("10:06", 5992.0, 5993.5),  # 6010 C is eligible, but 6005 C is STILL OPEN -> must block!
             ("10:10", 5990.0, 5988.0),  # 6005 C hits SL @ 3.10 -> triggers 15m cooldown (until 10:25)
             ("10:18", 5989.0, 5994.0),  # Strong bullish move inside cooldown -> must block!
-            ("15:20", 5990.0, 5995.0),  # Strong bullish move after 15:15 ET cutoff -> must block!
+            ("12:05", 5990.0, 5995.0),  # Strong bullish move after 12:00 ET (11:00 CST) cutoff -> must block!
         ]
 
     def index_history_ohlc(self, symbol: str, start_date: date, end_date: date, interval: str = "1m", **kwargs) -> pl.DataFrame:
@@ -779,8 +801,8 @@ class _DisciplineCheckThetaClient(_FakeThetaClient):
             {
                 "timestamp": [f"{d}T{t}:00.000" for t, _, _ in specs],
                 "open": [o for _, o, _ in specs],
-                "high": [max(o, c) + 1.0 for _, o, c in specs],
-                "low": [min(o, c) - 1.0 for _, o, c in specs],
+                "high": [max(o, c) + 2.0 for _, o, c in specs],
+                "low": [min(o, c) - 2.0 for _, o, c in specs],
                 "close": [c for _, _, c in specs],
             }
         )
@@ -798,13 +820,14 @@ class _DisciplineCheckThetaClient(_FakeThetaClient):
             return pl.DataFrame()
         d = date.isoformat()
         specs = self._specs()
+        chain_times = sorted({t for t, _, _ in specs} | {"10:06", "10:07", "10:11", "10:19", "12:06"})
         rows: list[dict] = []
-        for t_str, _, _ in specs:
+        for t_str in chain_times:
             ts = f"{d}T{t_str}:00.000"
-            c_6005_mid = 3.10 if t_str == "10:10" else (5.00 if t_str == "10:05" else 4.80)
-            c_6005_delta = 0.28 if t_str == "10:05" else (0.16 if t_str == "10:10" else 0.19)
-            c_6010_mid = 5.00 if t_str in ("10:06", "10:18", "15:20") else 3.50
-            c_6010_delta = 0.28 if t_str in ("10:06", "10:18", "15:20") else 0.18
+            c_6005_mid = 3.10 if t_str == "10:11" else (5.00 if t_str == "10:06" else 4.80)
+            c_6005_delta = 0.28 if t_str == "10:06" else (0.16 if t_str == "10:11" else 0.19)
+            c_6010_mid = 5.00 if t_str in ("10:07", "10:19", "12:06") else 3.50
+            c_6010_delta = 0.28 if t_str in ("10:07", "10:19", "12:06") else 0.18
             contracts = [
                 (5940.0, "put", 1.50, 1.60, -0.12, 0.008, 0.16),
                 (5980.0, "put", 8.0, 8.2, -0.45, 0.010, 0.16),
@@ -920,14 +943,15 @@ class _PanicAndTwoLossThetaClient(_FakeThetaClient):
     def index_history_price(self, symbol: str, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
         d = date.isoformat()
         specs = self._specs()
-        # VIX1D >= 30 triggers Adaptive Panic Mode; slight easing at entry confirms vix1d_change < 0
+        price_times = sorted({t for t, _, _ in specs} | {"10:07", "10:11", "10:31", "10:35", "10:56"})
+        # VIX1D >= 30 triggers Adaptive Panic Mode; slight easing at bar close confirms vix1d_change < 0
         vals = (
-            [34.0] * len(specs)
+            [34.0] * len(price_times)
             if symbol == "VIX"
-            else [31.5 if t in ("10:06", "10:30", "10:55") else 32.0 for t, _, _ in specs]
+            else [31.5 if t in ("10:07", "10:31", "10:56") else 32.0 for t in price_times]
         )
         return pl.DataFrame(
-            {"timestamp": [f"{d}T{t}:00.000" for t, _, _ in specs], "price": vals}
+            {"timestamp": [f"{d}T{t}:00.000" for t in price_times], "price": vals}
         )
 
     def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
@@ -935,14 +959,15 @@ class _PanicAndTwoLossThetaClient(_FakeThetaClient):
             return pl.DataFrame()
         d = date.isoformat()
         specs = self._specs()
+        chain_times = sorted({t for t, _, _ in specs} | {"10:07", "10:11", "10:31", "10:35", "10:56"})
         rows: list[dict] = []
-        for t_str, _, _ in specs:
+        for t_str in chain_times:
             ts = f"{d}T{t_str}:00.000"
-            c_6005_mid = 2.70 if t_str == "10:10" else (5.00 if t_str == "10:06" else 4.20)
-            c_6005_delta = 0.29 if t_str == "10:06" else 0.16
-            c_6010_mid = 2.65 if t_str == "10:34" else (5.00 if t_str in ("10:30", "10:55") else 4.20)
-            c_6010_delta = 0.29 if t_str in ("10:30", "10:55") else 0.16
-            put_25_iv = 0.16 if t_str in ("10:06", "10:30", "10:55") else 0.22
+            c_6005_mid = 2.70 if t_str == "10:11" else (5.00 if t_str == "10:07" else 4.20)
+            c_6005_delta = 0.29 if t_str == "10:07" else 0.16
+            c_6010_mid = 2.65 if t_str == "10:35" else (5.00 if t_str in ("10:31", "10:56") else 4.20)
+            c_6010_delta = 0.29 if t_str in ("10:31", "10:56") else 0.16
+            put_25_iv = 0.16 if t_str in ("10:07", "10:31", "10:56") else 0.22
             contracts = [
                 (5940.0, "put", 1.50, 1.60, -0.12, 0.008, 0.17),
                 (5965.0, "put", 2.20, 2.30, -0.28, 0.006, put_25_iv),
@@ -1002,8 +1027,8 @@ def test_long_otm_backtest_adaptive_panic_and_two_loss_halt(tmp_path: Path) -> N
         assert data["trades"][0]["panic_mode"] is True
         assert data["trades"][0]["exit_price"] == 2.70  # -46% triggered -45% widened SL (2.75)
 
-        # 2. SWEET_SPOT_ONLY & CALM_CONTANGO_ONLY both block crisis VIX1D >= 30 sessions -> 0 trades
-        for calm_mode in ("SWEET_SPOT_ONLY", "CALM_CONTANGO_ONLY"):
+        # 2. POS_GEX_ONLY, SWEET_SPOT_ONLY & CALM_CONTANGO_ONLY all block Neg-GEX crisis VIX1D >= 30 sessions -> 0 trades
+        for calm_mode in ("POS_GEX_ONLY", "SWEET_SPOT_ONLY", "CALM_CONTANGO_ONLY"):
             resp_calm = client.post(
                 "/api/backtest/long-otm",
                 json={"ticker": "SPX", "date": "2026-11-25", "interval": "1m", "regime_mode": calm_mode},
@@ -1039,17 +1064,25 @@ def test_calm_contango_only_allows_pos_gex_breakouts_unlike_trend_volatile(tmp_p
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _PosGexCalmBreakoutThetaClient())
     app = create_app(settings, sim_loader=loader)
     with TestClient(app) as client:
-        # Default regime_mode (CALM_CONTANGO_ONLY) captures POS_GEX + CALM_CONTANGO breakouts
-        resp_calm = client.post(
+        # Default regime_mode (POS_GEX_ONLY) captures POS_GEX + CALM_CONTANGO breakouts
+        resp_default = client.post(
             "/api/backtest/long-otm",
             json={"ticker": "SPX", "date": "2026-11-25", "interval": "1m"},
         )
+        assert resp_default.status_code == 200, resp_default.text
+        data_default = resp_default.json()
+        assert data_default["regime_mode"] == "POS_GEX_ONLY"
+        assert data_default["summary"]["total_trades"] == 2
+        assert data_default["trades"][0]["regime"] == "MEAN_REVERSION"
+        assert data_default["trades"][0]["sub_regime"] == "POS_GEX + CALM_CONTANGO"
+
+        # Explicit CALM_CONTANGO_ONLY also captures POS_GEX + CALM_CONTANGO breakouts
+        resp_calm = client.post(
+            "/api/backtest/long-otm",
+            json={"ticker": "SPX", "date": "2026-11-25", "interval": "1m", "regime_mode": "CALM_CONTANGO_ONLY"},
+        )
         assert resp_calm.status_code == 200, resp_calm.text
-        data_calm = resp_calm.json()
-        assert data_calm["regime_mode"] == "CALM_CONTANGO_ONLY"
-        assert data_calm["summary"]["total_trades"] == 2
-        assert data_calm["trades"][0]["regime"] == "MEAN_REVERSION"
-        assert data_calm["trades"][0]["sub_regime"] == "POS_GEX + CALM_CONTANGO"
+        assert resp_calm.json()["summary"]["total_trades"] == 2
 
         # TREND_VOLATILE_ONLY and SWEET_SPOT_ONLY ignore POS_GEX + CALM_CONTANGO -> 0 trades
         for restricted in ("TREND_VOLATILE_ONLY", "SWEET_SPOT_ONLY"):
@@ -1074,8 +1107,8 @@ class _TslaEquityThetaClient(_FakeThetaClient):
             {
                 "timestamp": [f"{d}T{t}:00.000" for t in times],
                 "open": opens,
-                "high": [max(o, c) + 0.6 for o, c in zip(opens, closes)],
-                "low": [min(o, c) - 0.6 for o, c in zip(opens, closes)],
+                "high": [max(o, c) + 1.0 for o, c in zip(opens, closes)],
+                "low": [min(o, c) - 1.0 for o, c in zip(opens, closes)],
                 "close": closes,
             }
         )
@@ -1095,11 +1128,11 @@ class _TslaEquityThetaClient(_FakeThetaClient):
         if expiration != date_cls(2026, 11, 27):
             return pl.DataFrame()
         d = date.isoformat()
-        times = [f"09:{m:02d}" for m in range(40, 60)] + ["10:00", "10:02", "10:04", "10:06", "10:15"]
+        times = [f"09:{m:02d}" for m in range(40, 60)] + ["10:00", "10:02", "10:04", "10:06", "10:07", "10:15", "10:16"]
         rows: list[dict] = []
         for t in times:
-            c_350_mid = 4.60 if t == "10:15" else (3.00 if t == "10:06" else 2.40)
-            c_350_delta = 0.42 if t == "10:15" else (0.29 if t == "10:06" else 0.21)
+            c_350_mid = 4.60 if t == "10:16" else (3.00 if t == "10:07" else 2.40)
+            c_350_delta = 0.42 if t == "10:16" else (0.29 if t == "10:07" else 0.21)
             for strike, right, bid, ask, delta, gamma, iv in (
                 (330.0, "put", 1.50, 1.58, -0.15, 0.02, 0.50),
                 (340.0, "put", 4.90, 5.05, -0.45, 0.03, 0.48),
@@ -1189,8 +1222,8 @@ class _TslaPutCallParityClient(_TslaEquityThetaClient):
 
         et = _ZI("America/New_York")
         d = date.isoformat()
-        times = [f"09:{m:02d}" for m in range(40, 60)] + ["10:00", "10:02", "10:04", "10:06", "10:15"]
-        spots = [340.0 + (0.6 if i % 2 == 0 else -0.6) for i in range(20)] + [340.4, 340.9, 341.4, 342.1, 345.5]
+        times = [f"09:{m:02d}" for m in range(40, 60)] + ["10:00", "10:02", "10:04", "10:06", "10:07", "10:15", "10:16"]
+        spots = [340.0 + (0.6 if i % 2 == 0 else -0.6) for i in range(20)] + [340.4, 340.9, 341.4, 342.1, 342.1, 345.5, 345.5]
         exp_close = _dt(2026, 11, 27, 16, 0, 0, tzinfo=et)
 
         rows: list[dict] = []
@@ -1227,8 +1260,8 @@ class _TslaPutCallParityClient(_TslaEquityThetaClient):
                     }
                 )
 
-            c_350_mid = 4.60 if t == "10:15" else (3.00 if t == "10:06" else 2.40)
-            c_350_delta = 0.42 if t == "10:15" else (0.29 if t == "10:06" else 0.21)
+            c_350_mid = 4.60 if t == "10:16" else (3.00 if t == "10:07" else 2.40)
+            c_350_delta = 0.42 if t == "10:16" else (0.29 if t == "10:07" else 0.21)
             rows.append(
                 {
                     "timestamp": f"{d}T{t}:00.000",
@@ -1262,7 +1295,7 @@ def test_tsla_backtest_derives_price_via_put_call_parity_when_stock_ohlc_denied(
         assert resp.status_code == 200, resp.text
         data = resp.json()
         assert data["ticker"] == "TSLA"
-        assert len(data["candles"]) == 25
+        assert len(data["candles"]) == 26
         # Put-Call Parity reconstruction accurately recovers oscillating 340.6 -> 345.5 TSLA prices
         assert abs(data["candles"][0]["close"] - 340.6) < 0.15
         assert abs(data["candles"][-1]["close"] - 345.5) < 0.15
@@ -1344,8 +1377,8 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         assert day_events[1]["day"]["status"] == "skipped"
         assert day_events[2]["day"]["status"] == "ok"
         assert day_events[2]["day"]["total_trades"] == 2
-        # Cumulative P&L carries cleanly across sessions (+0.70 per session -> +1.40 total)
-        assert day_events[2]["day"]["cumulative_pnl"] == 1.40
+        # Cumulative P&L carries cleanly across sessions (+1.10 per session -> +2.20 total)
+        assert day_events[2]["day"]["cumulative_pnl"] == 2.20
         assert day_events[0]["trades"][0]["trade_date"] == "2026-11-25"
         assert day_events[0]["trades"][0]["regime"] == "TREND_VOLATILE"
         assert day_events[0]["trades"][0]["sub_regime"] == "NEG_GEX + CALM_CONTANGO"
@@ -1359,14 +1392,15 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         assert summary["total_trades"] == 4
         assert summary["wins"] == 2
         assert summary["losses"] == 2
-        assert summary["net_pnl"] == 1.40
-        assert summary["net_pnl_contract"] == 140.0
+        assert summary["net_pnl"] == 2.20
+        assert summary["net_pnl_contract"] == 220.0
+        assert summary["estimated_net_pnl_contract"] == 189.60
 
         breakdown = complete_ev["regime_breakdown"]
         assert len(breakdown) == 1
         assert breakdown[0]["sub_regime"] == "NEG_GEX + CALM_CONTANGO"
         assert breakdown[0]["trades"] == 4
-        assert breakdown[0]["net_pnl"] == 1.40
+        assert breakdown[0]["net_pnl"] == 2.20
 
 
 class _SpySubMinuteThetaClient(_FakeThetaClient):
@@ -1496,20 +1530,26 @@ def test_loader_5s_point_in_time_alignment_and_strike_range(tmp_path: Path) -> N
 
 
 class _Hybrid5sBacktestClient(_FakeLongOtmThetaClient):
-    """Fake client where 6005 C hits +50% TP at 10:06:15 intra-minute (5s) then pulls back by 10:07:00 (1m)."""
+    """Fake client where 6005 C spikes to $8.00 (+60%, arming +45% trail) at 10:06:15 then pulls back to $6.20 (TRAILING_STOP) at 10:06:30."""
 
     def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
         df = super().option_history_greeks_all(symbol, expiration, interval=interval, date=date, **kwargs)
         if df.is_empty():
             return df
-        # Remove the 10:20 1m TP spike so PURE_1M misses the intra-minute TP completely
+        # Remove the 10:21 & 10:24 bar-close 1m trail spike so PURE_1M misses the intra-minute move completely
         d = date.isoformat()
         return df.with_columns(
-            pl.when((pl.col("timestamp") == f"{d}T10:20:00.000") & (pl.col("strike") == 6005.0))
+            pl.when(
+                pl.col("timestamp").is_in([f"{d}T10:21:00.000", f"{d}T10:24:00.000"])
+                & (pl.col("strike") == 6005.0)
+            )
             .then(4.15)
             .otherwise(pl.col("bid"))
             .alias("bid"),
-            pl.when((pl.col("timestamp") == f"{d}T10:20:00.000") & (pl.col("strike") == 6005.0))
+            pl.when(
+                pl.col("timestamp").is_in([f"{d}T10:21:00.000", f"{d}T10:24:00.000"])
+                & (pl.col("strike") == 6005.0)
+            )
             .then(4.25)
             .otherwise(pl.col("ask"))
             .alias("ask"),
@@ -1521,12 +1561,13 @@ class _Hybrid5sBacktestClient(_FakeLongOtmThetaClient):
             return pl.DataFrame(
                 {
                     "timestamp": [
-                        f"{d}T10:05:30.000",
-                        f"{d}T10:06:15.000",  # +56% intra-minute TP spike ($7.80 mid -> capped at $7.50 TP)
+                        f"{d}T10:06:05.000",
+                        f"{d}T10:06:15.000",  # +60% intra-minute spike ($8.00 -> arms trail @ max(6.00, 6.40) = $6.40)
+                        f"{d}T10:06:30.000",  # Pulls back to $6.20 <= $6.40 -> triggers TRAILING_STOP!
                         f"{d}T10:07:00.000",
                     ],
-                    "bid": [5.10, 7.75, 4.90],
-                    "ask": [5.20, 7.85, 5.00],
+                    "bid": [5.10, 7.95, 6.15, 4.90],
+                    "ask": [5.20, 8.05, 6.25, 5.00],
                 }
             )
         return pl.DataFrame()
@@ -1543,7 +1584,7 @@ def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _Hybrid5sBacktestClient())
     app = create_app(settings, sim_loader=loader)
     with TestClient(app) as client:
-        # 1. PURE_1M misses the 10:06:15 intra-minute TP spike
+        # 1. PURE_1M misses the 10:06:15/10:06:30 intra-minute runner & trailing stop
         pure_res = client.post(
             "/api/backtest/long-otm",
             json={
@@ -1557,9 +1598,9 @@ def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None
         assert pure_res.status_code == 200, pure_res.text
         pure_data = pure_res.json()
         assert pure_data["execution_mode"] == "PURE_1M"
-        assert pure_data["summary"]["tp_hits"] == 0
+        assert pure_data["summary"]["trailing_stops"] == 0
 
-        # 2. HYBRID catches the 10:06:15 real 5s TP spike (capped at $7.50) -> profit +$2.50 (+50%)
+        # 2. HYBRID catches the 10:06:15 spike & 10:06:30 real 5s TRAILING_STOP at $6.20 -> profit +$1.20 (+24%)
         hyb_res = client.post(
             "/api/backtest/long-otm",
             json={
@@ -1573,13 +1614,14 @@ def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None
         assert hyb_res.status_code == 200, hyb_res.text
         hyb_data = hyb_res.json()
         assert hyb_data["execution_mode"] == "HYBRID"
-        assert hyb_data["summary"]["tp_hits"] == 1
+        assert hyb_data["summary"]["trailing_stops"] == 1
         call_trade = next(t for t in hyb_data["trades"] if t["contract"] == "SPX 6005 C")
-        assert call_trade["exit_reason"] == "TAKE_PROFIT"
-        assert call_trade["exit_price"] == 7.5
-        assert call_trade["profit_loss"] == 2.5
+        assert call_trade["exit_reason"] == "TRAILING_STOP"
+        assert call_trade["exit_price"] == 6.2
+        assert call_trade["profit_loss"] == 1.2
+        assert call_trade["estimated_net_pnl_contract"] == 112.4  # (6.15 - 5.00)*100 - 2.60
 
-        # 3. Range stream forwards execution_mode="HYBRID" and emits the same TP trade
+        # 3. Range stream forwards execution_mode="HYBRID" and emits the same TRAILING_STOP trade
         range_res = client.post(
             "/api/backtest/long-otm/range-stream",
             json={
@@ -1596,6 +1638,214 @@ def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None
         assert events[0]["type"] == "start"
         assert events[0]["execution_mode"] == "HYBRID"
         day_ev = next(e for e in events if e["type"] == "day")
-        assert day_ev["trades"][0]["exit_reason"] == "TAKE_PROFIT"
-        assert day_ev["trades"][0]["exit_price"] == 7.5
+        assert day_ev["trades"][0]["exit_reason"] == "TRAILING_STOP"
+        assert day_ev["trades"][0]["exit_price"] == 6.2
+
+
+def test_thetadata_loader_1m_close_time_alignment_prevents_lookahead(tmp_path: Path) -> None:
+    """Consecutive 1m OHLC bar [10:09..10:10) must pair with close-time chain/VIX at 10:10, never 10:09."""
+    from datetime import datetime as _dt, timezone as _tz
+    from zoneinfo import ZoneInfo as _ZI
+    import asyncio as _asyncio
+
+    class _LookaheadAuditClient(_FakeThetaClient):
+        def index_history_ohlc(self, symbol: str, start_date: date, end_date: date, interval: str = "1m", **kwargs) -> pl.DataFrame:
+            d = start_date.isoformat()
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T10:09:00.000", f"{d}T10:10:00.000"],
+                    "open": [7406.85, 7408.63],
+                    "high": [7408.55, 7413.92],
+                    "low": [7405.67, 7408.46],
+                    "close": [7408.55, 7413.89],
+                }
+            )
+
+        def index_history_price(self, symbol: str, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+            d = date.isoformat()
+            vals = [18.74, 18.76] if symbol == "VIX" else [10.40, 10.44]
+            return pl.DataFrame({"timestamp": [f"{d}T10:09:00.000", f"{d}T10:10:00.000"], "price": vals})
+
+        def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+            if expiration != date:
+                return pl.DataFrame()
+            d = date.isoformat()
+            return pl.DataFrame(
+                [
+                    {"timestamp": f"{d}T10:09:00.000", "strike": 7420.0, "right": "call", "bid": 5.90, "ask": 6.00, "delta": 0.32, "gamma": 0.01, "implied_vol": 0.14},
+                    {"timestamp": f"{d}T10:10:00.000", "strike": 7420.0, "right": "call", "bid": 6.80, "ask": 6.90, "delta": 0.35, "gamma": 0.01, "implied_vol": 0.14},
+                ]
+            )
+
+        def option_history_open_interest(self, symbol: str, expiration: date, date: date = None, **kwargs) -> pl.DataFrame:
+            return pl.DataFrame({"strike": [7420.0], "right": ["call"], "open_interest": [1000.0]}) if expiration == date else pl.DataFrame()
+
+    settings = Settings(
+        thetadata_api_key="test-key",
+        mock_mode=True,
+        database_path=str(tmp_path / "sim_align.db"),
+        thetadata_cache_dir=str(tmp_path / "cache_align"),
+    )
+    loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _LookaheadAuditClient())
+    ds = _asyncio.run(loader.load_day("SPX", "2026-12-02", "1m"))
+
+    et = _ZI("America/New_York")
+    open_1009_epoch = int(_dt(2026, 12, 2, 10, 9, 0, tzinfo=et).astimezone(_tz.utc).timestamp())
+    close_1010_epoch = int(_dt(2026, 12, 2, 10, 10, 0, tzinfo=et).astimezone(_tz.utc).timestamp())
+
+    # Trailing 10:10 OHLC bar is excluded because its 10:11 close snapshot does not exist yet
+    assert len(ds.bars) == 1
+    b0 = ds.bars[0]
+    assert b0.candle.time == open_1009_epoch
+    assert int(b0.timestamp_utc.timestamp()) == close_1010_epoch
+    assert b0.spot == 7408.55
+    assert b0.vix == 18.76
+    assert b0.vix1d == 10.44
+    call_mid = float(b0.chain.filter(pl.col("strike") == 7420.0).select("mid").item())
+    assert call_mid == 6.85
+
+
+def test_iron_condor_backtest_and_range_stream_cash_settlement(tmp_path: Path) -> None:
+    """2-tranche 0DTE Iron Condor backtest & range stream fire Morning/Afternoon tranches, skip FOMC, and settle at 15:00 CST."""
+
+    class _IronCondorThetaClient(_FakeThetaClient):
+        # Consecutive pairs so 1m close-time alignment produces bars at 10:45 ET (09:45 CST),
+        # 13:45 ET (12:45 CST), and 16:00 ET (15:00 CST).
+        _TIMESTAMPS = ["10:44", "10:45", "13:44", "13:45", "15:59", "16:00"]
+
+        def index_history_ohlc(self, symbol: str, start_date: date, end_date: date, interval: str = "1m", **kwargs) -> pl.DataFrame:
+            d = start_date.isoformat()
+            # Settle at 6905.0 (cleanly inside both tranches' short strikes -> full credit win)
+            closes = [6900.0, 6900.0, 6902.0, 6902.0, 6905.0, 6905.0]
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T{t}:00.000" for t in self._TIMESTAMPS],
+                    "open": closes,
+                    "high": [c + 1.0 for c in closes],
+                    "low": [c - 1.0 for c in closes],
+                    "close": closes,
+                }
+            )
+
+        def index_history_price(self, symbol: str, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+            d = date.isoformat()
+            val = 18.0 if symbol == "VIX" else 14.0  # Calm contango (VIX1D < VIX & < 26)
+            return pl.DataFrame(
+                {
+                    "timestamp": [f"{d}T{t}:00.000" for t in self._TIMESTAMPS],
+                    "price": [val] * len(self._TIMESTAMPS),
+                }
+            )
+
+        def option_history_greeks_all(self, symbol: str, expiration: date, interval: str = "1m", date: date = None, **kwargs) -> pl.DataFrame:
+            if expiration != date:
+                return pl.DataFrame()
+            d = date.isoformat()
+            rows: list[dict] = []
+            for t in self._TIMESTAMPS:
+                # Provide 10-wide wings matching Morning (0.10-0.15Δ) & Afternoon (0.12-0.18Δ)
+                for strike, right, bid, ask, delta in (
+                    (6850.0, "put", 0.75, 0.85, -0.07),
+                    (6860.0, "put", 1.45, 1.55, -0.13),
+                    (6940.0, "call", 1.30, 1.40, 0.13),
+                    (6950.0, "call", 0.65, 0.75, 0.06),
+                ):
+                    rows.append(
+                        {
+                            "timestamp": f"{d}T{t}:00.000",
+                            "strike": strike,
+                            "right": right,
+                            "bid": bid,
+                            "ask": ask,
+                            "delta": delta,
+                            "gamma": 0.002,
+                            "implied_vol": 0.16,
+                        }
+                    )
+            return pl.DataFrame(rows)
+
+        def option_history_open_interest(self, symbol: str, expiration: date, date: date = None, **kwargs) -> pl.DataFrame:
+            if expiration != date:
+                return pl.DataFrame()
+            return pl.DataFrame(
+                {
+                    "strike": [6850.0, 6860.0, 6940.0, 6950.0],
+                    "right": ["put", "put", "call", "call"],
+                    "open_interest": [1500.0, 2000.0, 2000.0, 1500.0],
+                }
+            )
+
+    settings = Settings(
+        thetadata_api_key="test-key",
+        mock_mode=True,
+        database_path=str(tmp_path / "sim_ic.db"),
+        thetadata_cache_dir=str(tmp_path / "cache_ic"),
+    )
+    loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _IronCondorThetaClient())
+    app = create_app(settings, sim_loader=loader)
+
+    with TestClient(app) as client:
+        # 1. Normal non-FOMC session fires both Morning & Afternoon tranches -> full credit win at EXPIRATION
+        res = client.post(
+            "/api/backtest/long-otm",
+            json={
+                "ticker": "SPX",
+                "date": "2026-02-10",
+                "interval": "1m",
+                "regime_mode": "CALM_CONTANGO_ONLY",
+                "strategy_mode": "IRON_CONDOR",
+            },
+        )
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["strategy_mode"] == "IRON_CONDOR"
+        assert data["summary"]["total_trades"] == 2
+        assert data["summary"]["wins"] == 2
+        assert data["summary"]["net_pnl"] == 2.70  # 1.35 * 2
+        assert data["summary"]["net_pnl_contract"] == 270.0
+        # Est net per tranche: limit credit 1.25 * 100 - 5.20 = 119.80 -> 2 tranches = 239.60
+        assert data["summary"]["estimated_net_pnl_contract"] == 239.60
+        for row in data["trades"]:
+            assert row["strategy"] == "IRON_CONDOR"
+            assert row["exit_reason"] == "EXPIRATION"
+            assert row["exit_price"] == 0.0
+            assert row["profit_loss"] == 1.35
+            assert row["estimated_net_pnl_contract"] == 119.80
+
+        # 2. FOMC decision day (2026-01-28) must skip completely (0 trades)
+        fomc_res = client.post(
+            "/api/backtest/long-otm",
+            json={
+                "ticker": "SPX",
+                "date": "2026-01-28",
+                "interval": "1m",
+                "regime_mode": "CALM_CONTANGO_ONLY",
+                "strategy_mode": "IRON_CONDOR",
+            },
+        )
+        assert fomc_res.status_code == 200, fomc_res.text
+        assert fomc_res.json()["summary"]["total_trades"] == 0
+
+        # 3. Range stream emits strategy_mode="IRON_CONDOR" & aggregates estimated_net_pnl_contract
+        range_res = client.post(
+            "/api/backtest/long-otm/range-stream",
+            json={
+                "ticker": "SPX",
+                "start_date": "2026-02-10",
+                "end_date": "2026-02-10",
+                "interval": "1m",
+                "regime_mode": "CALM_CONTANGO_ONLY",
+                "strategy_mode": "IRON_CONDOR",
+            },
+        )
+        assert range_res.status_code == 200, range_res.text
+        events = [json.loads(line) for line in range_res.text.splitlines() if line.strip()]
+        assert events[0]["type"] == "start"
+        assert events[0]["strategy_mode"] == "IRON_CONDOR"
+        complete_ev = next(e for e in events if e["type"] == "complete")
+        assert complete_ev["summary"]["total_trades"] == 2
+        assert complete_ev["summary"]["net_pnl_contract"] == 270.0
+        assert complete_ev["summary"]["estimated_net_pnl_contract"] == 239.60
+
+
 

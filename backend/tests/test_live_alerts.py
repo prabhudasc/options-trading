@@ -42,6 +42,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "telegram_chat_id": "",
         "long_otm_min_warmup_bars": 20,
         "long_otm_min_conviction_score": 70,
+        "live_alert_strategy_mode": "LONG_OTM",
     }
     defaults.update(overrides)
     return Settings(**defaults)
@@ -87,7 +88,9 @@ def test_is_active_live_session_cst_boundaries() -> None:
 
 def test_live_alert_engine_lifecycle_tp_cap_and_session_gates(tmp_path: Path) -> None:
     async def _run() -> None:
-        settings = _make_settings(tmp_path, long_otm_entry_start_et="10:05")
+        settings = _make_settings(
+            tmp_path, long_otm_entry_start_et="10:05", long_otm_take_profit_multiplier=1.50
+        )
         db = Database(settings.resolved_database_path)
         await db.init()
         blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
@@ -420,7 +423,7 @@ class _FakeSimulatedLiveAlertsLoader:
 
 
 def test_simulated_live_alerts_replay_progression_and_isolation(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = _make_settings(tmp_path, long_otm_take_profit_multiplier=1.50)
     fake_loader = _FakeSimulatedLiveAlertsLoader()
     app = create_app(settings, sim_loader=fake_loader)  # type: ignore[arg-type]
 
@@ -547,7 +550,7 @@ class _Fake5sLiveParityLoader:
 
 
 def test_simulated_live_alerts_5s_live_parity_intrabar_tp_and_mid_minute_entry(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = _make_settings(tmp_path, long_otm_take_profit_multiplier=1.50)
     app = create_app(settings, sim_loader=_Fake5sLiveParityLoader())  # type: ignore[arg-type]
 
     with TestClient(app) as client:
@@ -650,7 +653,7 @@ class _Fake5sWithRealQuotesLoader:
 
 
 def test_simulated_live_alerts_5s_real_contract_quotes_and_intrabar_high_tp(tmp_path: Path) -> None:
-    settings = _make_settings(tmp_path)
+    settings = _make_settings(tmp_path, long_otm_take_profit_multiplier=1.50)
     app = create_app(settings, sim_loader=_Fake5sWithRealQuotesLoader())  # type: ignore[arg-type]
 
     with TestClient(app) as client:
@@ -706,7 +709,8 @@ def test_live_tick_recorder_and_exact_recorded_live_replay(tmp_path: Path) -> No
                 else:
                     spot_px = round(5985.60 + (i - 14) * 0.60, 2)
                 vix1d_px = round(14.5 - i * 0.04, 2)
-                call_mid = 7.20 if i >= 26 else 4.00
+                # Bar 26 spikes +80% ($7.20, arms +45% C6-SL30 trail @ $5.76); bar 27 pulls back to $5.60 -> TRAILING_STOP
+                call_mid = 7.20 if i == 26 else (5.60 if i >= 27 else 4.00)
                 snap = RawMarketSnapshot(
                     ticker="SPX",
                     timestamp=ts_utc,
@@ -923,6 +927,7 @@ def test_live_alert_execution_modes_hybrid_pure1m_and_api_toggle(tmp_path: Path)
             tmp_path,
             long_otm_entry_start_et="10:05",
             long_otm_cooldown_tp_minutes=5,
+            long_otm_take_profit_multiplier=1.50,
         )
         db = Database(settings.resolved_database_path)
         await db.init()
@@ -959,7 +964,7 @@ def test_live_alert_execution_modes_hybrid_pure1m_and_api_toggle(tmp_path: Path)
             assert await db.get_live_alerts(trade_date=trade_date_str) == []
 
             # Feed a strong bullish rally inside minute 21 (9:26 CST): must NOT fire mid-minute in HYBRID!
-            for sec, spot_px in ((0, 5982.0), (15, 5984.5), (45, 5986.5)):
+            for sec, spot_px in ((0, 5982.0), (15, 5983.5), (45, 5984.6)):
                 ts = (start_cst + timedelta(minutes=21, seconds=sec)).astimezone(timezone.utc)
                 await engine.process_snapshot(
                     RawMarketSnapshot(
@@ -1112,5 +1117,351 @@ def test_live_alert_execution_modes_hybrid_pure1m_and_api_toggle(tmp_path: Path)
 
         bad = client.post("/api/live-alerts/execution-mode", json={"mode": "INVALID_MODE"})
         assert bad.status_code == 422
+
+
+def test_hybrid_closed_bar_scan_ignores_forming_tick_spot_leak(tmp_path: Path) -> None:
+    """In HYBRID/PURE_1M, closed-bar entry scan must use completed.close, not the next forming tick's spot."""
+    async def _run() -> None:
+        settings = _make_settings(tmp_path, long_otm_entry_start_et="09:45")
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        try:
+            trade_date_str = "2026-12-02"
+            start_cst = datetime(2026, 12, 2, 9, 30, 0, tzinfo=CENTRAL_TZ)
+
+            # Warm up 22 oscillating minutes around 5985.0 so TWAP ~ 5985.0
+            for i in range(22):
+                for sec, offset in ((0, -0.5 if i % 2 else 0.5), (50, 0.5 if i % 2 else -0.5)):
+                    spot_px = 5985.0 + offset
+                    ts = (start_cst + timedelta(minutes=i, seconds=sec)).astimezone(timezone.utc)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=spot_px,
+                            vix=17.0,
+                            vix1d=14.0,
+                            chain=_build_bullish_chain(trade_date_str, spot_px, call_mid=4.0),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+
+            # Bar 22 closes BELOW TWAP (5984.0 -> 5984.8, body +0.8, still < TWAP ~ 5985.0)
+            for sec, spot_px in ((0, 5984.0), (50, 5984.8)):
+                ts = (start_cst + timedelta(minutes=22, seconds=sec)).astimezone(timezone.utc)
+                await engine.process_snapshot(
+                    RawMarketSnapshot(
+                        timestamp=ts,
+                        ticker="SPX",
+                        spot=spot_px,
+                        vix=17.0,
+                        vix1d=13.5,
+                        chain=_build_bullish_chain(trade_date_str, spot_px, call_mid=4.0),
+                        source="THETADATA",
+                    ),
+                    blackout_windows=[],
+                    greeks_tier="all",
+                )
+
+            # Next minute's opening tick (bar 23 @ :04s) spikes to 5995.0 (> TWAP & EMA9/21),
+            # but bar 22's close (5984.8) was BELOW TWAP -> must NOT leak snapshot.spot=5995 into bar 22's scan!
+            rollover_ts = (start_cst + timedelta(minutes=23, seconds=4)).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=rollover_ts,
+                    ticker="SPX",
+                    spot=5995.0,
+                    vix=17.0,
+                    vix1d=13.0,
+                    chain=_build_bullish_chain(trade_date_str, 5995.0, call_mid=4.0),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            assert await db.get_live_alerts(trade_date=trade_date_str) == []
+        finally:
+            await engine.stop()
+            await db.close()
+
+    asyncio.run(_run())
+
+
+def test_live_alert_engine_iron_condor_default_two_tranche_lifecycle_and_api_toggle(tmp_path: Path) -> None:
+    """Startup defaults to IRON_CONDOR, fires 2 tranches, rehydrates without duplicates, settles at 15:00 CST, and supports API toggle."""
+    assert Settings(_env_file=None).live_alert_strategy_mode == "IRON_CONDOR"
+
+    def _ic_chain(exp_str: str) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "expiration": [exp_str] * 4,
+                "strike": [6850.0, 6860.0, 6940.0, 6950.0],
+                "right": ["P", "P", "C", "C"],
+                "bid": [0.75, 1.45, 1.30, 0.65],
+                "ask": [0.85, 1.55, 1.40, 0.75],
+                "mid": [0.80, 1.50, 1.35, 0.70],
+                "delta": [-0.07, -0.13, 0.13, 0.06],
+                "gamma": [0.002] * 4,
+                "iv": [0.16] * 4,
+                "open_interest": [1500.0, 2000.0, 2000.0, 1500.0],
+            }
+        )
+
+    async def _run() -> None:
+        settings = _make_settings(tmp_path, live_alert_strategy_mode="IRON_CONDOR")
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        trade_date_str = "2026-02-10"  # Non-FOMC Tuesday
+        try:
+            assert engine.strategy_mode == "IRON_CONDOR"
+            assert engine.get_status().strategy_mode == "IRON_CONDOR"
+
+            # 1. Morning window (09:45 CST) fires Morning Iron Condor immediately
+            am_ts = datetime(2026, 2, 10, 9, 45, 5, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=am_ts,
+                    ticker="SPX",
+                    spot=6900.0,
+                    vix=18.0,
+                    vix1d=14.0,
+                    chain=_ic_chain(trade_date_str),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            rows = await db.get_live_alerts(trade_date=trade_date_str)
+            assert len(rows) == 1
+            assert rows[0].strategy == "IRON_CONDOR"
+            assert rows[0].status == "OPEN"
+            assert rows[0].entry_price == 1.35
+            assert rows[0].contract == "SPX 6860/6850P · 6940/6950C"
+
+            # 2. Restart engine from SQLite -> must rehydrate & NOT duplicate Morning tranche at 09:46 CST
+            await engine.stop()
+            engine = LiveAlertEngine(
+                settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+            )
+            await engine.start()
+            am2_ts = datetime(2026, 2, 10, 9, 46, 5, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=am2_ts,
+                    ticker="SPX",
+                    spot=6901.0,
+                    vix=18.0,
+                    vix1d=14.0,
+                    chain=_ic_chain(trade_date_str),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            assert len(await db.get_live_alerts(trade_date=trade_date_str)) == 1
+
+            # 3. Afternoon window (12:45 CST) fires second tranche concurrently (both OPEN)
+            pm_ts = datetime(2026, 2, 10, 12, 45, 5, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=pm_ts,
+                    ticker="SPX",
+                    spot=6902.0,
+                    vix=18.5,
+                    vix1d=19.0,  # Afternoon allows non-crisis VIX1D < 30 even if inverted
+                    chain=_ic_chain(trade_date_str),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            rows_pm = await db.get_live_alerts(trade_date=trade_date_str)
+            assert len(rows_pm) == 2
+            assert all(r.status == "OPEN" for r in rows_pm)
+
+            # 4. 15:00 CST cash settlement closes BOTH tranches at partial put breach (spot=6857 -> payout=3.00)
+            close_ts = datetime(2026, 2, 10, 15, 0, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=close_ts,
+                    ticker="SPX",
+                    spot=6857.0,
+                    vix=19.0,
+                    vix1d=18.0,
+                    chain=_ic_chain(trade_date_str),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            settled = await db.get_live_alerts(trade_date=trade_date_str)
+            assert len(settled) == 2
+            for row in settled:
+                assert row.status == "CLOSED"
+                assert row.exit_reason == "EXPIRATION"
+                assert row.exit_price == 3.0
+                # Credit 1.35 - 3.00 payout = -1.65 (-$165/ct), max_risk = 10.0 - 1.35 = 8.65 -> -19.1%
+                assert row.profit_loss == -1.65
+                assert row.profit_loss_contract == -165.0
+                assert row.profit_loss_pct == -19.1
+        finally:
+            await engine.stop()
+            await db.close()
+
+    asyncio.run(_run())
+
+    # REST API strategy-mode toggle test
+    app = create_app(
+        _make_settings(
+            tmp_path,
+            database_path=str(tmp_path / "api_strat_test.db"),
+            live_alert_strategy_mode="IRON_CONDOR",
+        )
+    )
+    with TestClient(app) as client:
+        snap = client.get("/api/live-alerts")
+        assert snap.status_code == 200
+        assert snap.json()["status"]["strategy_mode"] == "IRON_CONDOR"
+
+        for target in ("LONG_OTM", "IRON_CONDOR"):
+            res = client.post("/api/live-alerts/strategy-mode", json={"mode": target})
+            assert res.status_code == 200
+            assert res.json()["strategy_mode"] == target
+            assert client.get("/api/live-alerts").json()["status"]["strategy_mode"] == target
+
+        bad = client.post("/api/live-alerts/strategy-mode", json={"mode": "INVALID"})
+        assert bad.status_code == 422
+
+
+def test_live_alert_engine_c6_sl30_default_pos_gex_and_uncapped_trailing_stop(tmp_path: Path) -> None:
+    """Default C6-SL30 Long OTM live engine blocks Neg-GEX, leaves winners uncapped, and exits via +45%/20% trailing stop."""
+    async def _run() -> None:
+        settings = _make_settings(tmp_path, long_otm_entry_start_et="10:05")
+        assert settings.long_otm_default_regime_mode == "POS_GEX_ONLY"
+        assert settings.long_otm_take_profit_multiplier == 0.0
+        assert settings.long_otm_stop_loss_multiplier == 0.70
+
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        try:
+            trade_date_str = "2026-11-23"
+            start_cst = datetime(2026, 11, 23, 9, 5, 0, tzinfo=CENTRAL_TZ)
+
+            # 1. Negative-GEX chain (positive put gamma -> negative dealer GEX) MUST be blocked under default POS_GEX_ONLY
+            def _neg_gex_chain(call_mid: float) -> pl.DataFrame:
+                return _build_bullish_chain(trade_date_str, 5990.0, call_mid=call_mid).with_columns(
+                    pl.when(pl.col("right") == "P")
+                    .then(pl.col("gamma").abs())
+                    .otherwise(pl.col("gamma"))
+                    .alias("gamma")
+                )
+
+            for i in range(24):
+                spot_px = round(5980.0 + i * 0.65, 2)
+                for sec, px in ((0, round(spot_px - 0.8, 2)), (25, round(spot_px + 1.0, 2)), (50, spot_px)):
+                    ts = (start_cst + timedelta(minutes=i, seconds=sec)).astimezone(timezone.utc)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=px,
+                            vix=17.0,
+                            vix1d=14.5 - i * 0.04,
+                            chain=_neg_gex_chain(4.0),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+            assert await db.get_live_alerts(trade_date=trade_date_str) == []
+
+            # 2. Positive-GEX chain triggers uncapped C6-SL30 entry (take_profit=0.0, stop_loss=2.80)
+            for i in range(24, 27):
+                spot_px = round(5980.0 + i * 0.65, 2)
+                for sec, px in ((0, round(spot_px - 0.8, 2)), (25, round(spot_px + 1.0, 2)), (50, spot_px)):
+                    ts = (start_cst + timedelta(minutes=i, seconds=sec)).astimezone(timezone.utc)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=px,
+                            vix=17.0,
+                            vix1d=13.4 - (i - 24) * 0.04,
+                            chain=_build_bullish_chain(trade_date_str, px, call_mid=4.0),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+            alerts = await db.get_live_alerts(trade_date=trade_date_str)
+            assert len(alerts) == 1
+            opened = alerts[0]
+            assert opened.status == "OPEN"
+            assert opened.entry_price == 4.00
+            assert opened.take_profit == 0.0
+            assert opened.stop_loss == 2.80  # -30%
+
+            open_dt = datetime.fromisoformat(opened.triggered_at.replace("Z", "+00:00"))
+            # 3. +70% spike ($6.80) stays OPEN (uncapped!) and arms trail @ max(4.80, 6.80*0.80=5.44) = 5.44
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=open_dt + timedelta(seconds=15),
+                    ticker="SPX",
+                    spot=6008.0,
+                    vix=17.0,
+                    vix1d=13.1,
+                    chain=_build_bullish_chain(trade_date_str, 6008.0, call_mid=6.80),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            mid_alerts = await db.get_live_alerts(trade_date=trade_date_str)
+            assert mid_alerts[0].status == "OPEN"
+
+            # 4. Pullback to $5.35 (<= $5.44 trail stop) closes via TRAILING_STOP at $5.35 (+33.8%)
+            await engine.process_snapshot(
+                RawMarketSnapshot(
+                    timestamp=open_dt + timedelta(seconds=30),
+                    ticker="SPX",
+                    spot=6002.0,
+                    vix=17.0,
+                    vix1d=13.2,
+                    chain=_build_bullish_chain(trade_date_str, 6002.0, call_mid=5.35),
+                    source="THETADATA",
+                ),
+                blackout_windows=[],
+                greeks_tier="all",
+            )
+            closed_alerts = await db.get_live_alerts(trade_date=trade_date_str)
+            assert closed_alerts[0].status == "CLOSED"
+            assert closed_alerts[0].exit_reason == "TRAILING_STOP"
+            assert closed_alerts[0].exit_price == 5.35
+            assert closed_alerts[0].profit_loss == 1.35
+            assert closed_alerts[0].profit_loss_contract == 135.0
+        finally:
+            await engine.stop()
+            await db.close()
+
+    asyncio.run(_run())
+
+
 
 

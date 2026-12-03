@@ -14,8 +14,11 @@ from app.strategy import (
     check_circuit_breakers,
     evaluate_mechanical_exit,
     filter_liquid_options,
+    format_ticket_alert_copy,
     is_calm_contango_regime,
+    is_long_otm_regime_allowed,
     is_panic_volatility,
+    is_pos_gex_regime,
     is_sweet_spot_regime,
     select_credit_spread,
     select_long_otm_option,
@@ -212,14 +215,28 @@ def test_select_long_otm_call_and_put_in_trend_volatile() -> None:
     )
 
     # 1. Bullish breakout: spot > gamma_flip AND momentum > 0 -> LONG_CALL (6005 C, 0.28 delta)
+    # C6-SL30 defaults: uncapped take_profit (0.0 sentinel) + -30% stop_loss (0.70x)
     call_ticket = select_long_otm_option(chain, spot=5992.0, gex=gex, momentum=4.5)
     assert call_ticket is not None
     assert call_ticket.strategy == "LONG_CALL"
     assert call_ticket.long_strike == 6005.0
     assert call_ticket.credit == 0.0
     assert call_ticket.max_risk == 5.20
-    assert call_ticket.take_profit == 7.80  # 5.20 * 1.50
-    assert call_ticket.stop_loss == 3.38    # 5.20 * 0.65
+    assert call_ticket.take_profit == 0.0
+    assert call_ticket.stop_loss == 3.64  # 5.20 * 0.70
+
+    # Alert copy renders uncapped TP & -30% SL cleanly
+    _, msg_uncapped, details_uncapped = format_ticket_alert_copy(call_ticket)
+    assert "Buy 6005.0 Call" in msg_uncapped
+    assert details_uncapped["take_profit"].startswith("Uncapped (Trail @")
+    assert details_uncapped["stop_loss"] == "$3.64"
+
+    # Explicit capped TP multiplier (> 1.0) remains supported when requested
+    capped_call = select_long_otm_option(
+        chain, spot=5992.0, gex=gex, momentum=4.5, take_profit_multiplier=1.50
+    )
+    assert capped_call is not None
+    assert capped_call.take_profit == 7.80  # 5.20 * 1.50
 
     # 2. Conflicting momentum (spot > gamma_flip but momentum <= 0) -> None
     assert select_long_otm_option(chain, spot=5992.0, gex=gex, momentum=-2.0) is None
@@ -230,8 +247,8 @@ def test_select_long_otm_call_and_put_in_trend_volatile() -> None:
     assert put_ticket.strategy == "LONG_PUT"
     assert put_ticket.long_strike == 5970.0
     assert put_ticket.max_risk == 5.00
-    assert put_ticket.take_profit == 7.50
-    assert put_ticket.stop_loss == 3.25
+    assert put_ticket.take_profit == 0.0
+    assert put_ticket.stop_loss == 3.50  # 5.00 * 0.70
 
 
 def test_mechanical_exit_triggers_for_long_otm_option() -> None:
@@ -245,8 +262,8 @@ def test_mechanical_exit_triggers_for_long_otm_option() -> None:
         short_delta=0.28,
         entry_credit=5.00,  # entry debit stored in entry_credit
         max_risk=5.00,
-        take_profit=7.50,   # +50%
-        stop_loss=3.25,     # -35%
+        take_profit=0.0,    # C6-SL30 uncapped convexity
+        stop_loss=3.50,     # -30%
         current_mark=5.00,
         unrealized_pnl=0.0,
         pnl_pct_of_max=0.0,
@@ -270,23 +287,39 @@ def test_mechanical_exit_triggers_for_long_otm_option() -> None:
             }
         )
 
-    # Hold inside band
+    # Hold inside band (and even at +120% when uncapped take_profit == 0.0 -> never caps winner!)
     mark, trigger = evaluate_mechanical_exit(position, _call_chain(6.00))
     assert mark == 6.00 and trigger is None
+    mark_big, trigger_big = evaluate_mechanical_exit(position, _call_chain(11.00), peak_mark=11.00)
+    assert mark_big == 11.00 and trigger_big is None
 
-    # +50% Take Profit hit
-    mark_tp, trigger_tp = evaluate_mechanical_exit(position, _call_chain(7.60))
+    # Explicit capped position (take_profit > 0) still fires EXIT_TAKE_PROFIT cleanly
+    capped_pos = position.model_copy(update={"take_profit": 7.50})
+    mark_tp, trigger_tp = evaluate_mechanical_exit(capped_pos, _call_chain(7.60))
     assert mark_tp == 7.60 and trigger_tp == "EXIT_TAKE_PROFIT"
 
-    # -35% Stop Loss hit
-    mark_sl, trigger_sl = evaluate_mechanical_exit(position, _call_chain(3.20))
-    assert mark_sl == 3.20 and trigger_sl == "EXIT_STOP_LOSS"
+    # -30% Stop Loss hit (3.45 <= 3.50)
+    mark_sl, trigger_sl = evaluate_mechanical_exit(position, _call_chain(3.45))
+    assert mark_sl == 3.45 and trigger_sl == "EXIT_STOP_LOSS"
 
-    # Trailing profit lock (+25% peak = 6.40 armed -> 20% pullback = 5.25; mark 5.10 <= 5.25 triggers)
-    mark_trail, trigger_trail = evaluate_mechanical_exit(
-        position, _call_chain(5.10), peak_mark=6.40, held_minutes=12.0
+    # Trailing profit lock NOT armed below +45% (peak 7.10 < 7.25 -> holds pullback to 5.80)
+    mark_unarmed, trigger_unarmed = evaluate_mechanical_exit(
+        position, _call_chain(5.80), peak_mark=7.10, held_minutes=12.0
     )
-    assert mark_trail == 5.10 and trigger_trail == "EXIT_TRAILING_STOP"
+    assert mark_unarmed == 5.80 and trigger_unarmed is None
+
+    # Trailing profit lock ARMED at +45% (peak 7.40 >= 7.25 -> floor max(1.20*5=6.00, 0.80*7.40=5.92) = 6.00)
+    mark_trail, trigger_trail = evaluate_mechanical_exit(
+        position, _call_chain(5.95), peak_mark=7.40, held_minutes=12.0
+    )
+    assert mark_trail == 5.95 and trigger_trail == "EXIT_TRAILING_STOP"
+
+    # Higher runner peak (10.00 -> 20% pullback stop = 8.00): 8.10 holds, 7.95 triggers
+    assert evaluate_mechanical_exit(position, _call_chain(8.10), peak_mark=10.00, held_minutes=18.0)[1] is None
+    assert (
+        evaluate_mechanical_exit(position, _call_chain(7.95), peak_mark=10.00, held_minutes=18.0)[1]
+        == "EXIT_TRAILING_STOP"
+    )
 
     # 30-min underwater time stop (held >= 30 min and mark 4.60 < entry 5.00 triggers)
     mark_time, trigger_time = evaluate_mechanical_exit(
@@ -310,7 +343,7 @@ def test_bs_theta_per_min_increases_near_expiration() -> None:
 
 def test_high_conviction_greeks_gates_filter_noise() -> None:
     ts_ok = datetime(2026, 11, 24, 11, 0, 0, tzinfo=ET).astimezone(timezone.utc)
-    ts_late = datetime(2026, 11, 24, 15, 20, 0, tzinfo=ET).astimezone(timezone.utc)
+    ts_late = datetime(2026, 11, 24, 12, 5, 0, tzinfo=ET).astimezone(timezone.utc)  # Past 12:00 ET (11:00 CST) launch cutoff
 
     gex = GexMetrics(
         net_gex=-4_000_000_000.0,
@@ -339,7 +372,7 @@ def test_high_conviction_greeks_gates_filter_noise() -> None:
         ema9=7185.0,
         ema21=7192.0,
         ema50=7200.0,
-        twap=7195.0,
+        twap=7188.0,  # |7180 - 7188| = 8 pts = 0.16 EM <= 0.25 EM launch window
         atr14=7.0,
         momentum=-11.0,  # -1.57 ATR (ideal sweet spot)
         bar_body=-3.5,
@@ -360,10 +393,19 @@ def test_high_conviction_greeks_gates_filter_noise() -> None:
     assert ticket.conviction_score is not None and ticket.conviction_score >= 70
     assert len(ticket.signal_reasons) >= 1
 
-    # 2. Entry cutoff >= 15:15 ET blocked
+    # 2. Entry cutoff >= 12:00 ET (11:00 CST) blocked
     assert (
         select_long_otm_option(
             chain, spot=7180.0, gex=gex, momentum=-11.0, context=strong_put_ctx, timestamp_utc=ts_late
+        )
+        is None
+    )
+
+    # 2b. Extended TWAP chasing (> 0.25 EM from TWAP) blocked
+    chased_ctx = replace(strong_put_ctx, twap=7198.0)  # |7180 - 7198| = 18 pts = 0.36 EM > 0.25 EM
+    assert (
+        select_long_otm_option(
+            chain, spot=7180.0, gex=gex, momentum=-11.0, context=chased_ctx, timestamp_utc=ts_ok
         )
         is None
     )
@@ -382,7 +424,7 @@ def test_high_conviction_greeks_gates_filter_noise() -> None:
         ema9=7096.0,
         ema21=7105.0,
         ema50=7115.0,
-        twap=7110.0,
+        twap=7100.0,  # |7092 - 7100| = 8 pts = 0.16 EM <= 0.25 EM
         atr14=7.0,
         momentum=-11.0,
         bar_body=-3.5,
@@ -398,17 +440,17 @@ def test_high_conviction_greeks_gates_filter_noise() -> None:
     )
     assert break_ticket is not None and "Wall-Break" in break_ticket.signal_reasons
 
-    # 5. Climax exhaustion (> 3.0 ATR) & weak chop (< 1.0 ATR) both rejected
-    climax_ctx = replace(strong_put_ctx, momentum=-25.0)
+    # 5. Climax exhaustion (> 2.2 ATR) & weak chop (< 1.0 ATR) both rejected
+    climax_ctx = replace(strong_put_ctx, momentum=-16.5)  # -2.36 ATR > 2.2 ATR
     chop_ctx = replace(strong_put_ctx, momentum=-3.0)
-    assert select_long_otm_option(chain, 7180.0, gex, -25.0, context=climax_ctx, timestamp_utc=ts_ok) is None
+    assert select_long_otm_option(chain, 7180.0, gex, -16.5, context=climax_ctx, timestamp_utc=ts_ok) is None
     assert select_long_otm_option(chain, 7180.0, gex, -3.0, context=chop_ctx, timestamp_utc=ts_ok) is None
 
     # 6. ATM IV panic spike (> 1.12x average) rejected
     iv_spike_ctx = replace(strong_put_ctx, atm_iv=0.28, atm_iv_avg=0.21)
     assert select_long_otm_option(chain, 7180.0, gex, -11.0, context=iv_spike_ctx, timestamp_utc=ts_ok) is None
 
-    # 7. High 15-min Theta burn rejected (deep afternoon + extreme IV + tiny option mid)
+    # 7. High 15-min Theta burn rejected (deep afternoon + extreme IV + tiny option mid; cutoff widened to isolate theta gate)
     theta_trap_chain = chain.with_columns(
         pl.Series("bid", [1.60, 12.80]),
         pl.Series("ask", [1.70, 13.20]),
@@ -418,7 +460,13 @@ def test_high_conviction_greeks_gates_filter_noise() -> None:
     ts_burn = datetime(2026, 11, 24, 15, 0, 0, tzinfo=ET).astimezone(timezone.utc)
     assert (
         select_long_otm_option(
-            theta_trap_chain, spot=7180.0, gex=gex, momentum=-11.0, context=strong_put_ctx, timestamp_utc=ts_burn
+            theta_trap_chain,
+            spot=7180.0,
+            gex=gex,
+            momentum=-11.0,
+            context=strong_put_ctx,
+            timestamp_utc=ts_burn,
+            entry_cutoff_et="15:15",
         )
         is None
     )
@@ -437,6 +485,17 @@ def test_entry_start_gate_and_adaptive_panic_volatility_mode() -> None:
     assert is_sweet_spot_regime(-5_000_000_000.0, 22.0, 18.0) is True
     assert is_sweet_spot_regime(5_000_000_000.0, 22.0, 18.0) is False
     assert is_sweet_spot_regime(-5_000_000_000.0, 34.0, 31.0) is False
+    assert is_pos_gex_regime(1_000_000_000.0) is True
+    assert is_pos_gex_regime(0.0) is False
+    assert is_pos_gex_regime(-1_000_000_000.0) is False
+
+    # Single-source-of-truth Long OTM regime gate checks
+    assert is_long_otm_regime_allowed("POS_GEX_ONLY", "MEAN_REVERSION", 2e9, 18.0, 15.0) is True
+    assert is_long_otm_regime_allowed("POS_GEX_ONLY", "TREND_VOLATILE", 2e9, 24.0, 26.0) is True
+    assert is_long_otm_regime_allowed("POS_GEX_ONLY", "TREND_VOLATILE", -2e9, 18.0, 15.0) is False
+    assert is_long_otm_regime_allowed("CALM_CONTANGO_ONLY", "MEAN_REVERSION", 2e9, 18.0, 15.0) is True
+    assert is_long_otm_regime_allowed("CALM_CONTANGO_ONLY", "TREND_VOLATILE", 2e9, 24.0, 26.0) is False
+    assert is_long_otm_regime_allowed("ALL_REGIMES", "TREND_VOLATILE", -2e9, 34.0, 31.0) is True
 
     gex = GexMetrics(
         net_gex=-4_000_000_000.0,
@@ -466,7 +525,7 @@ def test_entry_start_gate_and_adaptive_panic_volatility_mode() -> None:
         ema9=7185.0,
         ema21=7192.0,
         ema50=7200.0,
-        twap=7195.0,
+        twap=7188.0,  # 0.16 EM <= 0.25 EM
         atr14=7.0,
         momentum=-11.0,
         bar_body=-3.5,
@@ -498,7 +557,8 @@ def test_entry_start_gate_and_adaptive_panic_volatility_mode() -> None:
         chain, spot=7180.0, gex=gex, momentum=-8.0, context=mid_ctx, timestamp_utc=ts_ok, vix=22.0, vix1d=18.0
     )
     assert calm_tkt is not None and calm_tkt.panic_mode is False
-    assert calm_tkt.stop_loss == round(15.0 * 0.65, 2)
+    assert calm_tkt.take_profit == 0.0
+    assert calm_tkt.stop_loss == round(15.0 * 0.70, 2)
 
     assert (
         select_long_otm_option(
@@ -507,14 +567,28 @@ def test_entry_start_gate_and_adaptive_panic_volatility_mode() -> None:
         is None
     )
 
-    # 3. High conviction (>= 85) in panic vol passes with PANIC-VOL tag and widened -45% SL
+    # 3. High conviction (>= 85) in panic vol passes with PANIC-VOL tag and uniform C6-SL30 -30% SL
     panic_tkt = select_long_otm_option(
         chain, spot=7180.0, gex=gex, momentum=-11.0, context=high_ctx, timestamp_utc=ts_ok, vix=34.0, vix1d=31.0
     )
     assert panic_tkt is not None
     assert panic_tkt.panic_mode is True
     assert "PANIC-VOL" in panic_tkt.signal_reasons
-    assert panic_tkt.stop_loss == round(15.0 * 0.55, 2)
+    assert panic_tkt.stop_loss == round(15.0 * 0.70, 2)
+
+    # Explicit panic_stop_loss_multiplier override still honored when configured
+    panic_wide = select_long_otm_option(
+        chain,
+        spot=7180.0,
+        gex=gex,
+        momentum=-11.0,
+        context=high_ctx,
+        timestamp_utc=ts_ok,
+        vix=34.0,
+        vix1d=31.0,
+        panic_stop_loss_multiplier=0.55,
+    )
+    assert panic_wide is not None and panic_wide.stop_loss == round(15.0 * 0.55, 2)
 
 
 def test_tier1_fair_scoring_and_neg_gex_call_ema50_guard() -> None:
@@ -548,7 +622,7 @@ def test_tier1_fair_scoring_and_neg_gex_call_ema50_guard() -> None:
         ema9=7195.0,
         ema21=7190.0,
         ema50=7180.0,
-        twap=7185.0,
+        twap=7192.0,  # |7200 - 7192| = 8 pts = 0.16 EM <= 0.25 EM
         atr14=7.0,
         momentum=11.0,
         bar_body=3.5,
@@ -591,3 +665,72 @@ def test_tier1_fair_scoring_and_neg_gex_call_ema50_guard() -> None:
     )
     assert tkt_no_flat is not None
     assert (tkt_pos.conviction_score or 0) - (tkt_no_flat.conviction_score or 0) == 8
+
+
+def test_iron_condor_selection_settlement_parsing_and_fomc() -> None:
+    from app.strategy import (
+        compute_iron_condor_settlement,
+        format_iron_condor_alert_copy,
+        is_fomc_decision_date,
+        parse_iron_condor_strikes,
+        select_iron_condor,
+    )
+
+    assert is_fomc_decision_date("2026-01-28") is True
+    assert is_fomc_decision_date("2026-03-18") is True
+    assert is_fomc_decision_date("2026-02-10") is False
+
+    # Construct 0DTE SPX chain with 10-wide wings around spot=6900
+    chain = pl.DataFrame(
+        {
+            "expiration": ["2026-02-10"] * 6,
+            "strike": [6850.0, 6860.0, 6870.0, 6930.0, 6940.0, 6950.0],
+            "right": ["P", "P", "P", "C", "C", "C"],
+            "bid": [0.75, 1.45, 2.50, 2.20, 1.30, 0.65],
+            "ask": [0.85, 1.55, 2.60, 2.30, 1.40, 0.75],
+            "mid": [0.80, 1.50, 2.55, 2.25, 1.35, 0.70],
+            "delta": [-0.08, -0.125, -0.22, 0.21, 0.125, 0.07],
+            "gamma": [0.002] * 6,
+            "iv": [0.16] * 6,
+            "open_interest": [2000.0] * 6,
+        }
+    )
+
+    setup = select_iron_condor(
+        chain=chain,
+        spot=6900.0,
+        ticker="SPX",
+        tranche="MORNING",
+        wing_width=10.0,
+        delta_min=0.10,
+        delta_max=0.15,
+        min_side_credit=0.25,
+        entry_label="09:45",
+    )
+    assert setup is not None
+    assert setup.put_short_strike == 6860.0
+    assert setup.put_long_strike == 6850.0
+    assert setup.call_short_strike == 6940.0
+    assert setup.call_long_strike == 6950.0
+    assert setup.contract == "SPX 6860/6850P · 6940/6950C"
+    # Put mid credit = 1.50 - 0.80 = 0.70; Call mid credit = 1.35 - 0.70 = 0.65 -> Total 1.35
+    assert setup.total_credit_mid == 1.35
+    # Quarter-spread slippage across 4 legs (each spread=0.10 -> 0.025*4 = 0.10) -> Limit credit = 1.25
+    assert setup.total_credit_limit == 1.25
+    assert setup.max_risk == 8.65
+
+    parsed = parse_iron_condor_strikes(setup.contract)
+    assert parsed == (6860.0, 6850.0, 6940.0, 6950.0)
+
+    # Settlement payout checks
+    assert compute_iron_condor_settlement(*parsed, 6900.0) == 0.0  # Full win
+    assert compute_iron_condor_settlement(*parsed, 6857.0) == 3.0  # Partial put breach
+    assert compute_iron_condor_settlement(*parsed, 6800.0) == 10.0  # Max put loss capped at wing width
+    assert compute_iron_condor_settlement(*parsed, 6945.5) == 5.5  # Partial call breach
+    assert compute_iron_condor_settlement(*parsed, 7000.0) == 10.0  # Max call loss capped at wing width
+
+    title, msg, details = format_iron_condor_alert_copy(setup)
+    assert "Iron Condor" in title
+    assert "6860/6850P" in msg
+    assert details["credit_mid"] == "$1.35"
+

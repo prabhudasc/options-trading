@@ -265,23 +265,49 @@ class CandleStore:
     def update_tick(self, ticker: str, timestamp: datetime, price: float) -> None:
         bucket = (int(timestamp.timestamp()) // 60) * 60
         px = round(float(price), 2)
-        bars = self._bars.setdefault(ticker, [])
+        bars = self._bars.setdefault(ticker.upper(), [])
         if bars and int(bars[-1]["time"]) == bucket:
             last = bars[-1]
             last["high"] = round(max(float(last["high"]), px), 2)
             last["low"] = round(min(float(last["low"]), px), 2)
             last["close"] = px
         else:
-            open_px = float(bars[-1]["close"]) if bars else px
+            open_px = px
             bars.append(
                 {
                     "time": bucket,
-                    "open": round(open_px, 2),
-                    "high": round(max(open_px, px), 2),
-                    "low": round(min(open_px, px), 2),
+                    "open": open_px,
+                    "high": open_px,
+                    "low": open_px,
                     "close": px,
                 }
             )
+            if len(bars) > self._max_bars:
+                del bars[: len(bars) - self._max_bars]
+
+    def seed_bar(
+        self,
+        ticker: str,
+        bar_time_epoch: int,
+        open_px: float,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+    ) -> None:
+        """Seed or replace a complete 1m OHLC candle directly (e.g., warmup history)."""
+        bucket = (int(bar_time_epoch) // 60) * 60
+        bars = self._bars.setdefault(ticker.upper(), [])
+        entry: dict[str, float | int] = {
+            "time": bucket,
+            "open": round(float(open_px), 2),
+            "high": round(float(high_px), 2),
+            "low": round(float(low_px), 2),
+            "close": round(float(close_px), 2),
+        }
+        if bars and int(bars[-1]["time"]) == bucket:
+            bars[-1] = entry
+        else:
+            bars.append(entry)
             if len(bars) > self._max_bars:
                 del bars[: len(bars) - self._max_bars]
 

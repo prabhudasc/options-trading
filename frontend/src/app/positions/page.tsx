@@ -138,10 +138,14 @@ export default function PositionsPage() {
               <tbody className="divide-y divide-slate-800/60 font-mono-num">
                 {filtered.map((pos) => {
                   const isLong = pos.strategy === "LONG_CALL" || pos.strategy === "LONG_PUT";
-                  // Progress from SL (0%) -> TP (100%)
+                  const targetUpper =
+                    isLong && pos.take_profit <= 0
+                      ? Number((pos.entry_credit * 1.45).toFixed(2))
+                      : pos.take_profit;
+                  // Progress from SL (0%) -> TP or Trail Arm (100%)
                   const span = Math.max(
                     0.01,
-                    isLong ? pos.take_profit - pos.stop_loss : pos.stop_loss - pos.take_profit
+                    isLong ? targetUpper - pos.stop_loss : pos.stop_loss - pos.take_profit
                   );
                   const rawPct = isLong
                     ? ((pos.current_mark - pos.stop_loss) / span) * 100
@@ -168,7 +172,11 @@ export default function PositionsPage() {
                       <td className="px-3 py-3 min-w-[180px]">
                         <div className="flex justify-between text-[10px] mb-1">
                           <span className="text-rose-400">SL ${pos.stop_loss.toFixed(2)}</span>
-                          <span className="text-sky-400">TP ${pos.take_profit.toFixed(2)}</span>
+                          <span className="text-sky-400">
+                            {isLong && pos.take_profit <= 0
+                              ? `Trail $${targetUpper.toFixed(2)}`
+                              : `TP $${pos.take_profit.toFixed(2)}`}
+                          </span>
                         </div>
                         <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
                           <div

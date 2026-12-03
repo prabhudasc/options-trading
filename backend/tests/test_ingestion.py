@@ -193,3 +193,33 @@ def test_shared_theta_client_singleton_and_reset(monkeypatch: pytest.MonkeyPatch
         assert len(created) == 2
     finally:
         reset_shared_theta_client()
+
+
+def test_candle_store_opens_at_first_tick_and_seeds_full_ohlc() -> None:
+    store = CandleStore()
+    base = datetime(2026, 12, 2, 16, 8, 0, tzinfo=timezone.utc)
+    store.update_tick("SPX", base, 7406.0)
+    store.update_tick("SPX", base.replace(second=45), 7407.5)
+    # Next minute opens LOWER (7406.60) than previous minute close (7407.50)
+    next_min = base.replace(minute=9, second=2)
+    store.update_tick("SPX", next_min, 7406.6)
+    store.update_tick("SPX", next_min.replace(second=55), 7408.0)
+
+    bars = store.get_candles("SPX", "1m")
+    assert len(bars) == 2
+    assert bars[1].open == 7406.6
+    assert bars[1].close == 7408.0
+    assert bars[1].high == 7408.0
+    assert bars[1].low == 7406.6
+
+    # seed_bar preserves full historical OHLC without collapsing open/high/low to close
+    store.seed_bar("SPX", int(base.replace(minute=10).timestamp()), 7408.5, 7411.0, 7407.0, 7410.25)
+    bars_after = store.get_candles("SPX", "1m")
+    assert len(bars_after) == 3
+    assert (bars_after[2].open, bars_after[2].high, bars_after[2].low, bars_after[2].close) == (
+        7408.5,
+        7411.0,
+        7407.0,
+        7410.25,
+    )
+

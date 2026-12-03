@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
@@ -509,6 +510,31 @@ def is_sweet_spot_regime(
     return net_gex < 0.0 and not is_panic_volatility(vix, vix1d, panic_vix1d_threshold)
 
 
+def is_pos_gex_regime(net_gex: float) -> bool:
+    """Return True when dealer gamma is positive (smooth dealer-dampened glide regime for C6-SL30)."""
+    return net_gex > 0.0
+
+
+def is_long_otm_regime_allowed(
+    regime_mode: str,
+    regime: RegimeType,
+    net_gex: float,
+    vix: float,
+    vix1d: float,
+    panic_vix1d_threshold: float = 30.0,
+) -> bool:
+    """Single source of truth for Long OTM regime gating across Backtests, Simulation, and Live Alerts."""
+    if regime_mode == "ALL_REGIMES":
+        return True
+    if regime_mode == "POS_GEX_ONLY":
+        return is_pos_gex_regime(net_gex)
+    if regime_mode == "CALM_CONTANGO_ONLY":
+        return is_calm_contango_regime(vix, vix1d, panic_vix1d_threshold)
+    if regime_mode == "SWEET_SPOT_ONLY":
+        return is_sweet_spot_regime(net_gex, vix, vix1d, panic_vix1d_threshold)
+    return regime == "TREND_VOLATILE"
+
+
 def select_long_otm_option(
     chain: pl.DataFrame,
     spot: float,
@@ -517,34 +543,35 @@ def select_long_otm_option(
     delta_min: float = 0.25,
     delta_max: float = 0.35,
     max_spread_ratio: float = 0.10,
-    take_profit_multiplier: float = 1.50,
-    stop_loss_multiplier: float = 0.65,
+    take_profit_multiplier: float = 0.0,
+    stop_loss_multiplier: float = 0.70,
     *,
     context: Optional[IntradaySignalSnapshot] = None,
     timestamp_utc: Optional[datetime] = None,
     ticker: str = "SPX",
     min_conviction_score: int = 70,
     max_theta_15m_pct: float = 0.08,
+    max_mom_atr: float = 2.2,
+    max_twap_em_ratio: float = 0.25,
     entry_start_et: str = "10:05",
-    entry_cutoff_et: str = "15:15",
+    entry_cutoff_et: str = "12:00",
     min_warmup_bars: int = 20,
     vix: Optional[float] = None,
     vix1d: Optional[float] = None,
     panic_vix1d_threshold: float = 30.0,
     panic_min_conviction_score: int = 85,
-    panic_stop_loss_multiplier: float = 0.55,
+    panic_stop_loss_multiplier: float = 0.70,
 ) -> Optional[TradeTicket]:
-    """Select only high-conviction OTM Long Call / Long Put alerts using Greeks & structure.
+    """Select only high-conviction OTM Long Call / Long Put alerts using Greeks & structure (C6-SL30).
 
     When ``context`` (IntradaySignalSnapshot) is provided (Live, /simulation, /backtest):
-    - Enforces OTM entry window [10:05 ET, 15:15 ET), session warmup, EMA-9/21 + TWAP + candle alignment,
-      Negative-GEX LONG_CALL EMA21 > EMA50 guard (blocks unconfirmed dead-cat bounces in Net GEX < 0),
-      ATR-normalized impulse band (1.0–3.0 ATR), TWAP overextension guard (<= 0.80 EM),
-      Dealer Gamma Wall clearance (blocks buying into walls unless decisively breached),
-      ATM IV spike crush guard (<= 1.12x rolling mean), tight liquidity, 15m analytic Theta cap,
-      delta-ATR leverage floor, 5-pillar Conviction Score >= 70/100 (with Calm Contango macro bonus
-      and intraday skew-flattening Call score), and Adaptive Panic Mode
-      (VIX1D >= VIX or VIX1D >= 30 requires Score >= 85 and widens SL to -45%).
+    - Enforces morning launch window [10:05 ET, 12:00 ET) (09:05–11:00 CST), session warmup,
+      EMA-9/21 + TWAP + candle alignment, Negative-GEX LONG_CALL EMA21 > EMA50 guard,
+      ATR-normalized impulse band (1.0–2.2 ATR, blocking climax spikes),
+      TWAP launch proximity guard (<= 0.25 EM, blocking overextended chases),
+      Dealer Gamma Wall clearance, ATM IV spike crush guard (<= 1.12x rolling mean),
+      tight liquidity, 15m analytic Theta cap, delta-ATR leverage floor, 5-pillar Conviction Score >= 70/100,
+      and Uncapped Convexity exits (take_profit=0.0 -> trail arm +45% / +20% floor / 20% pullback, -30% SL).
 
     When ``context`` is None (direct unit calls): evaluates Gamma Flip + Momentum + Wall clearance.
     """
@@ -602,10 +629,10 @@ def select_long_otm_option(
             return None
 
         mom_atr = context.momentum / context.atr14
-        if not (1.0 <= abs(mom_atr) <= 3.0):
+        if not (1.0 <= abs(mom_atr) <= max_mom_atr):
             return None
 
-        if gex.expected_move > 0.0 and abs(spot - context.twap) > 0.80 * gex.expected_move:
+        if gex.expected_move > 0.0 and abs(spot - context.twap) > max_twap_em_ratio * gex.expected_move:
             return None
 
         min_room = max(2.0 * context.atr14, 0.20 * gex.expected_move)
@@ -777,7 +804,11 @@ def select_long_otm_option(
             short_delta=delta_val,
             credit=0.0,
             max_risk=debit,
-            take_profit=round(debit * take_profit_multiplier, 2),
+            take_profit=(
+                round(debit * take_profit_multiplier, 2)
+                if take_profit_multiplier > 1.0
+                else 0.0
+            ),
             stop_loss=round(debit * eff_sl_mult, 2),
             status="ACTIONABLE",
             conviction_score=final_score,
@@ -796,8 +827,9 @@ def evaluate_mechanical_exit(
     *,
     peak_mark: Optional[float] = None,
     held_minutes: Optional[float] = None,
-    trailing_arm_multiplier: float = 1.25,
+    trailing_arm_multiplier: float = 1.45,
     trailing_pullback_pct: float = 0.20,
+    trailing_floor_multiplier: float = 1.20,
     time_stop_minutes: int = 30,
 ) -> tuple[
     float,
@@ -808,10 +840,10 @@ def evaluate_mechanical_exit(
     - Credit Spreads (BULL_PUT_SPREAD / BEAR_CALL_SPREAD):
         TP when debit-to-close <= take_profit (50% max profit)
         SL when debit-to-close >= stop_loss (2x credit)
-    - Long OTM Options (LONG_CALL / LONG_PUT):
-        TP when option mid >= take_profit (+50% / 1.50x entry debit)
-        SL when option mid <= stop_loss (-35% / 0.65x entry debit)
-        Trailing Lock when peak >= 1.25x entry and mid drops to <= max(1.05x entry, 0.80x peak)
+    - Long OTM Options (LONG_CALL / LONG_PUT — C6-SL30):
+        TP when take_profit > 0 and option mid >= take_profit (0.0 = Uncapped runner)
+        SL when option mid <= stop_loss (-30% / 0.70x entry debit)
+        Trailing Lock when peak >= 1.45x entry and mid drops to <= max(1.20x entry, 0.80x peak)
         Time Stop when held >= 30m and still underwater (< entry debit)
     """
     if chain.is_empty():
@@ -837,7 +869,7 @@ def evaluate_mechanical_exit(
             return position.current_mark, None
 
         current_mark = max(0.0, round(float(leg.select(pl.col("calc_mid").last()).item()), 2))
-        if current_mark >= position.take_profit:
+        if position.take_profit > 0.0 and current_mark >= position.take_profit:
             return current_mark, "EXIT_TAKE_PROFIT"
         if current_mark <= position.stop_loss:
             return current_mark, "EXIT_STOP_LOSS"
@@ -846,7 +878,10 @@ def evaluate_mechanical_exit(
             effective_peak = max(peak_mark, current_mark)
             if effective_peak >= position.entry_credit * trailing_arm_multiplier:
                 trail_stop = round(
-                    max(position.entry_credit * 1.05, effective_peak * (1.0 - trailing_pullback_pct)),
+                    max(
+                        position.entry_credit * trailing_floor_multiplier,
+                        effective_peak * (1.0 - trailing_pullback_pct),
+                    ),
                     2,
                 )
                 if current_mark <= trail_stop:
@@ -913,7 +948,11 @@ def compute_position_pnl(position: TrackedPosition, current_mark: float) -> tupl
     return pnl, pct
 
 
-def format_ticket_alert_copy(ticket: TradeTicket) -> tuple[str, str, dict]:
+def format_ticket_alert_copy(
+    ticket: TradeTicket,
+    *,
+    trailing_arm_multiplier: float = 1.45,
+) -> tuple[str, str, dict]:
     """Build uniform title, message, and details dict for credit spreads and long OTM options."""
     if is_long_option_strategy(ticket.strategy):
         opt_type = "Call" if ticket.strategy == "LONG_CALL" else "Put"
@@ -922,13 +961,18 @@ def format_ticket_alert_copy(ticket: TradeTicket) -> tuple[str, str, dict]:
             f"Buy {ticket.long_strike} {opt_type} "
             f"({ticket.expiration}) for ${ticket.max_risk:.2f} debit"
         )
+        tp_display = (
+            f"${ticket.take_profit:.2f}"
+            if ticket.take_profit > 0.0
+            else f"Uncapped (Trail @ ${ticket.max_risk * trailing_arm_multiplier:.2f})"
+        )
         details = {
             "expiration": ticket.expiration,
             "strike": ticket.long_strike,
             "delta": ticket.short_delta,
             "debit": f"${ticket.max_risk:.2f}",
             "max_risk": f"${ticket.max_risk:.2f}",
-            "take_profit": f"${ticket.take_profit:.2f}",
+            "take_profit": tp_display,
             "stop_loss": f"${ticket.stop_loss:.2f}",
         }
         if ticket.conviction_score is not None:
@@ -974,7 +1018,7 @@ def format_exit_alert_copy(
     entry_label = "entry_debit" if is_long else "entry_credit"
 
     if trigger == "EXIT_TAKE_PROFIT":
-        title = "+50% Profit Target Reached" if is_long else "50% Max Profit Target Reached"
+        title = "Profit Target Reached" if is_long else "50% Max Profit Target Reached"
         verb = "Sell to Close" if is_long else "Close"
         message = (
             f"{verb} {leg_desc} @ ${current_mark:.2f} "
@@ -996,7 +1040,7 @@ def format_exit_alert_copy(
         )
         pnl_str = f"${pnl:.2f} ({pnl_pct:.1f}%)"
     else:
-        title = "-35% Stop-Loss Triggered" if is_long else "2x Credit Stop-Loss Triggered"
+        title = "-30% Stop-Loss Triggered" if is_long else "2x Credit Stop-Loss Triggered"
         message = (
             f"STOP OUT {leg_desc} @ ${current_mark:.2f} "
             f"(Entry ${pos.entry_credit:.2f}, P&L ${pnl:.2f})"
@@ -1007,5 +1051,258 @@ def format_exit_alert_copy(
         entry_label: f"${pos.entry_credit:.2f}",
         "exit_mark": f"${current_mark:.2f}",
         "pnl": pnl_str,
+    }
+    return title, message, details
+
+
+# ==============================================================================
+# 2-Tranche Cash-Settled 0DTE Iron Condor Strategy (10-Wide SPX Wings)
+# ==============================================================================
+
+FOMC_DECISION_DATES: frozenset[str] = frozenset(
+    {
+        # 2025 scheduled FOMC rate decision days (13:00 CST / 14:00 ET announcements)
+        "2025-01-29",
+        "2025-03-19",
+        "2025-05-07",
+        "2025-06-18",
+        "2025-07-30",
+        "2025-09-17",
+        "2025-10-29",
+        "2025-12-10",
+        # 2026 scheduled FOMC rate decision days
+        "2026-01-28",
+        "2026-03-18",
+        "2026-04-29",
+        "2026-06-17",
+        "2026-07-29",
+        "2026-09-16",
+        "2026-10-28",
+        "2026-12-09",
+    }
+)
+
+_IC_CONTRACT_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)P\s*[·|]\s*([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)C",
+    re.IGNORECASE,
+)
+
+
+def is_fomc_decision_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso (YYYY-MM-DD) is a scheduled FOMC announcement date."""
+    return trade_date_iso.strip() in FOMC_DECISION_DATES
+
+
+def parse_hhmm_minutes(hhmm: str, fallback: int) -> int:
+    """Parse 'HH:MM' into minutes since midnight."""
+    try:
+        parts = hhmm.strip().split(":")
+        return int(parts[0]) * 60 + int(parts[1])
+    except (ValueError, IndexError):
+        return fallback
+
+
+@dataclass(frozen=True, slots=True)
+class IronCondorSetup:
+    """Validated 4-leg 0DTE Cash-Settled Iron Condor structure."""
+
+    tranche: Literal["MORNING", "AFTERNOON"]
+    expiration: str
+    put_short_strike: float
+    put_long_strike: float
+    put_short_delta: float
+    put_credit_mid: float
+    put_spread_cost: float
+    call_short_strike: float
+    call_long_strike: float
+    call_short_delta: float
+    call_credit_mid: float
+    call_spread_cost: float
+    wing_width: float
+    total_credit_mid: float
+    total_credit_limit: float
+    max_risk: float
+    contract: str
+    signal_reasons: list[str]
+
+
+def select_iron_condor(
+    chain: pl.DataFrame,
+    spot: float,
+    *,
+    ticker: str = "SPX",
+    tranche: Literal["MORNING", "AFTERNOON"] = "MORNING",
+    wing_width: float = 10.0,
+    delta_min: float = 0.10,
+    delta_max: float = 0.15,
+    min_side_credit: float = 0.25,
+    max_credit_ratio: float = 0.75,
+    entry_label: str = "",
+) -> Optional[IronCondorSetup]:
+    """Select the highest-quality nearest-0DTE Iron Condor with fixed defined-risk wings.
+
+    Picks one OTM Put Credit Spread (short_put < spot, long_put = short_put - wing_width)
+    and one OTM Call Credit Spread (short_call > spot, long_call = short_call + wing_width)
+    closest to the midpoint of [delta_min, delta_max].
+    """
+    if chain.is_empty() or spot <= 0.0 or wing_width <= 0.0:
+        return None
+
+    nearest_exp = chain.select(pl.col("expiration").min()).item()
+    exp_df = (
+        chain.filter(pl.col("expiration") == nearest_exp)
+        .with_columns(
+            pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
+            pl.col("strike").cast(pl.Float64),
+            pl.col("bid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+            pl.col("ask").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+            pl.col("delta").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+            pl.when(pl.col("mid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0) > 0.0)
+            .then(pl.col("mid").cast(pl.Float64))
+            .otherwise(
+                0.5
+                * (
+                    pl.col("bid").cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
+                    + pl.col("ask").cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
+                )
+            )
+            .alias("calc_mid"),
+        )
+    )
+    if exp_df.is_empty():
+        return None
+
+    target_delta = 0.5 * (delta_min + delta_max)
+
+    def _pick_side(right: Literal["P", "C"]) -> Optional[tuple[float, float, float, float, float]]:
+        sub = exp_df.filter(pl.col("norm_right") == right)
+        if sub.is_empty():
+            return None
+        by_k: dict[float, tuple[float, float, float, float]] = {}
+        for row in sub.select(["strike", "bid", "ask", "calc_mid", "delta"]).iter_rows(named=True):
+            k = round(float(row["strike"]), 2)
+            by_k[k] = (
+                float(row["bid"]),
+                float(row["ask"]),
+                float(row["calc_mid"]),
+                float(row["delta"]),
+            )
+        best: Optional[tuple[float, float, float, float, float, float]] = None
+        for sk, (sb, sa, sm, sd) in by_k.items():
+            if sb <= 0.05 or sa < sb or sm <= 0.0:
+                continue
+            ad = abs(sd)
+            if not (delta_min <= ad <= delta_max):
+                continue
+            if (right == "P" and sk >= spot) or (right == "C" and sk <= spot):
+                continue
+            lk = round(sk - wing_width, 2) if right == "P" else round(sk + wing_width, 2)
+            long_leg = by_k.get(lk)
+            if long_leg is None:
+                continue
+            lb, la, lm, _ = long_leg
+            if la < lb or lm < 0.0:
+                continue
+            credit_mid = round(sm - lm, 2)
+            if credit_mid < min_side_credit or credit_mid >= wing_width * max_credit_ratio:
+                continue
+            spread_cost = max(0.05, sa - sb) + max(0.05, la - lb)
+            dist = abs(ad - target_delta)
+            if best is None or dist < best[0]:
+                best = (dist, sk, lk, round(sd, 3), credit_mid, round(spread_cost, 3))
+        return best[1:] if best is not None else None
+
+    put_side = _pick_side("P")
+    call_side = _pick_side("C")
+    if put_side is None or call_side is None:
+        return None
+
+    psk, plk, psd, pcr, psp = put_side
+    csk, clk, csd, ccr, csp = call_side
+    total_credit_mid = round(pcr + ccr, 2)
+    if total_credit_mid >= wing_width * max_credit_ratio:
+        return None
+    total_credit_limit = round(max(0.05, total_credit_mid - 0.25 * (psp + csp)), 2)
+    max_risk = round(max(0.01, wing_width - total_credit_mid), 2)
+    contract = f"{ticker.upper()} {psk:g}/{plk:g}P · {csk:g}/{clk:g}C"
+    tranche_lbl = (
+        f"IC Morning {entry_label}".strip()
+        if tranche == "MORNING"
+        else f"IC Afternoon {entry_label}".strip()
+    )
+    reasons = [
+        tranche_lbl,
+        f"{wing_width:g}w · MaxRisk ${max_risk * 100:.0f}",
+        f"Put {abs(psd) * 100:.0f}Δ / Call {abs(csd) * 100:.0f}Δ",
+    ]
+    return IronCondorSetup(
+        tranche=tranche,
+        expiration=str(nearest_exp),
+        put_short_strike=psk,
+        put_long_strike=plk,
+        put_short_delta=psd,
+        put_credit_mid=pcr,
+        put_spread_cost=psp,
+        call_short_strike=csk,
+        call_long_strike=clk,
+        call_short_delta=csd,
+        call_credit_mid=ccr,
+        call_spread_cost=csp,
+        wing_width=wing_width,
+        total_credit_mid=total_credit_mid,
+        total_credit_limit=total_credit_limit,
+        max_risk=max_risk,
+        contract=contract,
+        signal_reasons=reasons,
+    )
+
+
+def compute_iron_condor_settlement(
+    put_short_strike: float,
+    put_long_strike: float,
+    call_short_strike: float,
+    call_long_strike: float,
+    settlement_spot: float,
+) -> float:
+    """Compute exact European 0DTE cash-settlement debit value at 15:00 CST expiration."""
+    put_intrinsic = max(0.0, put_short_strike - settlement_spot) - max(
+        0.0, put_long_strike - settlement_spot
+    )
+    call_intrinsic = max(0.0, settlement_spot - call_short_strike) - max(
+        0.0, settlement_spot - call_long_strike
+    )
+    return round(max(0.0, put_intrinsic + call_intrinsic), 2)
+
+
+def parse_iron_condor_strikes(contract: str) -> Optional[tuple[float, float, float, float]]:
+    """Parse (put_short, put_long, call_short, call_long) from 'SPX 7360/7350P · 7450/7460C'."""
+    match = _IC_CONTRACT_RE.search(contract or "")
+    if match is None:
+        return None
+    return (
+        float(match.group(1)),
+        float(match.group(2)),
+        float(match.group(3)),
+        float(match.group(4)),
+    )
+
+
+def format_iron_condor_alert_copy(setup: IronCondorSetup) -> tuple[str, str, dict]:
+    """Build uniform webhook/alert copy for a newly opened 0DTE Iron Condor tranche."""
+    label = "Morning" if setup.tranche == "MORNING" else "Afternoon"
+    title = f"0DTE Iron Condor ({label} Tranche)"
+    message = (
+        f"Sell {setup.contract} ({setup.expiration}) "
+        f"for ${setup.total_credit_mid:.2f} credit (Max Risk ${setup.max_risk * 100:.0f})"
+    )
+    details = {
+        "tranche": setup.tranche,
+        "expiration": setup.expiration,
+        "contract": setup.contract,
+        "credit_mid": f"${setup.total_credit_mid:.2f}",
+        "credit_limit_est": f"${setup.total_credit_limit:.2f}",
+        "max_risk": f"${setup.max_risk * 100:.0f}",
+        "hold_rule": "Hold to 15:00 CST Cash Settlement",
+        "signal_reasons": ", ".join(setup.signal_reasons),
     }
     return title, message, details

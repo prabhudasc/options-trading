@@ -1,5 +1,11 @@
 export type RegimeType = "MEAN_REVERSION" | "TREND_VOLATILE";
-export type StrategyType = "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | "LONG_CALL" | "LONG_PUT";
+export type StrategyType =
+  | "BULL_PUT_SPREAD"
+  | "BEAR_CALL_SPREAD"
+  | "LONG_CALL"
+  | "LONG_PUT"
+  | "IRON_CONDOR";
+export type AlertStrategyMode = "IRON_CONDOR" | "LONG_OTM";
 export type TicketStatus = "ACTIONABLE" | "BLOCKED" | "MONITORING";
 export type TickerSymbol = "SPX" | "SPY";
 export type CandleInterval = "1m" | "5m";
@@ -125,10 +131,17 @@ export interface EngineRiskConfig {
   max_spread_liquidity_ratio: number;
   take_profit_pct: number;
   stop_loss_multiplier: number;
+  long_otm_default_regime_mode?: BacktestRegimeMode;
   long_otm_delta_min: number;
   long_otm_delta_max: number;
+  long_otm_max_mom_atr?: number;
+  long_otm_max_twap_em_ratio?: number;
+  long_otm_entry_cutoff_et?: string;
   long_otm_take_profit_multiplier: number;
   long_otm_stop_loss_multiplier: number;
+  long_otm_trailing_arm_multiplier?: number;
+  long_otm_trailing_pullback_pct?: number;
+  long_otm_trailing_floor_multiplier?: number;
   opening_lockout_et: string;
   thetadata_configured: boolean;
   discord_configured: boolean;
@@ -179,6 +192,7 @@ export interface SimRunDetail {
 }
 
 export type BacktestRegimeMode =
+  | "POS_GEX_ONLY"
   | "CALM_CONTANGO_ONLY"
   | "TREND_VOLATILE_ONLY"
   | "SWEET_SPOT_ONLY"
@@ -188,7 +202,8 @@ export type BacktestExitReason =
   | "STOP_LOSS"
   | "TRAILING_STOP"
   | "TIME_STOP"
-  | "EOD_CLOSE";
+  | "EOD_CLOSE"
+  | "EXPIRATION";
 export type BacktestExecutionMode = "HYBRID" | "PURE_1M";
 
 export interface BacktestIndicatorPoint {
@@ -206,7 +221,7 @@ export interface BacktestSessionLevels {
 
 export interface LongOtmTradeRow {
   ticker: string;
-  strategy: "LONG_CALL" | "LONG_PUT";
+  strategy: "LONG_CALL" | "LONG_PUT" | "IRON_CONDOR";
   contract: string;
   expiration: string;
   strike: number;
@@ -217,6 +232,8 @@ export interface LongOtmTradeRow {
   profit_loss: number;
   profit_loss_pct: number;
   profit_loss_contract: number;
+  estimated_net_pnl_contract?: number | null;
+  max_risk_contract?: number | null;
   entry_time_et: string;
   exit_time_et: string;
   exit_reason: BacktestExitReason;
@@ -243,6 +260,7 @@ export interface LongOtmBacktestSummary {
   eod_closes: number;
   net_pnl: number;
   net_pnl_contract: number;
+  estimated_net_pnl_contract?: number | null;
 }
 
 export interface LongOtmBacktestResponse {
@@ -251,6 +269,7 @@ export interface LongOtmBacktestResponse {
   interval: CandleInterval;
   regime_mode: BacktestRegimeMode;
   execution_mode?: BacktestExecutionMode;
+  strategy_mode?: AlertStrategyMode;
   total_bars: number;
   summary: LongOtmBacktestSummary;
   trades: LongOtmTradeRow[];
@@ -270,6 +289,7 @@ export interface DailyBacktestRow {
   win_rate_pct: number;
   net_pnl: number;
   net_pnl_contract: number;
+  estimated_net_pnl_contract?: number | null;
   cumulative_pnl: number;
   cumulative_pnl_contract: number;
   dominant_regime?: string | null;
@@ -310,6 +330,7 @@ export interface LongOtmRangeBacktestSummary {
   eod_closes: number;
   net_pnl: number;
   net_pnl_contract: number;
+  estimated_net_pnl_contract?: number | null;
 }
 
 export type RangeBacktestStreamEvent =
@@ -321,6 +342,7 @@ export type RangeBacktestStreamEvent =
       interval: CandleInterval;
       regime_mode: BacktestRegimeMode;
       execution_mode?: BacktestExecutionMode;
+      strategy_mode?: AlertStrategyMode;
       total_days: number;
       dates: string[];
     }
@@ -346,7 +368,7 @@ export interface LiveAlertRecord {
   trade_date: string;
   triggered_at: string;
   ticker: string;
-  strategy: "LONG_CALL" | "LONG_PUT";
+  strategy: "LONG_CALL" | "LONG_PUT" | "IRON_CONDOR";
   contract: string;
   expiration: string;
   strike: number;
@@ -392,6 +414,7 @@ export interface LiveSessionStatus {
   feed_mode: LiveFeedMode;
   feed_active: boolean;
   execution_mode?: LiveAlertExecutionMode;
+  strategy_mode?: AlertStrategyMode;
   monitored_tickers: string[];
   last_poll_at: string | null;
   last_error: string | null;

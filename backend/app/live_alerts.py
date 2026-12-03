@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -16,6 +16,7 @@ from app.ingestion import CHAIN_SCHEMA, CandleStore, ThetaDataFeed
 from app.live_ticks import LiveTickRecorder
 from app.models import (
     AlertEvent,
+    AlertStrategyMode,
     BacktestExitReason,
     BlackoutWindow,
     LiveAlertExecutionMode,
@@ -33,11 +34,18 @@ from app.strategy import (
     IntradayContextTracker,
     IntradaySignalSnapshot,
     check_time_blackout_breakers,
+    compute_iron_condor_settlement,
     evaluate_mechanical_exit,
     format_exit_alert_copy,
+    format_iron_condor_alert_copy,
     format_ticket_alert_copy,
     is_calm_contango_regime,
+    is_fomc_decision_date,
+    is_long_otm_regime_allowed,
     is_panic_volatility,
+    parse_hhmm_minutes,
+    parse_iron_condor_strikes,
+    select_iron_condor,
     select_long_otm_option,
 )
 
@@ -162,9 +170,11 @@ class LiveAlertEngine:
         self._forming_ts: dict[str, datetime] = {}
         self._warmup_seeded: set[tuple[str, str]] = set()
         self._execution_mode: LiveAlertExecutionMode = settings.live_alert_execution_mode
+        self._strategy_mode: AlertStrategyMode = settings.live_alert_strategy_mode
 
         self._open_alerts: dict[int, LiveAlertRecord] = {}
-        self._open_meta: dict[int, dict[str, float]] = {}
+        self._open_meta: dict[int, dict[str, Any]] = {}
+        self._ic_tranches_fired: set[tuple[str, str, str]] = set()
         self._cooldown_until: dict[str, float] = {}
         self._daily_counts: dict[tuple[str, str], int] = {}
         self._consecutive_losses: dict[tuple[str, str], int] = {}
@@ -185,22 +195,48 @@ class LiveAlertEngine:
     def execution_mode(self) -> LiveAlertExecutionMode:
         return self._execution_mode
 
+    @property
+    def strategy_mode(self) -> AlertStrategyMode:
+        return self._strategy_mode
+
+    @staticmethod
+    def _infer_ic_tranche(row: LiveAlertRecord) -> str:
+        for reason in row.signal_reasons:
+            if "Morning" in reason:
+                return "MORNING"
+            if "Afternoon" in reason:
+                return "AFTERNOON"
+        ep = _parse_iso_epoch(row.triggered_at)
+        if ep > 0.0:
+            local_h = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ).hour
+            return "MORNING" if local_h < 12 else "AFTERNOON"
+        return "MORNING"
+
     async def start(self) -> None:
         """Rehydrate open live alerts & today's risk counters from SQLite and start EOD watchdog."""
         allowed = self.allowed_tickers
         open_rows = await self._db.get_open_live_alerts()
         self._open_alerts.clear()
         self._open_meta.clear()
+        self._ic_tranches_fired.clear()
         for row in open_rows:
             if row.ticker.upper() not in allowed:
                 continue
             self._open_alerts[row.id] = row
-            self._open_meta[row.id] = {
+            meta: dict[str, Any] = {
                 "peak_mark": float(row.entry_price),
                 "last_mark": float(row.entry_price),
                 "last_spot": float(row.ticker_price_at_alert),
                 "opened_epoch": _parse_iso_epoch(row.triggered_at),
             }
+            if row.strategy == "IRON_CONDOR":
+                strikes = parse_iron_condor_strikes(row.contract)
+                if strikes is not None:
+                    meta["ic_strikes"] = strikes
+                self._ic_tranches_fired.add(
+                    (row.ticker.upper(), row.trade_date, self._infer_ic_tranche(row))
+                )
+            self._open_meta[row.id] = meta
 
         today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
         todays_rows = await self._db.get_live_alerts(trade_date=today_cst, limit=500)
@@ -209,7 +245,11 @@ class LiveAlertEngine:
         for row in sorted(todays_rows, key=lambda r: r.id):
             if row.ticker.upper() not in allowed:
                 continue
-            key = (row.ticker.upper(), row.trade_date)
+            t_upper = row.ticker.upper()
+            if row.strategy == "IRON_CONDOR":
+                self._ic_tranches_fired.add((t_upper, row.trade_date, self._infer_ic_tranche(row)))
+                continue
+            key = (t_upper, row.trade_date)
             self._daily_counts[key] = self._daily_counts.get(key, 0) + 1
             if row.status == "CLOSED" and row.profit_loss is not None:
                 if row.profit_loss < 0.0:
@@ -252,6 +292,7 @@ class LiveAlertEngine:
             feed_mode=feed_mode,
             feed_active=feed_mode in ("THETADATA_AUTO", "THETADATA_ON_DEMAND"),
             execution_mode=self._execution_mode,
+            strategy_mode=self._strategy_mode,
             monitored_tickers=self._settings.live_alert_ticker_list,
             last_poll_at=self._last_poll_at,
             last_error=self._last_error,
@@ -293,6 +334,14 @@ class LiveAlertEngine:
         """Switch Live Alerts execution cadence (HYBRID, PURE_1M, LIVE_5S) without resetting session state."""
         self._execution_mode = mode
         logger.info("Live Alerts execution mode set to %s", mode)
+        status = self.get_status()
+        await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
+        return status
+
+    async def set_strategy_mode(self, mode: AlertStrategyMode) -> LiveSessionStatus:
+        """Switch Live Alerts strategy engine (IRON_CONDOR vs LONG_OTM) without resetting session state."""
+        self._strategy_mode = mode
+        logger.info("Live Alerts strategy mode set to %s", mode)
         status = self.get_status()
         await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
         return status
@@ -380,8 +429,9 @@ class LiveAlertEngine:
             bar_min = int(dt_utc.timestamp() // 60)
             if bar_min >= current_bar_min:
                 continue
+            close_utc = dt_utc + timedelta(minutes=1)
             last_ctx = tracker.update(
-                timestamp_utc=dt_utc,
+                timestamp_utc=close_utc,
                 open_px=open_px,
                 high_px=high_px,
                 low_px=low_px,
@@ -390,7 +440,9 @@ class LiveAlertEngine:
                 chain=empty_chain,
             )
             last_bar_min = bar_min
-            self._live_candle_store.update_tick(t_upper, dt_utc, close_px)
+            self._live_candle_store.seed_bar(
+                t_upper, int(dt_utc.timestamp()), open_px, high_px, low_px, close_px
+            )
         if last_ctx is not None and last_bar_min is not None:
             self._last_ctx[t_upper] = last_ctx
             self._last_bar_minute[t_upper] = last_bar_min
@@ -427,8 +479,13 @@ class LiveAlertEngine:
         closed_utc: datetime,
     ) -> LiveAlertRecord:
         exit_px = round(max(0.0, fill_price), 2)
-        pnl = round(exit_px - alert.entry_price, 2)
-        pnl_pct = round((pnl / alert.entry_price) * 100.0, 1) if alert.entry_price > 0 else 0.0
+        if alert.strategy == "IRON_CONDOR":
+            pnl = round(alert.entry_price - exit_px, 2)
+            max_risk = max(0.01, round(alert.stop_loss - alert.entry_price, 2))
+            pnl_pct = round((pnl / max_risk) * 100.0, 1)
+        else:
+            pnl = round(exit_px - alert.entry_price, 2)
+            pnl_pct = round((pnl / alert.entry_price) * 100.0, 1) if alert.entry_price > 0 else 0.0
         pnl_contract = round(pnl * 100.0, 2)
         closed_iso = closed_utc.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         snap_epoch = float(closed_utc.astimezone(timezone.utc).timestamp())
@@ -447,19 +504,20 @@ class LiveAlertEngine:
         self._open_alerts.pop(alert.id, None)
         self._open_meta.pop(alert.id, None)
 
-        cd_mins = (
-            self._settings.long_otm_cooldown_tp_minutes
-            if pnl >= 0.0
-            else self._settings.long_otm_cooldown_sl_minutes
-        )
-        self._cooldown_until[alert.ticker.upper()] = snap_epoch + cd_mins * 60.0
-        loss_key = (alert.ticker.upper(), alert.trade_date)
-        if pnl < 0.0:
-            self._consecutive_losses[loss_key] = self._consecutive_losses.get(loss_key, 0) + 1
-        else:
-            self._consecutive_losses[loss_key] = 0
+        if alert.strategy != "IRON_CONDOR":
+            cd_mins = (
+                self._settings.long_otm_cooldown_tp_minutes
+                if pnl >= 0.0
+                else self._settings.long_otm_cooldown_sl_minutes
+            )
+            self._cooldown_until[alert.ticker.upper()] = snap_epoch + cd_mins * 60.0
+            loss_key = (alert.ticker.upper(), alert.trade_date)
+            if pnl < 0.0:
+                self._consecutive_losses[loss_key] = self._consecutive_losses.get(loss_key, 0) + 1
+            else:
+                self._consecutive_losses[loss_key] = 0
 
-        if self._alerts is not None and exit_reason != "EOD_CLOSE":
+        if self._alerts is not None and exit_reason not in ("EOD_CLOSE", "EXPIRATION"):
             trigger_map = {
                 "TAKE_PROFIT": "EXIT_TAKE_PROFIT",
                 "STOP_LOSS": "EXIT_STOP_LOSS",
@@ -508,13 +566,25 @@ class LiveAlertEngine:
             if not expired:
                 continue
             meta = self._open_meta.get(alert.id, {})
-            last_mark = float(meta.get("last_mark", alert.entry_price))
             last_spot = float(meta.get("last_spot", alert.ticker_price_at_alert))
+            if alert.strategy == "IRON_CONDOR":
+                strikes = meta.get("ic_strikes") or parse_iron_condor_strikes(alert.contract)
+                fill_px = (
+                    compute_iron_condor_settlement(
+                        strikes[0], strikes[1], strikes[2], strikes[3], last_spot
+                    )
+                    if strikes is not None
+                    else 0.0
+                )
+                reason: BacktestExitReason = "EXPIRATION"
+            else:
+                fill_px = float(meta.get("last_mark", alert.entry_price))
+                reason = "EOD_CLOSE"
             closed_row = await self._finalize_alert_exit(
                 alert,
-                fill_price=last_mark,
+                fill_price=fill_px,
                 exit_spot=last_spot,
-                exit_reason="EOD_CLOSE",
+                exit_reason=reason,
                 closed_utc=aware,
             )
             closed_items.append(closed_row)
@@ -550,11 +620,26 @@ class LiveAlertEngine:
         session_active = is_active_live_session(snap_utc)
         if session_active:
             try:
-                active_contracts = [
-                    (a.expiration, float(a.strike), "C" if a.strategy == "LONG_CALL" else "P")
-                    for a in self._open_alerts.values()
-                    if a.ticker == t_upper and a.status == "OPEN"
-                ]
+                active_contracts: list[tuple[str, float, str]] = []
+                for a in self._open_alerts.values():
+                    if a.ticker != t_upper or a.status != "OPEN":
+                        continue
+                    if a.strategy == "IRON_CONDOR":
+                        meta = self._open_meta.get(a.id, {})
+                        strikes = meta.get("ic_strikes") or parse_iron_condor_strikes(a.contract)
+                        if strikes is not None:
+                            active_contracts.extend(
+                                [
+                                    (a.expiration, float(strikes[0]), "P"),
+                                    (a.expiration, float(strikes[1]), "P"),
+                                    (a.expiration, float(strikes[2]), "C"),
+                                    (a.expiration, float(strikes[3]), "C"),
+                                ]
+                            )
+                    else:
+                        active_contracts.append(
+                            (a.expiration, float(a.strike), "C" if a.strategy == "LONG_CALL" else "P")
+                        )
                 self._tick_recorder.record_snapshot(
                     ticker=t_upper,
                     trade_date_cst=trade_date_cst,
@@ -577,6 +662,7 @@ class LiveAlertEngine:
 
         ctx: Optional[IntradaySignalSnapshot] = self._last_ctx.get(t_upper)
         bar_closed = False
+        closed_bar_spot: Optional[float] = None
         mode = self._execution_mode
         if session_active:
             self._live_candle_store.update_tick(t_upper, snap_utc, snapshot.spot)
@@ -591,6 +677,10 @@ class LiveAlertEngine:
                     open_px = last_candle.open if last_candle is not None else snapshot.spot
                     high_px = last_candle.high if last_candle is not None else snapshot.spot
                     low_px = last_candle.low if last_candle is not None else snapshot.spot
+                    if len(candles) >= 2 and open_px == round(float(snapshot.spot), 2):
+                        open_px = candles[-2].close
+                        high_px = max(high_px, open_px)
+                        low_px = min(low_px, open_px)
                     ctx = tracker.update(
                         timestamp_utc=snap_utc,
                         open_px=open_px,
@@ -614,16 +704,17 @@ class LiveAlertEngine:
                         completed = next((c for c in reversed(fallback_candles) if c.time == target_bucket), None)
                     if completed is not None and self._last_bar_minute.get(t_upper) != prev_forming:
                         ctx = tracker.update(
-                            timestamp_utc=self._forming_ts.get(t_upper, snap_utc),
+                            timestamp_utc=snap_utc,
                             open_px=completed.open,
                             high_px=completed.high,
                             low_px=completed.low,
                             close_px=completed.close,
-                            vix1d=self._forming_vix1d.get(t_upper, snapshot.vix1d),
-                            chain=self._forming_chain.get(t_upper, snapshot.chain),
+                            vix1d=snapshot.vix1d,
+                            chain=snapshot.chain,
                         )
                         self._last_ctx[t_upper] = ctx
                         self._last_bar_minute[t_upper] = prev_forming
+                        closed_bar_spot = completed.close
                         bar_closed = True
 
             # Always keep forming-bar buffer synchronized so mid-session mode switches are seamless
@@ -679,21 +770,43 @@ class LiveAlertEngine:
             session_ended = (trade_date_cst > alert.trade_date) or (
                 trade_date_cst == alert.trade_date and local_cst.time() >= SESSION_END_CST
             )
+            if alert.strategy == "IRON_CONDOR":
+                meta["last_spot"] = snapshot.spot
+                if session_ended:
+                    strikes = meta.get("ic_strikes") or parse_iron_condor_strikes(alert.contract)
+                    payout = (
+                        compute_iron_condor_settlement(
+                            strikes[0], strikes[1], strikes[2], strikes[3], snapshot.spot
+                        )
+                        if strikes is not None
+                        else 0.0
+                    )
+                    await self._finalize_alert_exit(
+                        alert,
+                        fill_price=payout,
+                        exit_spot=snapshot.spot,
+                        exit_reason="EXPIRATION",
+                        closed_utc=snap_utc,
+                    )
+                    emitted_alert_event = True
+                continue
+
             if not (allow_mechanical_exits or session_ended):
                 continue
 
-            held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
+            held_minutes = max(0.0, (snap_epoch - float(meta["opened_epoch"])) / 60.0)
             temp_pos = self._build_temp_position(alert, float(meta["last_mark"]))
             current_mark, trigger = evaluate_mechanical_exit(
                 temp_pos,
                 snapshot.chain,
-                peak_mark=meta["peak_mark"],
+                peak_mark=float(meta["peak_mark"]),
                 held_minutes=held_minutes,
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
+                trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
-            meta["peak_mark"] = max(meta["peak_mark"], current_mark)
+            meta["peak_mark"] = max(float(meta["peak_mark"]), current_mark)
             meta["last_mark"] = current_mark
             meta["last_spot"] = snapshot.spot
 
@@ -701,10 +814,9 @@ class LiveAlertEngine:
                 exit_reason: BacktestExitReason = (
                     _TRIGGER_TO_REASON[trigger] if trigger in _TRIGGER_TO_REASON else "EOD_CLOSE"
                 )
-                # Option 1: cap limit TP fill at target price (+50%)
                 fill_price = (
                     min(current_mark, alert.take_profit)
-                    if exit_reason == "TAKE_PROFIT"
+                    if exit_reason == "TAKE_PROFIT" and alert.take_profit > 0.0
                     else current_mark
                 )
                 await self._finalize_alert_exit(
@@ -716,8 +828,130 @@ class LiveAlertEngine:
                 )
                 emitted_alert_event = True
 
-        # 2. Scan for a new OTM LONG_CALL / LONG_PUT alert ONLY during active session (08:30–15:00 CST)
-        if session_active and ctx is not None and allow_entry_scan:
+        # 2. Scan for new alerts ONLY during active session (08:30–15:00 CST)
+        if session_active and self._strategy_mode == "IRON_CONDOR":
+            mins_cst = local_cst.hour * 60 + local_cst.minute
+            morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+            afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
+            window_mins = max(1, int(self._settings.ic_entry_window_minutes))
+
+            in_morning = (
+                (t_upper, trade_date_cst, "MORNING") not in self._ic_tranches_fired
+                and morning_min <= mins_cst < (morning_min + window_mins)
+            )
+            in_afternoon = (
+                (t_upper, trade_date_cst, "AFTERNOON") not in self._ic_tranches_fired
+                and afternoon_min <= mins_cst < (afternoon_min + window_mins)
+            )
+            if (in_morning or in_afternoon) and not is_fomc_decision_date(trade_date_cst):
+                windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
+                time_cb = check_time_blackout_breakers(
+                    timestamp_utc=snap_utc,
+                    blackout_windows=windows,
+                    simulated_et_override=snapshot.simulated_et_override,
+                    force_blackout_reason=snapshot.force_blackout_reason,
+                )
+                if not time_cb.active:
+                    for tranche_name, active, d_min, d_max, entry_lbl in (
+                        (
+                            "MORNING",
+                            in_morning,
+                            self._settings.ic_morning_delta_min,
+                            self._settings.ic_morning_delta_max,
+                            self._settings.ic_morning_entry_cst,
+                        ),
+                        (
+                            "AFTERNOON",
+                            in_afternoon,
+                            self._settings.ic_afternoon_delta_min,
+                            self._settings.ic_afternoon_delta_max,
+                            self._settings.ic_afternoon_entry_cst,
+                        ),
+                    ):
+                        if not active:
+                            continue
+                        if tranche_name == "MORNING":
+                            regime_ok = snapshot.vix1d < snapshot.vix and snapshot.vix1d < 26.0
+                        else:
+                            regime_ok = snapshot.vix1d < self._settings.long_otm_panic_vix1d_threshold
+                        if not regime_ok:
+                            continue
+
+                        setup = select_iron_condor(
+                            chain=snapshot.chain,
+                            spot=snapshot.spot,
+                            ticker=t_upper,
+                            tranche=tranche_name,  # type: ignore[arg-type]
+                            wing_width=self._settings.ic_wing_width,
+                            delta_min=d_min,
+                            delta_max=d_max,
+                            min_side_credit=self._settings.ic_min_side_credit,
+                            entry_label=entry_lbl,
+                        )
+                        if setup is None:
+                            continue
+
+                        created = await self._db.create_live_alert(
+                            trade_date=trade_date_cst,
+                            triggered_at=ts_iso,
+                            ticker=t_upper,
+                            strategy="IRON_CONDOR",
+                            contract=setup.contract,
+                            expiration=setup.expiration,
+                            strike=setup.put_short_strike,
+                            delta=setup.put_short_delta,
+                            macro_regime=macro_regime,
+                            sub_regime=sub_regime,
+                            ticker_price_at_alert=snapshot.spot,
+                            entry_price=setup.total_credit_mid,
+                            take_profit=0.0,
+                            stop_loss=setup.wing_width,
+                            conviction_score=None,
+                            signal_reasons=setup.signal_reasons,
+                            panic_mode=entry_panic,
+                        )
+                        self._open_alerts[created.id] = created
+                        self._open_meta[created.id] = {
+                            "peak_mark": float(created.entry_price),
+                            "last_mark": float(created.entry_price),
+                            "last_spot": float(created.ticker_price_at_alert),
+                            "opened_epoch": snap_epoch,
+                            "ic_strikes": (
+                                setup.put_short_strike,
+                                setup.put_long_strike,
+                                setup.call_short_strike,
+                                setup.call_long_strike,
+                            ),
+                        }
+                        self._ic_tranches_fired.add((t_upper, trade_date_cst, tranche_name))
+
+                        if self._alerts is not None:
+                            alert_title, alert_msg, alert_details = format_iron_condor_alert_copy(setup)
+                            alert_details["live_alert_id"] = created.id
+                            alert_details["spot"] = round(snapshot.spot, 2)
+                            alert_details["macro_regime"] = macro_regime
+                            alert_details["sub_regime"] = sub_regime
+                            await self._alerts.emit(
+                                AlertEvent(
+                                    timestamp=ts_iso,
+                                    ticker=t_upper,
+                                    event_type="NEW_TICKET",
+                                    strategy="IRON_CONDOR",
+                                    title=alert_title,
+                                    message=alert_msg,
+                                    details=alert_details,
+                                )
+                            )
+
+                        await self.ws_hub.broadcast_json(
+                            {
+                                "type": "alert_created",
+                                "alert": created.model_dump(),
+                                "status": self.get_status(snap_utc).model_dump(),
+                            }
+                        )
+                        emitted_alert_event = True
+        elif session_active and ctx is not None and allow_entry_scan:
             windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
             time_cb = check_time_blackout_breakers(
                 timestamp_utc=snap_utc,
@@ -725,11 +959,27 @@ class LiveAlertEngine:
                 simulated_et_override=snapshot.simulated_et_override,
                 force_blackout_reason=snapshot.force_blackout_reason,
             )
-            has_open = any(a.ticker == t_upper and a.status == "OPEN" for a in self._open_alerts.values())
+            has_open = any(
+                a.ticker == t_upper
+                and a.status == "OPEN"
+                and a.strategy in ("LONG_CALL", "LONG_PUT")
+                for a in self._open_alerts.values()
+            )
             in_cooldown = snap_epoch < self._cooldown_until.get(t_upper, 0.0)
             daily_key = (t_upper, trade_date_cst)
             daily_count = self._daily_counts.get(daily_key, 0)
             consecutive_losses = self._consecutive_losses.get(daily_key, 0)
+
+            entry_spot = (
+                closed_bar_spot
+                if (mode != "LIVE_5S" and closed_bar_spot is not None)
+                else snapshot.spot
+            )
+            entry_gex = (
+                compute_gex_metrics(snapshot.chain, entry_spot)
+                if entry_spot != snapshot.spot
+                else gex_metrics
+            )
 
             if (
                 not time_cb.active
@@ -737,7 +987,10 @@ class LiveAlertEngine:
                 and not in_cooldown
                 and daily_count < self._settings.long_otm_max_daily_trades
                 and consecutive_losses < self._settings.long_otm_max_consecutive_losses
-                and is_calm_contango_regime(
+                and is_long_otm_regime_allowed(
+                    self._settings.long_otm_default_regime_mode,
+                    macro_regime,
+                    entry_gex.net_gex,
                     snapshot.vix,
                     snapshot.vix1d,
                     self._settings.long_otm_panic_vix1d_threshold,
@@ -745,8 +998,8 @@ class LiveAlertEngine:
             ):
                 ticket = select_long_otm_option(
                     chain=snapshot.chain,
-                    spot=snapshot.spot,
-                    gex=gex_metrics,
+                    spot=entry_spot,
+                    gex=entry_gex,
                     momentum=ctx.momentum,
                     delta_min=self._settings.long_otm_delta_min,
                     delta_max=self._settings.long_otm_delta_max,
@@ -758,6 +1011,8 @@ class LiveAlertEngine:
                     ticker=t_upper,
                     min_conviction_score=self._settings.long_otm_min_conviction_score,
                     max_theta_15m_pct=self._settings.long_otm_max_theta_15m_pct,
+                    max_mom_atr=self._settings.long_otm_max_mom_atr,
+                    max_twap_em_ratio=self._settings.long_otm_max_twap_em_ratio,
                     entry_start_et=self._settings.long_otm_entry_start_et,
                     entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
                     min_warmup_bars=self._settings.long_otm_min_warmup_bars,

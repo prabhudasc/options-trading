@@ -21,6 +21,7 @@ import {
 } from "@/components/TradingDatePicker";
 import { formatTradeTimeCst } from "@/lib/timezone";
 import type {
+  AlertStrategyMode,
   BacktestExecutionMode,
   BacktestExitReason,
   BacktestRegimeMode,
@@ -81,6 +82,12 @@ function formatExitBadge(reason: BacktestExitReason) {
       cls: "bg-rose-500/20 text-rose-300 border-rose-500/40",
     };
   }
+  if (reason === "EXPIRATION") {
+    return {
+      label: "EXP",
+      cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
+    };
+  }
   return {
     label: "EOD",
     cls: "bg-slate-700/60 text-slate-300 border-slate-600",
@@ -125,6 +132,7 @@ export default function WeeklyMonthlyOtmBacktestPage() {
   const [tickerInput, setTickerInput] = useState<string>("SPX");
   const [startDate, setStartDate] = useState<string>(defaultStart);
   const [endDate, setEndDate] = useState<string>(defaultEnd);
+  const [strategyMode, setStrategyMode] = useState<AlertStrategyMode>("IRON_CONDOR");
   const [regimeMode, setRegimeMode] = useState<BacktestRegimeMode>("CALM_CONTANGO_ONLY");
   const [executionMode, setExecutionMode] = useState<BacktestExecutionMode>("HYBRID");
 
@@ -206,6 +214,7 @@ export default function WeeklyMonthlyOtmBacktestPage() {
           interval: "1m",
           regime_mode: regimeMode,
           execution_mode: executionMode,
+          strategy_mode: strategyMode,
         }),
       });
 
@@ -334,6 +343,14 @@ export default function WeeklyMonthlyOtmBacktestPage() {
       if (dd > maxDd) maxDd = dd;
     }
 
+    const estNetValues = trades
+      .map((t) => t.estimated_net_pnl_contract)
+      .filter((v): v is number => typeof v === "number");
+    const estNetContract =
+      estNetValues.length > 0
+        ? Number(estNetValues.reduce((acc, v) => acc + v, 0).toFixed(2))
+        : null;
+
     return {
       completed_days: completedDays,
       skipped_days: skippedDays,
@@ -353,9 +370,12 @@ export default function WeeklyMonthlyOtmBacktestPage() {
       sl_hits: trades.filter((t) => t.exit_reason === "STOP_LOSS").length,
       trailing_stops: trades.filter((t) => t.exit_reason === "TRAILING_STOP").length,
       time_stops: trades.filter((t) => t.exit_reason === "TIME_STOP").length,
-      eod_closes: trades.filter((t) => t.exit_reason === "EOD_CLOSE").length,
+      eod_closes: trades.filter(
+        (t) => t.exit_reason === "EOD_CLOSE" || t.exit_reason === "EXPIRATION"
+      ).length,
       net_pnl: netPnl,
       net_pnl_contract: netPnlContract,
+      estimated_net_pnl_contract: estNetContract,
     } satisfies LongOtmRangeBacktestSummary;
   }, [summary, dailyResults, trades]);
 
@@ -428,10 +448,14 @@ export default function WeeklyMonthlyOtmBacktestPage() {
         <div>
           <h1 className="flex items-center gap-2 text-base font-bold tracking-wider text-white uppercase">
             <CalendarRange className="h-4 w-4 text-emerald-400" />
-            Weekly / Monthly OTM Backtest
+            {strategyMode === "IRON_CONDOR"
+              ? "Weekly / Monthly 0DTE Iron Condor Backtest"
+              : "Weekly / Monthly OTM Backtest"}
           </h1>
           <p className="text-xs text-slate-400">
-            Multi-day cumulative P&amp;L, equity curve, daily breakdown &amp; regime performance across 1D to 65 trading sessions (max ~3 months)
+            {strategyMode === "IRON_CONDOR"
+              ? "Multi-day 2-Tranche 10-Wide Cash-Settled Iron Condor (09:45 + 12:45 CST · Hold to 15:00 CST · FOMC Blackout) with Mid & Est. Net P&L"
+              : "Multi-day C6-SL30 Long OTM (09:05–11:00 CST · TWAP ≤ 0.25 EM · Mom ≤ 2.2 ATR · POS_GEX · Uncapped Trail +45%/+20% Floor · -30% SL) with Mid & Est. Net P&L"}
           </p>
         </div>
       </div>
@@ -443,6 +467,51 @@ export default function WeeklyMonthlyOtmBacktestPage() {
           className="flex flex-wrap items-end justify-between gap-3"
         >
           <div className="flex flex-wrap items-end gap-3">
+            {/* Strategy Mode Toggle */}
+            <div>
+              <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                Strategy
+              </span>
+              <div
+                role="group"
+                aria-label="Strategy Mode"
+                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+              >
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={strategyMode === "IRON_CONDOR"}
+                  onClick={() => {
+                    setStrategyMode("IRON_CONDOR");
+                    setRegimeMode("CALM_CONTANGO_ONLY");
+                  }}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    strategyMode === "IRON_CONDOR"
+                      ? "bg-indigo-500/25 text-indigo-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Iron Condor (0DTE)
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  aria-pressed={strategyMode === "LONG_OTM"}
+                  onClick={() => {
+                    setStrategyMode("LONG_OTM");
+                    setRegimeMode("POS_GEX_ONLY");
+                  }}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                    strategyMode === "LONG_OTM"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  Long OTM
+                </button>
+              </div>
+            </div>
+
             {/* Ticker */}
             <div>
               <label
@@ -532,6 +601,18 @@ export default function WeeklyMonthlyOtmBacktestPage() {
                 <button
                   type="button"
                   disabled={loading}
+                  onClick={() => setRegimeMode("POS_GEX_ONLY")}
+                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                    regimeMode === "POS_GEX_ONLY"
+                      ? "bg-emerald-500/20 text-emerald-300"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  POS_GEX (Net GEX &gt; 0)
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
                   onClick={() => setRegimeMode("CALM_CONTANGO_ONLY")}
                   className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
                     regimeMode === "CALM_CONTANGO_ONLY"
@@ -580,46 +661,57 @@ export default function WeeklyMonthlyOtmBacktestPage() {
               </div>
             </div>
 
-            {/* Execution Mode Toggle */}
-            <div>
-              <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
-                Execution Mode
-              </span>
-              <div
-                role="group"
-                aria-label="Execution Mode"
-                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
-              >
-                <button
-                  type="button"
-                  disabled={loading}
-                  aria-pressed={executionMode === "HYBRID"}
-                  title="Completed 1m entries · Real 5s exit monitoring"
-                  onClick={() => setExecutionMode("HYBRID")}
-                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                    executionMode === "HYBRID"
-                      ? "bg-emerald-500/20 text-emerald-300"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Hybrid 1m/5s
-                </button>
-                <button
-                  type="button"
-                  disabled={loading}
-                  aria-pressed={executionMode === "PURE_1M"}
-                  title="Completed 1m entries · 1m bar exit monitoring (fastest)"
-                  onClick={() => setExecutionMode("PURE_1M")}
-                  className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                    executionMode === "PURE_1M"
-                      ? "bg-sky-500/20 text-sky-300"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Pure 1m
-                </button>
+            {/* Execution Mode Toggle (Long OTM) or Settlement Info (Iron Condor) */}
+            {strategyMode === "IRON_CONDOR" ? (
+              <div>
+                <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  Settlement
+                </span>
+                <div className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2.5 py-1.5 font-mono-num text-[11px] font-semibold text-indigo-200">
+                  Hold to 15:00 CST · 10w
+                </div>
               </div>
-            </div>
+            ) : (
+              <div>
+                <span className="block text-[10px] font-bold tracking-wider text-slate-400 uppercase mb-1">
+                  Execution Mode
+                </span>
+                <div
+                  role="group"
+                  aria-label="Execution Mode"
+                  className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+                >
+                  <button
+                    type="button"
+                    disabled={loading}
+                    aria-pressed={executionMode === "HYBRID"}
+                    title="Completed 1m entries · Real 5s exit monitoring"
+                    onClick={() => setExecutionMode("HYBRID")}
+                    className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                      executionMode === "HYBRID"
+                        ? "bg-emerald-500/20 text-emerald-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Hybrid 1m/5s
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    aria-pressed={executionMode === "PURE_1M"}
+                    title="Completed 1m entries · 1m bar exit monitoring (fastest)"
+                    onClick={() => setExecutionMode("PURE_1M")}
+                    className={`rounded px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
+                      executionMode === "PURE_1M"
+                        ? "bg-sky-500/20 text-sky-300"
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Pure 1m
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -741,6 +833,15 @@ export default function WeeklyMonthlyOtmBacktestPage() {
             <div className="font-mono-num text-[11px] text-slate-400">
               {formatUsdSigned(liveStats.net_pnl)} / option
             </div>
+            {liveStats.estimated_net_pnl_contract != null && (
+              <div
+                className={`font-mono-num text-[11px] font-semibold ${
+                  liveStats.estimated_net_pnl_contract >= 0 ? "text-emerald-300" : "text-rose-300"
+                }`}
+              >
+                Est. Net: {formatUsdSigned(liveStats.estimated_net_pnl_contract)}
+              </div>
+            )}
           </div>
 
           <div className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-3.5">
@@ -1047,6 +1148,7 @@ export default function WeeklyMonthlyOtmBacktestPage() {
                   const isWin = trade.profit_loss >= 0;
                   const badge = formatExitBadge(trade.exit_reason);
                   const regimeBadge = formatRegimeBadge(trade.regime, trade.sub_regime);
+                  const isIc = trade.strategy === "IRON_CONDOR";
                   const isCall = trade.strategy === "LONG_CALL";
 
                   return (
@@ -1065,12 +1167,16 @@ export default function WeeklyMonthlyOtmBacktestPage() {
                           <span className="font-bold text-white">{trade.ticker}</span>
                           <span
                             className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
-                              isCall
-                                ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                                : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              isIc
+                                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-300"
+                                : isCall
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
                             }`}
                           >
-                            {trade.strike} {isCall ? "C" : "P"}
+                            {isIc
+                              ? `IC · ${trade.contract.replace(/^[A-Z]+\s+/, "")}`
+                              : `${trade.strike} ${isCall ? "C" : "P"}`}
                           </span>
                           {trade.conviction_score != null && (
                             <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
@@ -1161,6 +1267,12 @@ export default function WeeklyMonthlyOtmBacktestPage() {
                           {trade.profit_loss_contract >= 0 ? "+" : "-"}$
                           {Math.abs(trade.profit_loss_contract).toFixed(0)} / contract
                         </div>
+                        {trade.estimated_net_pnl_contract != null && (
+                          <div className="text-[10px] text-slate-500">
+                            Est. Net: {trade.estimated_net_pnl_contract >= 0 ? "+" : "-"}$
+                            {Math.abs(trade.estimated_net_pnl_contract).toFixed(0)}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

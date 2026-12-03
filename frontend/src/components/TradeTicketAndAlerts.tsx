@@ -201,15 +201,21 @@ export function TradeTicketAndAlerts({
                 </div>
                 <div className="rounded-md border border-sky-500/25 bg-sky-950/20 p-2.5">
                   <div className="text-[10px] font-medium text-sky-300/80 uppercase">
-                    {ticketIsLong ? "+50% TP Target" : "50% TP Target"}
+                    {ticketIsLong
+                      ? ticket.take_profit > 0
+                        ? "TP Target"
+                        : "Trail Arm (+45%)"
+                      : "50% TP Target"}
                   </div>
                   <div className="font-mono-num mt-0.5 text-base font-bold text-sky-300">
-                    ${ticket.take_profit.toFixed(2)}
+                    {ticketIsLong && ticket.take_profit <= 0
+                      ? `$${(ticket.max_risk * 1.45).toFixed(2)}`
+                      : `$${ticket.take_profit.toFixed(2)}`}
                   </div>
                 </div>
                 <div className="rounded-md border border-rose-500/25 bg-rose-950/20 p-2.5">
                   <div className="text-[10px] font-medium text-rose-300/80 uppercase">
-                    {ticketIsLong ? "-35% Stop Loss" : "2x Stop Loss"}
+                    {ticketIsLong ? "-30% Stop Loss" : "2x Stop Loss"}
                   </div>
                   <div className="font-mono-num mt-0.5 text-base font-bold text-rose-400">
                     ${ticket.stop_loss.toFixed(2)}
@@ -220,10 +226,12 @@ export function TradeTicketAndAlerts({
               {/* Risk/Reward Footer */}
               <div className="flex items-center justify-between border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
                 <span>
-                  {ticketIsLong ? "Target Gain:" : "Return on Risk:"}{" "}
+                  {ticketIsLong ? "Upside Profile:" : "Return on Risk:"}{" "}
                   <strong className="font-mono-num text-emerald-400">
                     {ticketIsLong
-                      ? "+50.0% ($" + (ticket.take_profit - ticket.max_risk).toFixed(2) + ")"
+                      ? ticket.take_profit > 0
+                        ? `+$${(ticket.take_profit - ticket.max_risk).toFixed(2)}`
+                        : "Uncapped (+20% Trail Floor)"
                       : `${((ticket.credit / ticket.max_risk) * 100).toFixed(1)}%`}
                   </strong>
                 </span>
@@ -365,7 +373,11 @@ export function TradeTicketAndAlerts({
                     <td className="px-2 py-2 text-slate-300">${pos.entry_credit.toFixed(2)}</td>
                     <td className="px-2 py-2 text-white">${pos.current_mark.toFixed(2)}</td>
                     <td className="px-2 py-2 text-[11px]">
-                      <span className="text-sky-400">${pos.take_profit.toFixed(2)}</span>
+                      <span className="text-sky-400">
+                        {isLongOption(pos.strategy) && pos.take_profit <= 0
+                          ? "Trail +45%"
+                          : `$${pos.take_profit.toFixed(2)}`}
+                      </span>
                       <span className="text-slate-600"> / </span>
                       <span className="text-rose-400">${pos.stop_loss.toFixed(2)}</span>
                     </td>

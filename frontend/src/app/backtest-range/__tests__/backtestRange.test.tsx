@@ -203,6 +203,15 @@ describe("WeeklyMonthlyOtmBacktestPage", () => {
     expect(screen.getByRole("button", { name: "1M (20D)" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "3M (65D)" })).toBeInTheDocument();
 
+    // Strategy Mode defaults to Iron Condor (0DTE); switch to Long OTM to verify Execution Mode & OTM streaming
+    const stratGroup = screen.getByRole("group", { name: "Strategy Mode" });
+    expect(stratGroup).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Iron Condor (0DTE)" })).toHaveAttribute(
+      "aria-pressed",
+      "true"
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Long OTM" }));
+
     const execGroup = screen.getByRole("group", { name: "Execution Mode" });
     expect(execGroup).toBeInTheDocument();
     const hybridBtn = screen.getByRole("button", { name: "Hybrid 1m/5s" });
@@ -217,6 +226,13 @@ describe("WeeklyMonthlyOtmBacktestPage", () => {
       expect(screen.getByText("Regime Performance Breakdown")).toBeInTheDocument();
     });
 
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/backtest/long-otm/range-stream"),
+      expect.objectContaining({
+        method: "POST",
+        body: expect.stringContaining('"strategy_mode":"LONG_OTM"'),
+      })
+    );
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining("/api/backtest/long-otm/range-stream"),
       expect.objectContaining({

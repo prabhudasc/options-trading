@@ -248,29 +248,41 @@ describe("LiveAlertsPage", () => {
     expect(screen.getByText(/LONG PUT · 5950 P/)).toBeInTheDocument();
   });
 
-  it("renders 3-way execution mode toggle (HYBRID default) and switches mode via REST endpoint", async () => {
+  it("renders strategy mode toggle (IRON_CONDOR default) and switches to LONG_OTM + execution mode via REST endpoints", async () => {
     const todayStr = getTodayCstDate();
-    const baseStatus = {
+    let currentStrategy: "IRON_CONDOR" | "LONG_OTM" = "IRON_CONDOR";
+    let currentExecution: "HYBRID" | "PURE_1M" | "LIVE_5S" = "HYBRID";
+    const makeStatus = () => ({
       active: true,
       session_date: todayStr,
       session_window: "08:30 AM – 03:00 PM CST",
       current_time_cst: "09:42:15 CST",
       feed_mode: "THETADATA_AUTO",
       feed_active: true,
-      execution_mode: "HYBRID",
+      execution_mode: currentExecution,
+      strategy_mode: currentStrategy,
       monitored_tickers: ["SPX"],
       last_poll_at: null,
       last_error: null,
       tickers: {},
-    };
+    });
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.includes("/api/live-alerts/execution-mode")) {
-        const body = init?.body ? JSON.parse(String(init.body)) : { mode: "PURE_1M" };
+      if (url.includes("/api/live-alerts/strategy-mode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : { mode: "LONG_OTM" };
+        currentStrategy = body.mode;
         return {
           ok: true,
-          json: async () => ({ ...baseStatus, execution_mode: body.mode }),
+          json: async () => makeStatus(),
+        };
+      }
+      if (url.includes("/api/live-alerts/execution-mode")) {
+        const body = init?.body ? JSON.parse(String(init.body)) : { mode: "PURE_1M" };
+        currentExecution = body.mode;
+        return {
+          ok: true,
+          json: async () => makeStatus(),
         };
       }
       return {
@@ -278,7 +290,7 @@ describe("LiveAlertsPage", () => {
         json: async () => ({
           session_date: todayStr,
           available_dates: [todayStr],
-          status: baseStatus,
+          status: makeStatus(),
           summary: {
             total_alerts: 0,
             open_alerts: 0,
@@ -299,8 +311,27 @@ describe("LiveAlertsPage", () => {
 
     render(<LiveAlertsPage />);
 
-    const group = await screen.findByRole("group", { name: "Execution Mode" });
-    expect(group).toBeInTheDocument();
+    // Defaults to IRON_CONDOR with Hold 15:00 CST settlement badge
+    const stratGroup = await screen.findByRole("group", { name: "Strategy Mode" });
+    expect(stratGroup).toBeInTheDocument();
+    const icBtn = screen.getByRole("button", { name: "Iron Condor" });
+    const otmBtn = screen.getByRole("button", { name: "Long OTM" });
+    expect(icBtn).toHaveAttribute("aria-pressed", "true");
+    expect(otmBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Hold 15:00 CST · 10w")).toBeInTheDocument();
+
+    // Switch to Long OTM -> calls POST /api/live-alerts/strategy-mode and reveals 3-way Execution Mode
+    fireEvent.click(otmBtn);
+
+    const execGroup = await screen.findByRole("group", { name: "Execution Mode" });
+    expect(execGroup).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining("/api/live-alerts/strategy-mode"),
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ mode: "LONG_OTM" }),
+      })
+    );
     const hybridBtn = screen.getByRole("button", { name: "Hybrid 1m/5s" });
     const pure1mBtn = screen.getByRole("button", { name: "Pure 1m" });
     const live5sBtn = screen.getByRole("button", { name: "Live 5s" });

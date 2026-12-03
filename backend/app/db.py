@@ -741,7 +741,7 @@ class Database:
         trade_date: str,
         triggered_at: str,
         ticker: str,
-        strategy: Literal["LONG_CALL", "LONG_PUT"],
+        strategy: Literal["LONG_CALL", "LONG_PUT", "IRON_CONDOR"],
         contract: str,
         expiration: str,
         strike: float,

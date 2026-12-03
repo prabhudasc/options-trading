@@ -892,7 +892,9 @@ export default function SimulatedLiveAlertsPage() {
                           ${row.entry_price.toFixed(2)}
                         </div>
                         <div className="text-[10px] text-slate-500">
-                          TP ${row.take_profit.toFixed(2)} · SL ${row.stop_loss.toFixed(2)}
+                          {row.take_profit > 0
+                            ? `TP $${row.take_profit.toFixed(2)} · SL $${row.stop_loss.toFixed(2)}`
+                            : `Trail +45% · SL $${row.stop_loss.toFixed(2)}`}
                         </div>
                       </td>
 
