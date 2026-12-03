@@ -35,9 +35,9 @@ class Settings(BaseSettings):
         default="HYBRID",
         description="Live Alerts execution cadence: HYBRID (1m entry / 5s exit), PURE_1M (1m/1m), LIVE_5S (5s/5s)",
     )
-    live_alert_strategy_mode: Literal["IRON_CONDOR", "LONG_OTM"] = Field(
-        default="IRON_CONDOR",
-        description="Live Alerts strategy mode: IRON_CONDOR (2-tranche 10w cash-settled) or LONG_OTM",
+    live_alert_strategy_mode: Literal["BOTH", "IRON_CONDOR", "LONG_OTM"] = Field(
+        default="BOTH",
+        description="Live Alerts strategy mode: BOTH (Iron Condor + Long OTM), IRON_CONDOR, or LONG_OTM",
     )
 
     # 2-Tranche Cash-Settled 0DTE Iron Condor parameters (10-wide SPX wings, <= $1,000 max risk/ct)

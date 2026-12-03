@@ -20,24 +20,30 @@ import {
   getTodayCstDate,
 } from "@/lib/timezone";
 import type {
-  AlertStrategyMode,
   BacktestExitReason,
   LiveAlertExecutionMode,
   LiveAlertRecord,
   LiveAlertsSnapshotResponse,
   LiveAlertsWsMessage,
   LiveSessionStatus,
+  LiveStrategyMode,
   RegimeType,
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 const STRATEGY_MODES: {
-  value: AlertStrategyMode;
+  value: LiveStrategyMode;
   label: string;
   title: string;
   activeCls: string;
 }[] = [
+  {
+    value: "BOTH",
+    label: "Both",
+    title: "Run 0DTE Iron Condor (09:45 + 12:45 CST) and Long OTM C6-SL30 (09:05–11:00 CST) simultaneously",
+    activeCls: "bg-sky-500/25 text-sky-200 border-sky-500/40",
+  },
   {
     value: "IRON_CONDOR",
     label: "Iron Condor",
@@ -337,8 +343,8 @@ export default function LiveAlertsPage() {
     }
   };
 
-  const handleChangeStrategyMode = async (mode: AlertStrategyMode) => {
-    const activeStrat: AlertStrategyMode = status?.strategy_mode ?? "IRON_CONDOR";
+  const handleChangeStrategyMode = async (mode: LiveStrategyMode) => {
+    const activeStrat: LiveStrategyMode = status?.strategy_mode ?? "BOTH";
     if (activeStrat === mode || togglingStrategy) return;
     setTogglingStrategy(true);
     setError(null);
@@ -440,7 +446,7 @@ export default function LiveAlertsPage() {
 
   const telemetryEntries = Object.values(status?.tickers ?? {});
   const isViewingToday = selectedDate === todayDate;
-  const activeStrategyMode: AlertStrategyMode = status?.strategy_mode ?? "IRON_CONDOR";
+  const activeStrategyMode: LiveStrategyMode = status?.strategy_mode ?? "BOTH";
 
   return (
     <div className="space-y-4">
@@ -468,9 +474,11 @@ export default function LiveAlertsPage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            {activeStrategyMode === "IRON_CONDOR"
-              ? "Real-time 0DTE 2-Tranche 10-Wide Cash-Settled Iron Condor (09:45 + 12:45 CST · Hold to 15:00 CST · FOMC Blackout)"
-              : "Real-time ThetaData Greeks OTM Buy Call & Put engine · Triggered entries populate immediately and auto-fill Exit Price & P/L upon exit"}
+            {activeStrategyMode === "BOTH"
+              ? "Simultaneous 0DTE Iron Condor (09:45 + 12:45 CST · Hold 15:00 CST) + Long OTM C6-SL30 (09:05–11:00 CST · POS_GEX · Trail +45%)"
+              : activeStrategyMode === "IRON_CONDOR"
+                ? "Real-time 0DTE 2-Tranche 10-Wide Cash-Settled Iron Condor (09:45 + 12:45 CST · Hold to 15:00 CST · FOMC Blackout)"
+                : "Real-time ThetaData Greeks OTM Buy Call & Put engine · Triggered entries populate immediately and auto-fill Exit Price & P/L upon exit"}
           </p>
         </div>
 

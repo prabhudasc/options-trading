@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 RegimeType = Literal["MEAN_REVERSION", "TREND_VOLATILE"]
 StrategyType = Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "LONG_CALL", "LONG_PUT", "IRON_CONDOR"]
 AlertStrategyMode = Literal["IRON_CONDOR", "LONG_OTM"]
+LiveStrategyMode = Literal["BOTH", "IRON_CONDOR", "LONG_OTM"]
 TicketStatus = Literal["ACTIONABLE", "BLOCKED", "MONITORING"]
 PositionStatus = Literal["OPEN", "CLOSED_TP", "CLOSED_SL", "CLOSED_MANUAL"]
 MockScenario = Literal[
@@ -403,7 +404,7 @@ class LiveSessionStatus(BaseModel):
     feed_mode: LiveFeedMode
     feed_active: bool
     execution_mode: LiveAlertExecutionMode = "HYBRID"
-    strategy_mode: AlertStrategyMode = "IRON_CONDOR"
+    strategy_mode: LiveStrategyMode = "BOTH"
     monitored_tickers: list[str] = Field(default_factory=list)
     last_poll_at: Optional[str] = None
     last_error: Optional[str] = None
@@ -451,7 +452,7 @@ class LiveExecutionModeRequest(BaseModel):
 
 
 class LiveStrategyModeRequest(BaseModel):
-    mode: AlertStrategyMode
+    mode: LiveStrategyMode
 
 
 SimLiveAlertSpeed = Literal["1x", "5x", "15x", "60x"]
@@ -473,6 +474,7 @@ class SimLiveAlertStartRequest(BaseModel):
     date: str = Field(description="Historical trading date in YYYY-MM-DD format")
     speed: SimLiveAlertSpeed = "5x"
     resolution: SimLiveAlertResolution = "5s"
+    strategy_mode: LiveStrategyMode = "BOTH"
 
 
 class SimLiveAlertControlRequest(BaseModel):
@@ -487,6 +489,7 @@ class SimLiveAlertSessionInfo(BaseModel):
     status: SimStatus
     speed: SimLiveAlertSpeed
     resolution: SimLiveAlertResolution = "5s"
+    strategy_mode: LiveStrategyMode = "BOTH"
     data_source: SimLiveAlertDataSource = "HISTORICAL"
     bar_index: int
     total_bars: int
@@ -501,6 +504,7 @@ class SimLiveAlertFramePayload(BaseModel):
     status: SimStatus
     speed: SimLiveAlertSpeed
     resolution: SimLiveAlertResolution = "5s"
+    strategy_mode: LiveStrategyMode = "BOTH"
     data_source: SimLiveAlertDataSource = "HISTORICAL"
     bar_index: int
     total_bars: int

@@ -24,6 +24,7 @@ from app.models import (
     LiveAlertsSummary,
     LiveFeedMode,
     LiveSessionStatus,
+    LiveStrategyMode,
     LiveTickerTelemetry,
     RawMarketSnapshot,
     TrackedPosition,
@@ -170,7 +171,7 @@ class LiveAlertEngine:
         self._forming_ts: dict[str, datetime] = {}
         self._warmup_seeded: set[tuple[str, str]] = set()
         self._execution_mode: LiveAlertExecutionMode = settings.live_alert_execution_mode
-        self._strategy_mode: AlertStrategyMode = settings.live_alert_strategy_mode
+        self._strategy_mode: LiveStrategyMode = settings.live_alert_strategy_mode
 
         self._open_alerts: dict[int, LiveAlertRecord] = {}
         self._open_meta: dict[int, dict[str, Any]] = {}
@@ -196,7 +197,7 @@ class LiveAlertEngine:
         return self._execution_mode
 
     @property
-    def strategy_mode(self) -> AlertStrategyMode:
+    def strategy_mode(self) -> LiveStrategyMode:
         return self._strategy_mode
 
     @staticmethod
@@ -338,8 +339,8 @@ class LiveAlertEngine:
         await self.ws_hub.broadcast_json({"type": "status", "status": status.model_dump()})
         return status
 
-    async def set_strategy_mode(self, mode: AlertStrategyMode) -> LiveSessionStatus:
-        """Switch Live Alerts strategy engine (IRON_CONDOR vs LONG_OTM) without resetting session state."""
+    async def set_strategy_mode(self, mode: LiveStrategyMode) -> LiveSessionStatus:
+        """Switch Live Alerts strategy engine (BOTH, IRON_CONDOR, or LONG_OTM) without resetting session state."""
         self._strategy_mode = mode
         logger.info("Live Alerts strategy mode set to %s", mode)
         status = self.get_status()
@@ -828,8 +829,8 @@ class LiveAlertEngine:
                 )
                 emitted_alert_event = True
 
-        # 2. Scan for new alerts ONLY during active session (08:30–15:00 CST)
-        if session_active and self._strategy_mode == "IRON_CONDOR":
+        # 2a. Scan for 0DTE Iron Condor tranches (09:45 + 12:45 CST) when IRON_CONDOR or BOTH is active
+        if session_active and self._strategy_mode in ("IRON_CONDOR", "BOTH"):
             mins_cst = local_cst.hour * 60 + local_cst.minute
             morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
             afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
@@ -951,7 +952,13 @@ class LiveAlertEngine:
                             }
                         )
                         emitted_alert_event = True
-        elif session_active and ctx is not None and allow_entry_scan:
+        # 2b. Scan for Long OTM Call/Put entries independently when LONG_OTM or BOTH is active
+        if (
+            session_active
+            and ctx is not None
+            and allow_entry_scan
+            and self._strategy_mode in ("LONG_OTM", "BOTH")
+        ):
             windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
             time_cb = check_time_blackout_breakers(
                 timestamp_utc=snap_utc,

@@ -1195,8 +1195,8 @@ def test_hybrid_closed_bar_scan_ignores_forming_tick_spot_leak(tmp_path: Path) -
 
 
 def test_live_alert_engine_iron_condor_default_two_tranche_lifecycle_and_api_toggle(tmp_path: Path) -> None:
-    """Startup defaults to IRON_CONDOR, fires 2 tranches, rehydrates without duplicates, settles at 15:00 CST, and supports API toggle."""
-    assert Settings(_env_file=None).live_alert_strategy_mode == "IRON_CONDOR"
+    """Startup defaults to BOTH, IRON_CONDOR fires 2 tranches, rehydrates without duplicates, settles at 15:00 CST, and supports 3-way API toggle."""
+    assert Settings(_env_file=None).live_alert_strategy_mode == "BOTH"
 
     def _ic_chain(exp_str: str) -> pl.DataFrame:
         return pl.DataFrame(
@@ -1335,7 +1335,7 @@ def test_live_alert_engine_iron_condor_default_two_tranche_lifecycle_and_api_tog
         assert snap.status_code == 200
         assert snap.json()["status"]["strategy_mode"] == "IRON_CONDOR"
 
-        for target in ("LONG_OTM", "IRON_CONDOR"):
+        for target in ("BOTH", "LONG_OTM", "IRON_CONDOR"):
             res = client.post("/api/live-alerts/strategy-mode", json={"mode": target})
             assert res.status_code == 200
             assert res.json()["strategy_mode"] == target
@@ -1456,6 +1456,73 @@ def test_live_alert_engine_c6_sl30_default_pos_gex_and_uncapped_trailing_stop(tm
             assert closed_alerts[0].exit_price == 5.35
             assert closed_alerts[0].profit_loss == 1.35
             assert closed_alerts[0].profit_loss_contract == 135.0
+        finally:
+            await engine.stop()
+            await db.close()
+
+    asyncio.run(_run())
+
+
+def test_live_alert_engine_both_mode_fires_iron_condor_and_long_otm_simultaneously(tmp_path: Path) -> None:
+    """In default BOTH mode, 0DTE Iron Condor (09:45 CST) and Long OTM fire independently without blocking each other."""
+    async def _run() -> None:
+        settings = _make_settings(
+            tmp_path,
+            live_alert_strategy_mode="BOTH",
+            long_otm_entry_start_et="10:05",
+        )
+        db = Database(settings.resolved_database_path)
+        await db.init()
+        blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
+        engine = LiveAlertEngine(
+            settings=settings, db=db, blackouts=blackouts, candle_store=CandleStore()
+        )
+        await engine.start()
+        trade_date_str = "2026-02-10"  # Non-FOMC Tuesday
+        try:
+            assert engine.strategy_mode == "BOTH"
+            start_cst = datetime(2026, 2, 10, 9, 20, 0, tzinfo=CENTRAL_TZ)
+
+            def _combined_chain(spot: float) -> pl.DataFrame:
+                # Includes both 10-wide 12Δ IC wings AND liquid 30Δ Long Call with POS_GEX
+                return pl.DataFrame(
+                    {
+                        "expiration": [trade_date_str] * 6,
+                        "strike": [5940.0, 5950.0, 6005.0, 6035.0, 6045.0, 6055.0],
+                        "right": ["P", "P", "C", "C", "C", "C"],
+                        "bid": [0.75, 1.45, 3.90, 1.30, 0.65, 0.30],
+                        "ask": [0.85, 1.55, 4.10, 1.40, 0.75, 0.35],
+                        "mid": [0.80, 1.50, 4.00, 1.35, 0.70, 0.32],
+                        "delta": [-0.07, -0.13, 0.30, 0.13, 0.06, 0.03],
+                        "gamma": [-0.020, -0.025, 0.004, 0.008, 0.004, 0.002],
+                        "iv": [0.14, 0.14, 0.12, 0.12, 0.12, 0.12],
+                        "open_interest": [12000.0, 15000.0, 1500.0, 6000.0, 4000.0, 2000.0],
+                    }
+                )
+
+            # Warm up 26 minutes (09:20 .. 09:46 CST) so Long OTM fires AND 09:45 CST Iron Condor fires!
+            for i in range(27):
+                spot_px = round(5980.0 + i * 0.65, 2)
+                for sec, px in ((0, round(spot_px - 0.8, 2)), (25, round(spot_px + 1.0, 2)), (50, spot_px)):
+                    ts = (start_cst + timedelta(minutes=i, seconds=sec)).astimezone(timezone.utc)
+                    await engine.process_snapshot(
+                        RawMarketSnapshot(
+                            timestamp=ts,
+                            ticker="SPX",
+                            spot=px,
+                            vix=17.0,
+                            vix1d=14.5 - i * 0.04,
+                            chain=_combined_chain(px),
+                            source="THETADATA",
+                        ),
+                        blackout_windows=[],
+                        greeks_tier="all",
+                    )
+
+            rows = await db.get_live_alerts(trade_date=trade_date_str)
+            strategies = {r.strategy for r in rows}
+            assert "IRON_CONDOR" in strategies
+            assert "LONG_CALL" in strategies
         finally:
             await engine.stop()
             await db.close()

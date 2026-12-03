@@ -43,6 +43,7 @@ from app.models import (
     CandleBar,
     DailyBacktestRow,
     LiveAlertRecord,
+    LiveStrategyMode,
     LiveTickerTelemetry,
     LongOtmBacktestResponse,
     LongOtmBacktestSummary,
@@ -2082,6 +2083,7 @@ class LiveAlertReplaySession:
         blackouts: BlackoutConfigLoader,
         speed: SimLiveAlertSpeed = "5x",
         resolution: Optional[SimLiveAlertResolution] = None,
+        strategy_mode: LiveStrategyMode = "BOTH",
         data_source: SimLiveAlertDataSource = "HISTORICAL",
         contract_quote_loader: Optional[
             Callable[[str, date, str, float, str], Awaitable[dict[int, float]]]
@@ -2096,6 +2098,7 @@ class LiveAlertReplaySession:
             dataset.interval if dataset.interval in ("5s", "15s", "1m") else "1m"  # type: ignore[assignment]
         )
         self.resolution: SimLiveAlertResolution = resolution if resolution is not None else derived_res
+        self.strategy_mode: LiveStrategyMode = strategy_mode
         self.data_source: SimLiveAlertDataSource = data_source
         self._contract_quote_loader = contract_quote_loader
         self._bucket_sec: int = _INTERVAL_SECONDS.get(self.dataset.interval, 60)
@@ -2114,6 +2117,8 @@ class LiveAlertReplaySession:
         self._open_alert: Optional[LiveAlertRecord] = None
         self._open_meta: dict[str, float] = {}
         self._open_contract_quotes: dict[int, float] = {}
+        self._open_ic_alerts: dict[int, tuple[LiveAlertRecord, tuple[float, float, float, float]]] = {}
+        self._ic_tranches_fired: set[str] = set()
         self._next_alert_id: int = 1
         self._cooldown_until_epoch: float = 0.0
         self._daily_trades: int = 0
@@ -2166,6 +2171,7 @@ class LiveAlertReplaySession:
             status=self.status,
             speed=self.speed,
             resolution=self.resolution,
+            strategy_mode=self.strategy_mode,
             data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
@@ -2197,6 +2203,7 @@ class LiveAlertReplaySession:
             status=self.status,
             speed=self.speed,
             resolution=self.resolution,
+            strategy_mode=self.strategy_mode,
             data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
@@ -2242,6 +2249,8 @@ class LiveAlertReplaySession:
             self._open_alert = None
             self._open_meta = {}
             self._open_contract_quotes = {}
+            self._open_ic_alerts = {}
+            self._ic_tranches_fired = set()
             self._next_alert_id = 1
             self._cooldown_until_epoch = 0.0
             self._daily_trades = 0
@@ -2510,13 +2519,143 @@ class LiveAlertReplaySession:
                 event_type = "alert_updated"
                 changed_alert_id = closed_alert.id
 
-        # Step B: Scan for new Tier 1 OTM Call/Put trigger
+        # Step A2: Cash-settle any open 0DTE Iron Condor tranches on the final bar (15:00 CST)
+        if is_last_bar and self._open_ic_alerts:
+            for ic_id, (ic_alert, ic_strikes) in list(self._open_ic_alerts.items()):
+                payout = compute_iron_condor_settlement(
+                    ic_strikes[0], ic_strikes[1], ic_strikes[2], ic_strikes[3], bar.spot
+                )
+                pnl = round(ic_alert.entry_price - payout, 2)
+                max_risk = max(0.01, round(self._settings.ic_wing_width - ic_alert.entry_price, 2))
+                pnl_pct = round((pnl / max_risk) * 100.0, 1)
+                closed_ic = ic_alert.model_copy(
+                    update={
+                        "exit_price": payout,
+                        "exit_spot": round(float(bar.spot), 2),
+                        "profit_loss": pnl,
+                        "profit_loss_pct": pnl_pct,
+                        "profit_loss_contract": round(pnl * 100.0, 2),
+                        "exit_reason": "EXPIRATION",
+                        "closed_at": ts_iso,
+                        "status": "CLOSED",
+                    }
+                )
+                for idx, item in enumerate(self._alerts):
+                    if item.id == closed_ic.id:
+                        self._alerts[idx] = closed_ic
+                        break
+                self._open_ic_alerts.pop(ic_id, None)
+                event_type = "alert_updated"
+                changed_alert_id = closed_ic.id
+
+        # Step B: Scan for new entries
         time_cb = check_time_blackout_breakers(
             timestamp_utc=bar.timestamp_utc,
             blackout_windows=blackout_windows,
         )
+
+        # Step B1: 0DTE Iron Condor Morning (09:45 CST) + Afternoon (12:45 CST) tranches
         if (
-            self._open_alert is None
+            self.strategy_mode in ("IRON_CONDOR", "BOTH")
+            and not is_last_bar
+            and not time_cb.active
+            and not is_fomc_decision_date(trade_date_cst)
+        ):
+            mins_cst = local_cst.hour * 60 + local_cst.minute
+            morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+            afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
+            window_mins = max(1, int(self._settings.ic_entry_window_minutes))
+            in_morning = "MORNING" not in self._ic_tranches_fired and morning_min <= mins_cst < (
+                morning_min + window_mins
+            )
+            in_afternoon = "AFTERNOON" not in self._ic_tranches_fired and afternoon_min <= mins_cst < (
+                afternoon_min + window_mins
+            )
+            for tranche_name, active, d_min, d_max, entry_lbl in (
+                (
+                    "MORNING",
+                    in_morning,
+                    self._settings.ic_morning_delta_min,
+                    self._settings.ic_morning_delta_max,
+                    self._settings.ic_morning_entry_cst,
+                ),
+                (
+                    "AFTERNOON",
+                    in_afternoon,
+                    self._settings.ic_afternoon_delta_min,
+                    self._settings.ic_afternoon_delta_max,
+                    self._settings.ic_afternoon_entry_cst,
+                ),
+            ):
+                if not active:
+                    continue
+                regime_ok = (
+                    (bar.vix1d < bar.vix and bar.vix1d < 26.0)
+                    if tranche_name == "MORNING"
+                    else (bar.vix1d < self._settings.long_otm_panic_vix1d_threshold)
+                )
+                if not regime_ok:
+                    continue
+                setup = select_iron_condor(
+                    chain=bar.chain,
+                    spot=bar.spot,
+                    ticker=ticker,
+                    tranche=tranche_name,  # type: ignore[arg-type]
+                    wing_width=self._settings.ic_wing_width,
+                    delta_min=d_min,
+                    delta_max=d_max,
+                    min_side_credit=self._settings.ic_min_side_credit,
+                    entry_label=entry_lbl,
+                )
+                if setup is None:
+                    continue
+                ic_record = LiveAlertRecord(
+                    id=self._next_alert_id,
+                    trade_date=trade_date_cst,
+                    triggered_at=ts_iso,
+                    ticker=ticker,
+                    strategy="IRON_CONDOR",
+                    contract=setup.contract,
+                    expiration=setup.expiration,
+                    strike=round(float(setup.put_short_strike), 2),
+                    delta=round(float(setup.put_short_delta), 3),
+                    macro_regime=macro_regime,
+                    sub_regime=sub_regime,
+                    ticker_price_at_alert=round(float(bar.spot), 2),
+                    entry_price=round(float(setup.total_credit_mid), 2),
+                    take_profit=0.0,
+                    stop_loss=round(float(setup.wing_width), 2),
+                    exit_price=None,
+                    exit_spot=None,
+                    profit_loss=None,
+                    profit_loss_pct=None,
+                    profit_loss_contract=None,
+                    exit_reason=None,
+                    closed_at=None,
+                    conviction_score=None,
+                    signal_reasons=list(setup.signal_reasons),
+                    panic_mode=entry_panic,
+                    status="OPEN",
+                )
+                self._next_alert_id += 1
+                self._ic_tranches_fired.add(tranche_name)
+                self._alerts.insert(0, ic_record)
+                self._open_ic_alerts[ic_record.id] = (
+                    ic_record,
+                    (
+                        setup.put_short_strike,
+                        setup.put_long_strike,
+                        setup.call_short_strike,
+                        setup.call_long_strike,
+                    ),
+                )
+                event_type = "alert_created"
+                changed_alert_id = ic_record.id
+
+        # Step B2: Scan for new Long OTM Call/Put trigger independently
+        if (
+            self.strategy_mode in ("LONG_OTM", "BOTH")
+            and self._open_alert is None
             and not is_last_bar
             and not time_cb.active
             and bar_epoch >= self._cooldown_until_epoch
@@ -2614,6 +2753,7 @@ class LiveAlertReplaySession:
             status=self.status,
             speed=self.speed,
             resolution=self.resolution,
+            strategy_mode=self.strategy_mode,
             data_source=self.data_source,
             bar_index=self.bar_index,
             total_bars=self.total_bars,
@@ -2796,6 +2936,7 @@ class SimulationManager:
         date_str: str,
         speed: SimLiveAlertSpeed = "5x",
         resolution: SimLiveAlertResolution = "5s",
+        strategy_mode: LiveStrategyMode = "BOTH",
     ) -> SimLiveAlertSessionInfo:
         t_upper = ticker.strip().upper()
         if not TICKER_PATTERN.fullmatch(t_upper):
@@ -2866,6 +3007,7 @@ class SimulationManager:
             blackouts=self._blackouts,
             speed=speed,
             resolution=resolution,
+            strategy_mode=strategy_mode,
             data_source=data_source,
             contract_quote_loader=getattr(self._loader, "load_contract_quotes_5s", None),
         )

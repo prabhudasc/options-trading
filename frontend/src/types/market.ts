@@ -6,6 +6,7 @@ export type StrategyType =
   | "LONG_PUT"
   | "IRON_CONDOR";
 export type AlertStrategyMode = "IRON_CONDOR" | "LONG_OTM";
+export type LiveStrategyMode = "BOTH" | "IRON_CONDOR" | "LONG_OTM";
 export type TicketStatus = "ACTIONABLE" | "BLOCKED" | "MONITORING";
 export type TickerSymbol = "SPX" | "SPY";
 export type CandleInterval = "1m" | "5m";
@@ -414,7 +415,7 @@ export interface LiveSessionStatus {
   feed_mode: LiveFeedMode;
   feed_active: boolean;
   execution_mode?: LiveAlertExecutionMode;
-  strategy_mode?: AlertStrategyMode;
+  strategy_mode?: LiveStrategyMode;
   monitored_tickers: string[];
   last_poll_at: string | null;
   last_error: string | null;
@@ -495,6 +496,7 @@ export interface SimLiveAlertSessionInfo {
   status: SimStatus;
   speed: SimLiveAlertSpeed;
   resolution?: SimLiveAlertResolution;
+  strategy_mode?: LiveStrategyMode;
   data_source?: SimLiveAlertDataSource;
   bar_index: number;
   total_bars: number;
@@ -509,6 +511,7 @@ export interface SimLiveAlertFramePayload {
   status: SimStatus;
   speed: SimLiveAlertSpeed;
   resolution?: SimLiveAlertResolution;
+  strategy_mode?: LiveStrategyMode;
   data_source?: SimLiveAlertDataSource;
   bar_index: number;
   total_bars: number;

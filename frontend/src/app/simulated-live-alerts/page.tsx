@@ -24,6 +24,7 @@ import type {
   BacktestExitReason,
   LiveAlertRecord,
   LiveAlertsSummary,
+  LiveStrategyMode,
   LiveTickerTelemetry,
   RegimeType,
   SimLiveAlertControlAction,
@@ -37,6 +38,11 @@ import type {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const SPEEDS: SimLiveAlertSpeed[] = ["1x", "5x", "15x", "60x"];
+const SIM_STRATEGY_MODES: { value: LiveStrategyMode; label: string; activeCls: string }[] = [
+  { value: "BOTH", label: "Both", activeCls: "bg-sky-500/25 text-sky-200" },
+  { value: "IRON_CONDOR", label: "Iron Condor", activeCls: "bg-indigo-500/25 text-indigo-200" },
+  { value: "LONG_OTM", label: "Long OTM", activeCls: "bg-emerald-500/20 text-emerald-300" },
+];
 const RESOLUTIONS: { value: SimLiveAlertResolution; label: string; hint: string }[] = [
   { value: "5s", label: "5s", hint: "5s (Live Parity)" },
   { value: "15s", label: "15s", hint: "15s (Balanced)" },
@@ -94,6 +100,9 @@ function formatExitBadge(reason: BacktestExitReason | null) {
   if (reason === "STOP_LOSS") {
     return { label: "SL", cls: "bg-rose-500/20 text-rose-300 border-rose-500/40" };
   }
+  if (reason === "EXPIRATION") {
+    return { label: "EXP", cls: "bg-indigo-500/20 text-indigo-300 border-indigo-500/40" };
+  }
   return { label: "EOD", cls: "bg-slate-700/60 text-slate-300 border-slate-600" };
 }
 
@@ -123,6 +132,7 @@ export default function SimulatedLiveAlertsPage() {
     getLastTradingDayBefore(getTodayCstDate())
   );
   const [selectedResolution, setSelectedResolution] = useState<SimLiveAlertResolution>("5s");
+  const [selectedStrategyMode, setSelectedStrategyMode] = useState<LiveStrategyMode>("BOTH");
   const [dataSource, setDataSource] = useState<SimLiveAlertDataSource>("HISTORICAL");
   const [selectedSpeed, setSelectedSpeed] = useState<SimLiveAlertSpeed>("5x");
 
@@ -182,6 +192,9 @@ export default function SimulatedLiveAlertsPage() {
           setSelectedSpeed(frame.speed);
           if (frame.resolution) {
             setSelectedResolution(frame.resolution);
+          }
+          if (frame.strategy_mode) {
+            setSelectedStrategyMode(frame.strategy_mode);
           }
           if (frame.data_source) {
             setDataSource(frame.data_source);
@@ -261,6 +274,7 @@ export default function SimulatedLiveAlertsPage() {
           date: selectedDate,
           speed: selectedSpeed,
           resolution: selectedResolution,
+          strategy_mode: selectedStrategyMode,
         }),
       });
 
@@ -513,6 +527,34 @@ export default function SimulatedLiveAlertsPage() {
                   placeholder="SPX"
                   className="font-mono-num w-24 rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1.5 text-xs font-bold uppercase text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                 />
+              </div>
+            </div>
+
+            {/* Strategy Mode Selector */}
+            <div>
+              <label className="mb-1 block text-[10px] font-bold tracking-wider text-slate-400 uppercase">
+                Strategy
+              </label>
+              <div
+                role="group"
+                aria-label="Replay Strategy Mode"
+                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
+              >
+                {SIM_STRATEGY_MODES.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={isLoading}
+                    onClick={() => setSelectedStrategyMode(opt.value)}
+                    className={`rounded px-2.5 py-1 font-mono-num text-xs font-bold transition-colors ${
+                      selectedStrategyMode === opt.value
+                        ? opt.activeCls
+                        : "text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 

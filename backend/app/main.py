@@ -750,6 +750,7 @@ def create_app(
                 date_str=req.date,
                 speed=req.speed,
                 resolution=req.resolution,
+                strategy_mode=req.strategy_mode,
             )
         except SimulationDataError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
