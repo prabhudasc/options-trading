@@ -128,14 +128,17 @@ const MOCK_FLY_LIVE = {
 };
 
 describe("LiveMiddayButterflyPage", () => {
-  it("registers Live Midday Butterfly and Historical Midday Butterfly under Live Desk", () => {
+  it("registers Live, Simulated, and Historical Midday Butterfly under Live Desk", () => {
     const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
     const items = liveDesk?.items ?? [];
     const liveIdx = items.findIndex((i) => i.href === "/midday-butterfly");
+    const simIdx = items.findIndex((i) => i.href === "/simulated-midday-butterfly");
     const histIdx = items.findIndex((i) => i.href === "/historical-midday-butterfly");
     expect(liveIdx).toBeGreaterThanOrEqual(0);
-    expect(histIdx).toBe(liveIdx + 1);
+    expect(simIdx).toBe(liveIdx + 1);
+    expect(histIdx).toBe(simIdx + 1);
     expect(items[liveIdx].label).toBe("Live Midday Butterfly");
+    expect(items[simIdx].label).toBe("Simulated Midday Butterfly");
     expect(items[histIdx].label).toBe("Historical Midday Butterfly");
   });
 

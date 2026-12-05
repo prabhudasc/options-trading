@@ -29,7 +29,9 @@ from app.midday_butterfly import (
     compute_butterfly_settled_pnl,
     evaluate_midday_butterfly_live,
     format_midday_butterfly_alert_event,
+    list_butterfly_simulation_dates,
     run_midday_butterfly_backtest,
+    simulate_midday_butterfly_day,
 )
 from app.live_alerts import (
     CENTRAL_TZ,
@@ -48,6 +50,8 @@ from app.models import (
     MiddayButterflyBacktestRequest,
     MiddayButterflyBacktestResponse,
     MiddayButterflyLiveResponse,
+    MiddayButterflySimRequest,
+    MiddayButterflySimResponse,
     MiddayButterflyTriggeredAlert,
     LiveAlertsHistoryDatesResponse,
     LiveAlertsHistoryResponse,
@@ -955,6 +959,40 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/midday-butterfly/simulate/dates")
+    async def get_midday_butterfly_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(
+            list_butterfly_simulation_dates,
+            ticker,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": ticker.strip().upper() or "SPX",
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/midday-butterfly/simulate", response_model=MiddayButterflySimResponse)
+    async def post_midday_butterfly_simulate(
+        req: MiddayButterflySimRequest,
+    ) -> MiddayButterflySimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_midday_butterfly_day,
+                req,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/tickets")
     async def get_tickets(limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:

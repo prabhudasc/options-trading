@@ -31,6 +31,10 @@ from app.models import (
     MiddayButterflyBacktestSummary,
     MiddayButterflyCandidate,
     MiddayButterflyLiveResponse,
+    MiddayButterflySimFrame,
+    MiddayButterflySimPositionState,
+    MiddayButterflySimRequest,
+    MiddayButterflySimResponse,
     MiddayButterflyTradeRecord,
     RawMarketSnapshot,
 )
@@ -946,4 +950,518 @@ def run_midday_butterfly_backtest(
         monthly=monthly,
         equity_curve=equity_curve,
         trades=list(reversed(trades)),
+    )
+
+
+def list_butterfly_simulation_dates(
+    ticker: str,
+    live_ticks_dir: Path,
+    cache_dir: Path,
+) -> list[str]:
+    """Return sorted descending list of dates available for 1-minute Midday Butterfly simulation."""
+    t_upper = ticker.strip().upper() or "SPX"
+    dates: set[str] = set()
+    if live_ticks_dir.exists():
+        prefix = f"{t_upper}_"
+        suffix = "_chains.jsonl"
+        for p in live_ticks_dir.glob(f"{t_upper}_*_chains.jsonl"):
+            if p.name.startswith(prefix) and p.name.endswith(suffix):
+                d_str = p.name[len(prefix) : -len(suffix)]
+                if len(d_str) == 10 and (live_ticks_dir / f"{t_upper}_{d_str}_ticks.jsonl").exists():
+                    dates.add(d_str)
+    if cache_dir.exists():
+        for p in cache_dir.glob(f"{t_upper}_*_1m"):
+            parts = p.name.split("_")
+            if len(parts) == 3 and len(parts[1]) == 10 and (p / "bars.parquet").exists() and (p / "chains.parquet").exists():
+                dates.add(parts[1])
+    return sorted(dates, reverse=True)
+
+
+def _mark_butterfly_debit(
+    cand: MiddayButterflyCandidate,
+    z_chain: dict[str, dict[float, tuple[float, float, float, float]]],
+    spot: float,
+) -> float:
+    """Estimate current 4-leg debit-to-close (limit mark) from live 0DTE quotes, falling back to intrinsic."""
+    cs = z_chain.get("C")
+    ps = z_chain.get("P")
+    if cs and ps:
+        sc = cs.get(cand.center_strike)
+        sp = ps.get(cand.center_strike)
+        lc = cs.get(cand.long_call_strike)
+        lp = ps.get(cand.long_put_strike)
+        if sc and sp and lc and lp:
+            sc_b, sc_a, sc_m, _ = sc
+            sp_b, sp_a, sp_m, _ = sp
+            lc_b, lc_a, lc_m, _ = lc
+            lp_b, lp_a, lp_m, _ = lp
+            if sc_a >= sc_b and sp_a >= sp_b and lc_a >= lc_b and lp_a >= lp_b:
+                deb_mid = max(0.0, (sc_m + sp_m) - (lc_m + lp_m))
+                sp_cost = (
+                    max(0.05, sc_a - sc_b)
+                    + max(0.05, sp_a - sp_b)
+                    + max(0.05, lc_a - lc_b)
+                    + max(0.05, lp_a - lp_b)
+                )
+                return round(min(cand.wing_width, max(0.0, deb_mid + 0.25 * sp_cost)), 2)
+
+    # Fallback to intrinsic payout
+    c_pay = max(0.0, spot - cand.center_strike) - max(0.0, spot - cand.long_call_strike)
+    p_pay = max(0.0, cand.center_strike - spot) - max(0.0, cand.long_put_strike - spot)
+    return round(min(cand.wing_width, max(0.0, c_pay + p_pay)), 2)
+
+
+def simulate_midday_butterfly_day(
+    req: MiddayButterflySimRequest,
+    *,
+    live_ticks_dir: Path,
+    cache_dir: Path,
+) -> MiddayButterflySimResponse:
+    """Build full minute-by-minute Midday Butterfly replay frames for a single historical/recorded trading day."""
+    t_upper = req.ticker.strip().upper() or "SPX"
+    target_date = req.date.strip()
+    date.fromisoformat(target_date)  # raises ValueError on bad date format
+
+    available = list_butterfly_simulation_dates(t_upper, live_ticks_dir, cache_dir)
+    start_mins = _parse_cst_mins(req.start_time_cst)
+    entry_mins = _parse_cst_mins(req.entry_time_cst)
+    end_entry_mins = entry_mins + 5
+    window_end_str = f"{end_entry_mins // 60:02d}:{end_entry_mins % 60:02d}"
+    fees = round(4.0 * req.fee_per_leg, 2)
+    alt_width = 15.0 if req.wing_width >= 20.0 else 20.0
+
+    source: Last30mDataSource = "EMPTY"
+    min_exp = target_date
+    settle_spot = 0.0
+    minute_records: list[dict[str, Any]] = []
+
+    # 1. Prefer ThetaData 1m Parquet cache (complete RTH 08:30..15:00 CST bars + full chains)
+    day_dir = cache_dir / f"{t_upper}_{target_date}_1m"
+    bars_path = day_dir / "bars.parquet"
+    chains_path = day_dir / "chains.parquet"
+    if bars_path.exists() and chains_path.exists():
+        bars_df = pl.read_parquet(bars_path).sort("bar_epoch")
+        if not bars_df.is_empty():
+            raw_bars = list(bars_df.iter_rows(named=True))
+            settle_spot = round(float(raw_bars[-1]["close"]), 2)
+
+            # Determine epoch window starting at start_mins
+            target_bar_eps: list[int] = []
+            for r in raw_bars:
+                ep = int(r["bar_epoch"])
+                dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                if (dt_c.hour * 60 + dt_c.minute) >= max(505, start_mins - 2):
+                    target_bar_eps.append(ep)
+            ep_lo = (min(target_bar_eps) - 60) if target_bar_eps else int(raw_bars[0]["bar_epoch"])
+
+            sub_chains = (
+                pl.scan_parquet(chains_path)
+                .filter(pl.col("bar_epoch") >= ep_lo)
+                .select(["bar_epoch", "expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"])
+                .collect()
+            )
+            if not sub_chains.is_empty():
+                min_exp = str(sub_chains.select(pl.col("expiration").min()).item())
+                all_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)
+                z0_by_ep: dict[int, dict[str, dict[float, tuple[float, float, float, float]]]] = {}
+                for row in sub_chains.iter_rows():
+                    cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi = row
+                    ep = int(cts_raw)
+                    r = str(r_raw).upper()[:1]
+                    if r not in ("C", "P"):
+                        continue
+                    kf = round(float(k), 2)
+                    bf = float(bid) if (bid is not None and math.isfinite(bid)) else 0.0
+                    af = float(ask) if (ask is not None and math.isfinite(ask)) else 0.0
+                    mf = float(mid) if (mid is not None and math.isfinite(mid) and mid > 0.0) else 0.5 * (bf + af)
+                    df_ = float(delta) if (delta is not None and math.isfinite(delta)) else 0.0
+                    gf = float(gamma) if (gamma is not None and math.isfinite(gamma)) else 0.0
+                    oif = float(oi) if (oi is not None and math.isfinite(oi)) else 0.0
+                    all_by_ep[ep].append((kf, r, bf, af, mf, df_, gf, oif))
+                    if str(exp) == min_exp:
+                        bkt = z0_by_ep.setdefault(ep, {"C": {}, "P": {}})
+                        bkt[r][kf] = (bf, af, mf, df_)
+
+                if all_by_ep:
+                    source = "THETADATA_CACHE"
+                    vix_by_ep = {
+                        int(r["bar_epoch"]): (round(float(r["vix"]), 2), round(float(r["vix1d"]), 2))
+                        for r in raw_bars
+                    }
+                    max_c_ep = max(all_by_ep.keys())
+                    probe_bars = raw_bars[-40:]
+                    has_close_aligned = (
+                        len(probe_bars) >= 5
+                        and sum(1 for r in probe_bars if (int(r["bar_epoch"]) + 60) in all_by_ep)
+                        >= max(3, len(probe_bars) // 2)
+                    )
+                    last_c_ep = -1
+
+                    for r in raw_bars:
+                        ep = int(r["bar_epoch"])
+                        if has_close_aligned:
+                            slice_ep = ep + 60
+                            if slice_ep > max_c_ep:
+                                continue
+                            c_ep = slice_ep if slice_ep in all_by_ep else last_c_ep
+                            if slice_ep in all_by_ep:
+                                last_c_ep = slice_ep
+                            vix_v, vix1d_v = vix_by_ep.get(slice_ep, (round(float(r["vix"]), 2), round(float(r["vix1d"]), 2)))
+                        else:
+                            slice_ep = ep
+                            c_ep = ep if ep in all_by_ep else last_c_ep
+                            if ep in all_by_ep:
+                                last_c_ep = ep
+                            vix_v, vix1d_v = round(float(r["vix"]), 2), round(float(r["vix1d"]), 2)
+
+                        dt_cst = datetime.fromtimestamp(slice_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                        mins = dt_cst.hour * 60 + dt_cst.minute
+                        if mins < start_mins or c_ep not in all_by_ep or c_ep not in z0_by_ep:
+                            continue
+                        spot = float(r["close"])
+                        net_gex, cw, pw, gf, em = _compute_gex_fast(all_by_ep[c_ep], spot)
+                        minute_records.append(
+                            {
+                                "ep": slice_ep,
+                                "mins": mins,
+                                "time_cst": dt_cst.strftime("%H:%M CST"),
+                                "spot": round(spot, 2),
+                                "vix": vix_v,
+                                "vix1d": vix1d_v,
+                                "net_gex": net_gex,
+                                "cw": cw,
+                                "pw": pw,
+                                "gf": gf,
+                                "em": em,
+                                "z_chain": z0_by_ep[c_ep],
+                            }
+                        )
+
+    # 2. Fallback to Recorded Live Ticks (e.g. today's live recorded session not yet in Parquet cache)
+    if not minute_records:
+        t_file = live_ticks_dir / f"{t_upper}_{target_date}_ticks.jsonl"
+        c_file = live_ticks_dir / f"{t_upper}_{target_date}_chains.jsonl"
+        if t_file.exists() and c_file.exists():
+            tick_by_min: dict[int, tuple[float, float, float]] = {}
+            last_spot = 0.0
+            with t_file.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        sp = float(obj["spot"])
+                        last_spot = sp
+                        m_ep = (int(obj["epoch"]) // 60) * 60
+                        tick_by_min[m_ep] = (sp, float(obj["vix"]), float(obj["vix1d"]))
+                    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                        continue
+            settle_spot = round(last_spot, 2)
+            seen_ep: set[int] = set()
+            raw_mins: list[tuple[int, list[dict]]] = []
+            with c_file.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        m_ep = int(obj["min_epoch"])
+                        rows = obj.get("rows")
+                        if m_ep in tick_by_min and isinstance(rows, list) and rows:
+                            raw_mins.append((m_ep, rows))
+                    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                        continue
+            raw_mins.sort(key=lambda x: x[0])
+            for m_ep, rows in raw_mins:
+                if m_ep in seen_ep:
+                    continue
+                seen_ep.add(m_ep)
+                dt_cst = datetime.fromtimestamp(m_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                mins = dt_cst.hour * 60 + dt_cst.minute
+                if mins < start_mins:
+                    continue
+                spot, vix_v, vix1d_v = tick_by_min[m_ep]
+                cdf = pl.DataFrame(rows)
+                gex = compute_gex_metrics(cdf, spot, profile_window=1)
+                exp_s, z_ch = _extract_0dte_chain_dict(cdf)
+                if exp_s:
+                    min_exp = exp_s
+                minute_records.append(
+                    {
+                        "ep": m_ep,
+                        "mins": mins,
+                        "time_cst": dt_cst.strftime("%H:%M CST"),
+                        "spot": round(spot, 2),
+                        "vix": round(vix_v, 2),
+                        "vix1d": round(vix1d_v, 2),
+                        "net_gex": gex.net_gex,
+                        "cw": gex.call_wall,
+                        "pw": gex.put_wall,
+                        "gf": gex.gamma_flip,
+                        "em": gex.expected_move,
+                        "z_chain": z_ch,
+                    }
+                )
+            if minute_records:
+                source = "RECORDED_LIVE"
+
+    if not minute_records:
+        raise LookupError(
+            f"No cached 1m or recorded live data found for {t_upper} on {target_date}. "
+            f"Choose one of the {len(available)} available trading dates."
+        )
+
+    if settle_spot <= 0.0:
+        settle_spot = minute_records[-1]["spot"]
+
+    # Walk chronologically minute-by-minute, locking in simulated entry & computing MTM P&L
+    frames: list[MiddayButterflySimFrame] = []
+    entry_frame_idx: Optional[int] = None
+    active_ticket: Optional[MiddayButterflyCandidate] = None
+    active_alt: Optional[MiddayButterflyCandidate] = None
+    entry_time_actual = ""
+    entry_spot_actual = 0.0
+    peak_pnl = -1e18
+    trough_pnl = 1e18
+    final_lim_pnl: Optional[float] = None
+    final_nat_pnl: Optional[float] = None
+
+    total_bars = len(minute_records)
+    for idx, rec in enumerate(minute_records):
+        cur_mins = rec["mins"]
+        minutes_to_entry = entry_mins - cur_mins
+        spot = rec["spot"]
+        net_gex = rec["net_gex"]
+        vix_v = rec["vix"]
+        vix1d_v = rec["vix1d"]
+        is_pos = net_gex > 0.0
+        is_cont = vix1d_v < vix_v
+        in_window = entry_mins <= cur_mins <= end_entry_mins
+
+        if in_window:
+            g_clock = Last30mGateItem(
+                key="clock",
+                label="Midday Entry Window",
+                status="PASS",
+                value=rec["time_cst"],
+                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST prime butterfly window (hold to 15:00 CST).",
+            )
+        elif cur_mins < entry_mins:
+            g_clock = Last30mGateItem(
+                key="clock",
+                label="Midday Entry Window",
+                status="WAIT",
+                value=f"T-{minutes_to_entry}m ({rec['time_cst']})",
+                detail=f"Target entry opens at {req.entry_time_cst} CST (hold to 15:00 CST cash settlement).",
+            )
+        else:
+            g_clock = Last30mGateItem(
+                key="clock",
+                label="Midday Entry Window",
+                status="INFO",
+                value=rec["time_cst"],
+                detail=(
+                    f"Entered at {entry_time_actual} — monitoring position into 15:00 CST settlement."
+                    if active_ticket is not None
+                    else f"Past {window_end_str} CST entry window — no entry taken today."
+                ),
+            )
+
+        gex_ok = is_pos or (not req.require_pos_gex)
+        g_gex = Last30mGateItem(
+            key="gex",
+            label="Positive Dealer Gamma",
+            status="PASS" if gex_ok else "FAIL",
+            value=f"{'POS GEX' if is_pos else 'NEG GEX'} ({_fmt_gex(net_gex)})",
+            detail=(
+                "Long-gamma dealers dampen afternoon moves and pin SPX near midday price."
+                if is_pos
+                else "NEGATIVE GAMMA: Dealers amplify afternoon swings — butterfly stands down."
+            ),
+        )
+
+        cont_ok = is_cont or (not req.require_contango)
+        g_vol = Last30mGateItem(
+            key="volatility",
+            label="Contango (VIX1D < VIX)",
+            status="PASS" if cont_ok else "FAIL",
+            value=f"VIX1D {vix1d_v:.2f} vs VIX {vix_v:.2f}",
+            detail=(
+                "Calm contango volatility term structure supports afternoon pinning."
+                if is_cont
+                else "Backwardation (VIX1D ≥ VIX) — elevated intraday tail risk; butterfly stands down."
+            ),
+        )
+
+        # Compute live ATM candidate at this minute (or keep locked-in ticket once entered!)
+        live_cand = pick_midday_iron_butterfly(
+            rec["z_chain"],
+            spot=spot,
+            expiration=min_exp,
+            ticker=t_upper,
+            wing_width=req.wing_width,
+            fee_per_leg=req.fee_per_leg,
+        )
+        live_alt = pick_midday_iron_butterfly(
+            rec["z_chain"],
+            spot=spot,
+            expiration=min_exp,
+            ticker=t_upper,
+            wing_width=alt_width,
+            fee_per_leg=req.fee_per_leg,
+        )
+
+        shown_cand = active_ticket if active_ticket is not None else live_cand
+        shown_alt = active_alt if active_ticket is not None else live_alt
+        fly_ok = shown_cand is not None
+
+        g_fly = Last30mGateItem(
+            key="butterfly",
+            label=f"{int(req.wing_width)}-Wide ATM Butterfly",
+            status="PASS" if fly_ok else "FAIL",
+            value=(
+                f"${shown_cand.credit_limit:.2f} Lim / Risk ${shown_cand.max_risk_contract:.0f}"
+                if shown_cand is not None
+                else "No liquid 4-leg fly"
+            ),
+            detail=(
+                f"ATM {shown_cand.center_strike:.0f} • BE {shown_cand.lower_breakeven:.1f}–{shown_cand.upper_breakeven:.1f} "
+                f"(R:R {shown_cand.reward_to_risk:.2f}x)"
+                if shown_cand is not None
+                else f"Could not price symmetrical {int(req.wing_width)}-wide 0DTE ATM Iron Butterfly."
+            ),
+        )
+        gates = [g_clock, g_gex, g_vol, g_fly]
+        setup_valid = gex_ok and cont_ok and (live_cand is not None)
+
+        # Trigger simulated fill on the FIRST qualifying bar inside the entry window
+        if active_ticket is None and in_window and setup_valid and live_cand is not None:
+            active_ticket = live_cand
+            active_alt = live_alt
+            entry_frame_idx = idx
+            entry_time_actual = rec["time_cst"]
+            entry_spot_actual = spot
+            shown_cand = active_ticket
+            shown_alt = active_alt
+
+        # Readiness state & copy
+        readiness: Last30mReadinessState
+        if active_ticket is not None:
+            is_last_bar = idx == (total_bars - 1) or cur_mins >= 900
+            if idx == entry_frame_idx or in_window:
+                readiness = "ACTIONABLE"
+                headline = f"ACTIONABLE — Filled {int(req.wing_width)}-Wide ATM Iron Butterfly"
+                subheadline = f"Filled at {entry_time_actual} (SPX {entry_spot_actual:.2f}) @ ${active_ticket.credit_limit:.2f} Limit. Holding to 15:00 CST cash settlement."
+            elif is_last_bar:
+                readiness = "POST_WINDOW"
+                headline = f"15:00 CST CASH SETTLED — SPX {settle_spot:.2f}"
+                subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Settled at SPX {settle_spot:.2f}."
+            else:
+                readiness = "ACTIONABLE"
+                headline = f"POSITION OPEN — Holding {int(req.wing_width)}-Wide ATM Butterfly to 15:00 CST"
+                subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Profit zone {active_ticket.lower_breakeven:.1f}–{active_ticket.upper_breakeven:.1f}."
+        elif not setup_valid:
+            readiness = "STAND_DOWN"
+            reasons = [g.label for g in (g_gex, g_vol, g_fly) if g.status == "FAIL"]
+            headline = "STAND DOWN — No Qualified Butterfly"
+            subheadline = f"Blocked by: {', '.join(reasons)}."
+        elif cur_mins < entry_mins:
+            readiness = "READY_BEFORE_WINDOW"
+            headline = f"ARMED FOR {req.entry_time_cst} CST — {int(req.wing_width)}-Wide ATM Butterfly"
+            subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Watching GEX & VIX1D into {req.entry_time_cst} CST."
+        else:
+            readiness = "POST_WINDOW"
+            headline = f"POST-WINDOW — No Entry Triggered ({req.entry_time_cst} CST)"
+            subheadline = "Entry window closed without all structural gates aligning."
+
+        # Build live MTM / settlement position snapshot once filled
+        pos_state: Optional[MiddayButterflySimPositionState] = None
+        if active_ticket is not None:
+            is_settled = idx == (total_bars - 1) or cur_mins >= 900
+            if is_settled:
+                c_pay = max(0.0, settle_spot - active_ticket.center_strike) - max(0.0, settle_spot - active_ticket.long_call_strike)
+                p_pay = max(0.0, active_ticket.center_strike - settle_spot) - max(0.0, active_ticket.long_put_strike - settle_spot)
+                payout = round(max(0.0, c_pay + p_pay), 2)
+                s_lim = round((active_ticket.credit_limit - payout) * 100.0 - fees, 2)
+                s_nat = round((active_ticket.credit_natural - payout) * 100.0 - fees, 2)
+                final_lim_pnl = s_lim
+                final_nat_pnl = s_nat
+                cur_deb = payout
+                unrl = s_lim
+            else:
+                cur_deb = _mark_butterfly_debit(active_ticket, rec["z_chain"], spot)
+                unrl = round((active_ticket.credit_limit - cur_deb) * 100.0 - fees, 2)
+                payout = None
+                s_lim = None
+                s_nat = None
+
+            peak_pnl = max(peak_pnl, unrl)
+            trough_pnl = min(trough_pnl, unrl)
+            in_zone = active_ticket.lower_breakeven <= spot <= active_ticket.upper_breakeven
+            dist_be = round(
+                min(spot - active_ticket.lower_breakeven, active_ticket.upper_breakeven - spot),
+                2,
+            )
+            max_prof = max(1.0, active_ticket.net_credit_contract)
+            pos_state = MiddayButterflySimPositionState(
+                status="SETTLED" if is_settled else "OPEN",
+                entry_time_cst=entry_time_actual,
+                entry_spot=round(entry_spot_actual, 2),
+                ticket=active_ticket,
+                current_mark_debit=cur_deb,
+                unrealized_pnl=unrl,
+                unrealized_pnl_pct_of_max=round((unrl / max_prof) * 100.0, 1),
+                peak_unrealized_pnl=round(peak_pnl, 2),
+                trough_unrealized_pnl=round(trough_pnl, 2),
+                in_profit_zone=in_zone,
+                dist_to_nearest_be_pts=dist_be,
+                settled_spot=settle_spot if is_settled else None,
+                settled_payout=payout,
+                settled_limit_pnl=s_lim,
+                settled_natural_pnl=s_nat,
+            )
+
+        frames.append(
+            MiddayButterflySimFrame(
+                bar_index=idx,
+                time_epoch=rec["ep"],
+                time_cst=rec["time_cst"],
+                readiness=readiness,
+                headline=headline,
+                subheadline=subheadline,
+                minutes_to_entry=minutes_to_entry,
+                spot=spot,
+                net_gex=net_gex,
+                call_wall=rec["cw"],
+                put_wall=rec["pw"],
+                gamma_flip=rec["gf"],
+                expected_move=rec["em"],
+                vix=vix_v,
+                vix1d=vix1d_v,
+                is_pos_gex=is_pos,
+                is_contango=is_cont,
+                gates=gates,
+                recommendation=shown_cand,
+                alt_width_recommendation=shown_alt,
+                position=pos_state,
+            )
+        )
+
+    return MiddayButterflySimResponse(
+        ticker=t_upper,
+        date=target_date,
+        source=source,
+        available_dates=available,
+        wing_width=req.wing_width,
+        entry_time_cst=req.entry_time_cst,
+        start_time_cst=req.start_time_cst,
+        require_pos_gex=req.require_pos_gex,
+        require_contango=req.require_contango,
+        total_frames=len(frames),
+        entry_frame_index=entry_frame_idx,
+        triggered=active_ticket is not None,
+        settle_spot=settle_spot,
+        final_limit_pnl=final_lim_pnl,
+        final_natural_pnl=final_nat_pnl,
+        frames=frames,
     )

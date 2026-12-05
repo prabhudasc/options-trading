@@ -893,3 +893,64 @@ export interface MiddayButterflyBacktestResponse {
   equity_curve: Last30mEquityPoint[];
   trades: MiddayButterflyTradeRecord[];
 }
+
+export interface MiddayButterflySimPositionState {
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  entry_spot: number;
+  ticket: MiddayButterflyCandidate;
+  current_mark_debit: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_nearest_be_pts: number;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface MiddayButterflySimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_entry: number | null;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_pos_gex: boolean;
+  is_contango: boolean;
+  gates: Last30mGateItem[];
+  recommendation: MiddayButterflyCandidate | null;
+  alt_width_recommendation: MiddayButterflyCandidate | null;
+  position: MiddayButterflySimPositionState | null;
+}
+
+export interface MiddayButterflySimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  wing_width: number;
+  entry_time_cst: string;
+  start_time_cst: string;
+  require_pos_gex: boolean;
+  require_contango: boolean;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  settle_spot: number;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: MiddayButterflySimFrame[];
+}

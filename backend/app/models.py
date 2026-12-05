@@ -928,3 +928,75 @@ class MiddayButterflyBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[MiddayButterflyTradeRecord] = Field(default_factory=list)
+
+
+class MiddayButterflySimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    wing_width: float = Field(default=20.0, ge=5.0, le=50.0)
+    entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
+    start_time_cst: str = Field(default="11:30", pattern=r"^\d{2}:\d{2}$")
+    require_pos_gex: bool = True
+    require_contango: bool = True
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class MiddayButterflySimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    entry_spot: float
+    ticket: MiddayButterflyCandidate
+    current_mark_debit: float
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_nearest_be_pts: float
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class MiddayButterflySimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_entry: Optional[int] = None
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_pos_gex: bool
+    is_contango: bool
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[MiddayButterflyCandidate] = None
+    alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
+    position: Optional[MiddayButterflySimPositionState] = None
+
+
+class MiddayButterflySimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    wing_width: float
+    entry_time_cst: str
+    start_time_cst: str
+    require_pos_gex: bool
+    require_contango: bool
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    settle_spot: float = 0.0
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[MiddayButterflySimFrame] = Field(default_factory=list)

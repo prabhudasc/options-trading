@@ -11,10 +11,16 @@ from app.config import Settings
 from app.main import EngineRuntime, create_app
 from app.midday_butterfly import (
     evaluate_midday_butterfly_live,
+    list_butterfly_simulation_dates,
     pick_midday_iron_butterfly,
     run_midday_butterfly_backtest,
+    simulate_midday_butterfly_day,
 )
-from app.models import MiddayButterflyBacktestRequest, RawMarketSnapshot
+from app.models import (
+    MiddayButterflyBacktestRequest,
+    MiddayButterflySimRequest,
+    RawMarketSnapshot,
+)
 
 
 def _build_butterfly_chain(
@@ -249,3 +255,147 @@ async def test_midday_butterfly_auto_alert_backtest_and_api_routes(tmp_path: Pat
         )
         assert r_bt.status_code == 200
         assert r_bt.json()["summary"]["total_trades"] == 1
+
+
+def test_simulate_midday_butterfly_day_and_api_routes(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    live_ticks_dir = tmp_path / "live_ticks"
+
+    # 1. Build a POS_GEX + Contango pinning session (2026-12-07) and a NEG_GEX stand-down session (2026-12-08)
+    for d_str, pos_gex in [("2026-12-07", True), ("2026-12-08", False)]:
+        day_dir = cache_dir / f"SPX_{d_str}_1m"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        year, month, day = map(int, d_str.split("-"))
+        base_ep = int(datetime(year, month, day, 17, 30, 0, tzinfo=timezone.utc).timestamp())  # 11:30 CST
+        bars = []
+        chain_frames = []
+        for idx in range(211):  # 11:30 .. 15:00 CST
+            ep = base_ep + idx * 60
+            px = 6002.0 if idx >= 180 else 6000.0
+            bars.append(
+                {
+                    "bar_epoch": ep,
+                    "open": px,
+                    "high": px + 1.0,
+                    "low": px - 1.0,
+                    "close": px,
+                    "vix": 16.5,
+                    "vix1d": 13.0,
+                }
+            )
+            # Sample chains across pre-entry, entry window (12:00 & 12:15), afternoon, and 15:00 close
+            if idx in (0, 15, 30, 45, 60, 120, 180, 210):
+                chain_frames.append(
+                    _build_butterfly_chain(px, pos_gex=pos_gex, exp=d_str).with_columns(
+                        pl.lit(ep).alias("bar_epoch")
+                    )
+                )
+        pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+        pl.concat(chain_frames).write_parquet(day_dir / "chains.parquet")
+
+    # Date discovery
+    dates = list_butterfly_simulation_dates("SPX", live_ticks_dir=live_ticks_dir, cache_dir=cache_dir)
+    assert dates == ["2026-12-08", "2026-12-07"]
+
+    # 2. Simulate POS_GEX day at 12:00 CST (20-Wide)
+    sim_1200 = simulate_midday_butterfly_day(
+        MiddayButterflySimRequest(
+            ticker="SPX",
+            date="2026-12-07",
+            wing_width=20.0,
+            entry_time_cst="12:00",
+            start_time_cst="11:30",
+        ),
+        live_ticks_dir=live_ticks_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_1200.triggered is True
+    assert sim_1200.entry_frame_index is not None
+    assert sim_1200.frames[0].time_cst == "11:30 CST"
+    assert sim_1200.frames[0].readiness == "READY_BEFORE_WINDOW"
+    assert sim_1200.frames[0].position is None
+    entry_frame = sim_1200.frames[sim_1200.entry_frame_index]
+    assert entry_frame.time_cst == "12:00 CST"
+    assert entry_frame.position is not None
+    assert entry_frame.position.status == "OPEN"
+    assert entry_frame.position.ticket.wing_width == 20.0
+    final_frame = sim_1200.frames[-1]
+    assert final_frame.time_cst == "15:00 CST"
+    assert final_frame.position is not None
+    assert final_frame.position.status == "SETTLED"
+    assert final_frame.position.settled_spot == 6002.0
+    assert sim_1200.final_limit_pnl is not None and sim_1200.final_limit_pnl > 0
+
+    # 3. Simulate POS_GEX day at 12:15 CST (15-Wide)
+    sim_1215 = simulate_midday_butterfly_day(
+        MiddayButterflySimRequest(
+            ticker="SPX",
+            date="2026-12-07",
+            wing_width=15.0,
+            entry_time_cst="12:15",
+            start_time_cst="11:30",
+        ),
+        live_ticks_dir=live_ticks_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_1215.triggered is True
+    assert sim_1215.entry_frame_index is not None
+    assert sim_1215.frames[sim_1215.entry_frame_index].time_cst == "12:15 CST"
+    assert sim_1215.frames[sim_1215.entry_frame_index].position is not None
+    assert sim_1215.frames[sim_1215.entry_frame_index].position.ticket.wing_width == 15.0
+
+    # 4. Simulate NEG_GEX stand-down day -> no position opened
+    sim_standdown = simulate_midday_butterfly_day(
+        MiddayButterflySimRequest(
+            ticker="SPX",
+            date="2026-12-08",
+            wing_width=20.0,
+            entry_time_cst="12:00",
+            start_time_cst="11:30",
+        ),
+        live_ticks_dir=live_ticks_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_standdown.triggered is False
+    assert sim_standdown.entry_frame_index is None
+    assert all(f.position is None for f in sim_standdown.frames)
+
+    # 5. FastAPI routes (dates, valid sim, missing date 404, bad date 400)
+    settings = Settings(
+        mock_mode=True,
+        database_path=str(tmp_path / "fly_sim.db"),
+        thetadata_cache_dir=str(cache_dir),
+        live_ticks_dir=str(live_ticks_dir),
+    )
+    with TestClient(create_app(settings)) as client:
+        r_dates = client.get("/api/midday-butterfly/simulate/dates?ticker=SPX")
+        assert r_dates.status_code == 200
+        assert r_dates.json()["latest_date"] == "2026-12-08"
+        assert r_dates.json()["available_dates"] == ["2026-12-08", "2026-12-07"]
+
+        r_sim = client.post(
+            "/api/midday-butterfly/simulate",
+            json={
+                "ticker": "SPX",
+                "date": "2026-12-07",
+                "wing_width": 20.0,
+                "entry_time_cst": "12:00",
+                "start_time_cst": "11:30",
+            },
+        )
+        assert r_sim.status_code == 200
+        body = r_sim.json()
+        assert body["triggered"] is True
+        assert body["final_limit_pnl"] > 0
+
+        r_missing = client.post(
+            "/api/midday-butterfly/simulate",
+            json={"ticker": "SPX", "date": "2020-01-02", "wing_width": 20.0, "entry_time_cst": "12:00"},
+        )
+        assert r_missing.status_code == 404
+
+        r_bad = client.post(
+            "/api/midday-butterfly/simulate",
+            json={"ticker": "SPX", "date": "not-a-date", "wing_width": 20.0, "entry_time_cst": "12:00"},
+        )
+        assert r_bad.status_code == 400

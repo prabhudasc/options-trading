@@ -108,6 +108,14 @@ export const NAV_SECTIONS: NavSection[] = [
         description: "Live 12:00 CST POS_GEX + Contango ATM Iron Butterfly (20w/15w) readiness & order desk",
       },
       {
+        id: "simulated-midday-butterfly",
+        label: "Simulated Midday Butterfly",
+        shortLabel: "Sim Fly",
+        href: "/simulated-midday-butterfly",
+        icon: FastForward,
+        description: "Minute-by-minute replay of Live Midday Butterfly readiness, 4-leg fill & afternoon MTM P&L",
+      },
+      {
         id: "historical-midday-butterfly",
         label: "Historical Midday Butterfly",
         shortLabel: "Hist Fly",
