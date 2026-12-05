@@ -25,6 +25,12 @@ from app.last30m import (
     read_recorded_day_open,
     run_last30m_backtest,
 )
+from app.midday_butterfly import (
+    compute_butterfly_settled_pnl,
+    evaluate_midday_butterfly_live,
+    format_midday_butterfly_alert_event,
+    run_midday_butterfly_backtest,
+)
 from app.live_alerts import (
     CENTRAL_TZ,
     LiveAlertEngine,
@@ -39,6 +45,10 @@ from app.models import (
     Last30mBacktestResponse,
     Last30mLiveResponse,
     Last30mTriggeredAlert,
+    MiddayButterflyBacktestRequest,
+    MiddayButterflyBacktestResponse,
+    MiddayButterflyLiveResponse,
+    MiddayButterflyTriggeredAlert,
     LiveAlertsHistoryDatesResponse,
     LiveAlertsHistoryResponse,
     LiveAlertsSnapshotResponse,
@@ -168,6 +178,8 @@ class EngineRuntime:
         self._session_day_opens: dict[tuple[str, str], float] = {}
         self._last30m_fired_by_date: dict[str, Last30mTriggeredAlert] = {}
         self._last30m_fired_dates_from_db: set[str] = set()
+        self._butterfly_fired_by_date: dict[str, MiddayButterflyTriggeredAlert] = {}
+        self._butterfly_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -185,12 +197,14 @@ class EngineRuntime:
         for pos in await self.db.get_open_positions():
             self._open_positions[pos.id] = pos
 
-        # Rehydrate any already-fired Last 30 Mins dates from SQLite so mid-window restarts never double-fire
-        for ev in await self.db.get_recent_alerts(limit=50):
-            if ev.details.get("source_tag") == "LAST_30_MINS":
-                s_date = str(ev.details.get("session_date") or "").strip()
-                if s_date:
-                    self._last30m_fired_dates_from_db.add(s_date)
+        # Rehydrate any already-fired Last 30 Mins & Midday Butterfly dates from SQLite
+        for ev in await self.db.get_recent_alerts(limit=80):
+            tag = ev.details.get("source_tag")
+            s_date = str(ev.details.get("session_date") or "").strip()
+            if tag == "LAST_30_MINS" and s_date:
+                self._last30m_fired_dates_from_db.add(s_date)
+            elif tag == "MIDDAY_BUTTERFLY" and s_date:
+                self._butterfly_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -426,6 +440,7 @@ class EngineRuntime:
                 greeks_tier=self.ingestion.live_greeks_tier,
                 warmup_feed=self.ingestion.live_feed,
             )
+            await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
@@ -553,6 +568,69 @@ class EngineRuntime:
         self._last30m_fired_by_date[cst_date_str] = triggered
         self._last30m_fired_dates_from_db.add(cst_date_str)
         logger.info("Fired Last 30 Mins 14:30 CST alert for %s: %s", cst_date_str, event.title)
+
+    async def _evaluate_midday_butterfly_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        """Auto-fire 1x/day 12:00 CST Midday Butterfly alert (20w primary + 15w alt) via Gmail/Discord/Telegram/SQLite."""
+        t_upper = snapshot.ticker.strip().upper()
+        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+
+        existing = self._butterfly_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_mins >= 900 and existing.settled_spot is None:
+                settle_px = round(float(snapshot.spot), 2)
+                existing.settled_spot = settle_px
+                existing.settled_limit_pnl = compute_butterfly_settled_pnl(existing.primary_20w, settle_px)
+            return
+
+        if cst_date_str in self._butterfly_fired_dates_from_db:
+            return
+
+        # Prime 12:00–12:05 CST window
+        if cur_mins < 720 or cur_mins > 725:
+            return
+
+        live_res = await asyncio.to_thread(
+            evaluate_midday_butterfly_live,
+            ticker=t_upper,
+            latest_snapshot=snapshot,
+            live_ticks_dir=self.settings.resolved_live_ticks_dir,
+            cache_dir=self.settings.resolved_cache_dir,
+            wing_width=20.0,
+            entry_time_cst="12:00",
+            require_pos_gex=True,
+            require_contango=True,
+        )
+        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+            return
+
+        event = format_midday_butterfly_alert_event(live_res)
+        persisted = await self.alerts.emit(event)
+        triggered = MiddayButterflyTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=live_res.session_date,
+            triggered_at=live_res.timestamp,
+            triggered_time_cst=live_res.time_cst,
+            ticker=live_res.ticker,
+            spot_at_trigger=live_res.spot,
+            net_gex=live_res.net_gex,
+            vix=live_res.vix,
+            vix1d=live_res.vix1d,
+            primary_20w=live_res.recommendation,
+            alt_15w=live_res.alt_width_recommendation,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._butterfly_fired_by_date[cst_date_str] = triggered
+        self._butterfly_fired_dates_from_db.add(cst_date_str)
+        logger.info("Fired Midday Butterfly 12:00 CST alert for %s: %s", cst_date_str, event.title)
 
     async def _evaluate_open_positions(
         self,
@@ -828,6 +906,50 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 run_last30m_backtest,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/midday-butterfly/live", response_model=MiddayButterflyLiveResponse)
+    async def get_midday_butterfly_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        wing_width: float = Query(default=20.0, ge=5.0, le=50.0),
+        entry_time_cst: str = Query(default="12:00", pattern=r"^\d{2}:\d{2}$"),
+        require_pos_gex: bool = Query(default=True),
+        require_contango: bool = Query(default=True),
+    ) -> MiddayButterflyLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper()
+        snap = rt.latest_snapshots.get(t_upper)
+        res = await asyncio.to_thread(
+            evaluate_midday_butterfly_live,
+            ticker=t_upper,
+            latest_snapshot=snap,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            cache_dir=rt.settings.resolved_cache_dir,
+            wing_width=wing_width,
+            entry_time_cst=entry_time_cst,
+            require_pos_gex=require_pos_gex,
+            require_contango=require_contango,
+        )
+        triggered = rt._butterfly_fired_by_date.get(res.session_date)
+        return res.model_copy(
+            update={
+                "triggered_alert": triggered,
+                "webhooks_configured": rt.alerts.webhooks_configured,
+            }
+        )
+
+    @app.post("/api/midday-butterfly/backtest", response_model=MiddayButterflyBacktestResponse)
+    async def post_midday_butterfly_backtest(
+        req: MiddayButterflyBacktestRequest,
+    ) -> MiddayButterflyBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_midday_butterfly_backtest,
                 req,
                 rt.settings.resolved_cache_dir,
             )

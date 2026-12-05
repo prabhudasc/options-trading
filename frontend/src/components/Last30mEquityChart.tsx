@@ -163,7 +163,9 @@ export function Last30mEquityChart({ points }: Last30mEquityChartProps) {
                 ? "Bear Call"
                 : active.pt.strategy === "BULL_PUT_SPREAD"
                   ? "Bull Put"
-                  : "Stand Down"}
+                  : active.pt.daily_limit_pnl !== 0
+                    ? "Iron Butterfly"
+                    : "Stand Down"}
             </span>
             <span
               className={

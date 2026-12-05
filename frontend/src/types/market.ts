@@ -4,7 +4,8 @@ export type StrategyType =
   | "BEAR_CALL_SPREAD"
   | "LONG_CALL"
   | "LONG_PUT"
-  | "IRON_CONDOR";
+  | "IRON_CONDOR"
+  | "IRON_BUTTERFLY";
 export type AlertStrategyMode = "IRON_CONDOR" | "LONG_OTM";
 export type LiveStrategyMode = "BOTH" | "IRON_CONDOR" | "LONG_OTM";
 export type TicketStatus = "ACTIONABLE" | "BLOCKED" | "MONITORING";
@@ -751,4 +752,144 @@ export interface Last30mBacktestResponse {
   monthly: Last30mPeriodPnl[];
   equity_curve: Last30mEquityPoint[];
   trades: Last30mTradeRecord[];
+}
+
+export interface MiddayButterflyCandidate {
+  strategy: "IRON_BUTTERFLY";
+  expiration: string;
+  center_strike: number;
+  long_call_strike: number;
+  long_put_strike: number;
+  wing_width: number;
+  short_call_bid: number;
+  short_call_ask: number;
+  short_call_mid: number;
+  short_put_bid: number;
+  short_put_ask: number;
+  short_put_mid: number;
+  long_call_bid: number;
+  long_call_ask: number;
+  long_call_mid: number;
+  long_put_bid: number;
+  long_put_ask: number;
+  long_put_mid: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  net_credit_contract: number;
+  max_risk_contract: number;
+  reward_to_risk: number;
+  lower_breakeven: number;
+  upper_breakeven: number;
+  profit_zone_pts: number;
+  order_ticket_text: string;
+}
+
+export interface MiddayButterflyTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  primary_20w: MiddayButterflyCandidate;
+  alt_15w: MiddayButterflyCandidate | null;
+  webhook_dispatched: boolean;
+  settled_spot: number | null;
+  settled_limit_pnl: number | null;
+}
+
+export interface MiddayButterflyLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  entry_time_cst: string;
+  minutes_to_entry: number | null;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_pos_gex: boolean;
+  is_contango: boolean;
+  gates: Last30mGateItem[];
+  recommendation: MiddayButterflyCandidate | null;
+  alt_width_recommendation: MiddayButterflyCandidate | null;
+  triggered_alert?: MiddayButterflyTriggeredAlert | null;
+  webhooks_configured?: boolean;
+}
+
+export interface MiddayButterflyTradeRecord {
+  date: string;
+  entry_time_cst: string;
+  spot_entry: number;
+  settle_spot: number;
+  move_pts: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  center_strike: number;
+  long_put_strike: number;
+  long_call_strike: number;
+  wing_width: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+  max_loss: boolean;
+}
+
+export interface MiddayButterflyBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  avg_max_risk_contract: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  max_drawdown: number;
+  t_stat: number;
+  sharpe_ratio: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+}
+
+export interface MiddayButterflyBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  wing_width: number;
+  entry_time_cst: string;
+  require_pos_gex: boolean;
+  require_contango: boolean;
+  summary: MiddayButterflyBacktestSummary;
+  quarterly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: MiddayButterflyTradeRecord[];
 }

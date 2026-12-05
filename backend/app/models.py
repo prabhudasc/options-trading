@@ -8,7 +8,14 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 RegimeType = Literal["MEAN_REVERSION", "TREND_VOLATILE"]
-StrategyType = Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD", "LONG_CALL", "LONG_PUT", "IRON_CONDOR"]
+StrategyType = Literal[
+    "BULL_PUT_SPREAD",
+    "BEAR_CALL_SPREAD",
+    "LONG_CALL",
+    "LONG_PUT",
+    "IRON_CONDOR",
+    "IRON_BUTTERFLY",
+]
 AlertStrategyMode = Literal["IRON_CONDOR", "LONG_OTM"]
 LiveStrategyMode = Literal["BOTH", "IRON_CONDOR", "LONG_OTM"]
 TicketStatus = Literal["ACTIONABLE", "BLOCKED", "MONITORING"]
@@ -765,3 +772,159 @@ class Last30mBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[Last30mTradeRecord] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Midday 12:00 CST POS_GEX ATM Iron Butterfly Models
+# ==============================================================================
+
+
+class MiddayButterflyCandidate(BaseModel):
+    strategy: Literal["IRON_BUTTERFLY"] = "IRON_BUTTERFLY"
+    expiration: str
+    center_strike: float
+    long_call_strike: float
+    long_put_strike: float
+    wing_width: float
+    short_call_bid: float
+    short_call_ask: float
+    short_call_mid: float
+    short_put_bid: float
+    short_put_ask: float
+    short_put_mid: float
+    long_call_bid: float
+    long_call_ask: float
+    long_call_mid: float
+    long_put_bid: float
+    long_put_ask: float
+    long_put_mid: float
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    net_credit_contract: float
+    max_risk_contract: float
+    reward_to_risk: float
+    lower_breakeven: float
+    upper_breakeven: float
+    profit_zone_pts: float
+    order_ticket_text: str
+
+
+class MiddayButterflyTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    primary_20w: MiddayButterflyCandidate
+    alt_15w: Optional[MiddayButterflyCandidate] = None
+    webhook_dispatched: bool = False
+    settled_spot: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+
+
+class MiddayButterflyLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    entry_time_cst: str
+    minutes_to_entry: Optional[int] = None
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_pos_gex: bool
+    is_contango: bool
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[MiddayButterflyCandidate] = None
+    alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
+    triggered_alert: Optional[MiddayButterflyTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class MiddayButterflyBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    wing_width: float = Field(default=20.0, ge=5.0, le=50.0)
+    entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
+    require_pos_gex: bool = True
+    require_contango: bool = True
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class MiddayButterflyTradeRecord(BaseModel):
+    date: str
+    entry_time_cst: str
+    spot_entry: float
+    settle_spot: float
+    move_pts: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    center_strike: float
+    long_put_strike: float
+    long_call_strike: float
+    wing_width: float
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+    max_loss: bool
+
+
+class MiddayButterflyBacktestSummary(BaseModel):
+    total_days_scanned: int
+    total_trades: int
+    skipped_days: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    avg_credit_limit: float
+    avg_credit_natural: float
+    avg_max_risk_contract: float
+    total_limit_pnl: float
+    total_natural_pnl: float
+    avg_trade_limit_pnl: float
+    profit_factor: float
+    max_drawdown: float
+    t_stat: float
+    sharpe_ratio: float
+    green_months: int
+    total_months: int
+    max_consecutive_losses: int
+
+
+class MiddayButterflyBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    wing_width: float
+    entry_time_cst: str
+    require_pos_gex: bool
+    require_contango: bool
+    summary: MiddayButterflyBacktestSummary
+    quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[MiddayButterflyTradeRecord] = Field(default_factory=list)

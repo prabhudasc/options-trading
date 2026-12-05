@@ -5,6 +5,7 @@ import {
   Bell,
   Briefcase,
   CalendarRange,
+  Crosshair,
   FastForward,
   History,
   LineChart,
@@ -13,6 +14,7 @@ import {
   Settings,
   ShieldAlert,
   Timer,
+  TrendingUp,
   Zap,
 } from "lucide-react";
 
@@ -96,6 +98,22 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/historical-last-30-mins",
         icon: LineChart,
         description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
+      },
+      {
+        id: "midday-butterfly",
+        label: "Live Midday Butterfly",
+        shortLabel: "Live Fly",
+        href: "/midday-butterfly",
+        icon: Crosshair,
+        description: "Live 12:00 CST POS_GEX + Contango ATM Iron Butterfly (20w/15w) readiness & order desk",
+      },
+      {
+        id: "historical-midday-butterfly",
+        label: "Historical Midday Butterfly",
+        shortLabel: "Hist Fly",
+        href: "/historical-midday-butterfly",
+        icon: TrendingUp,
+        description: "2-year historical backtest for 11:45–13:00 CST POS_GEX ATM Iron Butterflies",
       },
       {
         id: "simulation",
