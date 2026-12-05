@@ -1,8 +1,11 @@
 "use client";
 
-import { Database, Radio, RefreshCw, Send, Server, Sliders } from "lucide-react";
+import { useState } from "react";
+import { Database, Mail, Radio, RefreshCw, Send, Server, Sliders } from "lucide-react";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 import type { MockScenario } from "@/types/market";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 const SCENARIO_CARDS: { id: MockScenario; title: string; description: string }[] = [
   {
@@ -35,6 +38,29 @@ const SCENARIO_CARDS: { id: MockScenario; title: string; description: string }[]
 export default function SystemFeedsPage() {
   const { health, status, engineConfig, switchMockScenario, refreshStaticData } =
     useMarketStreamContext();
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [emailResult, setEmailResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  const handleSendTestEmail = async () => {
+    setTestingEmail(true);
+    setEmailResult(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/alerts/test-email`, { method: "POST" });
+      const data = (await res.json()) as { ok?: boolean; message?: string; detail?: string };
+      if (!res.ok) {
+        setEmailResult({ ok: false, message: data.detail || `HTTP ${res.status}` });
+      } else {
+        setEmailResult({ ok: true, message: data.message || "Test email sent!" });
+      }
+    } catch (err) {
+      setEmailResult({
+        ok: false,
+        message: err instanceof Error ? err.message : "Failed to reach backend.",
+      });
+    } finally {
+      setTestingEmail(false);
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -108,12 +134,24 @@ export default function SystemFeedsPage() {
           </div>
         </div>
 
-        <div className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-4">
+        <div className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-4 space-y-2.5">
           <div className="flex items-center justify-between text-[11px] font-semibold text-slate-400 uppercase">
-            <span>Alert Webhooks</span>
+            <span>Alert Channels</span>
             <Send className="h-4 w-4 text-amber-400" />
           </div>
-          <div className="mt-2 space-y-1 font-mono-num text-xs">
+          <div className="space-y-1 font-mono-num text-xs">
+            <div className="flex justify-between">
+              <span className="text-slate-400">Gmail:</span>
+              <span
+                className={
+                  engineConfig?.gmail_configured ? "text-emerald-400 font-bold" : "text-slate-500"
+                }
+              >
+                {engineConfig?.gmail_configured
+                  ? `CONFIGURED (${engineConfig.gmail_alert_scope ?? "ALL"})`
+                  : "UNSET (.env)"}
+              </span>
+            </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Discord:</span>
               <span
@@ -135,6 +173,26 @@ export default function SystemFeedsPage() {
               </span>
             </div>
           </div>
+          <button
+            type="button"
+            onClick={() => void handleSendTestEmail()}
+            disabled={testingEmail}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50 transition-colors"
+          >
+            <Mail className="h-3.5 w-3.5" />
+            {testingEmail ? "Sending Test Email..." : "Send Test Email"}
+          </button>
+          {emailResult && (
+            <div
+              className={`rounded border px-2 py-1.5 text-[11px] leading-snug ${
+                emailResult.ok
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/40 bg-rose-500/10 text-rose-300"
+              }`}
+            >
+              {emailResult.message}
+            </div>
+          )}
         </div>
       </div>
 

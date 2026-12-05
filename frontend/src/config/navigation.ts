@@ -7,10 +7,12 @@ import {
   CalendarRange,
   FastForward,
   History,
+  LineChart,
   PlayCircle,
   Radio,
   Settings,
   ShieldAlert,
+  Timer,
   Zap,
 } from "lucide-react";
 
@@ -78,6 +80,22 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/gex",
         icon: BarChart3,
         description: "Dealer gamma walls, gamma flip & volatility term structure",
+      },
+      {
+        id: "last-30-mins",
+        label: "Live Last 30 Mins",
+        shortLabel: "Live 30m",
+        href: "/last-30-mins",
+        icon: Timer,
+        description: "Live 14:30 CST GEX Wall-Intact readiness tracker & exact 25–35Δ credit spread ticket",
+      },
+      {
+        id: "historical-last-30-mins",
+        label: "Historical Last 30 Mins",
+        shortLabel: "Hist 30m",
+        href: "/historical-last-30-mins",
+        icon: LineChart,
+        description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
       },
       {
         id: "simulation",

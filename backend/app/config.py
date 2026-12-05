@@ -108,10 +108,20 @@ class Settings(BaseSettings):
     thetadata_cache_dir: str = Field(default="data/thetadata_cache")
     live_ticks_dir: str = Field(default="data/live_ticks")
 
-    # Alert webhooks
+    # Alert webhooks & email
     discord_webhook_url: str = Field(default="")
     telegram_bot_token: str = Field(default="")
     telegram_chat_id: str = Field(default="")
+    gmail_smtp_user: str = Field(default="", description="Gmail sender address (e.g. you@gmail.com)")
+    gmail_app_password: str = Field(default="", description="16-char Google App Password for SMTP")
+    gmail_alert_to: str = Field(
+        default="",
+        description="Comma-separated recipient emails; defaults to gmail_smtp_user if blank",
+    )
+    gmail_alert_scope: Literal["ALL", "LAST_30_MINS", "ENTRIES_ONLY"] = Field(
+        default="ALL",
+        description="Which alerts to email: ALL, LAST_30_MINS, or ENTRIES_ONLY",
+    )
 
     # Server & CORS
     api_host: str = Field(default="0.0.0.0")
@@ -129,6 +139,19 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def gmail_recipients(self) -> List[str]:
+        raw = self.gmail_alert_to.strip() or self.gmail_smtp_user.strip()
+        return [addr.strip() for addr in raw.split(",") if addr.strip()]
+
+    @property
+    def gmail_configured(self) -> bool:
+        return bool(
+            self.gmail_smtp_user.strip()
+            and self.gmail_app_password.strip()
+            and self.gmail_recipients
+        )
 
     @property
     def resolved_database_path(self) -> Path:

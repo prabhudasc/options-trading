@@ -147,6 +147,8 @@ export interface EngineRiskConfig {
   thetadata_configured: boolean;
   discord_configured: boolean;
   telegram_configured: boolean;
+  gmail_configured?: boolean;
+  gmail_alert_scope?: string;
 }
 
 export type SimSpeed = "1x" | "5x" | "15x" | "60x" | "INSTANT";
@@ -524,4 +526,229 @@ export interface SimLiveAlertFramePayload {
   telemetry: LiveTickerTelemetry | null;
   summary: LiveAlertsSummary;
   alerts: LiveAlertRecord[];
+}
+
+export type GexHistorySource = "RECORDED_LIVE" | "THETADATA_CACHE" | "EMPTY";
+
+export interface GexHistoryPoint {
+  time: number;
+  time_cst: string;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  regime: RegimeType;
+}
+
+export interface GexHistoryResponse {
+  ticker: string;
+  date: string;
+  source: GexHistorySource;
+  available_dates: string[];
+  points: GexHistoryPoint[];
+}
+
+export type Last30mGateStatus = "PASS" | "FAIL" | "WAIT" | "INFO";
+export type Last30mReadinessState =
+  | "ACTIONABLE"
+  | "READY_BEFORE_WINDOW"
+  | "STAND_DOWN"
+  | "POST_WINDOW"
+  | "NO_DATA";
+export type Last30mDataSource = "LIVE_FEED" | "RECORDED_LIVE" | "THETADATA_CACHE" | "EMPTY";
+export type Last30mSpreadStrategy = "BEAR_CALL_SPREAD" | "BULL_PUT_SPREAD";
+
+export interface Last30mGateItem {
+  key: string;
+  label: string;
+  status: Last30mGateStatus;
+  value: string;
+  detail: string;
+}
+
+export interface Last30mSpreadCandidate {
+  strategy: Last30mSpreadStrategy;
+  right: "C" | "P";
+  expiration: string;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  short_delta: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  net_credit_contract: number;
+  max_risk_contract: number;
+  return_on_risk_pct: number;
+  breakeven: number;
+  distance_to_short_pts: number;
+  wall_level: number;
+  wall_distance_pts: number;
+  order_ticket_text: string;
+}
+
+export interface Last30mTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  strategy: Last30mSpreadStrategy;
+  spot_at_trigger: number;
+  day_open: number;
+  day_change_pts: number;
+  net_gex: number;
+  wall_level: number;
+  wall_distance_pts: number;
+  primary_10w: Last30mSpreadCandidate;
+  alt_5w: Last30mSpreadCandidate | null;
+  webhook_dispatched: boolean;
+  settled_spot: number | null;
+  settled_limit_pnl: number | null;
+}
+
+export interface Last30mLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  entry_time_cst: string;
+  minutes_to_entry: number | null;
+  spot: number;
+  day_open: number;
+  day_change_pts: number;
+  day_change_pct: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  active_wall_name: "CALL_WALL" | "PUT_WALL" | null;
+  active_wall_level: number | null;
+  active_wall_distance_pts: number | null;
+  active_wall_intact: boolean;
+  bias_strategy: Last30mSpreadStrategy | null;
+  gates: Last30mGateItem[];
+  recommendation: Last30mSpreadCandidate | null;
+  alt_width_recommendation: Last30mSpreadCandidate | null;
+  triggered_alert?: Last30mTriggeredAlert | null;
+  webhooks_configured?: boolean;
+}
+
+export interface Last30mTradeRecord {
+  date: string;
+  entry_time_cst: string;
+  strategy: Last30mSpreadStrategy;
+  right: "C" | "P";
+  spot_entry: number;
+  settle_spot: number;
+  day_change_pts: number;
+  net_gex: number;
+  wall_level: number;
+  wall_distance_pts: number;
+  vix: number;
+  vix1d: number;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  short_delta: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+  max_loss: boolean;
+}
+
+export interface Last30mSideStats {
+  trades: number;
+  wins: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  profit_factor: number;
+  t_stat: number;
+}
+
+export interface Last30mPeriodPnl {
+  period: string;
+  trades: number;
+  wins: number;
+  limit_pnl: number;
+  natural_pnl: number;
+}
+
+export interface Last30mEquityPoint {
+  date: string;
+  daily_limit_pnl: number;
+  cumulative_limit_pnl: number;
+  cumulative_natural_pnl: number;
+  strategy: Last30mSpreadStrategy | null;
+  is_win: boolean | null;
+}
+
+export interface Last30mBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  max_drawdown: number;
+  t_stat: number;
+  sharpe_ratio: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  bear_call: Last30mSideStats;
+  bull_put: Last30mSideStats;
+}
+
+export interface Last30mBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  wing_width: number;
+  delta_min: number;
+  delta_max: number;
+  entry_time_cst: string;
+  require_gex_alignment: boolean;
+  require_day_direction: boolean;
+  require_wall_intact: boolean;
+  require_contango: boolean;
+  anchor_to_wall: boolean;
+  summary: Last30mBacktestSummary;
+  quarterly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: Last30mTradeRecord[];
 }

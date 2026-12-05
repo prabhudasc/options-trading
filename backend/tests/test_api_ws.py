@@ -116,3 +116,60 @@ def test_mock_mode_ws_contract_and_rest_endpoints(tmp_path: Path) -> None:
                     got_blocked = True
                     break
             assert got_blocked is True
+
+
+def test_gex_history_endpoint_reads_recorded_live_and_rejects_bad_date(tmp_path: Path) -> None:
+    import json
+
+    ticks_dir = tmp_path / "live_ticks"
+    ticks_dir.mkdir(parents=True, exist_ok=True)
+    # Two recorded minutes on 2026-12-04 (08:30 CST & 08:31 CST)
+    ep1 = 1796394600  # 2026-12-04T14:30:00Z
+    ep2 = 1796394660  # 2026-12-04T14:31:00Z
+    (ticks_dir / "SPX_2026-12-04_ticks.jsonl").write_text(
+        json.dumps({"epoch": ep1 + 5, "spot": 7350.0, "vix": 19.0, "vix1d": 13.0, "quotes": []})
+        + "\n"
+        + json.dumps({"epoch": ep2 + 5, "spot": 7345.0, "vix": 19.2, "vix1d": 13.3, "quotes": []})
+        + "\n",
+        encoding="utf-8",
+    )
+    sample_chain = [
+        {"expiration": "2026-12-04", "strike": 7300.0, "right": "P", "bid": 4.0, "ask": 4.2, "mid": 4.1, "delta": -0.2, "gamma": 0.01, "iv": 0.18, "open_interest": 3000.0},
+        {"expiration": "2026-12-04", "strike": 7350.0, "right": "C", "bid": 15.0, "ask": 15.4, "mid": 15.2, "delta": 0.5, "gamma": 0.02, "iv": 0.16, "open_interest": 2000.0},
+        {"expiration": "2026-12-04", "strike": 7350.0, "right": "P", "bid": 14.8, "ask": 15.2, "mid": 15.0, "delta": -0.5, "gamma": 0.02, "iv": 0.16, "open_interest": 1000.0},
+        {"expiration": "2026-12-04", "strike": 7400.0, "right": "C", "bid": 3.8, "ask": 4.0, "mid": 3.9, "delta": 0.2, "gamma": 0.01, "iv": 0.15, "open_interest": 5000.0},
+    ]
+    (ticks_dir / "SPX_2026-12-04_chains.jsonl").write_text(
+        json.dumps({"min_epoch": ep1, "rows": sample_chain})
+        + "\n"
+        + json.dumps({"min_epoch": ep2, "rows": sample_chain})
+        + "\n",
+        encoding="utf-8",
+    )
+
+    settings = Settings(
+        mock_mode=True,
+        mock_tick_interval_seconds=0.3,
+        database_path=str(tmp_path / "test_gex_hist.db"),
+        live_ticks_dir=str(ticks_dir),
+        thetadata_cache_dir=str(tmp_path / "empty_cache"),
+        discord_webhook_url="",
+        telegram_bot_token="",
+        telegram_chat_id="",
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        res = client.get("/api/gex/history?ticker=SPX&date=2026-12-04")
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert data["ticker"] == "SPX"
+        assert data["date"] == "2026-12-04"
+        assert data["source"] == "RECORDED_LIVE"
+        assert "2026-12-04" in data["available_dates"]
+        assert len(data["points"]) == 2
+        assert data["points"][0]["call_wall"] == 7400.0
+        assert data["points"][0]["put_wall"] == 7300.0
+        assert data["points"][0]["spot"] == 7350.0
+
+        bad = client.get("/api/gex/history?ticker=SPX&date=bad-date")
+        assert bad.status_code == 400

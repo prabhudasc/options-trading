@@ -517,3 +517,251 @@ class SimLiveAlertFramePayload(BaseModel):
     telemetry: Optional[LiveTickerTelemetry] = None
     summary: LiveAlertsSummary
     alerts: list[LiveAlertRecord] = Field(default_factory=list)
+
+
+GexHistorySource = Literal["RECORDED_LIVE", "THETADATA_CACHE", "EMPTY"]
+
+
+class GexHistoryPoint(BaseModel):
+    time: int = Field(description="Unix timestamp in seconds")
+    time_cst: str
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    regime: RegimeType
+
+
+class GexHistoryResponse(BaseModel):
+    ticker: str
+    date: str
+    source: GexHistorySource
+    available_dates: list[str] = Field(default_factory=list)
+    points: list[GexHistoryPoint] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Last 30 Mins (14:30–15:00 CST) GEX Wall-Intact Credit Spread Models
+# ==============================================================================
+
+Last30mGateStatus = Literal["PASS", "FAIL", "WAIT", "INFO"]
+Last30mReadinessState = Literal[
+    "ACTIONABLE",
+    "READY_BEFORE_WINDOW",
+    "STAND_DOWN",
+    "POST_WINDOW",
+    "NO_DATA",
+]
+Last30mDataSource = Literal["LIVE_FEED", "RECORDED_LIVE", "THETADATA_CACHE", "EMPTY"]
+Last30mSpreadStrategy = Literal["BEAR_CALL_SPREAD", "BULL_PUT_SPREAD"]
+
+
+class Last30mGateItem(BaseModel):
+    key: str
+    label: str
+    status: Last30mGateStatus
+    value: str
+    detail: str
+
+
+class Last30mSpreadCandidate(BaseModel):
+    strategy: Last30mSpreadStrategy
+    right: Literal["C", "P"]
+    expiration: str
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    short_delta: float
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    net_credit_contract: float
+    max_risk_contract: float
+    return_on_risk_pct: float
+    breakeven: float
+    distance_to_short_pts: float
+    wall_level: float
+    wall_distance_pts: float
+    order_ticket_text: str
+
+
+class Last30mTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    strategy: Last30mSpreadStrategy
+    spot_at_trigger: float
+    day_open: float
+    day_change_pts: float
+    net_gex: float
+    wall_level: float
+    wall_distance_pts: float
+    primary_10w: Last30mSpreadCandidate
+    alt_5w: Optional[Last30mSpreadCandidate] = None
+    webhook_dispatched: bool = False
+    settled_spot: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+
+
+class Last30mLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    entry_time_cst: str
+    minutes_to_entry: Optional[int] = None
+    spot: float
+    day_open: float
+    day_change_pts: float
+    day_change_pct: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    active_wall_name: Optional[Literal["CALL_WALL", "PUT_WALL"]] = None
+    active_wall_level: Optional[float] = None
+    active_wall_distance_pts: Optional[float] = None
+    active_wall_intact: bool = False
+    bias_strategy: Optional[Last30mSpreadStrategy] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[Last30mSpreadCandidate] = None
+    alt_width_recommendation: Optional[Last30mSpreadCandidate] = None
+    triggered_alert: Optional[Last30mTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class Last30mBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None, description="Optional YYYY-MM-DD start")
+    end_date: Optional[str] = Field(default=None, description="Optional YYYY-MM-DD end")
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    delta_min: float = Field(default=0.25, ge=0.05, le=0.45)
+    delta_max: float = Field(default=0.35, ge=0.10, le=0.49)
+    entry_time_cst: str = Field(default="14:30", pattern=r"^\d{2}:\d{2}$")
+    require_gex_alignment: bool = True
+    require_day_direction: bool = True
+    require_wall_intact: bool = True
+    require_contango: bool = False
+    anchor_to_wall: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last30mTradeRecord(BaseModel):
+    date: str
+    entry_time_cst: str
+    strategy: Last30mSpreadStrategy
+    right: Literal["C", "P"]
+    spot_entry: float
+    settle_spot: float
+    day_change_pts: float
+    net_gex: float
+    wall_level: float
+    wall_distance_pts: float
+    vix: float
+    vix1d: float
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    short_delta: float
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+    max_loss: bool
+
+
+class Last30mSideStats(BaseModel):
+    trades: int = 0
+    wins: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    limit_pnl: float = 0.0
+    natural_pnl: float = 0.0
+    profit_factor: float = 0.0
+    t_stat: float = 0.0
+
+
+class Last30mPeriodPnl(BaseModel):
+    period: str
+    trades: int
+    wins: int
+    limit_pnl: float
+    natural_pnl: float
+
+
+class Last30mEquityPoint(BaseModel):
+    date: str
+    daily_limit_pnl: float
+    cumulative_limit_pnl: float
+    cumulative_natural_pnl: float
+    strategy: Optional[Last30mSpreadStrategy] = None
+    is_win: Optional[bool] = None
+
+
+class Last30mBacktestSummary(BaseModel):
+    total_days_scanned: int
+    total_trades: int
+    skipped_days: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    avg_credit_limit: float
+    avg_credit_natural: float
+    total_limit_pnl: float
+    total_natural_pnl: float
+    avg_trade_limit_pnl: float
+    profit_factor: float
+    max_drawdown: float
+    t_stat: float
+    sharpe_ratio: float
+    green_months: int
+    total_months: int
+    max_consecutive_losses: int
+    bear_call: Last30mSideStats
+    bull_put: Last30mSideStats
+
+
+class Last30mBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    wing_width: float
+    delta_min: float
+    delta_max: float
+    entry_time_cst: str
+    require_gex_alignment: bool
+    require_day_direction: bool
+    require_wall_intact: bool
+    require_contango: bool
+    anchor_to_wall: bool
+    summary: Last30mBacktestSummary
+    quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[Last30mTradeRecord] = Field(default_factory=list)

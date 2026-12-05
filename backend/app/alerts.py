@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
+import smtplib
+import ssl
+from datetime import datetime, timezone
+from email.message import EmailMessage
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -11,10 +17,13 @@ from app.db import Database
 from app.models import AlertEvent
 
 logger = logging.getLogger(__name__)
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+GMAIL_SMTP_HOST = "smtp.gmail.com"
+GMAIL_SMTP_PORT = 465
 
 
 class AlertDispatcher:
-    """Non-blocking async Discord & Telegram webhook dispatcher powered by httpx."""
+    """Non-blocking async Discord, Telegram & Gmail SMTP alert dispatcher."""
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self._settings = settings
@@ -28,6 +37,7 @@ class AlertDispatcher:
         return bool(
             self._settings.discord_webhook_url
             or (self._settings.telegram_bot_token and self._settings.telegram_chat_id)
+            or self._settings.gmail_configured
         )
 
     async def start(self) -> None:
@@ -72,15 +82,131 @@ class AlertDispatcher:
                 self._queue.task_done()
 
     async def _send_all(self, event: AlertEvent) -> bool:
-        if self._client is None:
+        sent_any = False
+        if self._client is not None:
+            if self._settings.discord_webhook_url:
+                sent_any = (await self._send_discord(event)) or sent_any
+            if self._settings.telegram_bot_token and self._settings.telegram_chat_id:
+                sent_any = (await self._send_telegram(event)) or sent_any
+        if self._settings.gmail_configured and self._should_send_gmail(event):
+            sent_any = (await self._send_gmail(event)) or sent_any
+        return sent_any
+
+    def _should_send_gmail(self, event: AlertEvent) -> bool:
+        scope = self._settings.gmail_alert_scope
+        if scope == "LAST_30_MINS":
+            return str(event.details.get("source_tag", "")).upper() == "LAST_30_MINS"
+        if scope == "ENTRIES_ONLY":
+            return event.event_type == "NEW_TICKET"
+        return True
+
+    def _build_gmail_message(self, event: AlertEvent) -> EmailMessage:
+        sender = self._settings.gmail_smtp_user.strip()
+        recipients = self._settings.gmail_recipients
+        subject = f"[{event.ticker}] {event.title}"
+
+        ts_cst = event.timestamp
+        try:
+            dt = datetime.fromisoformat(event.timestamp.replace("Z", "+00:00"))
+            ts_cst = dt.astimezone(CENTRAL_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+        except ValueError:
+            pass
+
+        plain_lines = [
+            f"[{event.ticker}] {event.title}",
+            "",
+            event.message,
+            "",
+            "Details:",
+            *[f"  - {k.replace('_', ' ').title()}: {v}" for k, v in event.details.items()],
+            "",
+            f"Strategy: {event.strategy} | Event: {event.event_type}",
+            f"Time: {ts_cst}",
+        ]
+
+        accent = "#10b981" if event.event_type in ("NEW_TICKET", "EXIT_TAKE_PROFIT") else "#ef4444"
+        rows_html = "".join(
+            f"<tr>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #1e293b;color:#94a3b8;font-size:12px;'>"
+            f"{html.escape(k.replace('_', ' ').title())}</td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #1e293b;color:#f8fafc;font-family:monospace;font-size:12px;font-weight:600;'>"
+            f"{html.escape(str(v))}</td>"
+            f"</tr>"
+            for k, v in event.details.items()
+        )
+        html_body = (
+            "<html><body style='margin:0;padding:16px;background:#070b11;color:#e2e8f0;font-family:Segoe UI,Arial,sans-serif;'>"
+            f"<div style='max-width:600px;margin:0 auto;background:#0b111b;border:1px solid #1e293b;border-top:4px solid {accent};border-radius:8px;padding:18px;'>"
+            f"<div style='font-size:11px;letter-spacing:1px;text-transform:uppercase;color:{accent};font-weight:700;'>"
+            f"0DTE Quant Desk • {html.escape(event.strategy)}</div>"
+            f"<h2 style='margin:6px 0 10px 0;font-size:16px;color:#ffffff;'>[{html.escape(event.ticker)}] {html.escape(event.title)}</h2>"
+            f"<p style='margin:0 0 14px 0;font-size:13px;line-height:1.5;color:#cbd5e1;'>{html.escape(event.message)}</p>"
+            f"<table style='width:100%;border-collapse:collapse;background:#070b11;border:1px solid #1e293b;border-radius:6px;'>{rows_html}</table>"
+            f"<div style='margin-top:14px;font-size:11px;color:#64748b;'>Sent at {html.escape(ts_cst)}</div>"
+            "</div></body></html>"
+        )
+
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = f"0DTE Quant Desk <{sender}>"
+        msg["To"] = ", ".join(recipients)
+        msg.set_content("\n".join(plain_lines))
+        msg.add_alternative(html_body, subtype="html")
+        return msg
+
+    def _send_gmail_sync(self, msg: EmailMessage) -> None:
+        sender = self._settings.gmail_smtp_user.strip()
+        # Strip spaces so 16-char Google App Passwords pasted with spaces work cleanly
+        app_password = self._settings.gmail_app_password.replace(" ", "").strip()
+        context = ssl.create_default_context()
+        with smtplib.SMTP_SSL(GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, timeout=10.0, context=context) as smtp:
+            smtp.login(sender, app_password)
+            smtp.send_message(msg)
+
+    async def _send_gmail(self, event: AlertEvent) -> bool:
+        try:
+            msg = self._build_gmail_message(event)
+            await asyncio.to_thread(self._send_gmail_sync, msg)
+            return True
+        except Exception as exc:
+            logger.warning("Gmail SMTP delivery failed for alert %s: %s", event.id, exc)
             return False
 
-        sent_any = False
-        if self._settings.discord_webhook_url:
-            sent_any = (await self._send_discord(event)) or sent_any
-        if self._settings.telegram_bot_token and self._settings.telegram_chat_id:
-            sent_any = (await self._send_telegram(event)) or sent_any
-        return sent_any
+    async def send_test_email(self) -> tuple[bool, str]:
+        """Send a live diagnostic email through Gmail SMTP and return (ok, status_message)."""
+        if not self._settings.gmail_configured:
+            return (
+                False,
+                "Gmail SMTP is not configured. Set GMAIL_SMTP_USER and GMAIL_APP_PASSWORD in backend/.env and restart the backend.",
+            )
+        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        test_event = AlertEvent(
+            timestamp=ts_iso,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BEAR_CALL_SPREAD",
+            title="TEST ALERT • Gmail Delivery Verified",
+            message=(
+                "Your 0DTE Quant Desk Gmail alert channel is working! Live alerts "
+                "(including Last 30 Mins 14:30 CST 10-Wide & 5-Wide tickets) will be delivered here."
+            ),
+            details={
+                "source_tag": "TEST_EMAIL",
+                "alert_scope": self._settings.gmail_alert_scope,
+                "recipients": ", ".join(self._settings.gmail_recipients),
+            },
+        )
+        try:
+            msg = self._build_gmail_message(test_event)
+            await asyncio.to_thread(self._send_gmail_sync, msg)
+            return True, f"Test email sent to {', '.join(self._settings.gmail_recipients)}."
+        except smtplib.SMTPAuthenticationError:
+            return (
+                False,
+                "Gmail authentication failed. Make sure 2-Step Verification is enabled and you are using a 16-character Google App Password (not your normal Gmail password).",
+            )
+        except Exception as exc:
+            return False, f"Gmail SMTP error: {exc}"
 
     async def _send_discord(self, event: AlertEvent) -> bool:
         color_map = {

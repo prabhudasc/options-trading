@@ -1,8 +1,14 @@
 "use client";
 
+import { useEffect, useMemo, useState } from "react";
 import { BarChart3, Flame, Gauge, Layers } from "lucide-react";
 import { GexProfilePanel } from "@/components/GexProfilePanel";
+import { IntradayGexTimelineChart } from "@/components/IntradayGexTimelineChart";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
+import { formatCstClock, getTodayCstDate } from "@/lib/timezone";
+import type { GexHistoryPoint, GexHistoryResponse, GexHistorySource } from "@/types/market";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 function formatDollarGex(val: number): string {
   const abs = Math.abs(val);
@@ -16,6 +22,86 @@ export default function GexVolatilityPage() {
   const { ticker, marketState } = useMarketStreamContext();
   const gex = marketState?.gex ?? null;
   const spot = marketState?.spot ?? 0;
+
+  const todayCst = useMemo(() => getTodayCstDate(), []);
+  const [selectedDate, setSelectedDate] = useState<string>("");
+  const [availableDates, setAvailableDates] = useState<string[]>([]);
+  const [historySource, setHistorySource] = useState<GexHistorySource>("EMPTY");
+  const [historyPoints, setHistoryPoints] = useState<GexHistoryPoint[]>([]);
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    const params = new URLSearchParams({ ticker });
+    if (selectedDate) {
+      params.set("date", selectedDate);
+    }
+    fetch(`${API_BASE}/api/gex/history?${params.toString()}`)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Failed to load GEX history (HTTP ${res.status})`);
+        return (await res.json()) as GexHistoryResponse;
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setAvailableDates(data.available_dates);
+        setHistorySource(data.source);
+        setHistoryPoints(data.points);
+        if (!selectedDate && data.date) {
+          setSelectedDate(data.date);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setHistoryError(err instanceof Error ? err.message : "Failed to load GEX history.");
+      })
+      .finally(() => {
+        if (!cancelled) setHistoryLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [ticker, selectedDate]);
+
+  // Append live WebSocket GEX ticks onto today's timeline so the curve updates in real time
+  useEffect(() => {
+    if (!marketState || !marketState.gex || marketState.gex.profile.length === 0) return;
+    if (marketState.ticker.toUpperCase() !== ticker.toUpperCase()) return;
+    if (selectedDate && selectedDate !== todayCst) return;
+
+    const tsEpoch = Math.floor(new Date(marketState.timestamp).getTime() / 1000);
+    if (!Number.isFinite(tsEpoch) || tsEpoch <= 0) return;
+    const minEpoch = Math.floor(tsEpoch / 60) * 60;
+
+    const livePt: GexHistoryPoint = {
+      time: minEpoch,
+      time_cst: formatCstClock(marketState.timestamp, false),
+      spot: Number(marketState.spot.toFixed(2)),
+      net_gex: marketState.gex.net_gex,
+      call_wall: marketState.gex.call_wall,
+      put_wall: marketState.gex.put_wall,
+      gamma_flip: marketState.gex.gamma_flip,
+      expected_move: marketState.gex.expected_move,
+      vix: marketState.vix,
+      vix1d: marketState.vix1d,
+      regime: marketState.regime,
+    };
+
+    setHistoryPoints((prev) => {
+      if (prev.length === 0) return [livePt];
+      const last = prev[prev.length - 1];
+      if (minEpoch < last.time) return prev;
+      if (minEpoch === last.time) {
+        const next = prev.slice(0, -1);
+        next.push(livePt);
+        return next;
+      }
+      return [...prev, livePt];
+    });
+  }, [marketState, ticker, selectedDate, todayCst]);
 
   const callDist = gex ? gex.call_wall - spot : 0;
   const putDist = gex ? spot - gex.put_wall : 0;
@@ -106,6 +192,18 @@ export default function GexVolatilityPage() {
           </div>
         </div>
       </div>
+
+      {/* Intraday GEX Shift Timeline (Spot + CW + PW + γ Flip + Net GEX) */}
+      <IntradayGexTimelineChart
+        ticker={ticker}
+        selectedDate={selectedDate || todayCst}
+        availableDates={availableDates}
+        source={historySource}
+        points={historyPoints}
+        loading={historyLoading}
+        error={historyError}
+        onSelectDate={(d) => setSelectedDate(d)}
+      />
 
       {/* Main Content: Expanded Strike GEX Profile + Top Magnets & Vol Structure */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">

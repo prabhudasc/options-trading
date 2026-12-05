@@ -1,8 +1,18 @@
 from __future__ import annotations
 
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
+
 import polars as pl
 
-from app.models import GexMetrics, GexProfilePoint, RegimeType
+from app.models import GexHistoryPoint, GexHistoryResponse, GexMetrics, GexProfilePoint, RegimeType
+
+_CENTRAL_TZ = ZoneInfo("America/Chicago")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def evaluate_volatility_regime(net_gex: float, vix: float, vix1d: float) -> RegimeType:
@@ -190,4 +200,173 @@ def compute_gex_metrics(
         gamma_flip=round(gamma_flip, 2),
         expected_move=expected_move,
         profile=profile,
+    )
+
+
+def list_gex_history_dates(
+    ticker: str,
+    live_ticks_dir: Path,
+    cache_dir: Path,
+    limit: int = 120,
+) -> list[str]:
+    """Return sorted (newest first) YYYY-MM-DD dates with recorded live ticks or 1m Parquet cache."""
+    t_upper = ticker.strip().upper()
+    dates: set[str] = set()
+
+    if live_ticks_dir.exists():
+        prefix = f"{t_upper}_"
+        suffix = "_chains.jsonl"
+        for p in live_ticks_dir.glob(f"{prefix}*{suffix}"):
+            d = p.name[len(prefix) : -len(suffix)]
+            if _DATE_RE.fullmatch(d) and (live_ticks_dir / f"{t_upper}_{d}_ticks.jsonl").exists():
+                dates.add(d)
+
+    if cache_dir.exists():
+        prefix = f"{t_upper}_"
+        suffix = "_1m"
+        for p in cache_dir.glob(f"{prefix}*{suffix}"):
+            d = p.name[len(prefix) : -len(suffix)]
+            if _DATE_RE.fullmatch(d) and (p / "bars.parquet").exists() and (p / "chains.parquet").exists():
+                dates.add(d)
+
+    return sorted(dates, reverse=True)[:limit]
+
+
+def load_intraday_gex_history(
+    ticker: str,
+    date_str: Optional[str],
+    live_ticks_dir: Path,
+    cache_dir: Path,
+) -> GexHistoryResponse:
+    """Compute minute-by-minute intraday GEX timeline from recorded live ticks or local Parquet cache."""
+    t_upper = ticker.strip().upper()
+    available = list_gex_history_dates(t_upper, live_ticks_dir, cache_dir)
+    today_cst = datetime.now(timezone.utc).astimezone(_CENTRAL_TZ).date().isoformat()
+    target_date = (date_str or "").strip()
+    if not target_date:
+        target_date = today_cst if today_cst in available else (available[0] if available else today_cst)
+
+    points: list[GexHistoryPoint] = []
+
+    # 1. Prefer recorded live ticks + chains JSONL (captures exact live session ticks)
+    t_file = live_ticks_dir / f"{t_upper}_{target_date}_ticks.jsonl"
+    c_file = live_ticks_dir / f"{t_upper}_{target_date}_chains.jsonl"
+    if t_file.exists() and c_file.exists():
+        tick_by_min: dict[int, tuple[float, float, float]] = {}
+        with t_file.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    m_ep = (int(obj["epoch"]) // 60) * 60
+                    tick_by_min[m_ep] = (
+                        float(obj["spot"]),
+                        float(obj["vix"]),
+                        float(obj["vix1d"]),
+                    )
+                except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                    continue
+
+        raw_minutes: list[tuple[int, list[dict]]] = []
+        with c_file.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                    m_ep = int(obj["min_epoch"])
+                    rows = obj.get("rows")
+                    if m_ep in tick_by_min and isinstance(rows, list) and rows:
+                        raw_minutes.append((m_ep, rows))
+                except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+                    continue
+
+        raw_minutes.sort(key=lambda item: item[0])
+        seen_ep: set[int] = set()
+        for m_ep, rows in raw_minutes:
+            if m_ep in seen_ep:
+                continue
+            seen_ep.add(m_ep)
+            spot, vix, vix1d = tick_by_min[m_ep]
+            gex = compute_gex_metrics(pl.DataFrame(rows), spot, profile_window=1)
+            reg = evaluate_volatility_regime(gex.net_gex, vix, vix1d)
+            dt_cst = datetime.fromtimestamp(m_ep, tz=timezone.utc).astimezone(_CENTRAL_TZ)
+            points.append(
+                GexHistoryPoint(
+                    time=m_ep,
+                    time_cst=dt_cst.strftime("%H:%M CST"),
+                    spot=round(spot, 2),
+                    net_gex=gex.net_gex,
+                    call_wall=gex.call_wall,
+                    put_wall=gex.put_wall,
+                    gamma_flip=gex.gamma_flip,
+                    expected_move=gex.expected_move,
+                    vix=round(vix, 2),
+                    vix1d=round(vix1d, 2),
+                    regime=reg,
+                )
+            )
+        if points:
+            return GexHistoryResponse(
+                ticker=t_upper,
+                date=target_date,
+                source="RECORDED_LIVE",
+                available_dates=available,
+                points=points,
+            )
+
+    # 2. Fallback to local ThetaData 1m Parquet cache
+    day_dir = cache_dir / f"{t_upper}_{target_date}_1m"
+    bars_path = day_dir / "bars.parquet"
+    chains_path = day_dir / "chains.parquet"
+    if bars_path.exists() and chains_path.exists():
+        bars_df = pl.read_parquet(bars_path).sort("bar_epoch")
+        chains_df = pl.read_parquet(chains_path)
+        if not bars_df.is_empty() and not chains_df.is_empty():
+            chains_by_ep = {
+                int(ep_key[0]): sub_df
+                for ep_key, sub_df in chains_df.partition_by("bar_epoch", as_dict=True).items()
+            }
+            for row in bars_df.iter_rows(named=True):
+                ep = int(row["bar_epoch"])
+                chain_slice = chains_by_ep.get(ep + 60) or chains_by_ep.get(ep)
+                if chain_slice is None or chain_slice.is_empty():
+                    continue
+                spot = float(row["close"])
+                vix = float(row["vix"])
+                vix1d = float(row["vix1d"])
+                gex = compute_gex_metrics(chain_slice, spot, profile_window=1)
+                reg = evaluate_volatility_regime(gex.net_gex, vix, vix1d)
+                dt_cst = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(_CENTRAL_TZ)
+                points.append(
+                    GexHistoryPoint(
+                        time=ep,
+                        time_cst=dt_cst.strftime("%H:%M CST"),
+                        spot=round(spot, 2),
+                        net_gex=gex.net_gex,
+                        call_wall=gex.call_wall,
+                        put_wall=gex.put_wall,
+                        gamma_flip=gex.gamma_flip,
+                        expected_move=gex.expected_move,
+                        vix=round(vix, 2),
+                        vix1d=round(vix1d, 2),
+                        regime=reg,
+                    )
+                )
+        if points:
+            return GexHistoryResponse(
+                ticker=t_upper,
+                date=target_date,
+                source="THETADATA_CACHE",
+                available_dates=available,
+                points=points,
+            )
+
+    return GexHistoryResponse(
+        ticker=t_upper,
+        date=target_date,
+        source="EMPTY",
+        available_dates=available,
+        points=[],
     )

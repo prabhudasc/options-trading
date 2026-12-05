@@ -18,6 +18,13 @@ from app.alerts import AlertDispatcher
 from app.config import Settings, get_settings
 from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
+from app.last30m import (
+    compute_last30m_settled_pnl,
+    evaluate_last30m_live,
+    format_last30m_alert_event,
+    read_recorded_day_open,
+    run_last30m_backtest,
+)
 from app.live_alerts import (
     CENTRAL_TZ,
     LiveAlertEngine,
@@ -27,6 +34,11 @@ from app.models import (
     AlertEvent,
     BlackoutWindow,
     CandleBar,
+    GexHistoryResponse,
+    Last30mBacktestRequest,
+    Last30mBacktestResponse,
+    Last30mLiveResponse,
+    Last30mTriggeredAlert,
     LiveAlertsHistoryDatesResponse,
     LiveAlertsHistoryResponse,
     LiveAlertsSnapshotResponse,
@@ -49,7 +61,7 @@ from app.models import (
     SimStartRequest,
     TrackedPosition,
 )
-from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime
+from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime, load_intraday_gex_history
 from app.simulation import (
     SimulationDataError,
     SimulationManager,
@@ -152,6 +164,10 @@ class EngineRuntime:
         self.ingestion = IngestionWorker(settings, self.candle_store, self._snapshot_queue)
 
         self.latest_states: dict[str, MarketStatePayload] = {}
+        self.latest_snapshots: dict[str, RawMarketSnapshot] = {}
+        self._session_day_opens: dict[tuple[str, str], float] = {}
+        self._last30m_fired_by_date: dict[str, Last30mTriggeredAlert] = {}
+        self._last30m_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -168,6 +184,13 @@ class EngineRuntime:
         # Rehydrate open paper positions from SQLite on startup
         for pos in await self.db.get_open_positions():
             self._open_positions[pos.id] = pos
+
+        # Rehydrate any already-fired Last 30 Mins dates from SQLite so mid-window restarts never double-fire
+        for ev in await self.db.get_recent_alerts(limit=50):
+            if ev.details.get("source_tag") == "LAST_30_MINS":
+                s_date = str(ev.details.get("session_date") or "").strip()
+                if s_date:
+                    self._last30m_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -392,6 +415,7 @@ class EngineRuntime:
             circuit_breaker=circuit_breaker,
         )
         self.latest_states[snapshot.ticker] = payload
+        self.latest_snapshots[snapshot.ticker.upper()] = snapshot
         await self.ws_hub.broadcast(payload)
 
         # 7. Real-time ThetaData Live Alerts tracker (strictly non-mock snapshots)
@@ -402,6 +426,133 @@ class EngineRuntime:
                 greeks_tier=self.ingestion.live_greeks_tier,
                 warmup_feed=self.ingestion.live_feed,
             )
+            await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
+
+    async def _resolve_session_day_open(
+        self,
+        ticker: str,
+        snap_utc: datetime,
+        fallback_spot: float,
+    ) -> float:
+        """Resolve authentic 08:30 CST RTH session open even after a mid-day server restart."""
+        t_upper = ticker.strip().upper()
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date = dt_cst.date()
+        cst_date_str = cst_date.isoformat()
+        cache_key = (t_upper, cst_date_str)
+
+        cached = self._session_day_opens.get(cache_key)
+        if cached is not None and cached > 0.0:
+            return cached
+
+        # 1. Preferred: Official 08:30 CST opening bar directly from ThetaData intraday OHLC
+        live_feed = self.ingestion.live_feed
+        if live_feed is not None:
+            try:
+                bars = await live_feed.get_intraday_ohlc_today(t_upper, cst_date)
+                if bars and bars[0][1] > 0.0:
+                    day_open = round(float(bars[0][1]), 2)
+                    self._session_day_opens[cache_key] = day_open
+                    return day_open
+            except Exception as exc:
+                logger.info("Intraday day_open lookup fallback for %s: %s", t_upper, exc)
+
+        # 2. Fallback: Earliest tick recorded on disk for today's session
+        rec_open = await asyncio.to_thread(
+            read_recorded_day_open,
+            t_upper,
+            cst_date_str,
+            self.settings.resolved_live_ticks_dir,
+        )
+        if rec_open is not None and rec_open > 0.0:
+            self._session_day_opens[cache_key] = rec_open
+            return rec_open
+
+        # 3. Fallback: First 1m candle in memory for today's CST date
+        candles = self.candle_store.get_candles(t_upper, interval="1m")
+        for c in candles:
+            c_dt = datetime.fromtimestamp(c.time, tz=timezone.utc).astimezone(CENTRAL_TZ)
+            if c_dt.date() == cst_date and c.open > 0.0:
+                # Only cache permanently if candle is near 08:30 CST open
+                if c_dt.hour == 8 and c_dt.minute <= 33:
+                    self._session_day_opens[cache_key] = round(float(c.open), 2)
+                return round(float(c.open), 2)
+
+        return round(float(fallback_spot), 2)
+
+    async def _evaluate_last30m_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        """Auto-fire 1x/day 14:30 CST Last 30 Mins alert (10w primary + 5w alt) via Discord/Telegram/SQLite."""
+        t_upper = snapshot.ticker.strip().upper()
+        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+
+        # Update 15:00 CST settled P&L on today's triggered alert if already fired
+        existing = self._last30m_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_mins >= 900 and existing.settled_spot is None:
+                settle_px = round(float(snapshot.spot), 2)
+                existing.settled_spot = settle_px
+                existing.settled_limit_pnl = compute_last30m_settled_pnl(existing.primary_10w, settle_px)
+            return
+
+        if cst_date_str in self._last30m_fired_dates_from_db:
+            return
+
+        # Only fire inside the prime 14:30–14:35 CST window (and warm up day_open before 14:30)
+        if cur_mins < 870 or cur_mins > 875:
+            return
+
+        day_open = await self._resolve_session_day_open(t_upper, snap_utc, snapshot.spot)
+        live_res = await asyncio.to_thread(
+            evaluate_last30m_live,
+            ticker=t_upper,
+            latest_snapshot=snapshot,
+            day_open_override=day_open,
+            live_ticks_dir=self.settings.resolved_live_ticks_dir,
+            cache_dir=self.settings.resolved_cache_dir,
+            wing_width=10.0,
+            delta_min=0.25,
+            delta_max=0.35,
+            entry_time_cst="14:30",
+            require_gex_alignment=True,
+            require_day_direction=True,
+            require_wall_intact=True,
+            require_contango=False,
+            anchor_to_wall=False,
+        )
+        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+            return
+
+        event = format_last30m_alert_event(live_res)
+        persisted = await self.alerts.emit(event)
+        triggered = Last30mTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=live_res.session_date,
+            triggered_at=live_res.timestamp,
+            triggered_time_cst=live_res.time_cst,
+            ticker=live_res.ticker,
+            strategy=live_res.recommendation.strategy,
+            spot_at_trigger=live_res.spot,
+            day_open=live_res.day_open,
+            day_change_pts=live_res.day_change_pts,
+            net_gex=live_res.net_gex,
+            wall_level=live_res.recommendation.wall_level,
+            wall_distance_pts=live_res.recommendation.wall_distance_pts,
+            primary_10w=live_res.recommendation,
+            alt_5w=live_res.alt_width_recommendation,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._last30m_fired_by_date[cst_date_str] = triggered
+        self._last30m_fired_dates_from_db.add(cst_date_str)
+        logger.info("Fired Last 30 Mins 14:30 CST alert for %s: %s", cst_date_str, event.title)
 
     async def _evaluate_open_positions(
         self,
@@ -597,6 +748,92 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return rt.candle_store.get_candles(ticker.upper(), interval=interval)
 
+    @app.get("/api/gex/history", response_model=GexHistoryResponse)
+    async def get_gex_history(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        date_str: Optional[str] = Query(default=None, alias="date"),
+    ) -> GexHistoryResponse:
+        rt: EngineRuntime = app.state.runtime
+        cleaned = (date_str or "").strip()
+        if cleaned:
+            if len(cleaned) != 10:
+                raise HTTPException(status_code=400, detail="Invalid date format. Expected YYYY-MM-DD.")
+            try:
+                date.fromisoformat(cleaned)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid date format. Expected YYYY-MM-DD.") from exc
+        return await asyncio.to_thread(
+            load_intraday_gex_history,
+            ticker,
+            cleaned or None,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+
+    @app.get("/api/last30m/live", response_model=Last30mLiveResponse)
+    async def get_last30m_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        wing_width: float = Query(default=10.0, ge=5.0, le=25.0),
+        delta_min: float = Query(default=0.25, ge=0.05, le=0.45),
+        delta_max: float = Query(default=0.35, ge=0.10, le=0.49),
+        entry_time_cst: str = Query(default="14:30", pattern=r"^\d{2}:\d{2}$"),
+        require_gex_alignment: bool = Query(default=True),
+        require_day_direction: bool = Query(default=True),
+        require_wall_intact: bool = Query(default=True),
+        require_contango: bool = Query(default=False),
+        anchor_to_wall: bool = Query(default=False),
+    ) -> Last30mLiveResponse:
+        if delta_min >= delta_max:
+            raise HTTPException(status_code=400, detail="delta_min must be less than delta_max.")
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper()
+        snap = rt.latest_snapshots.get(t_upper)
+        day_open_override: Optional[float] = None
+        if snap is not None:
+            snap_utc = (
+                snap.timestamp.replace(tzinfo=timezone.utc)
+                if snap.timestamp.tzinfo is None
+                else snap.timestamp.astimezone(timezone.utc)
+            )
+            day_open_override = await rt._resolve_session_day_open(t_upper, snap_utc, snap.spot)
+
+        res = await asyncio.to_thread(
+            evaluate_last30m_live,
+            ticker=t_upper,
+            latest_snapshot=snap,
+            day_open_override=day_open_override,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            cache_dir=rt.settings.resolved_cache_dir,
+            wing_width=wing_width,
+            delta_min=delta_min,
+            delta_max=delta_max,
+            entry_time_cst=entry_time_cst,
+            require_gex_alignment=require_gex_alignment,
+            require_day_direction=require_day_direction,
+            require_wall_intact=require_wall_intact,
+            require_contango=require_contango,
+            anchor_to_wall=anchor_to_wall,
+        )
+        triggered = rt._last30m_fired_by_date.get(res.session_date)
+        return res.model_copy(
+            update={
+                "triggered_alert": triggered,
+                "webhooks_configured": rt.alerts.webhooks_configured,
+            }
+        )
+
+    @app.post("/api/last30m/backtest", response_model=Last30mBacktestResponse)
+    async def post_last30m_backtest(req: Last30mBacktestRequest) -> Last30mBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_last30m_backtest,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/tickets")
     async def get_tickets(limit: int = Query(default=50, ge=1, le=200)) -> list[dict]:
         rt: EngineRuntime = app.state.runtime
@@ -616,6 +853,14 @@ def create_app(
     async def get_alerts(limit: int = Query(default=100, ge=1, le=500)) -> list[AlertEvent]:
         rt: EngineRuntime = app.state.runtime
         return await rt.db.get_recent_alerts(limit=limit)
+
+    @app.post("/api/alerts/test-email")
+    async def send_test_alert_email() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        ok, message = await rt.alerts.send_test_email()
+        if not ok:
+            raise HTTPException(status_code=400, detail=message)
+        return {"ok": True, "message": message}
 
     @app.get("/api/live-alerts", response_model=LiveAlertsSnapshotResponse)
     async def get_live_alerts(
@@ -838,6 +1083,8 @@ def create_app(
             "thetadata_configured": bool(s.thetadata_api_key.strip()),
             "discord_configured": bool(s.discord_webhook_url),
             "telegram_configured": bool(s.telegram_bot_token and s.telegram_chat_id),
+            "gmail_configured": s.gmail_configured,
+            "gmail_alert_scope": s.gmail_alert_scope,
         }
 
     # ==========================================================================
