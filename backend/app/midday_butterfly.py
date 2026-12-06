@@ -7,7 +7,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -42,7 +42,52 @@ from app.quant_engine import compute_gex_metrics
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-# Compact in-memory cache of per-day 11:30..13:15 CST snapshots: (ticker, date_str, mtime) -> dict
+# Strictly enforced Midday Butterfly production playbook (CST / America/Chicago)
+BUTTERFLY_STRICT_WING_WIDTH = 20.0
+BUTTERFLY_STRICT_ENTRY_TIME_CST = "12:00"
+BUTTERFLY_WINDOW_START_SECS = 12 * 3600           # 12:00:00 CST inclusive
+BUTTERFLY_HARD_CUTOFF_SECS = 12 * 3600 + 15 * 60  # 12:15:00 CST exclusive -> 12:00:00–12:14:59 CST
+BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash settlement
+# Absolute allowed Research Mode entry bounds (never enter before 11:45 AM or after 12:45 PM CST)
+BUTTERFLY_ALLOWED_MIN_MINS = 11 * 60 + 45         # 11:45 CST (705)
+BUTTERFLY_ALLOWED_MAX_MINS = 12 * 60 + 45         # 12:45 CST (765)
+
+ButterflyWindowPhase = Literal["PRE_WINDOW", "ENTRY_WINDOW", "PAST_CUTOFF"]
+
+
+def get_butterfly_window_phase(dt_cst: datetime) -> ButterflyWindowPhase:
+    """Classify a CST timestamp into PRE_WINDOW (<12:00), ENTRY_WINDOW (12:00:00–12:14:59), or PAST_CUTOFF (12:15:00+)."""
+    cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
+    if cur_secs < BUTTERFLY_WINDOW_START_SECS:
+        return "PRE_WINDOW"
+    if cur_secs < BUTTERFLY_HARD_CUTOFF_SECS:
+        return "ENTRY_WINDOW"
+    return "PAST_CUTOFF"
+
+
+def evaluate_midday_butterfly_gates(
+    *,
+    net_gex: float,
+    vix: float,
+    vix1d: float,
+    require_pos_gex: bool = True,
+    require_contango: bool = True,
+) -> dict[str, bool]:
+    """Single-source-of-truth Midday Butterfly structural gate evaluator shared by Live, Historical, and Simulated."""
+    is_pos_gex = net_gex > 0.0
+    is_contango = vix1d < vix
+    gex_ok = is_pos_gex or (not require_pos_gex)
+    contango_ok = is_contango or (not require_contango)
+    return {
+        "is_pos_gex": is_pos_gex,
+        "is_contango": is_contango,
+        "gex_ok": gex_ok,
+        "contango_ok": contango_ok,
+        "structural_ok": gex_ok and contango_ok,
+    }
+
+
+# Compact in-memory cache of per-day 11:45..12:45 CST snapshots: (ticker, date_str, mtime) -> dict
 _FLY_DAY_CACHE: dict[tuple[str, str, float], dict[str, Any]] = {}
 _FLY_CACHE_LOCK = threading.Lock()
 
@@ -65,7 +110,8 @@ def pick_midday_iron_butterfly(
     if not common:
         return None
 
-    ck = min(common, key=lambda k: abs(k - spot))
+    # Nearest ATM 5-pt strike; on an exact 2.5-pt midpoint tie, round UP to capture POS_GEX + Contango upward drift
+    ck = min(common, key=lambda k: (abs(k - spot), -k))
     ck_up = round(ck + wing_width, 2)
     ck_dn = round(ck - wing_width, 2)
     if ck_up not in cs or ck_dn not in ps:
@@ -161,43 +207,50 @@ def compute_butterfly_settled_pnl(
 
 
 def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -> AlertEvent:
-    """Build a Discord/Telegram/Gmail/SQLite AlertEvent with 20-Wide primary + 15-Wide alternate."""
+    """Build a strict 20-Wide Midday Butterfly AlertEvent (Gmail/Discord/Telegram/SQLite) enforcing the 12:15:00 CST cutoff."""
     rec = live_res.recommendation
-    assert rec is not None, "format_midday_butterfly_alert_event requires an actionable candidate"
-    alt = live_res.alt_width_recommendation
+    if rec is None:
+        raise ValueError("format_midday_butterfly_alert_event requires an actionable candidate")
+    if abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6:
+        raise ValueError(f"Midday Butterfly alerts require strictly 20-Wide spreads (got {rec.wing_width}).")
+    if live_res.net_gex <= 0.0 or not live_res.is_contango:
+        raise ValueError("Midday Butterfly alerts strictly require POS_GEX (> $0) and Contango (VIX1D < VIX).")
+
+    ts_utc = datetime.fromisoformat(live_res.timestamp.replace("Z", "+00:00"))
+    if ts_utc.tzinfo is None:
+        ts_utc = ts_utc.replace(tzinfo=timezone.utc)
+    dt_cst = ts_utc.astimezone(CENTRAL_TZ)
+    phase = get_butterfly_window_phase(dt_cst)
+    if phase != "ENTRY_WINDOW":
+        raise ValueError(
+            f"Blocked Midday Butterfly alert at {dt_cst.strftime('%H:%M:%S CST')} (phase={phase}; window 12:00–12:15 CST)."
+        )
 
     def _fk(v: float) -> str:
         return f"{int(v)}" if float(v).is_integer() else f"{v:.1f}"
 
     center_lbl = _fk(rec.center_strike)
-    title = f"MIDDAY BUTTERFLY (12:00 CST) • ATM {center_lbl} ({int(rec.wing_width)}-Wide)"
+    title = f"MIDDAY BUTTERFLY (12:00–12:15 CST) • ATM {center_lbl} (20-Wide)"
 
     details: dict[str, str | float | int] = {
         "source_tag": "MIDDAY_BUTTERFLY",
         "session_date": live_res.session_date,
         "triggered_cst": live_res.time_cst,
-        "primary_20w": f"{_fk(rec.long_put_strike)}P / {center_lbl}P+C / {_fk(rec.long_call_strike)}C",
+        "entry_window": "12:00–12:15 CST (Hard Cutoff 12:15:00)",
+        "primary_20w": f"{_fk(rec.long_put_strike)}P / {center_lbl}P+C / {_fk(rec.long_call_strike)}C (20-Wide)",
         "credit_20w": f"${rec.credit_limit:.2f} Lim / ${rec.credit_natural:.2f} Nat",
         "max_risk_20w": f"${rec.max_risk_contract:.0f} (Max Profit +${rec.net_credit_contract:.0f})",
         "breakevens": f"{rec.lower_breakeven:.1f} – {rec.upper_breakeven:.1f} (±{rec.credit_limit:.2f} pts)",
+        "exit_rule": "Hold to 15:00 CST Cash Settlement",
         "spot_price": round(live_res.spot, 2),
         "net_gex": _fmt_gex(live_res.net_gex),
-        "vol_structure": f"VIX1D {live_res.vix1d:.2f} < VIX {live_res.vix:.2f}" if live_res.is_contango else f"VIX1D {live_res.vix1d:.2f} vs VIX {live_res.vix:.2f}",
+        "vol_structure": f"VIX1D {live_res.vix1d:.2f} < VIX {live_res.vix:.2f}",
     }
 
-    alt_line = ""
-    if alt is not None:
-        details["alt_15w"] = f"{_fk(alt.long_put_strike)}P / {_fk(alt.center_strike)}P+C / {_fk(alt.long_call_strike)}C ({int(alt.wing_width)}-Wide)"
-        details["credit_15w"] = f"${alt.credit_limit:.2f} Lim / ${alt.credit_natural:.2f} Nat (Risk ${alt.max_risk_contract:.0f})"
-        alt_line = (
-            f" | Alt {int(alt.wing_width)}-Wide: {_fk(alt.long_put_strike)}/{_fk(alt.center_strike)}/{_fk(alt.long_call_strike)} "
-            f"@ ${alt.credit_limit:.2f} Lim (Nat ${alt.credit_natural:.2f}, Risk ${alt.max_risk_contract:.0f})"
-        )
-
     message = (
-        f"Primary {int(rec.wing_width)}-Wide: {rec.order_ticket_text}{alt_line}. "
+        f"20-Wide ATM Playbook: {rec.order_ticket_text}. "
         f"SPX {live_res.spot:.2f}, Net GEX {_fmt_gex(live_res.net_gex)}, "
-        f"VIX1D {live_res.vix1d:.2f} vs VIX {live_res.vix:.2f}."
+        f"VIX1D {live_res.vix1d:.2f} < VIX {live_res.vix:.2f}."
     )
 
     return AlertEvent(
@@ -330,10 +383,11 @@ def evaluate_midday_butterfly_live(
     latest_snapshot: Optional[RawMarketSnapshot],
     live_ticks_dir: Path,
     cache_dir: Path,
-    wing_width: float = 20.0,
-    entry_time_cst: str = "12:00",
+    wing_width: float = BUTTERFLY_STRICT_WING_WIDTH,
+    entry_time_cst: str = BUTTERFLY_STRICT_ENTRY_TIME_CST,
     require_pos_gex: bool = True,
     require_contango: bool = True,
+    include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> MiddayButterflyLiveResponse:
     """Evaluate live 12:00 CST POS_GEX Iron Butterfly readiness and build 4-leg recommendation."""
@@ -407,54 +461,66 @@ def evaluate_midday_butterfly_live(
         )
 
     dt_cst = ts_utc.astimezone(CENTRAL_TZ)
-    cur_mins = dt_cst.hour * 60 + dt_cst.minute
-    minutes_to_entry = entry_mins - cur_mins
-    is_pos_gex = net_gex > 0.0
-    is_contango = vix1d < vix
+    cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
+    entry_start_secs = entry_mins * 60
+    # Strict second-level playbook window: 12:00:00–12:14:59 CST (hard cutoff 12:15:00 CST)
+    window_end_secs = BUTTERFLY_HARD_CUTOFF_SECS
+    if cur_secs < entry_start_secs:
+        minutes_to_entry = max(1, math.ceil((entry_start_secs - cur_secs) / 60))
+    else:
+        minutes_to_entry = -((cur_secs - entry_start_secs) // 60)
 
-    end_mins = entry_mins + 5
-    window_end_str = f"{end_mins // 60:02d}:{end_mins % 60:02d}"
-    in_entry_window = entry_mins <= cur_mins <= end_mins
+    gates_eval = evaluate_midday_butterfly_gates(
+        net_gex=net_gex,
+        vix=vix,
+        vix1d=vix1d,
+        require_pos_gex=require_pos_gex,
+        require_contango=require_contango,
+    )
+    is_pos_gex = gates_eval["is_pos_gex"]
+    is_contango = gates_eval["is_contango"]
+
+    in_entry_window = entry_start_secs <= cur_secs < window_end_secs
 
     if in_entry_window:
         g_clock = Last30mGateItem(
             key="clock",
             label="Midday Entry Window",
             status="PASS",
-            value=dt_cst.strftime("%H:%M CST"),
-            detail=f"Inside {entry_time_cst}–{window_end_str} CST prime butterfly window (hold to 15:00 CST).",
+            value=f"{dt_cst.strftime('%H:%M:%S CST')} • ACTIVE",
+            detail="Inside strict 12:00–12:15 CST execution window (hard cutoff 12:15:00 CST • hold to 15:00 CST).",
         )
-    elif cur_mins < entry_mins:
+    elif cur_secs < entry_start_secs:
         g_clock = Last30mGateItem(
             key="clock",
             label="Midday Entry Window",
             status="WAIT",
             value=f"T-{minutes_to_entry}m ({dt_cst.strftime('%H:%M CST')})",
-            detail=f"Target entry opens at {entry_time_cst} CST (11:45–13:00 CST plateau).",
+            detail="Playbook entry window 12:00–12:15 CST • Hard cutoff 12:15:00 CST • Hold to 15:00 CST cash settlement.",
         )
     else:
         g_clock = Last30mGateItem(
             key="clock",
             label="Midday Entry Window",
-            status="INFO",
-            value=dt_cst.strftime("%H:%M CST"),
-            detail=f"Past {window_end_str} CST entry window — edge decays sharply after 13:00 CST.",
+            status="FAIL",
+            value=f"{dt_cst.strftime('%H:%M:%S CST')} • LOCKED",
+            detail="Hard cutoff 12:15:00 CST reached — zero Midday Butterfly alerts allowed after 12:15 CST.",
         )
 
-    gex_ok = is_pos_gex or (not require_pos_gex)
+    gex_ok = gates_eval["gex_ok"]
     g_gex = Last30mGateItem(
         key="gex",
         label="Positive Dealer Gamma",
         status="PASS" if gex_ok else "FAIL",
-        value=f"{'POS GEX' if is_pos_gex else 'NEG GEX'} ({_fmt_gex(net_gex)})",
+        value="FLAT ($0)" if net_gex == 0.0 else f"{'POS GEX' if is_pos_gex else 'NEG GEX'} ({_fmt_gex(net_gex)})",
         detail=(
-            "Long-gamma dealers dampen afternoon moves and pin SPX near midday price (59.4% WR)."
+            "Long-gamma dealers dampen afternoon moves and pin SPX near midday price (59.5% WR)."
             if is_pos_gex
-            else "NEGATIVE GAMMA: Dealers amplify afternoon swings — Iron Butterflies lose heavily in NEG_GEX."
+            else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX > $0 — stands down."
         ),
     )
 
-    contango_ok = is_contango or (not require_contango)
+    contango_ok = gates_eval["contango_ok"]
     g_vol = Last30mGateItem(
         key="volatility",
         label="Contango (VIX1D < VIX)",
@@ -467,7 +533,6 @@ def evaluate_midday_butterfly_live(
         ),
     )
 
-    alt_width = 15.0 if wing_width >= 20.0 else 20.0
     primary_cand = pick_midday_iron_butterfly(
         z_chain,
         spot=spot,
@@ -476,14 +541,17 @@ def evaluate_midday_butterfly_live(
         wing_width=wing_width,
         fee_per_leg=fee_per_leg,
     )
-    alt_cand = pick_midday_iron_butterfly(
-        z_chain,
-        spot=spot,
-        expiration=expiration,
-        ticker=t_upper,
-        wing_width=alt_width,
-        fee_per_leg=fee_per_leg,
-    )
+    alt_cand: Optional[MiddayButterflyCandidate] = None
+    if include_alt_width:
+        alt_width = 15.0 if wing_width >= 20.0 else 20.0
+        alt_cand = pick_midday_iron_butterfly(
+            z_chain,
+            spot=spot,
+            expiration=expiration,
+            ticker=t_upper,
+            wing_width=alt_width,
+            fee_per_leg=fee_per_leg,
+        )
 
     fly_ok = primary_cand is not None
     g_fly = Last30mGateItem(
@@ -504,7 +572,7 @@ def evaluate_midday_butterfly_live(
     )
 
     gates = [g_clock, g_gex, g_vol, g_fly]
-    setup_valid = gex_ok and contango_ok and fly_ok
+    setup_valid = gates_eval["structural_ok"] and fly_ok
 
     readiness: Last30mReadinessState
     if not setup_valid:
@@ -515,15 +583,15 @@ def evaluate_midday_butterfly_live(
     elif in_entry_window:
         readiness = "ACTIONABLE"
         headline = f"ACTIONABLE — Sell {int(wing_width)}-Wide ATM Iron Butterfly"
-        subheadline = f"POS_GEX + Contango aligned at {entry_time_cst} CST. Hold to 15:00 CST European cash settlement."
-    elif cur_mins < entry_mins:
+        subheadline = "POS_GEX + Contango aligned inside 12:00–12:15 CST window (hard cutoff 12:15:00 CST). Hold to 15:00 CST cash settlement."
+    elif cur_secs < entry_start_secs:
         readiness = "READY_BEFORE_WINDOW"
-        headline = f"ARMED FOR {entry_time_cst} CST — {int(wing_width)}-Wide ATM Butterfly"
-        subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX & VIX1D until {entry_time_cst} CST."
+        headline = f"ARMED FOR 12:00–12:15 CST — {int(wing_width)}-Wide ATM Butterfly"
+        subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX & VIX1D for 12:00–12:15 CST entry (cutoff 12:15:00 CST)."
     else:
         readiness = "POST_WINDOW"
-        headline = f"POST-WINDOW — {int(wing_width)}-Wide ATM Butterfly (Preview)"
-        subheadline = f"Snapshot at {dt_cst.strftime('%H:%M CST')} is past the {entry_time_cst} CST window."
+        headline = "POST-CUTOFF (12:15 CST) — Alerts Locked"
+        subheadline = f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is at or past the 12:15:00 CST hard cutoff — no alerts will trigger."
 
     return MiddayButterflyLiveResponse(
         ticker=t_upper,
@@ -633,15 +701,7 @@ def _load_cached_day_midday(
     vix_by_ep = {int(r["bar_epoch"]): (round(float(r["vix"]), 2), round(float(r["vix1d"]), 2)) for r in raw_bars}
     has_close_aligned = any((ep + 60) in all_chain_by_ep for ep in midday_eps[:20])
 
-    # Keep only target midday checkpoint minutes (11:45, 12:00, 12:15, 12:30, 12:45, 13:00 + 2m grace)
-    wanted_mins = {
-        705, 706, 707,
-        720, 721, 722,
-        735, 736, 737,
-        750, 751, 752,
-        765, 766, 767,
-        780, 781, 782,
-    }
+    # Keep full 1-minute resolution across allowed 11:45..12:45 CST window so 12:00–12:15 Live Parity & Research Mode match 1:1
     snaps: list[dict[str, Any]] = []
     for r in raw_bars:
         ep = int(r["bar_epoch"])
@@ -658,7 +718,7 @@ def _load_cached_day_midday(
 
         dt_cst = datetime.fromtimestamp(slice_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
         mins = dt_cst.hour * 60 + dt_cst.minute
-        if mins not in wanted_mins or c_ep not in all_chain_by_ep or c_ep not in zero_dte_by_ep:
+        if not (BUTTERFLY_ALLOWED_MIN_MINS <= mins <= BUTTERFLY_ALLOWED_MAX_MINS) or c_ep not in all_chain_by_ep or c_ep not in zero_dte_by_ep:
             continue
         spot = float(r["close"])
         net_gex, cw, pw, gf, em = _compute_gex_fast(all_chain_by_ep[c_ep], spot)
@@ -757,6 +817,15 @@ def run_midday_butterfly_backtest(
         loaded_days = [d for d in pool.map(_load_one, target_dates) if d is not None]
 
     entry_mins = _parse_cst_mins(req.entry_time_cst)
+    if entry_mins < BUTTERFLY_ALLOWED_MIN_MINS or entry_mins > BUTTERFLY_ALLOWED_MAX_MINS:
+        raise ValueError(
+            "Midday Butterfly entry_time_cst must be between 11:45 and 12:45 CST (avoid entering before 11:45 AM or after 12:45 PM CST)."
+        )
+    # 1:1 parity with Live playbook (12:00–12:15 CST, hard cutoff 12:15:00 CST => mins 720..734); Research custom times get 2m grace capped at 12:45
+    if entry_mins == BUTTERFLY_WINDOW_START_SECS // 60:
+        end_entry_mins = (BUTTERFLY_HARD_CUTOFF_SECS // 60) - 1  # 12:00..12:14 (< 12:15:00 CST)
+    else:
+        end_entry_mins = min(entry_mins + 2, BUTTERFLY_ALLOWED_MAX_MINS)
     fees = round(4.0 * req.fee_per_leg, 2)
 
     trades: list[MiddayButterflyTradeRecord] = []
@@ -777,11 +846,16 @@ def run_midday_butterfly_backtest(
 
         matched: Optional[tuple[dict[str, Any], MiddayButterflyCandidate]] = None
         for s in d["snaps"]:
-            if not (entry_mins <= s["mins"] <= entry_mins + 2):
+            if not (entry_mins <= s["mins"] <= end_entry_mins):
                 continue
-            if req.require_pos_gex and s["net_gex"] <= 0.0:
-                continue
-            if req.require_contango and s["vix1d"] >= s["vix"]:
+            ge = evaluate_midday_butterfly_gates(
+                net_gex=s["net_gex"],
+                vix=s["vix"],
+                vix1d=s["vix1d"],
+                require_pos_gex=req.require_pos_gex,
+                require_contango=req.require_contango,
+            )
+            if not ge["structural_ok"]:
                 continue
             cand = pick_midday_iron_butterfly(
                 s["z_chain"],
@@ -1025,10 +1099,17 @@ def simulate_midday_butterfly_day(
     available = list_butterfly_simulation_dates(t_upper, live_ticks_dir, cache_dir)
     start_mins = _parse_cst_mins(req.start_time_cst)
     entry_mins = _parse_cst_mins(req.entry_time_cst)
-    end_entry_mins = entry_mins + 5
-    window_end_str = f"{end_entry_mins // 60:02d}:{end_entry_mins % 60:02d}"
+    if entry_mins < BUTTERFLY_ALLOWED_MIN_MINS or entry_mins > BUTTERFLY_ALLOWED_MAX_MINS:
+        raise ValueError(
+            "Midday Butterfly entry_time_cst must be between 11:45 and 12:45 CST (avoid entering before 11:45 AM or after 12:45 PM CST)."
+        )
+    if entry_mins == BUTTERFLY_WINDOW_START_SECS // 60:
+        end_entry_mins = (BUTTERFLY_HARD_CUTOFF_SECS // 60) - 1  # 12:00..12:14 (< 12:15:00 CST)
+        window_end_str = "12:15"
+    else:
+        end_entry_mins = min(entry_mins + 2, BUTTERFLY_ALLOWED_MAX_MINS)
+        window_end_str = f"{end_entry_mins // 60:02d}:{end_entry_mins % 60:02d}"
     fees = round(4.0 * req.fee_per_leg, 2)
-    alt_width = 15.0 if req.wing_width >= 20.0 else 20.0
 
     source: Last30mDataSource = "EMPTY"
     min_exp = target_date
@@ -1234,8 +1315,15 @@ def simulate_midday_butterfly_day(
         net_gex = rec["net_gex"]
         vix_v = rec["vix"]
         vix1d_v = rec["vix1d"]
-        is_pos = net_gex > 0.0
-        is_cont = vix1d_v < vix_v
+        gates_eval = evaluate_midday_butterfly_gates(
+            net_gex=net_gex,
+            vix=vix_v,
+            vix1d=vix1d_v,
+            require_pos_gex=req.require_pos_gex,
+            require_contango=req.require_contango,
+        )
+        is_pos = gates_eval["is_pos_gex"]
+        is_cont = gates_eval["is_contango"]
         in_window = entry_mins <= cur_mins <= end_entry_mins
 
         if in_window:
@@ -1243,8 +1331,8 @@ def simulate_midday_butterfly_day(
                 key="clock",
                 label="Midday Entry Window",
                 status="PASS",
-                value=rec["time_cst"],
-                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST prime butterfly window (hold to 15:00 CST).",
+                value=f"{rec['time_cst']} • ACTIVE",
+                detail=f"Inside strict {req.entry_time_cst}–{window_end_str} CST execution window (hard cutoff {window_end_str}:00 CST • hold to 15:00 CST).",
             )
         elif cur_mins < entry_mins:
             g_clock = Last30mGateItem(
@@ -1252,35 +1340,35 @@ def simulate_midday_butterfly_day(
                 label="Midday Entry Window",
                 status="WAIT",
                 value=f"T-{minutes_to_entry}m ({rec['time_cst']})",
-                detail=f"Target entry opens at {req.entry_time_cst} CST (hold to 15:00 CST cash settlement).",
+                detail=f"Playbook entry window {req.entry_time_cst}–{window_end_str} CST (hold to 15:00 CST cash settlement).",
             )
         else:
             g_clock = Last30mGateItem(
                 key="clock",
                 label="Midday Entry Window",
-                status="INFO",
-                value=rec["time_cst"],
+                status="INFO" if active_ticket is not None else "FAIL",
+                value=rec["time_cst"] if active_ticket is not None else f"{rec['time_cst']} • LOCKED",
                 detail=(
-                    f"Entered at {entry_time_actual} — monitoring position into 15:00 CST settlement."
+                    f"Entered at {entry_time_actual} — holding 20-Wide ATM Butterfly to 15:00 CST cash settlement."
                     if active_ticket is not None
-                    else f"Past {window_end_str} CST entry window — no entry taken today."
+                    else f"Hard cutoff {window_end_str}:00 CST reached — no entry taken today."
                 ),
             )
 
-        gex_ok = is_pos or (not req.require_pos_gex)
+        gex_ok = gates_eval["gex_ok"]
         g_gex = Last30mGateItem(
             key="gex",
             label="Positive Dealer Gamma",
             status="PASS" if gex_ok else "FAIL",
-            value=f"{'POS GEX' if is_pos else 'NEG GEX'} ({_fmt_gex(net_gex)})",
+            value="FLAT ($0)" if net_gex == 0.0 else f"{'POS GEX' if is_pos else 'NEG GEX'} ({_fmt_gex(net_gex)})",
             detail=(
                 "Long-gamma dealers dampen afternoon moves and pin SPX near midday price."
                 if is_pos
-                else "NEGATIVE GAMMA: Dealers amplify afternoon swings — butterfly stands down."
+                else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX > $0 — stands down."
             ),
         )
 
-        cont_ok = is_cont or (not req.require_contango)
+        cont_ok = gates_eval["contango_ok"]
         g_vol = Last30mGateItem(
             key="volatility",
             label="Contango (VIX1D < VIX)",
@@ -1293,7 +1381,7 @@ def simulate_midday_butterfly_day(
             ),
         )
 
-        # Compute live ATM candidate at this minute (or keep locked-in ticket once entered!)
+        # Compute live ATM candidate at this minute (strictly locked width, no alternate width)
         live_cand = pick_midday_iron_butterfly(
             rec["z_chain"],
             spot=spot,
@@ -1302,17 +1390,9 @@ def simulate_midday_butterfly_day(
             wing_width=req.wing_width,
             fee_per_leg=req.fee_per_leg,
         )
-        live_alt = pick_midday_iron_butterfly(
-            rec["z_chain"],
-            spot=spot,
-            expiration=min_exp,
-            ticker=t_upper,
-            wing_width=alt_width,
-            fee_per_leg=req.fee_per_leg,
-        )
 
         shown_cand = active_ticket if active_ticket is not None else live_cand
-        shown_alt = active_alt if active_ticket is not None else live_alt
+        shown_alt = None
         fly_ok = shown_cand is not None
 
         g_fly = Last30mGateItem(
@@ -1332,17 +1412,17 @@ def simulate_midday_butterfly_day(
             ),
         )
         gates = [g_clock, g_gex, g_vol, g_fly]
-        setup_valid = gex_ok and cont_ok and (live_cand is not None)
+        setup_valid = gates_eval["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
         if active_ticket is None and in_window and setup_valid and live_cand is not None:
             active_ticket = live_cand
-            active_alt = live_alt
+            active_alt = None
             entry_frame_idx = idx
             entry_time_actual = rec["time_cst"]
             entry_spot_actual = spot
             shown_cand = active_ticket
-            shown_alt = active_alt
+            shown_alt = None
 
         # Readiness state & copy
         readiness: Last30mReadinessState

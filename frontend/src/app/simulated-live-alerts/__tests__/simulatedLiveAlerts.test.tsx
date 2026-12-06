@@ -38,11 +38,12 @@ afterEach(() => {
 });
 
 describe("SimulatedLiveAlertsPage", () => {
-  it("registers Simulated Live Alerts link under Live Desk navigation", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    expect(liveDesk).toBeDefined();
-    const item = liveDesk?.items.find((i) => i.href === "/simulated-live-alerts");
-    expect(item?.label).toBe("Simulated Live Alerts");
+  it("registers Simulated Live Alerts link under the Live Alerts navigation group", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "live-alerts-group");
+    expect(group).toBeDefined();
+    const item = group?.items.find((i) => i.href === "/simulated-live-alerts");
+    expect(item?.fullLabel).toBe("Simulated Live Alerts");
+    expect(item?.label).toBe("Simulated");
   });
 
   it("supports speed selection, starts replay, and updates alert rows from OPEN to CLOSED in real time", async () => {

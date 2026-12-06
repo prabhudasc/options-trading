@@ -122,10 +122,11 @@ const MOCK_FLY_BT = {
 };
 
 describe("HistoricalMiddayButterflyPage", () => {
-  it("hydrates synced config, renders KPIs, SPOT PRICE column, and clickable Monthly P&L filter", async () => {
+  it("defaults strictly to Live Rules Parity ignoring stale localStorage, unlocks Research Mode bounded to 11:45–12:45 CST, and resets cleanly", async () => {
+    // Seed stale non-Live localStorage to prove Historical ignores it on load
     window.localStorage.setItem(
       MIDDAY_BUTTERFLY_STORAGE_KEY,
-      JSON.stringify({ wingWidth: 15, entryTime: "12:30" })
+      JSON.stringify({ wingWidth: 15, entryTime: "12:30", requirePosGex: false })
     );
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -143,9 +144,15 @@ describe("HistoricalMiddayButterflyPage", () => {
       expect(screen.getByText("59.4%")).toBeInTheDocument();
     });
 
+    // Initial POST strictly matches Live 20-Wide 12:00-12:15 POS_GEX + Contango playbook
     const firstBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body || "{}"));
-    expect(firstBody.wing_width).toBe(15);
-    expect(firstBody.entry_time_cst).toBe("12:30");
+    expect(firstBody.wing_width).toBe(20);
+    expect(firstBody.entry_time_cst).toBe("12:00");
+    expect(firstBody.require_pos_gex).toBe(true);
+    expect(firstBody.require_contango).toBe(true);
+
+    expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Butterfly entry time CST")).not.toBeInTheDocument();
 
     expect(screen.getAllByText("+$33,513").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("Spot Price")).toBeInTheDocument();
@@ -157,5 +164,35 @@ describe("HistoricalMiddayButterflyPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /2026-11/i }));
     expect(screen.getByText("5950.25")).toBeInTheDocument();
     expect(screen.queryByText("6001.50")).not.toBeInTheDocument();
+
+    // Unlock Research Mode -> entry times strictly bounded to 11:45–12:45 CST (no 13:00!)
+    fireEvent.click(screen.getByRole("button", { name: /Unlock Research Mode/i }));
+    const entrySelect = screen.getByLabelText("Butterfly entry time CST") as HTMLSelectElement;
+    expect(Array.from(entrySelect.options).map((o) => o.value)).toEqual([
+      "11:45",
+      "12:00",
+      "12:15",
+      "12:30",
+      "12:45",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "15-Wide (~$515 risk)" }));
+    await waitFor(() => {
+      const lastBody = JSON.parse(
+        String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
+      );
+      expect(lastBody.wing_width).toBe(15);
+    });
+
+    // Click Lock to Live Rules -> snaps back to locked 20-Wide 12:00 CST Live Parity
+    fireEvent.click(screen.getByRole("button", { name: /Lock to Live Rules/i }));
+    expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
+    await waitFor(() => {
+      const resetBody = JSON.parse(
+        String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
+      );
+      expect(resetBody.wing_width).toBe(20);
+      expect(resetBody.entry_time_cst).toBe("12:00");
+    });
   });
 });

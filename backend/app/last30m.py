@@ -46,23 +46,89 @@ LAST30M_STRICT_DELTA_MIN = 0.25
 LAST30M_STRICT_DELTA_MAX = 0.35
 LAST30M_STRICT_ENTRY_TIME_CST = "14:30"
 LAST30M_PRIME_START_SECS = 14 * 3600 + 30 * 60   # 14:30:00 CST inclusive
-LAST30M_PRIME_END_SECS = 14 * 3600 + 33 * 60     # 14:33:00 CST exclusive (prime: 14:30:00–14:32:59)
-LAST30M_HARD_CUTOFF_SECS = 14 * 3600 + 35 * 60   # 14:35:00 CST exclusive (hard block at 14:35:00+)
+LAST30M_PRIME_END_SECS = 14 * 3600 + 33 * 60     # 14:33:00 CST exclusive (exact 14:30:00–14:32:59 CST window)
+LAST30M_HARD_CUTOFF_SECS = 14 * 3600 + 35 * 60   # 14:35:00 CST absolute hard cutoff (strictly blocked)
 LAST30M_SETTLE_SECS = 15 * 3600                  # 15:00:00 CST European cash settlement
 
-Last30mWindowPhase = Literal["PRE_WINDOW", "PRIME", "LATE_GRACE", "PAST_CUTOFF"]
+Last30mWindowPhase = Literal["PRE_WINDOW", "PRIME", "PAST_PRIME", "PAST_CUTOFF"]
 
 
 def get_last30m_window_phase(dt_cst: datetime) -> Last30mWindowPhase:
-    """Classify a CST timestamp into PRE_WINDOW, PRIME (14:30–14:32:59), LATE_GRACE (14:33–14:34:59), or PAST_CUTOFF (14:35:00+)."""
+    """Classify a CST timestamp into PRE_WINDOW, PRIME (14:30:00–14:32:59), PAST_PRIME (14:33–14:34:59), or PAST_CUTOFF (14:35:00+)."""
     cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
     if cur_secs < LAST30M_PRIME_START_SECS:
         return "PRE_WINDOW"
     if cur_secs < LAST30M_PRIME_END_SECS:
         return "PRIME"
     if cur_secs < LAST30M_HARD_CUTOFF_SECS:
-        return "LATE_GRACE"
+        return "PAST_PRIME"
     return "PAST_CUTOFF"
+
+
+def evaluate_strategy_h_gates(
+    *,
+    net_gex: float,
+    day_chg: float,
+    spot: float,
+    call_wall: float,
+    put_wall: float,
+    vix: float,
+    vix1d: float,
+    require_gex_alignment: bool = True,
+    require_day_direction: bool = True,
+    require_wall_intact: bool = True,
+    require_contango: bool = False,
+) -> dict[str, Any]:
+    """Single-source-of-truth Strategy H structural gate evaluator shared by Live, Historical, and Simulated engines."""
+    pos_gex = net_gex > 0.0
+    flat_gex = net_gex == 0.0
+    is_contango = vix1d < vix
+
+    if require_gex_alignment:
+        bias_right = "C" if pos_gex else "P"
+    else:
+        if day_chg > 0.0:
+            bias_right = "C"
+        elif day_chg < 0.0:
+            bias_right = "P"
+        else:
+            bias_right = "C" if pos_gex else "P"
+
+    bias_strategy: Last30mSpreadStrategy = "BEAR_CALL_SPREAD" if bias_right == "C" else "BULL_PUT_SPREAD"
+    active_wall_name: Literal["CALL_WALL", "PUT_WALL"] = "CALL_WALL" if bias_right == "C" else "PUT_WALL"
+    active_wall_level = call_wall if bias_right == "C" else put_wall
+    active_wall_dist = round(call_wall - spot, 2) if bias_right == "C" else round(spot - put_wall, 2)
+    active_wall_intact = (not flat_gex if require_gex_alignment else True) and (active_wall_dist >= 0.0)
+
+    gex_ok = (not flat_gex) or (not require_gex_alignment)
+    if require_day_direction:
+        if require_gex_alignment:
+            day_dir_ok = (not flat_gex) and ((day_chg > 0.0) if bias_right == "C" else (day_chg < 0.0))
+        else:
+            day_dir_ok = (day_chg > 0.0) if bias_right == "C" else (day_chg < 0.0)
+    else:
+        day_dir_ok = True
+
+    wall_ok = active_wall_intact or (not require_wall_intact)
+    contango_ok = is_contango or (not require_contango)
+    structural_ok = gex_ok and day_dir_ok and wall_ok and contango_ok
+
+    return {
+        "pos_gex": pos_gex,
+        "flat_gex": flat_gex,
+        "is_contango": is_contango,
+        "bias_right": bias_right,
+        "bias_strategy": bias_strategy,
+        "active_wall_name": active_wall_name,
+        "active_wall_level": active_wall_level,
+        "active_wall_dist": active_wall_dist,
+        "active_wall_intact": active_wall_intact,
+        "gex_ok": gex_ok,
+        "day_dir_ok": day_dir_ok,
+        "wall_ok": wall_ok,
+        "contango_ok": contango_ok,
+        "structural_ok": structural_ok,
+    }
 
 # Compact in-memory cache of per-day last-35m slices: (ticker, date_str) -> compact day dict
 _DAY_CACHE: dict[tuple[str, str, float], dict[str, Any]] = {}
@@ -142,21 +208,17 @@ def format_last30m_alert_event(live_res: Last30mLiveResponse) -> AlertEvent:
         ts_utc = ts_utc.replace(tzinfo=timezone.utc)
     dt_cst = ts_utc.astimezone(CENTRAL_TZ)
     phase = get_last30m_window_phase(dt_cst)
-    if phase not in ("PRIME", "LATE_GRACE"):
+    if phase != "PRIME":
         raise ValueError(
-            f"Blocked Last 30 Mins alert at {dt_cst.strftime('%H:%M:%S CST')} (phase={phase}; hard cutoff 14:35:00 CST)."
+            f"Blocked Last 30 Mins alert at {dt_cst.strftime('%H:%M:%S CST')} (phase={phase}; prime 14:30–14:32 CST, hard cutoff 14:35:00 CST)."
         )
 
     strat_lbl = "BEAR CALL SPREAD" if rec.strategy == "BEAR_CALL_SPREAD" else "BULL PUT SPREAD"
     sk_lbl = f"{int(rec.short_strike)}" if float(rec.short_strike).is_integer() else f"{rec.short_strike:.1f}"
     lk_lbl = f"{int(rec.long_strike)}" if float(rec.long_strike).is_integer() else f"{rec.long_strike:.1f}"
     primary_label = f"{sk_lbl}/{lk_lbl}{rec.right} (10-Wide)"
-    window_tag = "14:30–14:32 CST" if phase == "PRIME" else "LATE GRACE <14:35 CST"
-    window_detail = (
-        "PRIME (14:30–14:32 CST • Cutoff 14:35)"
-        if phase == "PRIME"
-        else "LATE GRACE (14:33–14:34 CST • Cutoff 14:35)"
-    )
+    window_tag = "14:30–14:32 CST"
+    window_detail = "PRIME (14:30–14:32 CST • Hard Cutoff 14:35)"
     title = f"LAST 30 MINS ({window_tag}) • {strat_lbl} {sk_lbl}/{lk_lbl}{rec.right} (10-Wide)"
 
     details: dict[str, str | float | int] = {
@@ -601,7 +663,8 @@ def evaluate_last30m_live(
     dt_cst = ts_utc.astimezone(CENTRAL_TZ)
     cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
     entry_start_secs = entry_mins * 60
-    hard_cutoff_secs = LAST30M_HARD_CUTOFF_SECS  # Strict 14:35:00 CST exclusive hard cutoff
+    # Strictly align Live entry window with Historical 14:30:00–14:32:59 CST (and never allow >= 14:35:00 CST)
+    window_end_secs = min(entry_start_secs + 180, LAST30M_HARD_CUTOFF_SECS)
     if cur_secs < entry_start_secs:
         minutes_to_entry = max(1, math.ceil((entry_start_secs - cur_secs) / 60))
     else:
@@ -609,49 +672,39 @@ def evaluate_last30m_live(
 
     day_chg = round(spot - day_open, 2)
     day_chg_pct = round((day_chg / day_open) * 100.0, 2) if day_open > 0 else 0.0
-    pos_gex = net_gex > 0.0
-    flat_gex = net_gex == 0.0
-    is_contango = vix1d < vix
 
-    # Determine directional bias under Strategy H
-    bias_right: Optional[str] = None
-    bias_strategy: Optional[Last30mSpreadStrategy] = None
-    if require_gex_alignment:
-        bias_right = "C" if pos_gex else "P"
-    else:
-        if day_chg > 0:
-            bias_right = "C"
-        elif day_chg < 0:
-            bias_right = "P"
-        else:
-            bias_right = "C" if pos_gex else "P"
-
-    bias_strategy = "BEAR_CALL_SPREAD" if bias_right == "C" else "BULL_PUT_SPREAD"
-    active_wall_name = "CALL_WALL" if bias_right == "C" else "PUT_WALL"
-    active_wall_level = call_wall if bias_right == "C" else put_wall
-    active_wall_dist = (
-        round(call_wall - spot, 2) if bias_right == "C" else round(spot - put_wall, 2)
+    sg = evaluate_strategy_h_gates(
+        net_gex=net_gex,
+        day_chg=day_chg,
+        spot=spot,
+        call_wall=call_wall,
+        put_wall=put_wall,
+        vix=vix,
+        vix1d=vix1d,
+        require_gex_alignment=require_gex_alignment,
+        require_day_direction=require_day_direction,
+        require_wall_intact=require_wall_intact,
+        require_contango=require_contango,
     )
-    active_wall_intact = (not flat_gex) and (active_wall_dist >= 0.0)
+    pos_gex = sg["pos_gex"]
+    flat_gex = sg["flat_gex"]
+    is_contango = sg["is_contango"]
+    bias_right = sg["bias_right"]
+    bias_strategy = sg["bias_strategy"]
+    active_wall_name = sg["active_wall_name"]
+    active_wall_level = sg["active_wall_level"]
+    active_wall_dist = sg["active_wall_dist"]
+    active_wall_intact = sg["active_wall_intact"]
 
-    # Gate 1: Clock Window (Prime 14:30:00–14:32:59 CST, Late Grace 14:33:00–14:34:59 CST, Hard Cutoff 14:35:00 CST)
-    in_entry_window = entry_start_secs <= cur_secs < hard_cutoff_secs
-    is_prime_window = in_entry_window and cur_secs < LAST30M_PRIME_END_SECS
-    if is_prime_window:
+    # Gate 1: Clock Window (Strict Prime 14:30:00–14:32:59 CST; blocked at 14:33:00+ and hard-locked at 14:35:00+)
+    in_entry_window = entry_start_secs <= cur_secs < window_end_secs
+    if in_entry_window:
         g_clock = Last30mGateItem(
             key="clock",
             label="Entry Window",
             status="PASS",
             value=f"{dt_cst.strftime('%H:%M:%S CST')} • PRIME",
-            detail="Inside prime 14:30–14:32 CST entry window (hard cutoff 14:35:00 CST).",
-        )
-    elif in_entry_window:
-        g_clock = Last30mGateItem(
-            key="clock",
-            label="Entry Window",
-            status="PASS",
-            value=f"{dt_cst.strftime('%H:%M:%S CST')} • GRACE",
-            detail="Late-grace window (14:33–14:34:59 CST) — alerts hard-locked at 14:35:00 CST.",
+            detail="Inside strict 14:30–14:32 CST execution window (hard cutoff 14:35:00 CST).",
         )
     elif cur_secs < entry_start_secs:
         g_clock = Last30mGateItem(
@@ -659,7 +712,15 @@ def evaluate_last30m_live(
             label="Entry Window",
             status="WAIT",
             value=f"T-{minutes_to_entry}m ({dt_cst.strftime('%H:%M CST')})",
-            detail="Prime entry 14:30–14:32 CST • Hard cutoff 14:35:00 CST • Hold to 15:00 CST cash settlement.",
+            detail="Entry window 14:30–14:32 CST • Hard cutoff 14:35:00 CST • Hold to 15:00 CST cash settlement.",
+        )
+    elif cur_secs < LAST30M_HARD_CUTOFF_SECS:
+        g_clock = Last30mGateItem(
+            key="clock",
+            label="Entry Window",
+            status="FAIL",
+            value=f"{dt_cst.strftime('%H:%M:%S CST')} • CLOSED",
+            detail="Past 14:30–14:32 CST prime window (hard cutoff 14:35:00 CST) — alerts locked for parity with Historical.",
         )
     else:
         g_clock = Last30mGateItem(
@@ -671,7 +732,7 @@ def evaluate_last30m_live(
         )
 
     # Gate 2: Dealer GEX Regime (fail-closed if flat $0 GEX under Strategy H)
-    gex_ok = (not flat_gex) or (not require_gex_alignment)
+    gex_ok = sg["gex_ok"]
     g_gex = Last30mGateItem(
         key="gex",
         label="Dealer GEX Regime",
@@ -689,9 +750,7 @@ def evaluate_last30m_live(
     )
 
     # Gate 3: Day Direction Confirmation
-    day_dir_ok = True
-    if require_day_direction:
-        day_dir_ok = (not flat_gex) and ((day_chg > 0) if bias_right == "C" else (day_chg < 0))
+    day_dir_ok = sg["day_dir_ok"]
     g_day = Last30mGateItem(
         key="day_direction",
         label="EOD Mean-Reversion Confirm",
@@ -709,7 +768,7 @@ def evaluate_last30m_live(
     )
 
     # Gate 4: Wall Intact Gate
-    wall_ok = active_wall_intact or (not require_wall_intact)
+    wall_ok = sg["wall_ok"]
     wall_lbl = "Call Wall" if bias_right == "C" else "Put Wall"
     g_wall = Last30mGateItem(
         key="wall_intact",
@@ -724,7 +783,7 @@ def evaluate_last30m_live(
     )
 
     # Gate 5: Optional Contango Filter
-    contango_ok = is_contango or (not require_contango)
+    contango_ok = sg["contango_ok"]
     g_vol = Last30mGateItem(
         key="volatility",
         label="Volatility Term Structure",
@@ -804,9 +863,7 @@ def evaluate_last30m_live(
         strat_label = "BEAR CALL SPREAD" if bias_right == "C" else "BULL PUT SPREAD"
         headline = f"ACTIONABLE — Sell {strat_label}"
         subheadline = (
-            "All Strategy H gates aligned in prime 14:30–14:32 CST window (hard cutoff 14:35:00 CST). Hold to 15:00 CST cash settlement."
-            if is_prime_window
-            else "Late-grace Strategy H trigger (14:33–14:34:59 CST • hard cutoff 14:35:00 CST). Hold to 15:00 CST cash settlement."
+            "All Strategy H gates aligned in 14:30–14:32 CST entry window (hard cutoff 14:35:00 CST). Hold to 15:00 CST cash settlement."
         )
     elif cur_secs < entry_start_secs:
         readiness = "READY_BEFORE_WINDOW"
@@ -817,9 +874,15 @@ def evaluate_last30m_live(
         )
     else:
         readiness = "POST_WINDOW"
-        headline = "POST-CUTOFF (14:35 CST) — Alerts Locked"
+        headline = (
+            "POST-CUTOFF (14:35 CST) — Alerts Locked"
+            if cur_secs >= LAST30M_HARD_CUTOFF_SECS
+            else "POST-WINDOW (14:30–14:32 CST Closed) — Alerts Locked"
+        )
         subheadline = (
             f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is at or past the 14:35:00 CST hard cutoff — no alerts will trigger."
+            if cur_secs >= LAST30M_HARD_CUTOFF_SECS
+            else f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is past the 14:30–14:32 CST entry window (hard cutoff 14:35:00 CST) — no alerts will trigger."
         )
 
     return Last30mLiveResponse(
@@ -1119,45 +1182,36 @@ def run_last30m_backtest(
         _ = monthly_map[mo_key]
 
         matched: Optional[tuple[dict[str, Any], Last30mSpreadCandidate]] = None
+        # Hard cutoff 14:35:00 CST (875m): entries strictly inside [entry_mins, min(entry_mins+2, 874)] -> 14:30–14:32 for 14:30
+        hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60
+        max_entry_min = min(entry_mins + 2, hard_cutoff_mins - 1)
         for s in d["snaps"]:
-            if not (entry_mins <= s["mins"] <= entry_mins + 2):
-                continue
-            if req.require_contango and s["vix1d"] >= s["vix"]:
+            if entry_mins >= hard_cutoff_mins or not (entry_mins <= s["mins"] <= max_entry_min):
                 continue
 
-            pos_gex = s["net_gex"] > 0.0
-            dc = s["day_chg"]
-            right: Optional[str] = None
-            if req.require_gex_alignment and req.require_day_direction:
-                if pos_gex and dc > 0.0:
-                    right = "C"
-                elif (not pos_gex) and dc < 0.0:
-                    right = "P"
-            elif req.require_gex_alignment:
-                right = "C" if pos_gex else "P"
-            elif req.require_day_direction:
-                if dc > 0.0:
-                    right = "C"
-                elif dc < 0.0:
-                    right = "P"
-            else:
-                right = "C" if pos_gex else "P"
-
-            if right is None:
-                continue
-
-            wall = s["cw"] if right == "C" else s["pw"]
-            wall_dist = (wall - s["spot"]) if right == "C" else (s["spot"] - wall)
-            if req.require_wall_intact and wall_dist < 0.0:
+            sg = evaluate_strategy_h_gates(
+                net_gex=s["net_gex"],
+                day_chg=s["day_chg"],
+                spot=s["spot"],
+                call_wall=s["cw"],
+                put_wall=s["pw"],
+                vix=s["vix"],
+                vix1d=s["vix1d"],
+                require_gex_alignment=req.require_gex_alignment,
+                require_day_direction=req.require_day_direction,
+                require_wall_intact=req.require_wall_intact,
+                require_contango=req.require_contango,
+            )
+            if not sg["structural_ok"]:
                 continue
 
             cand = pick_last30m_credit_spread(
                 s["z_chain"],
-                right=right,
+                right=sg["bias_right"],
                 spot=s["spot"],
                 expiration=d["min_exp"],
                 ticker=t_upper,
-                wall_level=wall,
+                wall_level=sg["active_wall_level"],
                 wing_width=req.wing_width,
                 delta_min=req.delta_min,
                 delta_max=req.delta_max,
@@ -1407,7 +1461,8 @@ def simulate_last30m_day(
     available = list_last30m_simulation_dates(t_upper, live_ticks_dir, cache_dir)
     start_mins = _parse_cst_mins(req.start_time_cst)
     entry_mins = _parse_cst_mins(req.entry_time_cst)
-    end_entry_mins = entry_mins + 5
+    hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60  # 14:35 CST hard cutoff
+    end_entry_mins = min(entry_mins + 2, hard_cutoff_mins - 1)
     window_end_str = f"{end_entry_mins // 60:02d}:{end_entry_mins % 60:02d}"
     fees = round(2.0 * req.fee_per_leg, 2)
     alt_width = 5.0 if req.wing_width >= 10.0 else 10.0
@@ -1624,25 +1679,29 @@ def simulate_last30m_day(
         vix1d_v = rec["vix1d"]
         day_chg = round(spot - day_open, 2)
         day_chg_pct = round((day_chg / day_open) * 100.0, 2) if day_open > 0 else 0.0
-        pos_gex = net_gex > 0.0
-        is_cont = vix1d_v < vix_v
-        in_window = entry_mins <= cur_mins <= end_entry_mins
-
-        if req.require_gex_alignment:
-            bias_right = "C" if pos_gex else "P"
-        else:
-            if day_chg > 0:
-                bias_right = "C"
-            elif day_chg < 0:
-                bias_right = "P"
-            else:
-                bias_right = "C" if pos_gex else "P"
-
-        bias_strategy: Last30mSpreadStrategy = "BEAR_CALL_SPREAD" if bias_right == "C" else "BULL_PUT_SPREAD"
-        active_wall_name = "CALL_WALL" if bias_right == "C" else "PUT_WALL"
-        active_wall_level = cw if bias_right == "C" else pw
-        active_wall_dist = round(cw - spot, 2) if bias_right == "C" else round(spot - pw, 2)
-        active_wall_intact = active_wall_dist >= 0.0
+        sg = evaluate_strategy_h_gates(
+            net_gex=net_gex,
+            day_chg=day_chg,
+            spot=spot,
+            call_wall=cw,
+            put_wall=pw,
+            vix=vix_v,
+            vix1d=vix1d_v,
+            require_gex_alignment=req.require_gex_alignment,
+            require_day_direction=req.require_day_direction,
+            require_wall_intact=req.require_wall_intact,
+            require_contango=req.require_contango,
+        )
+        pos_gex = sg["pos_gex"]
+        flat_gex = sg["flat_gex"]
+        is_cont = sg["is_contango"]
+        in_window = (entry_mins < hard_cutoff_mins) and (entry_mins <= cur_mins <= end_entry_mins)
+        bias_right = sg["bias_right"]
+        bias_strategy = sg["bias_strategy"]
+        active_wall_name = sg["active_wall_name"]
+        active_wall_level = sg["active_wall_level"]
+        active_wall_dist = sg["active_wall_dist"]
+        active_wall_intact = sg["active_wall_intact"]
 
         # Gate 1: Clock
         if in_window:
@@ -1651,7 +1710,7 @@ def simulate_last30m_day(
                 label="Entry Window",
                 status="PASS",
                 value=rec["time_cst"],
-                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST execution window.",
+                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST execution window (hard cutoff 14:35 CST).",
             )
         elif cur_mins < entry_mins:
             g_clock = Last30mGateItem(
@@ -1659,7 +1718,7 @@ def simulate_last30m_day(
                 label="Entry Window",
                 status="WAIT",
                 value=f"T-{minutes_to_entry}m ({rec['time_cst']})",
-                detail=f"Target entry opens at {req.entry_time_cst} CST (hold to 15:00 CST cash settlement).",
+                detail=f"Target entry opens at {req.entry_time_cst} CST (hard cutoff 14:35 CST; hold to 15:00 CST settlement).",
             )
         else:
             g_clock = Last30mGateItem(
@@ -1670,34 +1729,39 @@ def simulate_last30m_day(
                 detail=(
                     f"Entered at {entry_time_actual} — monitoring position into 15:00 CST settlement."
                     if active_ticket is not None
-                    else f"Past {window_end_str} CST prime entry window — no entry taken today."
+                    else f"Past {window_end_str} CST prime entry window (hard cutoff 14:35 CST) — no entry taken today."
                 ),
             )
 
         # Gate 2: Dealer GEX Regime
+        gex_ok = sg["gex_ok"]
         g_gex = Last30mGateItem(
             key="gex",
             label="Dealer GEX Regime",
-            status="PASS",
-            value=f"{'POS GEX' if pos_gex else 'NEG GEX'} ({_fmt_gex(net_gex)})",
+            status="PASS" if gex_ok else "FAIL",
+            value="FLAT ($0)" if flat_gex else f"{'POS GEX' if pos_gex else 'NEG GEX'} ({_fmt_gex(net_gex)})",
             detail=(
-                "Positive Gamma favors Bear Call Spread fade into close."
-                if pos_gex
-                else "Negative Gamma favors Bull Put Spread short-cover bounce into close."
+                "Net GEX is flat ($0) — Strategy H requires non-zero POS or NEG GEX alignment."
+                if flat_gex
+                else (
+                    "Positive Gamma favors Bear Call Spread fade into close."
+                    if pos_gex
+                    else "Negative Gamma favors Bull Put Spread short-cover bounce into close."
+                )
             ),
         )
 
         # Gate 3: Day Direction Confirmation
-        day_dir_ok = True
-        if req.require_day_direction:
-            day_dir_ok = (day_chg > 0) if bias_right == "C" else (day_chg < 0)
+        day_dir_ok = sg["day_dir_ok"]
         g_day = Last30mGateItem(
             key="day_direction",
             label="EOD Mean-Reversion Confirm",
             status="PASS" if day_dir_ok else "FAIL",
             value=f"{day_chg:+.1f} pts ({day_chg_pct:+.2f}%)",
             detail=(
-                "Up Day confirms POS_GEX Bear Call fade (historically 58.6% red close)."
+                "Net GEX is flat ($0) — cannot confirm directional alignment."
+                if flat_gex and req.require_gex_alignment
+                else "Up Day confirms POS_GEX Bear Call fade (historically 58.6% red close)."
                 if (bias_right == "C" and day_dir_ok)
                 else "Down Day confirms NEG_GEX Bull Put bounce (historically 59.1% green close)."
                 if (bias_right == "P" and day_dir_ok)
@@ -1706,7 +1770,7 @@ def simulate_last30m_day(
         )
 
         # Gate 4: Wall Intact
-        wall_ok = active_wall_intact or (not req.require_wall_intact)
+        wall_ok = sg["wall_ok"]
         wall_lbl = "Call Wall" if bias_right == "C" else "Put Wall"
         g_wall = Last30mGateItem(
             key="wall_intact",
@@ -1721,7 +1785,7 @@ def simulate_last30m_day(
         )
 
         # Gate 5: Contango
-        contango_ok = is_cont or (not req.require_contango)
+        contango_ok = sg["contango_ok"]
         g_vol = Last30mGateItem(
             key="volatility",
             label="Volatility Term Structure",
@@ -1787,7 +1851,7 @@ def simulate_last30m_day(
         )
 
         gates = [g_clock, g_gex, g_day, g_wall, g_vol, g_spread]
-        setup_valid = day_dir_ok and wall_ok and contango_ok and (live_cand is not None)
+        setup_valid = sg["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
         if active_ticket is None and in_window and setup_valid and live_cand is not None:

@@ -201,14 +201,14 @@ const MOCK_SIM_RESPONSE = {
 };
 
 describe("SimulatedMiddayButterflyPage", () => {
-  it("exposes Simulated Midday Butterfly in navigation", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    const simItem = liveDesk?.items.find((i) => i.href === "/simulated-midday-butterfly");
+  it("exposes Simulated Midday Butterfly in the Midday Butterfly navigation group", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "midday-butterfly-group");
+    const simItem = group?.items.find((i) => i.href === "/simulated-midday-butterfly");
     expect(simItem).toBeDefined();
-    expect(simItem?.label).toBe("Simulated Midday Butterfly");
+    expect(simItem?.fullLabel).toBe("Simulated Midday Butterfly");
   });
 
-  it("renders all 4 wing widths, 12:00/12:15 Entry CST options, and populates Readiness + Ticket on Run Simulation", async () => {
+  it("locks Simulated Midday Butterfly strictly to 20-Wide 12:00–12:15 CST playbook and populates Readiness + Ticket on Run Simulation", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/api/midday-butterfly/simulate/dates")) {
@@ -230,25 +230,17 @@ describe("SimulatedMiddayButterflyPage", () => {
 
     render(<SimulatedMiddayButterflyPage />);
 
-    // Verify all 4 requested wing width labels are rendered
-    expect(screen.getByRole("button", { name: "20-Wide (~$850 risk • Core)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "15-Wide (~$515 risk)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "25-Wide (~$1,240 risk)" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "10-Wide (~$250 risk)" })).toBeInTheDocument();
-
-    // Verify Entry CST dropdown has exactly 12:00 PM CST and 12:15 PM CST
-    const entrySelect = screen.getByLabelText("Entry CST") as HTMLSelectElement;
-    const optionTexts = Array.from(entrySelect.options).map((o) => o.textContent);
-    expect(optionTexts).toEqual(["12:00 PM CST", "12:15 PM CST"]);
+    // Strictly locked 20-Wide 12:00-12:15 CST playbook banner renders (no 15-Wide/10-Wide/25-Wide overrides)
+    expect(screen.getByText(/Live Playbook Locked/i)).toBeInTheDocument();
+    expect(screen.getByText(/20-Wide Only/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "15-Wide (~$515 risk)" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Entry CST")).not.toBeInTheDocument();
 
     // Wait for available dates hydration
     await waitFor(() => {
       expect(screen.getByText("2026-12-03")).toBeInTheDocument();
     });
 
-    // Switch to 15-Wide and 12:15 PM CST then click Run Simulation
-    fireEvent.click(screen.getByRole("button", { name: "15-Wide (~$515 risk)" }));
-    fireEvent.change(entrySelect, { target: { value: "12:15" } });
     fireEvent.click(screen.getByRole("button", { name: /Run Simulation/i }));
 
     await waitFor(() => {
@@ -257,7 +249,7 @@ describe("SimulatedMiddayButterflyPage", () => {
       ).toBeInTheDocument();
     });
 
-    // Confirm POST request payload
+    // Confirm POST request enforces locked 20-Wide, 12:00 CST, POS_GEX + Contango
     const postCall = fetchMock.mock.calls.find(
       ([u, opts]) => String(u).includes("/api/midday-butterfly/simulate") && opts?.method === "POST"
     );
@@ -266,9 +258,11 @@ describe("SimulatedMiddayButterflyPage", () => {
     expect(sentBody).toMatchObject({
       ticker: "SPX",
       date: "2026-12-03",
-      wing_width: 15,
-      entry_time_cst: "12:15",
+      wing_width: 20,
+      entry_time_cst: "12:00",
       start_time_cst: "11:30",
+      require_pos_gex: true,
+      require_contango: true,
     });
 
     // Exact 4-Leg Ticket populated

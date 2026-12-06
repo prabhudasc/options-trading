@@ -35,7 +35,7 @@ export const DELTA_PRESETS: Array<{ label: string; min: number; max: number }> =
   { label: "15–25Δ (Safe)", min: 0.15, max: 0.25 },
 ];
 
-export const ENTRY_TIMES = ["14:15", "14:20", "14:25", "14:28", "14:30", "14:32", "14:35"];
+export const ENTRY_TIMES = ["14:15", "14:20", "14:25", "14:28", "14:30", "14:32"];
 
 function readStoredConfig(): Last30mStrategyConfig {
   if (typeof window === "undefined") return DEFAULT_LAST30M_CONFIG;

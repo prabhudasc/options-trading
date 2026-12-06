@@ -197,11 +197,11 @@ const MOCK_SIM_RES = {
 };
 
 describe("SimulatedLast30MinsPage", () => {
-  it("exposes Simulated Last 30 Mins in Live Desk navigation", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    const simItem = liveDesk?.items.find((i) => i.href === "/simulated-last-30-mins");
+  it("exposes Simulated Last 30 Mins in the Last 30 Mins navigation group", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "last-30-mins-group");
+    const simItem = group?.items.find((i) => i.href === "/simulated-last-30-mins");
     expect(simItem).toBeDefined();
-    expect(simItem?.label).toBe("Simulated Last 30 Mins");
+    expect(simItem?.fullLabel).toBe("Simulated Last 30 Mins");
   });
 
   it("renders requested Wing Widths, Target Delta options, 2:25/2:30 Entry CST, and populates Readiness + Recommendation on Run Simulation", async () => {

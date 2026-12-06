@@ -10,15 +10,16 @@ afterEach(() => {
 });
 
 describe("LiveAlertsHistoryPage", () => {
-  it("registers Live Alerts History link directly below Simulated Live Alerts under Live Desk", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    expect(liveDesk).toBeDefined();
-    const items = liveDesk?.items ?? [];
+  it("registers Live Alerts History link directly below Simulated Live Alerts with a divider after it", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "live-alerts-group");
+    expect(group).toBeDefined();
+    expect(group?.dividerAfter).toBe(true);
+    const items = group?.items ?? [];
     const simIdx = items.findIndex((i) => i.href === "/simulated-live-alerts");
     const histIdx = items.findIndex((i) => i.href === "/live-alerts-history");
     expect(simIdx).toBeGreaterThanOrEqual(0);
     expect(histIdx).toBe(simIdx + 1);
-    expect(items[histIdx].label).toBe("Live Alerts History");
+    expect(items[histIdx].fullLabel).toBe("Live Alerts History");
   });
 
   it("initializes date from SQLite dates endpoint, omits replay controls, and fetches rows only on Run History", async () => {

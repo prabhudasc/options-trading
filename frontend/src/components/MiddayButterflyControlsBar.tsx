@@ -18,7 +18,8 @@ export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
 
 export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v1";
 
-export const BUTTERFLY_ENTRY_TIMES = ["11:45", "12:00", "12:15", "12:30", "12:45", "13:00"];
+// Strict entry bounds: avoid entering before 11:45 AM or after 12:45 PM CST
+export const BUTTERFLY_ENTRY_TIMES = ["11:45", "12:00", "12:15", "12:30", "12:45"];
 export const BUTTERFLY_WING_WIDTHS = [
   { w: 20, label: "20-Wide (~$850 risk • Core)" },
   { w: 15, label: "15-Wide (~$515 risk)" },

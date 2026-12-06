@@ -11,6 +11,7 @@ import {
   Copy,
   Crosshair,
   Info,
+  Lock,
   RefreshCw,
   ShieldCheck,
   TrendingUp,
@@ -18,14 +19,9 @@ import {
   VolumeX,
   XCircle,
 } from "lucide-react";
-import {
-  MiddayButterflyControlsBar,
-  useMiddayButterflyConfig,
-} from "@/components/MiddayButterflyControlsBar";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 import type {
   Last30mGateStatus,
-  MiddayButterflyCandidate,
   MiddayButterflyLiveResponse,
 } from "@/types/market";
 
@@ -84,40 +80,19 @@ function gateBadgeClass(status: Last30mGateStatus): string {
   return "border-sky-500/40 bg-sky-500/15 text-sky-300";
 }
 
-function AltFlyCard({
-  cand,
-  onSelectWidth,
-}: {
-  cand: MiddayButterflyCandidate;
-  onSelectWidth: (w: number) => void;
-}) {
-  return (
-    <div className="rounded-md border border-slate-800 bg-[#070b11] p-2.5 flex flex-wrap items-center justify-between gap-2">
-      <div className="space-y-0.5">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-          Compare Alternate Width ({cand.wing_width}-Wide)
-        </div>
-        <div className="font-mono-num text-xs font-semibold text-slate-200">
-          {fmtStrike(cand.long_put_strike)}P / {fmtStrike(cand.center_strike)}P+C /{" "}
-          {fmtStrike(cand.long_call_strike)}C • Lim{" "}
-          <span className="text-emerald-300">${cand.credit_limit.toFixed(2)}</span> (Nat $
-          {cand.credit_natural.toFixed(2)}) • Risk ${cand.max_risk_contract.toFixed(0)}
-        </div>
-      </div>
-      <button
-        type="button"
-        onClick={() => onSelectWidth(cand.wing_width)}
-        className="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 transition-colors"
-      >
-        Switch to {cand.wing_width}-Wide
-      </button>
-    </div>
-  );
+function isWithinButterflyWindowCst(timeCst: string | undefined | null): boolean {
+  if (!timeCst) return false;
+  const match = timeCst.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (!match) return false;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  const s = match[3] ? Number(match[3]) : 0;
+  const secs = h * 3600 + m * 60 + s;
+  return secs >= 12 * 3600 && secs < 12 * 3600 + 15 * 60;
 }
 
 export default function LiveMiddayButterflyPage() {
   const { marketState } = useMarketStreamContext();
-  const { config, updateConfig } = useMiddayButterflyConfig();
 
   const [liveData, setLiveData] = useState<MiddayButterflyLiveResponse | null>(null);
   const [liveLoading, setLiveLoading] = useState<boolean>(true);
@@ -128,15 +103,8 @@ export default function LiveMiddayButterflyPage() {
 
   const fetchLive = useCallback(async () => {
     setLiveError(null);
-    const params = new URLSearchParams({
-      ticker: "SPX",
-      wing_width: String(config.wingWidth),
-      entry_time_cst: config.entryTime,
-      require_pos_gex: String(config.requirePosGex),
-      require_contango: String(config.requireContango),
-    });
     try {
-      const res = await fetch(`${API_BASE}/api/midday-butterfly/live?${params.toString()}`);
+      const res = await fetch(`${API_BASE}/api/midday-butterfly/live?ticker=SPX`);
       if (!res.ok) throw new Error(`Midday Butterfly live HTTP ${res.status}`);
       const json = (await res.json()) as MiddayButterflyLiveResponse;
       setLiveData(json);
@@ -145,7 +113,7 @@ export default function LiveMiddayButterflyPage() {
     } finally {
       setLiveLoading(false);
     }
-  }, [config]);
+  }, []);
 
   useEffect(() => {
     void fetchLive();
@@ -161,11 +129,13 @@ export default function LiveMiddayButterflyPage() {
     }
   }, [marketState?.timestamp, marketState?.ticker, fetchLive]);
 
+  // Play browser chime strictly once per session ONLY when the authoritative 20-Wide backend alert fired inside 12:00:00–12:14:59 CST
   useEffect(() => {
     if (!soundEnabled || !liveData || liveData.source !== "LIVE_FEED") return;
-    const isLiveAlert = Boolean(liveData.triggered_alert) || liveData.readiness === "ACTIONABLE";
-    if (!isLiveAlert) return;
-    const key = `${liveData.session_date}:${liveData.triggered_alert?.alert_id ?? "actionable"}`;
+    const triggered = liveData.triggered_alert;
+    if (!triggered) return;
+    if (!isWithinButterflyWindowCst(triggered.triggered_time_cst)) return;
+    const key = `${liveData.session_date}:${triggered.alert_id}`;
     if (chimedSessionRef.current !== key) {
       chimedSessionRef.current = key;
       playButterflyChime();
@@ -222,11 +192,11 @@ export default function LiveMiddayButterflyPage() {
           <div className="flex items-center gap-2">
             <Crosshair className="h-5 w-5 text-sky-400" />
             <h1 className="text-base font-bold tracking-wider text-white uppercase">
-              Live Midday Butterfly — {config.entryTime} CST POS_GEX ATM Desk
+              Live Midday Butterfly — 12:00–12:15 CST POS_GEX ATM Desk
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Sell ATM Call + ATM Put with symmetrical 20-Wide (~$850 max risk) or 15-Wide (~$515 max risk) wings strictly in POS_GEX + Contango and hold to 15:00 CST European cash settlement.
+            Strictly locked 20-Wide ATM Iron Butterfly (tie ↑) • POS_GEX (&gt; $0) + Contango (VIX1D &lt; VIX) • Entry 12:00–12:15 CST (hard cutoff 12:15:00 CST) • Hold to 15:00 CST cash settlement.
           </p>
         </div>
 
@@ -237,11 +207,12 @@ export default function LiveMiddayButterflyPage() {
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                 : "border-slate-700 bg-[#0b111b] text-slate-300"
             }`}
+            title="Backend fires 1x/day strictly in 12:00:00–12:14:59 CST (hard cutoff 12:15:00 CST) matching Simulated & Historical 1:1"
           >
             <BellRing className="h-3.5 w-3.5" />
             {liveData?.webhooks_configured
-              ? "Auto 12:00 Alert • Gmail / Webhook + Log"
-              : "Auto 12:00 Alert • Log + Chime"}
+              ? "Auto Alert 12:00–12:15 (Cutoff 12:15) • Gmail / Webhook + Log"
+              : "Auto Alert 12:00–12:15 (Cutoff 12:15) • Log + Chime"}
           </span>
           <button
             type="button"
@@ -277,17 +248,48 @@ export default function LiveMiddayButterflyPage() {
         </div>
       </div>
 
-      {/* Synced Controls Bar */}
-      <MiddayButterflyControlsBar config={config} onChange={updateConfig} />
+      {/* Locked Production Playbook Strip */}
+      <section
+        aria-label="Locked Live Midday Butterfly playbook criteria"
+        className="rounded-lg border border-emerald-500/30 bg-[#0b111b] p-3 flex flex-wrap items-center gap-2.5"
+      >
+        <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+          <Lock className="h-3 w-3" />
+          Strict Playbook Criteria Locked
+        </span>
+        <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px]">
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Strike:</span>{" "}
+            <strong className="text-white">Nearest ATM 5-pt (Tie ↑)</strong>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Width:</span>{" "}
+            <strong className="text-sky-300">20-Wide Only</strong>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Gates:</span>{" "}
+            <strong className="text-emerald-300">POS_GEX + Contango</strong>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Entry:</span>{" "}
+            <strong className="text-amber-300">12:00–12:15 CST</strong>{" "}
+            <span className="text-rose-300">(Hard Cutoff 12:15:00 CST)</span>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Exit:</span>{" "}
+            <strong className="text-emerald-300">Hold to 15:00 CST Cash Settle</strong>
+          </span>
+        </div>
+      </section>
 
-      {/* Today's Fired 12:00 CST Automatic Alert Card */}
+      {/* Today's Fired 20-Wide Midday Butterfly Automatic Alert Card */}
       {liveData?.triggered_alert && (
         <section className="rounded-lg border border-emerald-500/50 bg-emerald-500/10 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BellRing className="h-4 w-4 text-emerald-300" />
               <h2 className="text-xs font-bold tracking-wider text-emerald-200 uppercase">
-                12:00 CST Butterfly Alert Fired Today ({liveData.triggered_alert.session_date} •{" "}
+                20-Wide Midday Butterfly Alert Fired Today ({liveData.triggered_alert.session_date} •{" "}
                 {liveData.triggered_alert.triggered_time_cst})
               </h2>
             </div>
@@ -317,50 +319,27 @@ export default function LiveMiddayButterflyPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 font-mono-num text-xs">
-            <div className="rounded-md border border-emerald-500/35 bg-[#070b11] p-3 space-y-1">
+          <div className="rounded-md border border-emerald-500/35 bg-[#070b11] p-3 font-mono-num text-xs flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
               <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-                Primary 20-Wide Butterfly
+                Strict 20-Wide ATM Butterfly (POS_GEX + Contango • Hold to 15:00 CST Cash Settlement)
               </div>
               <div className="text-sm font-bold text-white">
                 {fmtStrike(liveData.triggered_alert.primary_20w.long_put_strike)}P /{" "}
                 {fmtStrike(liveData.triggered_alert.primary_20w.center_strike)}P+C /{" "}
                 {fmtStrike(liveData.triggered_alert.primary_20w.long_call_strike)}C
               </div>
-              <div className="text-slate-300">
-                Lim{" "}
-                <strong className="text-emerald-300">
-                  ${liveData.triggered_alert.primary_20w.credit_limit.toFixed(2)}
-                </strong>{" "}
-                • Nat ${liveData.triggered_alert.primary_20w.credit_natural.toFixed(2)} • Risk $
-                {liveData.triggered_alert.primary_20w.max_risk_contract.toFixed(0)} • BE{" "}
-                {liveData.triggered_alert.primary_20w.lower_breakeven.toFixed(1)}–
-                {liveData.triggered_alert.primary_20w.upper_breakeven.toFixed(1)}
-              </div>
             </div>
-
-            {liveData.triggered_alert.alt_15w && (
-              <div className="rounded-md border border-slate-700 bg-[#070b11] p-3 space-y-1">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                  Alternate 15-Wide Butterfly
-                </div>
-                <div className="text-sm font-bold text-white">
-                  {fmtStrike(liveData.triggered_alert.alt_15w.long_put_strike)}P /{" "}
-                  {fmtStrike(liveData.triggered_alert.alt_15w.center_strike)}P+C /{" "}
-                  {fmtStrike(liveData.triggered_alert.alt_15w.long_call_strike)}C
-                </div>
-                <div className="text-slate-300">
-                  Lim{" "}
-                  <strong className="text-emerald-300">
-                    ${liveData.triggered_alert.alt_15w.credit_limit.toFixed(2)}
-                  </strong>{" "}
-                  • Nat ${liveData.triggered_alert.alt_15w.credit_natural.toFixed(2)} • Risk $
-                  {liveData.triggered_alert.alt_15w.max_risk_contract.toFixed(0)} • BE{" "}
-                  {liveData.triggered_alert.alt_15w.lower_breakeven.toFixed(1)}–
-                  {liveData.triggered_alert.alt_15w.upper_breakeven.toFixed(1)}
-                </div>
-              </div>
-            )}
+            <div className="text-slate-300">
+              Lim{" "}
+              <strong className="text-emerald-300">
+                ${liveData.triggered_alert.primary_20w.credit_limit.toFixed(2)}
+              </strong>{" "}
+              • Nat ${liveData.triggered_alert.primary_20w.credit_natural.toFixed(2)} • Risk $
+              {liveData.triggered_alert.primary_20w.max_risk_contract.toFixed(0)} • BE{" "}
+              {liveData.triggered_alert.primary_20w.lower_breakeven.toFixed(1)}–
+              {liveData.triggered_alert.primary_20w.upper_breakeven.toFixed(1)}
+            </div>
           </div>
         </section>
       )}
@@ -373,7 +352,7 @@ export default function LiveMiddayButterflyPage() {
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-sky-400" />
               <h2 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
-                Live {config.entryTime} CST POS_GEX Readiness Tracker
+                Live 12:00–12:15 CST POS_GEX Readiness Tracker
               </h2>
             </div>
 
@@ -555,7 +534,16 @@ export default function LiveMiddayButterflyPage() {
               <div className="flex items-start gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
                 <span>
-                  <strong>Preview Only (Stand Down):</strong> Positive GEX / Contango gate failed. Iron Butterflies lose heavily in Negative Gamma — do not trade unless both gates pass at {config.entryTime} CST.
+                  <strong>Preview Only (Stand Down):</strong> Positive GEX / Contango gate failed. Iron Butterflies lose heavily in Negative Gamma — no alert will trigger unless both gates pass before the 12:15:00 CST hard cutoff.
+                </span>
+              </div>
+            )}
+
+            {liveData?.readiness === "POST_WINDOW" && rec && (
+              <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                <Lock className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>
+                  <strong>Post-Cutoff (12:15:00 CST Locked):</strong> The 12:15 CST hard cutoff has passed — zero Midday Butterfly alerts will trigger for the rest of this session.
                 </span>
               </div>
             )}
@@ -672,13 +660,6 @@ export default function LiveMiddayButterflyPage() {
                     </button>
                   </div>
                 </div>
-
-                {liveData?.alt_width_recommendation && (
-                  <AltFlyCard
-                    cand={liveData.alt_width_recommendation}
-                    onSelectWidth={(w) => updateConfig({ wingWidth: w })}
-                  />
-                )}
               </>
             ) : (
               <div className="rounded-lg border border-slate-800 bg-[#070b11] p-6 text-center text-xs text-slate-400">

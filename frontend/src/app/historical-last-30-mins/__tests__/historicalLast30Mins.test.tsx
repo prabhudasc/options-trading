@@ -153,10 +153,11 @@ const MOCK_BT_RESPONSE = {
 };
 
 describe("HistoricalLast30MinsPage", () => {
-  it("hydrates synced config from localStorage, auto-runs backtest, and re-runs on preset change", async () => {
+  it("defaults strictly to Live Rules Parity ignoring stale localStorage, supports Research Mode unlock, and resets cleanly back to Live Rules", async () => {
+    // Seed stale non-Live localStorage overrides to prove Historical ignores them on load
     window.localStorage.setItem(
       LAST30M_CONFIG_STORAGE_KEY,
-      JSON.stringify({ wingWidth: 5, entryTime: "14:25" })
+      JSON.stringify({ wingWidth: 5, entryTime: "14:25", requireWallIntact: false })
     );
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -174,10 +175,21 @@ describe("HistoricalLast30MinsPage", () => {
       expect(screen.getByText("85.1%")).toBeInTheDocument();
     });
 
-    // Verified initial POST used the localStorage-synced 5-Wide + 14:25 CST values
+    // Initial POST strictly enforces Live Last 30 Mins production criteria (ignores stale localStorage)
     const firstBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body || "{}"));
-    expect(firstBody.wing_width).toBe(5);
-    expect(firstBody.entry_time_cst).toBe("14:25");
+    expect(firstBody.wing_width).toBe(10);
+    expect(firstBody.delta_min).toBe(0.25);
+    expect(firstBody.delta_max).toBe(0.35);
+    expect(firstBody.entry_time_cst).toBe("14:30");
+    expect(firstBody.require_gex_alignment).toBe(true);
+    expect(firstBody.require_day_direction).toBe(true);
+    expect(firstBody.require_wall_intact).toBe(true);
+    expect(firstBody.require_contango).toBe(false);
+    expect(firstBody.anchor_to_wall).toBe(false);
+
+    // Locked Live Rules Parity banner renders and hides custom controls by default
+    expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "5-Wide (~$1.10–$1.30)" })).not.toBeInTheDocument();
 
     expect(screen.getAllByText("+$12,332").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("+$11,563").length).toBeGreaterThanOrEqual(1);
@@ -196,14 +208,26 @@ describe("HistoricalLast30MinsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /Clear month filter \(2026-11\)/i }));
     expect(screen.getByText("5995/5985P")).toBeInTheDocument();
 
-    // Switching back to 10-Wide re-runs backtest and updates localStorage
-    fireEvent.click(screen.getByRole("button", { name: "10-Wide (~$1.60–$1.90)" }));
+    // Unlock Research Mode -> switch to 5-Wide -> verify backtest re-runs with wing_width=5
+    fireEvent.click(screen.getByRole("button", { name: /Unlock Research Mode/i }));
+    expect(screen.getByText(/Research Mode \(Custom What-If\)/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "5-Wide (~$1.10–$1.30)" }));
     await waitFor(() => {
-      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
+      const lastBody = JSON.parse(
+        String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
+      );
+      expect(lastBody.wing_width).toBe(5);
     });
-    const lastBody = JSON.parse(
-      String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
-    );
-    expect(lastBody.wing_width).toBe(10);
+
+    // Click Lock to Live Rules -> snaps back to locked 10-Wide Live Parity
+    fireEvent.click(screen.getByRole("button", { name: /Lock to Live Rules/i }));
+    expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
+    await waitFor(() => {
+      const resetBody = JSON.parse(
+        String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
+      );
+      expect(resetBody.wing_width).toBe(10);
+      expect(resetBody.entry_time_cst).toBe("14:30");
+    });
   });
 });

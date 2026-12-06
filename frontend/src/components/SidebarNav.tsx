@@ -1,17 +1,30 @@
 "use client";
 
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Wifi,
   WifiOff,
   X,
 } from "lucide-react";
-import { NAV_SECTIONS, type NavBadgeKey } from "@/config/navigation";
+import {
+  NAV_SECTIONS,
+  isNavHrefActive,
+  type NavBadgeKey,
+  type NavItem,
+  type NavItemTone,
+  type NavSection,
+} from "@/config/navigation";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
+
+export const SIDEBAR_GROUPS_STORAGE_KEY = "zero_dte_sidebar_groups_v1";
 
 interface SidebarNavProps {
   collapsed: boolean;
@@ -20,14 +33,117 @@ interface SidebarNavProps {
   onCloseMobile: () => void;
 }
 
+const COLLAPSIBLE_SECTION_IDS = NAV_SECTIONS.filter((s) => s.collapsible).map((s) => s.id);
+
+function buildDefaultOpenGroups(pathname: string): Record<string, boolean> {
+  const state: Record<string, boolean> = {};
+  for (const section of NAV_SECTIONS) {
+    if (!section.collapsible) continue;
+    const hasActive = section.items.some((item) => isNavHrefActive(pathname, item.href));
+    state[section.id] = Boolean(section.defaultOpen) || hasActive;
+  }
+  return state;
+}
+
+function getToneIconClass(tone: NavItemTone | undefined, isActive: boolean): string {
+  if (isActive) return "text-sky-400";
+  switch (tone) {
+    case "live":
+      return "text-emerald-400/85 group-hover:text-emerald-300";
+    case "simulated":
+      return "text-sky-400/80 group-hover:text-sky-300";
+    case "historical":
+      return "text-amber-400/75 group-hover:text-amber-300";
+    default:
+      return "text-slate-400 group-hover:text-slate-200";
+  }
+}
+
 export function SidebarNav({
   collapsed,
   onToggleCollapse,
   mobileOpen,
   onCloseMobile,
 }: SidebarNavProps) {
-  const pathname = usePathname();
+  const pathname = usePathname() || "/";
   const { positions, alerts, marketState, health, status } = useMarketStreamContext();
+
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() =>
+    buildDefaultOpenGroups(pathname)
+  );
+
+  // Hydrate persisted accordion state once on client mount, keeping active route's group open
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(SIDEBAR_GROUPS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      setOpenGroups((prev) => {
+        const next: Record<string, boolean> = { ...prev };
+        for (const section of NAV_SECTIONS) {
+          if (!section.collapsible) continue;
+          const hasActive = section.items.some((item) => isNavHrefActive(pathname, item.href));
+          if (typeof parsed[section.id] === "boolean") {
+            next[section.id] = Boolean(parsed[section.id]) || hasActive;
+          }
+        }
+        return next;
+      });
+    } catch {
+      // Ignore invalid localStorage state
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Auto-expand whichever collapsible section owns the newly navigated route
+  useEffect(() => {
+    const activeSection = NAV_SECTIONS.find(
+      (section) =>
+        section.collapsible && section.items.some((item) => isNavHrefActive(pathname, item.href))
+    );
+    if (!activeSection) return;
+    setOpenGroups((prev) => {
+      if (prev[activeSection.id]) return prev;
+      const next = { ...prev, [activeSection.id]: true };
+      try {
+        window.localStorage.setItem(SIDEBAR_GROUPS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, [pathname]);
+
+  const toggleGroup = useCallback((sectionId: string) => {
+    setOpenGroups((prev) => {
+      const next = { ...prev, [sectionId]: !prev[sectionId] };
+      try {
+        window.localStorage.setItem(SIDEBAR_GROUPS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const allCollapsibleOpen = useMemo(
+    () => COLLAPSIBLE_SECTION_IDS.every((id) => Boolean(openGroups[id])),
+    [openGroups]
+  );
+
+  const toggleAllGroups = useCallback(() => {
+    const targetOpen = !allCollapsibleOpen;
+    const next: Record<string, boolean> = {};
+    for (const id of COLLAPSIBLE_SECTION_IDS) {
+      next[id] = targetOpen;
+    }
+    setOpenGroups(next);
+    try {
+      window.localStorage.setItem(SIDEBAR_GROUPS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [allCollapsibleOpen]);
 
   const openPositionsCount = positions.filter((p) => p.status === "OPEN").length;
   const alertsCount = alerts.length;
@@ -67,6 +183,75 @@ export function SidebarNav({
       );
     }
     return null;
+  };
+
+  const renderCollapsedGroupIndicator = (section: NavSection, hasActive: boolean) => {
+    const sectionHasBreaker = section.items.some((i) => i.badgeKey === "breakerActive");
+    const sectionHasPositions = section.items.some((i) => i.badgeKey === "openPositions");
+    if (sectionHasBreaker && breakerActive) {
+      return (
+        <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/20 px-1.5 py-0.5 text-[9px] font-bold tracking-wider text-rose-300 border border-rose-500/40">
+          <span className="h-1.5 w-1.5 rounded-full bg-rose-400 animate-pulse" />
+          LOCK
+        </span>
+      );
+    }
+    if (sectionHasPositions && openPositionsCount > 0) {
+      return (
+        <span className="font-mono-num rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/30">
+          {openPositionsCount}
+        </span>
+      );
+    }
+    if (hasActive) {
+      return <span className="h-1.5 w-1.5 rounded-full bg-sky-400" aria-hidden="true" />;
+    }
+    return null;
+  };
+
+  const renderNavItem = (item: NavItem, isCompact: boolean, isChild: boolean) => {
+    const Icon = item.icon;
+    const isActive = isNavHrefActive(pathname, item.href);
+
+    return (
+      <li key={item.id}>
+        <Link
+          href={item.href}
+          onClick={onCloseMobile}
+          aria-label={item.fullLabel}
+          title={`${item.fullLabel} — ${item.description}`}
+          className={`relative group flex items-center rounded-md transition-colors ${
+            isCompact
+              ? "justify-center px-2 py-2"
+              : isChild
+                ? "justify-between gap-2 px-2 py-1.5"
+                : "justify-between gap-2.5 px-2.5 py-2"
+          } ${
+            isActive
+              ? "bg-sky-500/15 text-sky-200 ring-1 ring-inset ring-sky-500/30"
+              : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-100"
+          }`}
+        >
+          {isActive && (
+            <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-sky-400" />
+          )}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Icon
+              className={`${isChild ? "h-3.5 w-3.5" : "h-4 w-4"} shrink-0 ${getToneIconClass(
+                item.tone,
+                isActive
+              )}`}
+            />
+            {!isCompact && (
+              <span className="truncate text-xs font-semibold tracking-wide">
+                {item.label}
+              </span>
+            )}
+          </div>
+          {renderBadge(item.badgeKey, isCompact)}
+        </Link>
+      </li>
+    );
   };
 
   const navContent = (isMobileDrawer: boolean) => {
@@ -123,63 +308,105 @@ export function SidebarNav({
         </div>
 
         {/* Navigation Sections */}
-        <nav className="flex-1 overflow-y-auto px-2 py-3 space-y-5" aria-label="Primary navigation">
-          {NAV_SECTIONS.map((section) => (
-            <div key={section.title}>
-              {!isCompact && (
-                <div className="mb-1.5 px-2.5 text-[10px] font-bold tracking-widest text-slate-500 uppercase">
-                  {section.title}
-                </div>
-              )}
-              <ul className="space-y-1">
-                {section.items.map((item) => {
-                  const Icon = item.icon;
-                  const isActive =
-                    item.href === "/"
-                      ? pathname === "/"
-                      : pathname === item.href || pathname.startsWith(`${item.href}/`);
+        <nav className="flex-1 overflow-y-auto px-2 py-2.5" aria-label="Primary navigation">
+          {!isCompact && (
+            <div className="mb-2 flex items-center justify-between px-2">
+              <span className="text-[10px] font-bold tracking-widest text-slate-500 uppercase">
+                Navigation
+              </span>
+              <button
+                type="button"
+                onClick={toggleAllGroups}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-slate-400 hover:bg-slate-800/70 hover:text-slate-200 transition-colors"
+                title={allCollapsibleOpen ? "Collapse all strategy groups" : "Expand all strategy groups"}
+              >
+                {allCollapsibleOpen ? (
+                  <>
+                    <ChevronsDownUp className="h-3 w-3" />
+                    Collapse all
+                  </>
+                ) : (
+                  <>
+                    <ChevronsUpDown className="h-3 w-3" />
+                    Expand all
+                  </>
+                )}
+              </button>
+            </div>
+          )}
 
-                  return (
-                    <li key={item.id}>
-                      <Link
-                        href={item.href}
-                        onClick={onCloseMobile}
-                        title={isCompact ? `${item.label} — ${item.description}` : item.description}
-                        className={`relative group flex items-center rounded-md transition-colors ${
-                          isCompact
-                            ? "justify-center px-2 py-2.5"
-                            : "justify-between gap-2.5 px-2.5 py-2"
-                        } ${
-                          isActive
-                            ? "bg-sky-500/15 text-sky-200 ring-1 ring-inset ring-sky-500/30"
-                            : "text-slate-400 hover:bg-slate-800/60 hover:text-slate-100"
-                        }`}
-                      >
-                        {isActive && (
-                          <span className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-sky-400" />
-                        )}
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <Icon
+          {NAV_SECTIONS.map((section) => {
+            const hasActive = section.items.some((item) => isNavHrefActive(pathname, item.href));
+            const isCollapsible = Boolean(section.collapsible) && !isCompact;
+            const isOpen = isCollapsible ? Boolean(openGroups[section.id]) : true;
+            const SectionIcon = section.icon;
+
+            return (
+              <div key={section.id} data-nav-section={section.id}>
+                {isCollapsible ? (
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => toggleGroup(section.id)}
+                      aria-expanded={isOpen}
+                      className={`group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors ${
+                        hasActive
+                          ? "text-sky-200 bg-sky-500/8 hover:bg-sky-500/12"
+                          : "text-slate-300 hover:bg-slate-800/60 hover:text-white"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {SectionIcon && (
+                          <SectionIcon
                             className={`h-4 w-4 shrink-0 ${
-                              isActive
+                              hasActive
                                 ? "text-sky-400"
                                 : "text-slate-400 group-hover:text-slate-200"
                             }`}
                           />
-                          {!isCompact && (
-                            <span className="truncate text-xs font-semibold tracking-wide">
-                              {item.label}
-                            </span>
-                          )}
-                        </div>
-                        {renderBadge(item.badgeKey, isCompact)}
-                      </Link>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
+                        )}
+                        <span className="truncate text-xs font-semibold tracking-wide">
+                          {section.title}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {!isOpen && renderCollapsedGroupIndicator(section, hasActive)}
+                        {isOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 text-slate-500 group-hover:text-slate-300" />
+                        )}
+                      </div>
+                    </button>
+
+                    {isOpen && (
+                      <ul className="mt-1 ml-3.5 pl-2.5 border-l border-slate-800/85 space-y-0.5">
+                        {section.items.map((item) => renderNavItem(item, false, true))}
+                      </ul>
+                    )}
+                  </div>
+                ) : (
+                  <div>
+                    {!isCompact && section.id !== "terminal" && (
+                      <div className="mb-1 px-2.5 text-[10px] font-bold tracking-widest text-slate-500 uppercase">
+                        {section.title}
+                      </div>
+                    )}
+                    <ul className="space-y-0.5">
+                      {section.items.map((item) => renderNavItem(item, isCompact, false))}
+                    </ul>
+                  </div>
+                )}
+
+                {section.dividerAfter && (
+                  <hr
+                    className="my-2 border-t border-slate-800/90"
+                    data-nav-divider-after={section.id}
+                  />
+                )}
+              </div>
+            );
+          })}
         </nav>
 
         {/* Expand button when collapsed */}

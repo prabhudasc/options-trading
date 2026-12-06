@@ -91,7 +91,7 @@ function isWithinAlertWindowCst(timeCst: string | undefined | null): boolean {
   const m = Number(match[2]);
   const s = match[3] ? Number(match[3]) : 0;
   const secs = h * 3600 + m * 60 + s;
-  return secs >= 14 * 3600 + 30 * 60 && secs < 14 * 3600 + 35 * 60;
+  return secs >= 14 * 3600 + 30 * 60 && secs < 14 * 3600 + 33 * 60;
 }
 
 export default function LiveLast30MinsPage() {
@@ -211,7 +211,7 @@ export default function LiveLast30MinsPage() {
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                 : "border-slate-700 bg-[#0b111b] text-slate-300"
             }`}
-            title="Backend fires 1x/day in prime 14:30–14:32 CST (late grace 14:33–14:34:59 CST), strictly hard-blocked at 14:35:00 CST"
+            title="Backend fires 1x/day strictly in 14:30:00–14:32:59 CST (hard cutoff 14:35:00 CST) matching Historical Last 30 Mins 1:1"
           >
             <BellRing className="h-3.5 w-3.5" />
             {liveData?.webhooks_configured

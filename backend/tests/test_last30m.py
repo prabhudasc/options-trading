@@ -416,9 +416,11 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
             source="THETADATA",
         )
 
-        # 1. Pre-window (14:29:59 CST) and exact/post hard cutoff (14:35:00, 14:35:01, 14:35:59, 14:36:00 CST) -> ZERO alerts
+        # 1. Pre-window (14:29:59), past-prime (14:33:00, 14:34:59), and hard cutoff (14:35:00, 14:35:01, 14:35:59, 14:36:00) -> ZERO alerts
         blocked_times = [
             datetime(2026, 12, 8, 20, 29, 59, tzinfo=timezone.utc),  # 14:29:59 CST
+            datetime(2026, 12, 8, 20, 33, 0, tzinfo=timezone.utc),   # 14:33:00 CST (past 14:30-14:32 prime)
+            datetime(2026, 12, 8, 20, 34, 59, tzinfo=timezone.utc),  # 14:34:59 CST (past 14:30-14:32 prime)
             datetime(2026, 12, 8, 20, 35, 0, tzinfo=timezone.utc),   # 14:35:00 CST (EXACT hard cutoff)
             datetime(2026, 12, 8, 20, 35, 1, tzinfo=timezone.utc),   # 14:35:01 CST
             datetime(2026, 12, 8, 20, 35, 59, tzinfo=timezone.utc),  # 14:35:59 CST
@@ -435,7 +437,7 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
                 cache_dir=tmp_path / "cache",
             )
             assert live_eval.readiness != "ACTIONABLE"
-            if ts.minute >= 35:
+            if ts.minute >= 33:
                 assert live_eval.readiness == "POST_WINDOW"
                 with pytest.raises(ValueError, match="hard cutoff 14:35:00 CST"):
                     format_last30m_alert_event(live_eval)
@@ -457,28 +459,28 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
         )
         assert live_1435_override.readiness == "POST_WINDOW"
 
-        # 2. Delayed-feed wall-clock guard: snapshot stamped 14:34:55 CST arriving at live clock 14:35:00 CST -> BLOCKED
-        ts_143455 = datetime(2026, 12, 9, 20, 34, 55, tzinfo=timezone.utc)
-        wall_143500 = datetime(2026, 12, 9, 20, 35, 0, tzinfo=timezone.utc)
-        snap_delayed = replace(base_snap, timestamp=ts_143455)
-        await rt._evaluate_last30m_auto_alert(snap_delayed, ts_143455, wall_now_utc=wall_143500)
+        # 2. Delayed-feed wall-clock guard: snapshot stamped 14:32:55 CST arriving at live clock 14:33:00 CST -> BLOCKED
+        ts_143255 = datetime(2026, 12, 9, 20, 32, 55, tzinfo=timezone.utc)
+        wall_143300 = datetime(2026, 12, 9, 20, 33, 0, tzinfo=timezone.utc)
+        snap_delayed = replace(base_snap, timestamp=ts_143255)
+        await rt._evaluate_last30m_auto_alert(snap_delayed, ts_143255, wall_now_utc=wall_143300)
         assert "2026-12-09" not in rt._last30m_fired_by_date
 
-        # 3. Late-grace window (14:34:59 CST with wall clock 14:34:59 CST) -> FIRES ONCE, strictly 10-Wide, tagged LATE GRACE
-        ts_143459 = datetime(2026, 12, 9, 20, 34, 59, tzinfo=timezone.utc)
-        snap_grace = replace(base_snap, timestamp=ts_143459)
-        await rt._evaluate_last30m_auto_alert(snap_grace, ts_143459, wall_now_utc=ts_143459)
-        fired_grace = rt._last30m_fired_by_date.get("2026-12-09")
-        assert fired_grace is not None
-        assert fired_grace.primary_10w.wing_width == 10.0
-        assert fired_grace.alt_5w is None
-        grace_alerts = [
+        # 3. Exact end of prime window (14:32:59 CST with wall clock 14:32:59 CST) -> FIRES ONCE, strictly 10-Wide, tagged PRIME
+        ts_143259 = datetime(2026, 12, 9, 20, 32, 59, tzinfo=timezone.utc)
+        snap_prime_end = replace(base_snap, timestamp=ts_143259)
+        await rt._evaluate_last30m_auto_alert(snap_prime_end, ts_143259, wall_now_utc=ts_143259)
+        fired_prime = rt._last30m_fired_by_date.get("2026-12-09")
+        assert fired_prime is not None
+        assert fired_prime.primary_10w.wing_width == 10.0
+        assert fired_prime.alt_5w is None
+        prime_alerts = [
             a for a in await rt.db.get_recent_alerts(limit=10)
             if a.details.get("session_date") == "2026-12-09"
         ]
-        assert len(grace_alerts) == 1
-        assert "LATE GRACE" in str(grace_alerts[0].details.get("entry_window", ""))
-        assert "alt_5w" not in grace_alerts[0].details
+        assert len(prime_alerts) == 1
+        assert "PRIME" in str(prime_alerts[0].details.get("entry_window", ""))
+        assert "alt_5w" not in prime_alerts[0].details
 
         # 4. Flat GEX (0.0) & Mock source & Broken Wall all fail closed inside prime window (14:31:00 CST)
         ts_prime_10 = datetime(2026, 12, 10, 20, 31, 0, tzinfo=timezone.utc)
@@ -671,3 +673,120 @@ def test_simulate_last30m_day_and_api_routes(tmp_path: Path) -> None:
 
         assert client.post("/api/last30m/simulate", json={"ticker": "SPX", "date": "2020-01-02"}).status_code == 404
         assert client.post("/api/last30m/simulate", json={"ticker": "SPX", "date": "bad-date"}).status_code == 400
+
+
+def test_live_historical_simulated_exact_parity_including_flat_gex_and_1435_cutoff(tmp_path: Path) -> None:
+    """Verify 1:1 Strategy H parity across Live, Historical, and Simulated (14:30-14:32, 10-Wide, flat-GEX fail-closed, 14:35 hard cutoff)."""
+    cache_dir = tmp_path / "cache"
+    live_dir = tmp_path / "live_ticks"
+
+    # Day 1 (2026-12-14): Qualifying POS_GEX + Up Day + CW intact at 14:30 CST -> ALL 3 must take identical 10-Wide Bear Call & P&L
+    # Day 2 (2026-12-15): Flat $0 GEX -> ALL 3 must stand down (0 trades)
+    # Day 3 (2026-12-16): Wall broken during 14:30-14:32 CST, recovers at 14:33-14:34 CST -> ALL 3 must take 0 trades
+    scenarios = [
+        ("2026-12-14", "QUALIFYING"),
+        ("2026-12-15", "FLAT_GEX"),
+        ("2026-12-16", "LATE_1433_ONLY"),
+    ]
+    live_snap_day1 = None
+    for d_str, mode in scenarios:
+        day_dir = cache_dir / f"SPX_{d_str}_1m"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        year, month, day = map(int, d_str.split("-"))
+        base_ep = int(datetime(year, month, day, 19, 50, 0, tzinfo=timezone.utc).timestamp())  # 13:50 CST
+        bars = []
+        chains = []
+        for idx in range(71):  # 13:50..15:00 CST (idx 40 = 14:30, idx 43 = 14:33, idx 70 = 15:00)
+            ep = base_ep + idx * 60
+            day_open = 5985.0
+            if mode == "LATE_1433_ONLY" and 39 <= idx <= 41:
+                px = 6025.0  # Breaches 6020 Call Wall across 14:30, 14:31, 14:32 CST bar closes (recovers at 14:33 CST)
+            elif idx >= 68:
+                px = 5995.0  # 15:00 CST settlement
+            else:
+                px = 6000.0
+            bars.append(
+                {
+                    "bar_epoch": ep,
+                    "open": day_open if idx == 0 else px,
+                    "high": px + 1.0,
+                    "low": px - 1.0,
+                    "close": px,
+                    "vix": 16.5,
+                    "vix1d": 13.5,
+                }
+            )
+            if idx >= 20:
+                ch = _build_synthetic_chain(
+                    px, pos_gex=True, call_wall_strike=6020.0, put_wall_strike=5980.0, exp=d_str
+                )
+                if mode == "FLAT_GEX":
+                    ch = ch.with_columns(pl.lit(0.0).alias("gamma"))
+                if mode == "QUALIFYING" and idx == 40:
+                    live_snap_day1 = RawMarketSnapshot(
+                        timestamp=datetime.fromtimestamp(ep, tz=timezone.utc),
+                        ticker="SPX",
+                        spot=px,
+                        vix=16.5,
+                        vix1d=13.5,
+                        chain=ch,
+                        source="THETADATA",
+                    )
+                chains.append(ch.with_columns(pl.lit(ep).alias("bar_epoch")))
+        pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+        pl.concat(chains).write_parquet(day_dir / "chains.parquet")
+
+    # 1. Historical backtest with default Live Parity settings
+    bt = run_last30m_backtest(Last30mBacktestRequest(ticker="SPX"), cache_dir=cache_dir)
+    assert bt.summary.total_days_scanned == 3
+    assert bt.summary.total_trades == 1  # Only Day 1 qualifies; Flat-GEX and Late-14:33-Only both skipped!
+    tr = bt.trades[0]
+    assert tr.date == "2026-12-14"
+    assert tr.entry_time_cst == "14:30 CST"
+    assert tr.wing_width == 10.0
+    assert 0.25 <= abs(tr.short_delta) <= 0.35
+
+    # 2. Live evaluation on Day 1 at 14:30 CST matches Historical trade penny-for-penny
+    assert live_snap_day1 is not None
+    live_res = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=live_snap_day1,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert live_res.readiness == "ACTIONABLE"
+    assert live_res.recommendation is not None
+    assert live_res.recommendation.short_strike == tr.short_strike
+    assert live_res.recommendation.long_strike == tr.long_strike
+    assert live_res.recommendation.credit_limit == tr.credit_limit
+
+    # 3. Simulated Last 30 Mins matches Historical & Live penny-for-penny on all 3 days
+    sim_d1 = simulate_last30m_day(
+        Last30mSimRequest(ticker="SPX", date="2026-12-14"),
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_d1.triggered is True
+    assert sim_d1.final_limit_pnl == tr.limit_pnl
+
+    sim_d2 = simulate_last30m_day(
+        Last30mSimRequest(ticker="SPX", date="2026-12-15"),
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_d2.triggered is False
+
+    sim_d3 = simulate_last30m_day(
+        Last30mSimRequest(ticker="SPX", date="2026-12-16"),
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert sim_d3.triggered is False
+
+    # 4. Hard cutoff 14:35 CST enforced in Historical backtest too (entry_time_cst="14:35" -> 0 trades)
+    bt_1435 = run_last30m_backtest(
+        Last30mBacktestRequest(ticker="SPX", entry_time_cst="14:35"),
+        cache_dir=cache_dir,
+    )
+    assert bt_1435.summary.total_trades == 0

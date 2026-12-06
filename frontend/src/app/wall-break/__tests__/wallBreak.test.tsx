@@ -109,18 +109,21 @@ const MOCK_WB_LIVE = {
 };
 
 describe("WallBreakSuite", () => {
-  it("registers Live, Simulated, and Historical Wall-Break in Live Desk navigation", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    const items = liveDesk?.items ?? [];
-    const liveIdx = items.findIndex((i) => i.href === "/wall-break");
-    const simIdx = items.findIndex((i) => i.href === "/simulated-wall-break");
-    const histIdx = items.findIndex((i) => i.href === "/historical-wall-break");
-    expect(liveIdx).toBeGreaterThanOrEqual(0);
-    expect(simIdx).toBe(liveIdx + 1);
-    expect(histIdx).toBe(simIdx + 1);
-    expect(items[liveIdx].label).toBe("Live Wall-Break");
-    expect(items[simIdx].label).toBe("Simulated Wall-Break");
-    expect(items[histIdx].label).toBe("Historical Wall-Break");
+  it("registers Live, Simulated, and Historical Wall-Break in their own demarcated section", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "wall-break-group");
+    expect(group).toBeDefined();
+    expect(group?.dividerAfter).toBe(true);
+    const items = group?.items ?? [];
+    expect(items.map((i) => i.href)).toEqual([
+      "/wall-break",
+      "/simulated-wall-break",
+      "/historical-wall-break",
+    ]);
+    expect(items.map((i) => i.fullLabel)).toEqual([
+      "Live Wall-Break",
+      "Simulated Wall-Break",
+      "Historical Wall-Break",
+    ]);
   });
 
   it("renders Live Wall-Break 5 gates, 2-leg ticket, and syncs 10-Wide switch to localStorage", async () => {

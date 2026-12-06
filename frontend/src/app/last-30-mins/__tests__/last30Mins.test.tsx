@@ -145,19 +145,21 @@ const MOCK_LIVE_RESPONSE = {
 };
 
 describe("LiveLast30MinsPage", () => {
-  it("registers Live, Simulated, and Historical Last 30 Mins sequentially under Live Desk", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    expect(liveDesk).toBeDefined();
-    const items = liveDesk?.items ?? [];
-    const liveIdx = items.findIndex((i) => i.href === "/last-30-mins");
-    const simIdx = items.findIndex((i) => i.href === "/simulated-last-30-mins");
-    const histIdx = items.findIndex((i) => i.href === "/historical-last-30-mins");
-    expect(liveIdx).toBeGreaterThanOrEqual(0);
-    expect(simIdx).toBe(liveIdx + 1);
-    expect(histIdx).toBe(simIdx + 1);
-    expect(items[liveIdx].label).toBe("Live Last 30 Mins");
-    expect(items[simIdx].label).toBe("Simulated Last 30 Mins");
-    expect(items[histIdx].label).toBe("Historical Last 30 Mins");
+  it("registers Live, Simulated, and Historical Last 30 Mins sequentially in their own demarcated section", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "last-30-mins-group");
+    expect(group).toBeDefined();
+    expect(group?.dividerAfter).toBe(true);
+    const items = group?.items ?? [];
+    expect(items.map((i) => i.href)).toEqual([
+      "/last-30-mins",
+      "/simulated-last-30-mins",
+      "/historical-last-30-mins",
+    ]);
+    expect(items.map((i) => i.fullLabel)).toEqual([
+      "Live Last 30 Mins",
+      "Simulated Last 30 Mins",
+      "Historical Last 30 Mins",
+    ]);
   });
 
   it("renders strictly locked 10-Wide Strategy H criteria without 5-Wide alternate or editable Historical overrides", async () => {

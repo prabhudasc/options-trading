@@ -2,8 +2,12 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LineChart, Play, Timer } from "lucide-react";
-import { Last30mControlsBar, useLast30mConfig } from "@/components/Last30mControlsBar";
+import { LineChart, Lock, Play, RotateCcw, Timer, Unlock } from "lucide-react";
+import {
+  DEFAULT_LAST30M_CONFIG,
+  Last30mControlsBar,
+  useLast30mConfig,
+} from "@/components/Last30mControlsBar";
 import { Last30mEquityChart } from "@/components/Last30mEquityChart";
 import type { Last30mBacktestResponse } from "@/types/market";
 
@@ -32,6 +36,10 @@ function subtractMonthsIso(endIso: string, months: number): string {
 
 export default function HistoricalLast30MinsPage() {
   const { config, updateConfig } = useLast30mConfig();
+  const [researchMode, setResearchMode] = useState<boolean>(false);
+
+  // Strictly match Live Last 30 Mins production rules by default (zero localStorage drift)
+  const activeConfig = researchMode ? config : DEFAULT_LAST30M_CONFIG;
 
   const [rangePreset, setRangePreset] = useState<RangePreset>("ALL");
   const [startDate, setStartDate] = useState<string>("");
@@ -57,15 +65,15 @@ export default function HistoricalLast30MinsPage() {
             ticker: "SPX",
             start_date: sDate || null,
             end_date: eDate || null,
-            wing_width: config.wingWidth,
-            delta_min: config.deltaMin,
-            delta_max: config.deltaMax,
-            entry_time_cst: config.entryTime,
-            require_gex_alignment: config.requireGex,
-            require_day_direction: config.requireDayDir,
-            require_wall_intact: config.requireWallIntact,
-            require_contango: config.requireContango,
-            anchor_to_wall: config.anchorToWall,
+            wing_width: activeConfig.wingWidth,
+            delta_min: activeConfig.deltaMin,
+            delta_max: activeConfig.deltaMax,
+            entry_time_cst: activeConfig.entryTime,
+            require_gex_alignment: activeConfig.requireGex,
+            require_day_direction: activeConfig.requireDayDir,
+            require_wall_intact: activeConfig.requireWallIntact,
+            require_contango: activeConfig.requireContango,
+            anchor_to_wall: activeConfig.anchorToWall,
           }),
         });
         if (!res.ok) {
@@ -85,14 +93,14 @@ export default function HistoricalLast30MinsPage() {
         setBtLoading(false);
       }
     },
-    [startDate, endDate, config]
+    [startDate, endDate, activeConfig]
   );
 
-  // Auto-run on page open and whenever synced strategy config changes
+  // Auto-run on page open (strict Live Parity) and whenever mode or Research config changes
   useEffect(() => {
     void runBacktest();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config]);
+  }, [activeConfig]);
 
   const handleSelectRangePreset = (preset: RangePreset) => {
     setRangePreset(preset);
@@ -138,13 +146,13 @@ export default function HistoricalLast30MinsPage() {
           <div className="flex items-center gap-2">
             <LineChart className="h-5 w-5 text-sky-400" />
             <h1 className="text-base font-bold tracking-wider text-white uppercase">
-              Historical Last 30 Mins — Built-In Historical Backtest ({config.wingWidth}-Wide •{" "}
-              {Math.round(config.deltaMin * 100)}–{Math.round(config.deltaMax * 100)}Δ •{" "}
-              {config.entryTime} CST)
+              Historical Last 30 Mins — Built-In Historical Backtest ({activeConfig.wingWidth}-Wide •{" "}
+              {Math.round(activeConfig.deltaMin * 100)}–{Math.round(activeConfig.deltaMax * 100)}Δ •{" "}
+              {researchMode ? `${activeConfig.entryTime} CST` : "14:30–14:32 CST"})
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Causal 1-minute ThetaData SPX options backtest with Limit Credit (mid - 25% spread) &amp; Brutal Natural Bid/Ask (short bid - long ask) after $2.60/spread fees.
+            Causal 1-minute ThetaData SPX options backtest mirroring exact Live Last 30 Mins Strategy H rules (Limit Credit = mid - 25% spread &amp; Natural Bid/Ask after $2.60/spread fees).
           </p>
         </div>
 
@@ -157,8 +165,81 @@ export default function HistoricalLast30MinsPage() {
         </Link>
       </div>
 
-      {/* Synced Strategy Preset Strip */}
-      <Last30mControlsBar config={config} onChange={updateConfig} />
+      {/* Live Rules Parity Strip (Locked Default) + Optional Research Mode Unlock */}
+      <section
+        aria-label="Historical Last 30 Mins Live rules parity strip"
+        className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2.5 ${
+          researchMode
+            ? "border-amber-500/40 bg-amber-500/5"
+            : "border-emerald-500/30 bg-[#0b111b]"
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          {researchMode ? (
+            <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/45 bg-amber-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-300">
+              <Unlock className="h-3 w-3" />
+              Research Mode (Custom What-If)
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+              <Lock className="h-3 w-3" />
+              Live Rules Parity Locked
+            </span>
+          )}
+
+          {!researchMode && (
+            <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px]">
+              <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+                <span className="text-slate-400">Strike:</span>{" "}
+                <strong className="text-white">25–35Δ Strategy H</strong>{" "}
+                <span className="text-emerald-300">(GEX + Day-Dir + Wall Intact)</span>
+              </span>
+              <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+                <span className="text-slate-400">Width:</span>{" "}
+                <strong className="text-sky-300">10-Wide</strong>
+              </span>
+              <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+                <span className="text-slate-400">Entry:</span>{" "}
+                <strong className="text-amber-300">14:30–14:32 CST</strong>{" "}
+                <span className="text-rose-300">(Hard Cutoff 14:35:00 CST)</span>
+              </span>
+              <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+                <span className="text-slate-400">Exit:</span>{" "}
+                <strong className="text-emerald-300">Hold to 15:00 CST Cash Settle</strong>
+              </span>
+            </div>
+          )}
+        </div>
+
+        {researchMode ? (
+          <button
+            type="button"
+            onClick={() => {
+              updateConfig(DEFAULT_LAST30M_CONFIG);
+              setResearchMode(false);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Lock to Live Rules
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              updateConfig(DEFAULT_LAST30M_CONFIG);
+              setResearchMode(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:border-amber-500/50 hover:text-amber-200 transition-colors"
+          >
+            <Unlock className="h-3 w-3" />
+            Unlock Research Mode
+          </button>
+        )}
+      </section>
+
+      {/* Optional Research Controls Bar (Only Visible When Explicitly Unlocked) */}
+      {researchMode && <Last30mControlsBar config={config} onChange={updateConfig} />}
 
       {/* Historical Backtest Panel */}
       <section className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-4 space-y-4">

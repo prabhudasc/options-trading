@@ -20,6 +20,7 @@ from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
 from app.last30m import (
     LAST30M_HARD_CUTOFF_SECS,
+    LAST30M_PRIME_END_SECS,
     LAST30M_PRIME_START_SECS,
     LAST30M_SETTLE_SECS,
     LAST30M_STRICT_DELTA_MAX,
@@ -35,6 +36,11 @@ from app.last30m import (
     simulate_last30m_day,
 )
 from app.midday_butterfly import (
+    BUTTERFLY_HARD_CUTOFF_SECS,
+    BUTTERFLY_SETTLE_SECS,
+    BUTTERFLY_STRICT_ENTRY_TIME_CST,
+    BUTTERFLY_STRICT_WING_WIDTH,
+    BUTTERFLY_WINDOW_START_SECS,
     compute_butterfly_settled_pnl,
     evaluate_midday_butterfly_live,
     format_midday_butterfly_alert_event,
@@ -563,11 +569,11 @@ class EngineRuntime:
         if cst_date_str in self._last30m_fired_dates_from_db:
             return
 
-        # Strict second-level window: prime 14:30:00–14:32:59 CST, late grace 14:33:00–14:34:59 CST, HARD CUTOFF 14:35:00 CST
-        if cur_secs < LAST30M_PRIME_START_SECS or cur_secs >= LAST30M_HARD_CUTOFF_SECS:
+        # Strict second-level window matching Historical 1:1: 14:30:00–14:32:59 CST (hard cutoff <= 14:35:00 CST)
+        if cur_secs < LAST30M_PRIME_START_SECS or cur_secs >= LAST30M_PRIME_END_SECS:
             return
 
-        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock hits 14:35:00+
+        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock passes 14:32:59 / 14:35:00
         now_utc = (
             wall_now_utc
             if wall_now_utc is not None
@@ -576,9 +582,9 @@ class EngineRuntime:
         if now_utc is not None:
             now_cst = now_utc.astimezone(CENTRAL_TZ)
             now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
-            if now_cst.date() == dt_cst.date() and now_secs >= LAST30M_HARD_CUTOFF_SECS:
+            if now_cst.date() == dt_cst.date() and now_secs >= LAST30M_PRIME_END_SECS:
                 logger.info(
-                    "Blocked delayed Last 30 Mins snapshot (%s CST): live wall clock is %s CST (>= 14:35:00 hard cutoff).",
+                    "Blocked delayed Last 30 Mins snapshot (%s CST): live wall clock is %s CST (past 14:30–14:32 CST / 14:35 hard cutoff).",
                     dt_cst.strftime("%H:%M:%S"),
                     now_cst.strftime("%H:%M:%S"),
                 )
@@ -641,19 +647,26 @@ class EngineRuntime:
         self,
         snapshot: RawMarketSnapshot,
         snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
     ) -> None:
-        """Auto-fire 1x/day 12:00 CST Midday Butterfly alert (20w primary + 15w alt) via Gmail/Discord/Telegram/SQLite."""
+        """Auto-fire 1x/day strict 20-Wide Midday Butterfly alert (12:00–12:15 CST, hard cutoff 12:15:00 CST, POS_GEX + Contango, hold 15:00)."""
         t_upper = snapshot.ticker.strip().upper()
-        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
             return
 
         dt_cst = snap_utc.astimezone(CENTRAL_TZ)
         cst_date_str = dt_cst.date().isoformat()
-        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
         existing = self._butterfly_fired_by_date.get(cst_date_str)
         if existing is not None:
-            if cur_mins >= 900 and existing.settled_spot is None:
+            if cur_secs >= BUTTERFLY_SETTLE_SECS and existing.settled_spot is None:
                 settle_px = round(float(snapshot.spot), 2)
                 existing.settled_spot = settle_px
                 existing.settled_limit_pnl = compute_butterfly_settled_pnl(existing.primary_20w, settle_px)
@@ -662,9 +675,26 @@ class EngineRuntime:
         if cst_date_str in self._butterfly_fired_dates_from_db:
             return
 
-        # Prime 12:00–12:05 CST window
-        if cur_mins < 720 or cur_mins > 725:
+        # Strict second-level window matching Historical & Simulated 1:1: 12:00:00–12:14:59 CST (hard cutoff 12:15:00 CST)
+        if cur_secs < BUTTERFLY_WINDOW_START_SECS or cur_secs >= BUTTERFLY_HARD_CUTOFF_SECS:
             return
+
+        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock hits 12:15:00+
+        now_utc = (
+            wall_now_utc
+            if wall_now_utc is not None
+            else (None if self.settings.mock_mode else datetime.now(timezone.utc))
+        )
+        if now_utc is not None:
+            now_cst = now_utc.astimezone(CENTRAL_TZ)
+            now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
+            if now_cst.date() == dt_cst.date() and now_secs >= BUTTERFLY_HARD_CUTOFF_SECS:
+                logger.info(
+                    "Blocked delayed Midday Butterfly snapshot (%s CST): live wall clock is %s CST (>= 12:15:00 hard cutoff).",
+                    dt_cst.strftime("%H:%M:%S"),
+                    now_cst.strftime("%H:%M:%S"),
+                )
+                return
 
         live_res = await asyncio.to_thread(
             evaluate_midday_butterfly_live,
@@ -672,12 +702,20 @@ class EngineRuntime:
             latest_snapshot=snapshot,
             live_ticks_dir=self.settings.resolved_live_ticks_dir,
             cache_dir=self.settings.resolved_cache_dir,
-            wing_width=20.0,
-            entry_time_cst="12:00",
+            wing_width=BUTTERFLY_STRICT_WING_WIDTH,
+            entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
             require_pos_gex=True,
             require_contango=True,
+            include_alt_width=False,
         )
-        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+        rec = live_res.recommendation
+        if (
+            live_res.readiness != "ACTIONABLE"
+            or rec is None
+            or live_res.net_gex <= 0.0
+            or not live_res.is_contango
+            or abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6
+        ):
             return
 
         event = format_midday_butterfly_alert_event(live_res)
@@ -692,13 +730,13 @@ class EngineRuntime:
             net_gex=live_res.net_gex,
             vix=live_res.vix,
             vix1d=live_res.vix1d,
-            primary_20w=live_res.recommendation,
-            alt_15w=live_res.alt_width_recommendation,
+            primary_20w=rec,
+            alt_15w=None,
             webhook_dispatched=self.alerts.webhooks_configured,
         )
         self._butterfly_fired_by_date[cst_date_str] = triggered
         self._butterfly_fired_dates_from_db.add(cst_date_str)
-        logger.info("Fired Midday Butterfly 12:00 CST alert for %s: %s", cst_date_str, event.title)
+        logger.info("Fired strict Midday Butterfly 20-Wide alert for %s at %s: %s", cst_date_str, live_res.time_cst, event.title)
 
     async def _evaluate_wall_break_auto_alert(
         self,
@@ -1078,11 +1116,8 @@ def create_app(
     @app.get("/api/midday-butterfly/live", response_model=MiddayButterflyLiveResponse)
     async def get_midday_butterfly_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
-        wing_width: float = Query(default=20.0, ge=5.0, le=50.0),
-        entry_time_cst: str = Query(default="12:00", pattern=r"^\d{2}:\d{2}$"),
-        require_pos_gex: bool = Query(default=True),
-        require_contango: bool = Query(default=True),
     ) -> MiddayButterflyLiveResponse:
+        """Strictly evaluate locked Midday Butterfly playbook (20-Wide ATM, POS_GEX + Contango, 12:00–12:15 CST, hold 15:00)."""
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
@@ -1092,10 +1127,11 @@ def create_app(
             latest_snapshot=snap,
             live_ticks_dir=rt.settings.resolved_live_ticks_dir,
             cache_dir=rt.settings.resolved_cache_dir,
-            wing_width=wing_width,
-            entry_time_cst=entry_time_cst,
-            require_pos_gex=require_pos_gex,
-            require_contango=require_contango,
+            wing_width=BUTTERFLY_STRICT_WING_WIDTH,
+            entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
+            require_pos_gex=True,
+            require_contango=True,
+            include_alt_width=False,
         )
         triggered = rt._butterfly_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -1140,11 +1176,20 @@ def create_app(
     async def post_midday_butterfly_simulate(
         req: MiddayButterflySimRequest,
     ) -> MiddayButterflySimResponse:
+        """Strictly replay the locked 20-Wide 12:00–12:15 CST POS_GEX + Contango Midday Butterfly playbook."""
         rt: EngineRuntime = app.state.runtime
+        locked_req = req.model_copy(
+            update={
+                "wing_width": BUTTERFLY_STRICT_WING_WIDTH,
+                "entry_time_cst": BUTTERFLY_STRICT_ENTRY_TIME_CST,
+                "require_pos_gex": True,
+                "require_contango": True,
+            }
+        )
         try:
             return await asyncio.to_thread(
                 simulate_midday_butterfly_day,
-                req,
+                locked_req,
                 live_ticks_dir=rt.settings.resolved_live_ticks_dir,
                 cache_dir=rt.settings.resolved_cache_dir,
             )

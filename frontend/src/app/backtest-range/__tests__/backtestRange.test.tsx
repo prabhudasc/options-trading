@@ -20,11 +20,11 @@ function createNdjsonStream(events: unknown[]): ReadableStream<Uint8Array> {
 }
 
 describe("WeeklyMonthlyOtmBacktestPage", () => {
-  it("registers Weekly/Monthly OTM Backtest in left navigation under Live Desk", () => {
-    const liveDesk = NAV_SECTIONS.find((s) => s.title === "Live Desk");
-    const rangeItem = liveDesk?.items.find((i) => i.href === "/backtest-range");
+  it("registers Weekly/Monthly OTM Backtest under the Replay & Backtest navigation group", () => {
+    const group = NAV_SECTIONS.find((s) => s.id === "replay-backtest-group");
+    const rangeItem = group?.items.find((i) => i.href === "/backtest-range");
     expect(rangeItem).toBeDefined();
-    expect(rangeItem?.label).toBe("Weekly/Monthly OTM Backtest");
+    expect(rangeItem?.fullLabel).toBe("Weekly/Monthly OTM Backtest");
   });
 
   it("supports presets, streams daily results, and filters trades by clicked day", async () => {

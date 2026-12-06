@@ -19,211 +19,333 @@ import {
 } from "lucide-react";
 
 export type NavBadgeKey = "openPositions" | "alertsCount" | "breakerActive";
+export type NavItemTone = "live" | "simulated" | "historical" | "default";
 
 export interface NavItem {
   id: string;
+  /** Concise label shown inside the sidebar list (e.g. "Live", "Simulated", "Historical"). */
   label: string;
+  /** Unambiguous full screen name used for tooltips, aria-labels, and compact icon-rail titles. */
+  fullLabel: string;
   shortLabel: string;
   href: string;
   icon: LucideIcon;
   description: string;
+  tone?: NavItemTone;
   badgeKey?: NavBadgeKey;
 }
 
 export interface NavSection {
+  id: string;
   title: string;
+  icon?: LucideIcon;
+  collapsible?: boolean;
+  defaultOpen?: boolean;
+  dividerAfter?: boolean;
   items: NavItem[];
 }
 
 /**
  * Central left-navigation registry.
- * To add a new screen in the future, append an item here and create `src/app/<href>/page.tsx`.
+ * Organized into demarcated, collapsible strategy groups so the left rail stays scannable.
  */
 export const NAV_SECTIONS: NavSection[] = [
   {
-    title: "Live Desk",
+    id: "terminal",
+    title: "Terminal",
+    collapsible: false,
+    defaultOpen: true,
+    dividerAfter: true,
     items: [
       {
         id: "terminal",
         label: "Live Terminal",
+        fullLabel: "Live Terminal",
         shortLabel: "Terminal",
         href: "/",
         icon: Activity,
+        tone: "live",
         description: "Candlesticks, Walls, GEX Profile & Active Trade Ticket",
-      },
-      {
-        id: "live-alerts",
-        label: "Live Alerts",
-        shortLabel: "Live Alerts",
-        href: "/live-alerts",
-        icon: Radio,
-        description: "Real-time ThetaData OTM alerts during active session (08:30–15:00 CST)",
-      },
-      {
-        id: "simulated-live-alerts",
-        label: "Simulated Live Alerts",
-        shortLabel: "Sim Alerts",
-        href: "/simulated-live-alerts",
-        icon: FastForward,
-        description: "Replay a historical trading day at 1x–60x to watch Live Alerts open and close",
-      },
-      {
-        id: "live-alerts-history",
-        label: "Live Alerts History",
-        shortLabel: "History",
-        href: "/live-alerts-history",
-        icon: History,
-        description: "Query archived daily Live Alerts directly from SQLite by date and ticker",
       },
       {
         id: "gex",
         label: "GEX & Volatility",
+        fullLabel: "GEX & Volatility",
         shortLabel: "GEX / Vol",
         href: "/gex",
         icon: BarChart3,
+        tone: "default",
         description: "Dealer gamma walls, gamma flip & volatility term structure",
       },
+    ],
+  },
+  {
+    id: "live-alerts-group",
+    title: "Live Alerts",
+    icon: Radio,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
+      {
+        id: "live-alerts",
+        label: "Live",
+        fullLabel: "Live Alerts",
+        shortLabel: "Live Alerts",
+        href: "/live-alerts",
+        icon: Radio,
+        tone: "live",
+        description: "Real-time ThetaData OTM alerts during active session (08:30–15:00 CST)",
+      },
+      {
+        id: "simulated-live-alerts",
+        label: "Simulated",
+        fullLabel: "Simulated Live Alerts",
+        shortLabel: "Sim Alerts",
+        href: "/simulated-live-alerts",
+        icon: FastForward,
+        tone: "simulated",
+        description: "Replay a historical trading day at 1x–60x to watch Live Alerts open and close",
+      },
+      {
+        id: "live-alerts-history",
+        label: "History",
+        fullLabel: "Live Alerts History",
+        shortLabel: "History",
+        href: "/live-alerts-history",
+        icon: History,
+        tone: "historical",
+        description: "Query archived daily Live Alerts directly from SQLite by date and ticker",
+      },
+    ],
+  },
+  {
+    id: "last-30-mins-group",
+    title: "Last 30 Mins",
+    icon: Timer,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
       {
         id: "last-30-mins",
-        label: "Live Last 30 Mins",
+        label: "Live",
+        fullLabel: "Live Last 30 Mins",
         shortLabel: "Live 30m",
         href: "/last-30-mins",
         icon: Timer,
-        description: "Live 14:30 CST GEX Wall-Intact readiness tracker & exact 25–35Δ credit spread ticket",
+        tone: "live",
+        description: "Strict 10-Wide 25–35Δ Strategy H readiness tracker (14:30–14:32 CST, cutoff 14:35)",
       },
       {
         id: "simulated-last-30-mins",
-        label: "Simulated Last 30 Mins",
+        label: "Simulated",
+        fullLabel: "Simulated Last 30 Mins",
         shortLabel: "Sim 30m",
         href: "/simulated-last-30-mins",
         icon: FastForward,
+        tone: "simulated",
         description: "Minute-by-minute replay of Live Last 30 Mins readiness, credit spread fill & MTM P&L",
       },
       {
         id: "historical-last-30-mins",
-        label: "Historical Last 30 Mins",
+        label: "Historical",
+        fullLabel: "Historical Last 30 Mins",
         shortLabel: "Hist 30m",
         href: "/historical-last-30-mins",
         icon: LineChart,
+        tone: "historical",
         description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
       },
+    ],
+  },
+  {
+    id: "midday-butterfly-group",
+    title: "Midday Butterfly",
+    icon: Crosshair,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
       {
         id: "midday-butterfly",
-        label: "Live Midday Butterfly",
+        label: "Live",
+        fullLabel: "Live Midday Butterfly",
         shortLabel: "Live Fly",
         href: "/midday-butterfly",
         icon: Crosshair,
+        tone: "live",
         description: "Live 12:00 CST POS_GEX + Contango ATM Iron Butterfly (20w/15w) readiness & order desk",
       },
       {
         id: "simulated-midday-butterfly",
-        label: "Simulated Midday Butterfly",
+        label: "Simulated",
+        fullLabel: "Simulated Midday Butterfly",
         shortLabel: "Sim Fly",
         href: "/simulated-midday-butterfly",
         icon: FastForward,
+        tone: "simulated",
         description: "Minute-by-minute replay of Live Midday Butterfly readiness, 4-leg fill & afternoon MTM P&L",
       },
       {
         id: "historical-midday-butterfly",
-        label: "Historical Midday Butterfly",
+        label: "Historical",
+        fullLabel: "Historical Midday Butterfly",
         shortLabel: "Hist Fly",
         href: "/historical-midday-butterfly",
         icon: TrendingUp,
+        tone: "historical",
         description: "2-year historical backtest for 11:45–13:00 CST POS_GEX ATM Iron Butterflies",
       },
+    ],
+  },
+  {
+    id: "wall-break-group",
+    title: "Wall-Break",
+    icon: Zap,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
       {
         id: "wall-break",
-        label: "Live Wall-Break",
+        label: "Live",
+        fullLabel: "Live Wall-Break",
         shortLabel: "Live WB",
         href: "/wall-break",
         icon: Zap,
+        tone: "live",
         description: "Live 12:30–14:30 CST NEG_GEX Wall-Break Debit Vertical desk with 5 protective gates",
       },
       {
         id: "simulated-wall-break",
-        label: "Simulated Wall-Break",
+        label: "Simulated",
+        fullLabel: "Simulated Wall-Break",
         shortLabel: "Sim WB",
         href: "/simulated-wall-break",
         icon: FastForward,
+        tone: "simulated",
         description: "Minute-by-minute replay of Dynamic NEG_GEX Wall-Break triggers, 2-leg fill & MTM P&L",
       },
       {
         id: "historical-wall-break",
-        label: "Historical Wall-Break",
+        label: "Historical",
+        fullLabel: "Historical Wall-Break",
         shortLabel: "Hist WB",
         href: "/historical-wall-break",
         icon: TrendingUp,
+        tone: "historical",
         description: "Multi-year historical backtest for Dynamic NEG_GEX Wall-Break Debit Verticals",
       },
+    ],
+  },
+  {
+    id: "replay-backtest-group",
+    title: "Replay & Backtest",
+    icon: PlayCircle,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
       {
         id: "simulation",
-        label: "Simulation",
-        shortLabel: "Simulation",
+        label: "Simulated Live Terminal",
+        fullLabel: "Simulated Live Terminal",
+        shortLabel: "Sim Term",
         href: "/simulation",
         icon: PlayCircle,
+        tone: "simulated",
         description: "ThetaData historical intraday market replay & strategy simulation",
       },
       {
         id: "backtest",
         label: "OTM Backtest",
+        fullLabel: "OTM Backtest",
         shortLabel: "Backtest",
         href: "/backtest",
         icon: Zap,
+        tone: "historical",
         description: "Focused SPX/SPY OTM Buy Call & Buy Put historical backtester",
       },
       {
         id: "backtest-range",
         label: "Weekly/Monthly OTM Backtest",
+        fullLabel: "Weekly/Monthly OTM Backtest",
         shortLabel: "Range BT",
         href: "/backtest-range",
         icon: CalendarRange,
+        tone: "historical",
         description: "Multi-day daily, weekly & monthly OTM Call/Put P&L and regime backtester",
       },
     ],
   },
   {
+    id: "execution-risk-group",
     title: "Execution & Risk",
+    icon: Briefcase,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
     items: [
       {
         id: "positions",
         label: "Positions & Exits",
+        fullLabel: "Positions & Exits",
         shortLabel: "Positions",
         href: "/positions",
         icon: Briefcase,
+        tone: "default",
         description: "Tracked paper spreads with 50% TP & 2x SL mechanical monitor",
         badgeKey: "openPositions",
       },
       {
         id: "alerts",
         label: "Alert & Ticket Log",
+        fullLabel: "Alert & Ticket Log",
         shortLabel: "Alerts",
         href: "/alerts",
         icon: Bell,
+        tone: "default",
         description: "Chronological SQLite log of fired trade tickets and exits",
         badgeKey: "alertsCount",
       },
       {
         id: "risk",
         label: "Risk & Blackouts",
+        fullLabel: "Risk & Blackouts",
         shortLabel: "Risk",
         href: "/risk",
         icon: ShieldAlert,
+        tone: "default",
         description: "Circuit breakers, opening lockout & macro blackout calendar",
         badgeKey: "breakerActive",
       },
     ],
   },
   {
+    id: "system",
     title: "System",
+    collapsible: false,
+    defaultOpen: true,
+    dividerAfter: false,
     items: [
       {
         id: "settings",
         label: "System & Feeds",
+        fullLabel: "System & Feeds",
         shortLabel: "System",
         href: "/settings",
         icon: Settings,
+        tone: "default",
         description: "Engine health, ThetaData / Mock controls & webhook status",
       },
     ],
   },
 ];
+
+export const ALL_NAV_ITEMS: NavItem[] = NAV_SECTIONS.flatMap((section) => section.items);
+
+export function isNavHrefActive(pathname: string, href: string): boolean {
+  if (href === "/") return pathname === "/";
+  return pathname === href || pathname.startsWith(`${href}/`);
+}

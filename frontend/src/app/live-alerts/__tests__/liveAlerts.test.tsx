@@ -39,11 +39,13 @@ afterEach(() => {
 });
 
 describe("LiveAlertsPage", () => {
-  it("registers Live Alerts link under Live Desk navigation", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    expect(liveDesk).toBeDefined();
-    const item = liveDesk?.items.find((i) => i.href === "/live-alerts");
-    expect(item?.label).toBe("Live Alerts");
+  it("registers Live Alerts link under the Live Alerts navigation group", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "live-alerts-group");
+    expect(group).toBeDefined();
+    expect(group?.dividerAfter).toBe(true);
+    const item = group?.items.find((i) => i.href === "/live-alerts");
+    expect(item?.fullLabel).toBe("Live Alerts");
+    expect(item?.label).toBe("Live");
   });
 
   it("renders exact 8 columns, leaves Exit Price & P/L blank while OPEN, and updates in real time on WS events", async () => {

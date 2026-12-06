@@ -1,7 +1,6 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import LiveMiddayButterflyPage from "@/app/midday-butterfly/page";
-import { MIDDAY_BUTTERFLY_STORAGE_KEY } from "@/components/MiddayButterflyControlsBar";
 import { NAV_SECTIONS } from "@/config/navigation";
 
 vi.mock("@/context/MarketStreamContext", () => ({
@@ -93,56 +92,77 @@ const MOCK_FLY_LIVE = {
     profit_zone_pts: 23.7,
     order_ticket_text: "IRON BUTTERFLY 1x SPX 2026-12-07 • BUY 5980P / SELL 6000P + SELL 6000C / BUY 6020C (20-Wide) @ $11.85 Limit Credit",
   },
-  alt_width_recommendation: {
-    strategy: "IRON_BUTTERFLY",
-    expiration: "2026-12-07",
-    center_strike: 6000,
-    long_call_strike: 6015,
-    long_put_strike: 5985,
-    wing_width: 15,
-    short_call_bid: 6.9,
-    short_call_ask: 7.1,
-    short_call_mid: 7.0,
-    short_put_bid: 6.9,
-    short_put_ask: 7.1,
-    short_put_mid: 7.0,
-    long_call_bid: 1.7,
-    long_call_ask: 1.8,
-    long_call_mid: 1.75,
-    long_put_bid: 1.7,
-    long_put_ask: 1.8,
-    long_put_mid: 1.75,
-    credit_mid: 10.5,
-    credit_limit: 10.35,
-    credit_natural: 10.2,
-    net_credit_contract: 1029.8,
-    max_risk_contract: 470.2,
-    reward_to_risk: 2.19,
-    lower_breakeven: 5989.65,
-    upper_breakeven: 6010.35,
-    profit_zone_pts: 20.7,
-    order_ticket_text: "IRON BUTTERFLY 15-Wide",
-  },
+  alt_width_recommendation: null,
   webhooks_configured: true,
-  triggered_alert: null,
+  triggered_alert: {
+    alert_id: 91,
+    session_date: "2026-12-07",
+    triggered_at: "2026-12-07T18:01:00Z",
+    triggered_time_cst: "12:01:00 CST",
+    ticker: "SPX",
+    spot_at_trigger: 6001.2,
+    net_gex: 510000000,
+    vix: 15.6,
+    vix1d: 12.1,
+    primary_20w: {
+      strategy: "IRON_BUTTERFLY",
+      expiration: "2026-12-07",
+      center_strike: 6000,
+      long_call_strike: 6020,
+      long_put_strike: 5980,
+      wing_width: 20,
+      short_call_bid: 6.9,
+      short_call_ask: 7.1,
+      short_call_mid: 7.0,
+      short_put_bid: 6.9,
+      short_put_ask: 7.1,
+      short_put_mid: 7.0,
+      long_call_bid: 0.95,
+      long_call_ask: 1.05,
+      long_call_mid: 1.0,
+      long_put_bid: 0.95,
+      long_put_ask: 1.05,
+      long_put_mid: 1.0,
+      credit_mid: 12.0,
+      credit_limit: 11.85,
+      credit_natural: 11.7,
+      net_credit_contract: 1179.8,
+      max_risk_contract: 820.2,
+      reward_to_risk: 1.44,
+      lower_breakeven: 5988.15,
+      upper_breakeven: 6011.85,
+      profit_zone_pts: 23.7,
+      order_ticket_text: "IRON BUTTERFLY 20-Wide",
+    },
+    alt_15w: null,
+    webhook_dispatched: true,
+    settled_spot: null,
+    settled_limit_pnl: null,
+  },
 };
 
 describe("LiveMiddayButterflyPage", () => {
-  it("registers Live, Simulated, and Historical Midday Butterfly under Live Desk", () => {
-    const liveDesk = NAV_SECTIONS.find((sec) => sec.title === "Live Desk");
-    const items = liveDesk?.items ?? [];
-    const liveIdx = items.findIndex((i) => i.href === "/midday-butterfly");
-    const simIdx = items.findIndex((i) => i.href === "/simulated-midday-butterfly");
-    const histIdx = items.findIndex((i) => i.href === "/historical-midday-butterfly");
-    expect(liveIdx).toBeGreaterThanOrEqual(0);
-    expect(simIdx).toBe(liveIdx + 1);
-    expect(histIdx).toBe(simIdx + 1);
-    expect(items[liveIdx].label).toBe("Live Midday Butterfly");
-    expect(items[simIdx].label).toBe("Simulated Midday Butterfly");
-    expect(items[histIdx].label).toBe("Historical Midday Butterfly");
+  it("registers Live, Simulated, and Historical Midday Butterfly in their own demarcated section", () => {
+    const group = NAV_SECTIONS.find((sec) => sec.id === "midday-butterfly-group");
+    expect(group).toBeDefined();
+    expect(group?.dividerAfter).toBe(true);
+    const items = group?.items ?? [];
+    expect(items.map((i) => i.href)).toEqual([
+      "/midday-butterfly",
+      "/simulated-midday-butterfly",
+      "/historical-midday-butterfly",
+    ]);
+    expect(items.map((i) => i.fullLabel)).toEqual([
+      "Live Midday Butterfly",
+      "Simulated Midday Butterfly",
+      "Historical Midday Butterfly",
+    ]);
   });
 
-  it("renders live readiness, 4-leg butterfly ticket, and syncs 15-Wide switch to localStorage", async () => {
+  it("renders strictly locked 20-Wide 12:00–12:15 CST playbook without 15-Wide alternate or editable controls", async () => {
+    const audioCtxSpy = vi.fn();
+    vi.stubGlobal("AudioContext", audioCtxSpy);
+
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.includes("/api/midday-butterfly/live")) {
@@ -158,17 +178,50 @@ describe("LiveMiddayButterflyPage", () => {
       expect(screen.getByText(/ACTIONABLE — Sell 20-Wide ATM Iron Butterfly/i)).toBeInTheDocument();
     });
 
-    expect(screen.getByText("5980P / 6000P+C / 6020C")).toBeInTheDocument();
-    expect(screen.getByText("$11.85")).toBeInTheDocument();
-    expect(screen.getByText(/Switch to 15-Wide/i)).toBeInTheDocument();
+    const banner = screen.getByLabelText("Locked Live Midday Butterfly playbook criteria");
+    expect(within(banner).getByText(/Strict Playbook Criteria Locked/i)).toBeInTheDocument();
+    expect(within(banner).getByText(/20-Wide Only/i)).toBeInTheDocument();
+    expect(within(banner).getByText(/12:00–12:15 CST/i)).toBeInTheDocument();
+    expect(within(banner).getByText(/Hard Cutoff 12:15:00 CST/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Switch to 15-Wide/i }));
+    expect(screen.getAllByText("5980P / 6000P+C / 6020C").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText("$11.85").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/20-Wide Midday Butterfly Alert Fired Today/i)).toBeInTheDocument();
+
+    // Strictly NO 15-Wide alternate and NO editable wing/entry controls on Live screen
+    expect(screen.queryByText(/Switch to 15-Wide/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Alternate 15-Wide Butterfly/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Butterfly entry time CST")).not.toBeInTheDocument();
+
+    expect(
+      fetchMock.mock.calls.some(([u]) => String(u).endsWith("/api/midday-butterfly/live?ticker=SPX"))
+    ).toBe(true);
+    expect(audioCtxSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders Post-Cutoff 12:15:00 CST lockout banner and never chimes without a pre-12:15 triggered_alert", async () => {
+    const audioCtxSpy = vi.fn();
+    vi.stubGlobal("AudioContext", audioCtxSpy);
+
+    const postCutoff = {
+      ...MOCK_FLY_LIVE,
+      timestamp: "2026-12-07T18:15:00Z",
+      time_cst: "12:15:00 CST",
+      readiness: "POST_WINDOW",
+      headline: "POST-CUTOFF (12:15 CST) — Alerts Locked",
+      subheadline: "Snapshot at 12:15:00 CST is at or past the 12:15:00 CST hard cutoff — no alerts will trigger.",
+      triggered_alert: null,
+    };
+
+    const fetchMock = vi.fn(async () => ({ ok: true, json: async () => postCutoff }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<LiveMiddayButterflyPage />);
+
     await waitFor(() => {
-      expect(
-        fetchMock.mock.calls.some(([u]) => String(u).includes("wing_width=15"))
-      ).toBe(true);
+      expect(screen.getByText(/POST-CUTOFF \(12:15 CST\) — Alerts Locked/i)).toBeInTheDocument();
     });
-    const stored = JSON.parse(window.localStorage.getItem(MIDDAY_BUTTERFLY_STORAGE_KEY) || "{}");
-    expect(stored.wingWidth).toBe(15);
+    expect(screen.getByText(/Post-Cutoff \(12:15:00 CST Locked\):/i)).toBeInTheDocument();
+    expect(audioCtxSpy).not.toHaveBeenCalled();
   });
 });

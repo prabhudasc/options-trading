@@ -13,6 +13,7 @@ import {
   Flag,
   Info,
   Loader2,
+  Lock,
   Pause,
   Play,
   RotateCcw,
@@ -23,7 +24,6 @@ import {
   TrendingUp,
   XCircle,
 } from "lucide-react";
-import { BUTTERFLY_WING_WIDTHS } from "@/components/MiddayButterflyControlsBar";
 import { SimulatedButterflyChart } from "@/components/SimulatedButterflyChart";
 import { TradingDatePicker, getLastTradingDayBefore } from "@/components/TradingDatePicker";
 import { getTodayCstDate } from "@/lib/timezone";
@@ -34,11 +34,6 @@ import type {
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
-const SIM_ENTRY_OPTIONS: { value: string; label: string }[] = [
-  { value: "12:00", label: "12:00 PM CST" },
-  { value: "12:15", label: "12:15 PM CST" },
-];
 
 const SIM_START_OPTIONS: { value: string; label: string }[] = [
   { value: "11:30", label: "11:30 CST" },
@@ -95,46 +90,11 @@ function gateBadgeClass(status: Last30mGateStatus): string {
   return "border-sky-500/40 bg-sky-500/15 text-sky-300";
 }
 
-function SimAltFlyCard({
-  cand,
-  onSelectWidth,
-}: {
-  cand: MiddayButterflyCandidate;
-  onSelectWidth: (w: number) => void;
-}) {
-  return (
-    <div className="rounded-md border border-slate-800 bg-[#070b11] p-2.5 flex flex-wrap items-center justify-between gap-2">
-      <div className="space-y-0.5">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-          Compare Alternate Width ({cand.wing_width}-Wide)
-        </div>
-        <div className="font-mono-num text-xs font-semibold text-slate-200">
-          {fmtStrike(cand.long_put_strike)}P / {fmtStrike(cand.center_strike)}P+C /{" "}
-          {fmtStrike(cand.long_call_strike)}C • Lim{" "}
-          <span className="text-emerald-300">${cand.credit_limit.toFixed(2)}</span> (Nat $
-          {cand.credit_natural.toFixed(2)}) • Risk ${cand.max_risk_contract.toFixed(0)}
-        </div>
-      </div>
-      <button
-        type="button"
-        onClick={() => onSelectWidth(cand.wing_width)}
-        className="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 transition-colors"
-      >
-        Switch to {cand.wing_width}-Wide
-      </button>
-    </div>
-  );
-}
-
 export default function SimulatedMiddayButterflyPage() {
   const todayCst = useMemo(() => getTodayCstDate(), []);
   const [selectedDate, setSelectedDate] = useState<string>(() => getLastTradingDayBefore(todayCst));
   const [availableDates, setAvailableDates] = useState<string[]>([]);
-  const [wingWidth, setWingWidth] = useState<number>(20);
-  const [entryTime, setEntryTime] = useState<string>("12:00");
   const [startTime, setStartTime] = useState<string>("11:30");
-  const [requirePosGex, setRequirePosGex] = useState<boolean>(true);
-  const [requireContango, setRequireContango] = useState<boolean>(true);
 
   const [simData, setSimData] = useState<MiddayButterflySimResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -181,25 +141,22 @@ export default function SimulatedMiddayButterflyPage() {
 
   const runSimulation = useCallback(
     async (overrides?: {
-      wingWidth?: number;
       date?: string;
-      entryTime?: string;
       startTime?: string;
-      requirePosGex?: boolean;
-      requireContango?: boolean;
     }) => {
       setIsPlaying(false);
       setLoading(true);
       setError(null);
 
+      // Strictly locked 1:1 to Live Midday Butterfly playbook (20-Wide, 12:00–12:15 CST, POS_GEX + Contango)
       const payload = {
         ticker: "SPX",
         date: overrides?.date ?? selectedDate,
-        wing_width: overrides?.wingWidth ?? wingWidth,
-        entry_time_cst: overrides?.entryTime ?? entryTime,
+        wing_width: 20,
+        entry_time_cst: "12:00",
         start_time_cst: overrides?.startTime ?? startTime,
-        require_pos_gex: overrides?.requirePosGex ?? requirePosGex,
-        require_contango: overrides?.requireContango ?? requireContango,
+        require_pos_gex: true,
+        require_contango: true,
       };
 
       try {
@@ -231,7 +188,7 @@ export default function SimulatedMiddayButterflyPage() {
         setLoading(false);
       }
     },
-    [selectedDate, wingWidth, entryTime, startTime, requirePosGex, requireContango]
+    [selectedDate, startTime]
   );
 
   // Playback interval loop
@@ -318,11 +275,6 @@ export default function SimulatedMiddayButterflyPage() {
     setCurrentIdx(simData.frames.length - 1);
   };
 
-  const handleSwitchAltWidth = (nextWidth: number) => {
-    setWingWidth(nextWidth);
-    void runSimulation({ wingWidth: nextWidth });
-  };
-
   const readinessBannerStyle = useMemo(() => {
     switch (currentFrame?.readiness) {
       case "ACTIONABLE":
@@ -352,8 +304,6 @@ export default function SimulatedMiddayButterflyPage() {
     };
   }, [activeTicket, currentFrame]);
 
-  const entryDisplayLabel = entryTime === "12:15" ? "12:15 PM CST" : "12:00 PM CST";
-
   return (
     <div className="space-y-4">
       {/* Header */}
@@ -366,7 +316,7 @@ export default function SimulatedMiddayButterflyPage() {
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Replicate the Live Midday Butterfly desk across any historical or recorded SPX session: watch pre-entry GEX/VIX buildup, exact {entryDisplayLabel} 4-leg ticket trigger, live mark-to-market P&amp;L, and 15:00 CST European cash settlement.
+            1:1 replay of the locked Live Midday Butterfly playbook (20-Wide ATM, POS_GEX + Contango, 12:00–12:15 CST window, hold to 15:00 CST European cash settlement).
           </p>
         </div>
 
@@ -388,33 +338,44 @@ export default function SimulatedMiddayButterflyPage() {
         </div>
       </div>
 
-      {/* Simulation Controls Bar */}
-      <section className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-3.5 space-y-3">
-        {/* Row 1: Wing Width + Date + Entry CST + Run Simulation */}
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Wing Width Options */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              Wing Width
+      {/* Locked Playbook Strip + Date/Replay Controls */}
+      <section className="rounded-lg border border-emerald-500/30 bg-[#0b111b] p-3.5 space-y-3">
+        {/* Row 1: Locked Playbook Criteria */}
+        <div
+          aria-label="Locked Simulated Midday Butterfly playbook criteria"
+          className="flex flex-wrap items-center gap-2"
+        >
+          <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+            <Lock className="h-3 w-3" />
+            Live Playbook Locked
+          </span>
+          <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px]">
+            <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+              <span className="text-slate-400">Strike:</span>{" "}
+              <strong className="text-white">Nearest ATM (Tie ↑)</strong>
             </span>
-            <div className="flex flex-wrap rounded-md border border-slate-800 bg-[#070b11] p-0.5">
-              {BUTTERFLY_WING_WIDTHS.map((opt) => (
-                <button
-                  key={opt.w}
-                  type="button"
-                  onClick={() => setWingWidth(opt.w)}
-                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                    wingWidth === opt.w
-                      ? "bg-sky-500/20 text-sky-300 ring-1 ring-inset ring-sky-500/35"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+            <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+              <span className="text-slate-400">Width:</span>{" "}
+              <strong className="text-sky-300">20-Wide Only</strong>
+            </span>
+            <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+              <span className="text-slate-400">Gates:</span>{" "}
+              <strong className="text-emerald-300">POS_GEX + Contango</strong>
+            </span>
+            <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+              <span className="text-slate-400">Entry:</span>{" "}
+              <strong className="text-amber-300">12:00–12:15 CST</strong>{" "}
+              <span className="text-rose-300">(Cutoff 12:15)</span>
+            </span>
+            <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+              <span className="text-slate-400">Exit:</span>{" "}
+              <strong className="text-emerald-300">Hold 15:00 CST</strong>
+            </span>
           </div>
+        </div>
 
+        {/* Row 2: Trading Date + Replay Start + Run Simulation */}
+        <div className="flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-2.5">
           {/* Date Selector */}
           <div className="flex items-center gap-1.5">
             <label
@@ -432,29 +393,35 @@ export default function SimulatedMiddayButterflyPage() {
             />
           </div>
 
-          {/* Entry CST Dropdown (12:00 PM / 12:15 PM CST) */}
+          {/* Replay Start Window */}
           <div className="flex items-center gap-1.5">
-            <label
-              htmlFor="sim-butterfly-entry-cst"
-              className="text-[10px] font-bold uppercase tracking-wider text-slate-400"
-            >
-              Entry CST
-            </label>
-            <select
-              id="sim-butterfly-entry-cst"
-              aria-label="Entry CST"
-              value={entryTime}
-              onChange={(e) => setEntryTime(e.target.value)}
-              disabled={loading}
-              className="rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1.5 text-xs font-mono-num font-semibold text-slate-100 focus:border-sky-500 focus:outline-none disabled:opacity-50"
-            >
-              {SIM_ENTRY_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              Replay Start
+            </span>
+            <div className="inline-flex rounded-md border border-slate-800 bg-[#070b11] p-0.5">
+              {SIM_START_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setStartTime(opt.value)}
+                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                    startTime === opt.value
+                      ? "bg-sky-500/20 text-sky-300 ring-1 ring-inset ring-sky-500/35"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
                   {opt.label}
-                </option>
+                </button>
               ))}
-            </select>
+            </div>
           </div>
+
+          {availableDates.length > 0 && (
+            <span className="font-mono-num text-[10px] text-slate-500">
+              {availableDates.length} cached sessions ({availableDates[availableDates.length - 1]} →{" "}
+              {availableDates[0]})
+            </span>
+          )}
 
           {/* Run Simulation Button */}
           <button
@@ -475,63 +442,6 @@ export default function SimulatedMiddayButterflyPage() {
               </>
             )}
           </button>
-        </div>
-
-        {/* Row 2: Replay Start Window + Regime Filter Toggles + Cache Availability */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-              Replay Start
-            </span>
-            <div className="inline-flex rounded-md border border-slate-800 bg-[#070b11] p-0.5">
-              {SIM_START_OPTIONS.map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => setStartTime(opt.value)}
-                  className={`rounded px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                    startTime === opt.value
-                      ? "bg-sky-500/20 text-sky-300 ring-1 ring-inset ring-sky-500/35"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            {availableDates.length > 0 && (
-              <span className="font-mono-num text-[10px] text-slate-500">
-                {availableDates.length} cached sessions ({availableDates[availableDates.length - 1]} →{" "}
-                {availableDates[0]})
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setRequirePosGex((v) => !v)}
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                requirePosGex
-                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
-                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              POS_GEX Only
-            </button>
-            <button
-              type="button"
-              onClick={() => setRequireContango((v) => !v)}
-              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-                requireContango
-                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
-                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              Contango (VIX1D &lt; VIX)
-            </button>
-          </div>
         </div>
       </section>
 
@@ -833,7 +743,7 @@ export default function SimulatedMiddayButterflyPage() {
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-sky-400" />
               <h2 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
-                Readiness Tracker — Simulated {simData?.entry_time_cst ?? entryTime} CST POS_GEX Desk
+                Readiness Tracker — Simulated 12:00–12:15 CST POS_GEX Desk
               </h2>
             </div>
 
@@ -988,7 +898,7 @@ export default function SimulatedMiddayButterflyPage() {
             <div className="rounded-lg border border-dashed border-slate-800 bg-[#070b11] p-8 text-center space-y-2">
               <ShieldCheck className="h-7 w-7 text-slate-600 mx-auto" />
               <div className="text-xs font-semibold text-slate-300">
-                Ready to Simulate {selectedDate} ({entryDisplayLabel})
+                Ready to Simulate {selectedDate} (12:00–12:15 CST • 20-Wide)
               </div>
               <p className="text-[11px] text-slate-500 max-w-md mx-auto">
                 Choose a Wing Width, Trading Date, and Entry CST above, then click{" "}
@@ -1161,13 +1071,6 @@ export default function SimulatedMiddayButterflyPage() {
                     </button>
                   </div>
                 </div>
-
-                {currentFrame?.alt_width_recommendation && (
-                  <SimAltFlyCard
-                    cand={currentFrame.alt_width_recommendation}
-                    onSelectWidth={handleSwitchAltWidth}
-                  />
-                )}
               </>
             ) : (
               <div className="rounded-lg border border-dashed border-slate-800 bg-[#070b11] p-8 text-center text-xs text-slate-400 space-y-1.5">
@@ -1175,8 +1078,7 @@ export default function SimulatedMiddayButterflyPage() {
                   <span>Loading minute-by-minute 0DTE option chain...</span>
                 ) : currentFrame ? (
                   <span>
-                    No symmetrical ATM Iron Butterfly available at {currentFrame.time_cst} CST for{" "}
-                    {wingWidth}-Wide wings.
+                    No symmetrical 20-Wide ATM Iron Butterfly available at {currentFrame.time_cst}.
                   </span>
                 ) : (
                   <>
@@ -1191,8 +1093,8 @@ export default function SimulatedMiddayButterflyPage() {
           </div>
 
           <div className="rounded-md border border-slate-800/80 bg-[#070b11] p-2.5 text-[11px] text-slate-400 leading-relaxed">
-            <strong className="text-slate-200">Simulation Rule:</strong> Locks the 4-leg Iron Butterfly on the first qualifying bar in the{" "}
-            <strong className="text-sky-300">{simData?.entry_time_cst ?? entryTime} CST</strong> window, tracks live 4-leg mid mark-to-market P&amp;L every minute, and settles at{" "}
+            <strong className="text-slate-200">Simulation Rule:</strong> Locks the strict 20-Wide 4-leg Iron Butterfly on the first qualifying bar in the{" "}
+            <strong className="text-sky-300">12:00–12:15 CST</strong> window (hard cutoff 12:15:00 CST), tracks live 4-leg mid mark-to-market P&amp;L every minute, and settles at{" "}
             <strong className="text-emerald-300">15:00 CST European cash close</strong>.
           </div>
         </section>
