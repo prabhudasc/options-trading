@@ -19,11 +19,20 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
 from app.last30m import (
+    LAST30M_HARD_CUTOFF_SECS,
+    LAST30M_PRIME_START_SECS,
+    LAST30M_SETTLE_SECS,
+    LAST30M_STRICT_DELTA_MAX,
+    LAST30M_STRICT_DELTA_MIN,
+    LAST30M_STRICT_ENTRY_TIME_CST,
+    LAST30M_STRICT_WING_WIDTH,
     compute_last30m_settled_pnl,
     evaluate_last30m_live,
     format_last30m_alert_event,
+    list_last30m_simulation_dates,
     read_recorded_day_open,
     run_last30m_backtest,
+    simulate_last30m_day,
 )
 from app.midday_butterfly import (
     compute_butterfly_settled_pnl,
@@ -32,6 +41,14 @@ from app.midday_butterfly import (
     list_butterfly_simulation_dates,
     run_midday_butterfly_backtest,
     simulate_midday_butterfly_day,
+)
+from app.wall_break import (
+    evaluate_wall_break_live,
+    format_wall_break_alert_event,
+    list_wall_break_simulation_dates,
+    run_wall_break_backtest,
+    settle_wall_break_payout,
+    simulate_wall_break_day,
 )
 from app.live_alerts import (
     CENTRAL_TZ,
@@ -46,6 +63,8 @@ from app.models import (
     Last30mBacktestRequest,
     Last30mBacktestResponse,
     Last30mLiveResponse,
+    Last30mSimRequest,
+    Last30mSimResponse,
     Last30mTriggeredAlert,
     MiddayButterflyBacktestRequest,
     MiddayButterflyBacktestResponse,
@@ -53,6 +72,13 @@ from app.models import (
     MiddayButterflySimRequest,
     MiddayButterflySimResponse,
     MiddayButterflyTriggeredAlert,
+    WallBreakBacktestRequest,
+    WallBreakBacktestResponse,
+    WallBreakLiveResponse,
+    WallBreakSideMode,
+    WallBreakSimRequest,
+    WallBreakSimResponse,
+    WallBreakTriggeredAlert,
     LiveAlertsHistoryDatesResponse,
     LiveAlertsHistoryResponse,
     LiveAlertsSnapshotResponse,
@@ -184,6 +210,8 @@ class EngineRuntime:
         self._last30m_fired_dates_from_db: set[str] = set()
         self._butterfly_fired_by_date: dict[str, MiddayButterflyTriggeredAlert] = {}
         self._butterfly_fired_dates_from_db: set[str] = set()
+        self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
+        self._wall_break_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -209,6 +237,8 @@ class EngineRuntime:
                 self._last30m_fired_dates_from_db.add(s_date)
             elif tag == "MIDDAY_BUTTERFLY" and s_date:
                 self._butterfly_fired_dates_from_db.add(s_date)
+            elif tag == "WALL_BREAK" and s_date:
+                self._wall_break_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -445,6 +475,7 @@ class EngineRuntime:
                 warmup_feed=self.ingestion.live_feed,
             )
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
+            await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
@@ -503,20 +534,27 @@ class EngineRuntime:
         self,
         snapshot: RawMarketSnapshot,
         snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
     ) -> None:
-        """Auto-fire 1x/day 14:30 CST Last 30 Mins alert (10w primary + 5w alt) via Discord/Telegram/SQLite."""
+        """Auto-fire 1x/day strict 10-Wide Strategy H alert (25–35Δ, prime 14:30–14:32, hard cutoff 14:35:00 CST, hold to 15:00 CST)."""
         t_upper = snapshot.ticker.strip().upper()
-        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
             return
 
         dt_cst = snap_utc.astimezone(CENTRAL_TZ)
         cst_date_str = dt_cst.date().isoformat()
-        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
         # Update 15:00 CST settled P&L on today's triggered alert if already fired
         existing = self._last30m_fired_by_date.get(cst_date_str)
         if existing is not None:
-            if cur_mins >= 900 and existing.settled_spot is None:
+            if cur_secs >= LAST30M_SETTLE_SECS and existing.settled_spot is None:
                 settle_px = round(float(snapshot.spot), 2)
                 existing.settled_spot = settle_px
                 existing.settled_limit_pnl = compute_last30m_settled_pnl(existing.primary_10w, settle_px)
@@ -525,9 +563,26 @@ class EngineRuntime:
         if cst_date_str in self._last30m_fired_dates_from_db:
             return
 
-        # Only fire inside the prime 14:30–14:35 CST window (and warm up day_open before 14:30)
-        if cur_mins < 870 or cur_mins > 875:
+        # Strict second-level window: prime 14:30:00–14:32:59 CST, late grace 14:33:00–14:34:59 CST, HARD CUTOFF 14:35:00 CST
+        if cur_secs < LAST30M_PRIME_START_SECS or cur_secs >= LAST30M_HARD_CUTOFF_SECS:
             return
+
+        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock hits 14:35:00+
+        now_utc = (
+            wall_now_utc
+            if wall_now_utc is not None
+            else (None if self.settings.mock_mode else datetime.now(timezone.utc))
+        )
+        if now_utc is not None:
+            now_cst = now_utc.astimezone(CENTRAL_TZ)
+            now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
+            if now_cst.date() == dt_cst.date() and now_secs >= LAST30M_HARD_CUTOFF_SECS:
+                logger.info(
+                    "Blocked delayed Last 30 Mins snapshot (%s CST): live wall clock is %s CST (>= 14:35:00 hard cutoff).",
+                    dt_cst.strftime("%H:%M:%S"),
+                    now_cst.strftime("%H:%M:%S"),
+                )
+                return
 
         day_open = await self._resolve_session_day_open(t_upper, snap_utc, snapshot.spot)
         live_res = await asyncio.to_thread(
@@ -537,17 +592,26 @@ class EngineRuntime:
             day_open_override=day_open,
             live_ticks_dir=self.settings.resolved_live_ticks_dir,
             cache_dir=self.settings.resolved_cache_dir,
-            wing_width=10.0,
-            delta_min=0.25,
-            delta_max=0.35,
-            entry_time_cst="14:30",
+            wing_width=LAST30M_STRICT_WING_WIDTH,
+            delta_min=LAST30M_STRICT_DELTA_MIN,
+            delta_max=LAST30M_STRICT_DELTA_MAX,
+            entry_time_cst=LAST30M_STRICT_ENTRY_TIME_CST,
             require_gex_alignment=True,
             require_day_direction=True,
             require_wall_intact=True,
             require_contango=False,
             anchor_to_wall=False,
+            include_alt_width=False,
         )
-        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+        rec = live_res.recommendation
+        if (
+            live_res.readiness != "ACTIONABLE"
+            or rec is None
+            or live_res.net_gex == 0.0
+            or not live_res.active_wall_intact
+            or abs(rec.wing_width - LAST30M_STRICT_WING_WIDTH) > 1e-6
+            or not (LAST30M_STRICT_DELTA_MIN <= abs(rec.short_delta) <= LAST30M_STRICT_DELTA_MAX)
+        ):
             return
 
         event = format_last30m_alert_event(live_res)
@@ -558,20 +622,20 @@ class EngineRuntime:
             triggered_at=live_res.timestamp,
             triggered_time_cst=live_res.time_cst,
             ticker=live_res.ticker,
-            strategy=live_res.recommendation.strategy,
+            strategy=rec.strategy,
             spot_at_trigger=live_res.spot,
             day_open=live_res.day_open,
             day_change_pts=live_res.day_change_pts,
             net_gex=live_res.net_gex,
-            wall_level=live_res.recommendation.wall_level,
-            wall_distance_pts=live_res.recommendation.wall_distance_pts,
-            primary_10w=live_res.recommendation,
-            alt_5w=live_res.alt_width_recommendation,
+            wall_level=rec.wall_level,
+            wall_distance_pts=rec.wall_distance_pts,
+            primary_10w=rec,
+            alt_5w=None,
             webhook_dispatched=self.alerts.webhooks_configured,
         )
         self._last30m_fired_by_date[cst_date_str] = triggered
         self._last30m_fired_dates_from_db.add(cst_date_str)
-        logger.info("Fired Last 30 Mins 14:30 CST alert for %s: %s", cst_date_str, event.title)
+        logger.info("Fired strict Last 30 Mins 10-Wide alert for %s at %s: %s", cst_date_str, live_res.time_cst, event.title)
 
     async def _evaluate_midday_butterfly_auto_alert(
         self,
@@ -635,6 +699,78 @@ class EngineRuntime:
         self._butterfly_fired_by_date[cst_date_str] = triggered
         self._butterfly_fired_dates_from_db.add(cst_date_str)
         logger.info("Fired Midday Butterfly 12:00 CST alert for %s: %s", cst_date_str, event.title)
+
+    async def _evaluate_wall_break_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        """Auto-fire 1x/day Dynamic NEG_GEX Wall-Break alert (15w primary + 10w alt) inside 12:30-14:30 CST."""
+        t_upper = snapshot.ticker.strip().upper()
+        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+
+        existing = self._wall_break_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_mins >= 900 and existing.settled_spot is None:
+                settle_px = round(float(snapshot.spot), 2)
+                existing.settled_spot = settle_px
+                pay = settle_wall_break_payout(existing.primary_15w, settle_px)
+                existing.settled_limit_pnl = round(
+                    (pay - existing.primary_15w.debit_limit) * 100.0 - 2.60,
+                    2,
+                )
+            return
+
+        if cst_date_str in self._wall_break_fired_dates_from_db:
+            return
+
+        # Prime 12:30-14:30 CST Dynamic Wall-Break trigger window
+        if cur_mins < 750 or cur_mins > 870:
+            return
+
+        live_res = await asyncio.to_thread(
+            evaluate_wall_break_live,
+            ticker=t_upper,
+            latest_snapshot=snapshot,
+            live_ticks_dir=self.settings.resolved_live_ticks_dir,
+            cache_dir=self.settings.resolved_cache_dir,
+            wing_width=15.0,
+            window_start_cst="12:30",
+            window_end_cst="14:30",
+            side_mode="BOTH",
+            require_neg_gex=True,
+            require_contango=True,
+            require_liquidity_guard=True,
+        )
+        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+            return
+
+        event = format_wall_break_alert_event(live_res)
+        persisted = await self.alerts.emit(event)
+        triggered = WallBreakTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=live_res.session_date,
+            triggered_at=live_res.timestamp,
+            triggered_time_cst=live_res.time_cst,
+            ticker=live_res.ticker,
+            direction=live_res.recommendation.strategy,
+            spot_at_trigger=live_res.spot,
+            wall_level=live_res.recommendation.wall_level,
+            net_gex=live_res.net_gex,
+            vix=live_res.vix,
+            vix1d=live_res.vix1d,
+            primary_15w=live_res.recommendation,
+            alt_10w=live_res.alt_width_recommendation,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._wall_break_fired_by_date[cst_date_str] = triggered
+        self._wall_break_fired_dates_from_db.add(cst_date_str)
+        logger.info("Fired NEG_GEX Wall-Break alert for %s: %s", cst_date_str, event.title)
 
     async def _evaluate_open_positions(
         self,
@@ -855,18 +991,8 @@ def create_app(
     @app.get("/api/last30m/live", response_model=Last30mLiveResponse)
     async def get_last30m_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
-        wing_width: float = Query(default=10.0, ge=5.0, le=25.0),
-        delta_min: float = Query(default=0.25, ge=0.05, le=0.45),
-        delta_max: float = Query(default=0.35, ge=0.10, le=0.49),
-        entry_time_cst: str = Query(default="14:30", pattern=r"^\d{2}:\d{2}$"),
-        require_gex_alignment: bool = Query(default=True),
-        require_day_direction: bool = Query(default=True),
-        require_wall_intact: bool = Query(default=True),
-        require_contango: bool = Query(default=False),
-        anchor_to_wall: bool = Query(default=False),
     ) -> Last30mLiveResponse:
-        if delta_min >= delta_max:
-            raise HTTPException(status_code=400, detail="delta_min must be less than delta_max.")
+        """Strictly evaluate locked Strategy H Live Last 30 Mins criteria (10-Wide, 25–35Δ, 14:30–14:32 prime, 14:35:00 CST hard cutoff)."""
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
@@ -886,15 +1012,16 @@ def create_app(
             day_open_override=day_open_override,
             live_ticks_dir=rt.settings.resolved_live_ticks_dir,
             cache_dir=rt.settings.resolved_cache_dir,
-            wing_width=wing_width,
-            delta_min=delta_min,
-            delta_max=delta_max,
-            entry_time_cst=entry_time_cst,
-            require_gex_alignment=require_gex_alignment,
-            require_day_direction=require_day_direction,
-            require_wall_intact=require_wall_intact,
-            require_contango=require_contango,
-            anchor_to_wall=anchor_to_wall,
+            wing_width=LAST30M_STRICT_WING_WIDTH,
+            delta_min=LAST30M_STRICT_DELTA_MIN,
+            delta_max=LAST30M_STRICT_DELTA_MAX,
+            entry_time_cst=LAST30M_STRICT_ENTRY_TIME_CST,
+            require_gex_alignment=True,
+            require_day_direction=True,
+            require_wall_intact=True,
+            require_contango=False,
+            anchor_to_wall=False,
+            include_alt_width=False,
         )
         triggered = rt._last30m_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -915,6 +1042,38 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/last30m/simulate/dates")
+    async def get_last30m_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(
+            list_last30m_simulation_dates,
+            ticker,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": ticker.strip().upper() or "SPX",
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/last30m/simulate", response_model=Last30mSimResponse)
+    async def post_last30m_simulate(req: Last30mSimRequest) -> Last30mSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_last30m_day,
+                req,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/midday-butterfly/live", response_model=MiddayButterflyLiveResponse)
     async def get_midday_butterfly_live(
@@ -985,6 +1144,92 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 simulate_midday_butterfly_day,
+                req,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/wall-break/live", response_model=WallBreakLiveResponse)
+    async def get_wall_break_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        wing_width: float = Query(default=15.0, ge=5.0, le=35.0),
+        window_start_cst: str = Query(default="12:30", pattern=r"^\d{2}:\d{2}$"),
+        window_end_cst: str = Query(default="14:30", pattern=r"^\d{2}:\d{2}$"),
+        side_mode: WallBreakSideMode = Query(default="BOTH"),
+        require_neg_gex: bool = Query(default=True),
+        require_contango: bool = Query(default=True),
+        require_liquidity_guard: bool = Query(default=True),
+        require_fresh_break: bool = Query(default=False),
+        max_debit_pct: float = Query(default=0.45, ge=0.20, le=0.85),
+        max_spread_cost: float = Query(default=0.60, ge=0.10, le=5.0),
+    ) -> WallBreakLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper()
+        snap = rt.latest_snapshots.get(t_upper)
+        res = await asyncio.to_thread(
+            evaluate_wall_break_live,
+            ticker=t_upper,
+            latest_snapshot=snap,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            cache_dir=rt.settings.resolved_cache_dir,
+            wing_width=wing_width,
+            window_start_cst=window_start_cst,
+            window_end_cst=window_end_cst,
+            side_mode=side_mode,
+            require_neg_gex=require_neg_gex,
+            require_contango=require_contango,
+            require_liquidity_guard=require_liquidity_guard,
+            require_fresh_break=require_fresh_break,
+            max_debit_pct=max_debit_pct,
+            max_spread_cost=max_spread_cost,
+        )
+        triggered = rt._wall_break_fired_by_date.get(res.session_date)
+        return res.model_copy(
+            update={
+                "triggered_alert": triggered,
+                "webhooks_configured": rt.alerts.webhooks_configured,
+            }
+        )
+
+    @app.post("/api/wall-break/backtest", response_model=WallBreakBacktestResponse)
+    async def post_wall_break_backtest(req: WallBreakBacktestRequest) -> WallBreakBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_wall_break_backtest,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/wall-break/simulate/dates")
+    async def get_wall_break_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(
+            list_wall_break_simulation_dates,
+            ticker,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": ticker.strip().upper() or "SPX",
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/wall-break/simulate", response_model=WallBreakSimResponse)
+    async def post_wall_break_simulate(req: WallBreakSimRequest) -> WallBreakSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_wall_break_day,
                 req,
                 live_ticks_dir=rt.settings.resolved_live_ticks_dir,
                 cache_dir=rt.settings.resolved_cache_dir,

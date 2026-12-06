@@ -13,6 +13,7 @@ import {
   Copy,
   Info,
   LineChart,
+  Lock,
   RefreshCw,
   ShieldCheck,
   Timer,
@@ -20,12 +21,10 @@ import {
   VolumeX,
   XCircle,
 } from "lucide-react";
-import { Last30mControlsBar, useLast30mConfig } from "@/components/Last30mControlsBar";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 import type {
   Last30mGateStatus,
   Last30mLiveResponse,
-  Last30mSpreadCandidate,
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -84,43 +83,19 @@ function gateBadgeClass(status: Last30mGateStatus): string {
   return "border-sky-500/40 bg-sky-500/15 text-sky-300";
 }
 
-function SpreadMiniSummary({
-  label,
-  cand,
-  onSelectWidth,
-}: {
-  label: string;
-  cand: Last30mSpreadCandidate;
-  onSelectWidth: (width: number) => void;
-}) {
-  return (
-    <div className="rounded-md border border-slate-800 bg-[#070b11] p-2.5 flex flex-wrap items-center justify-between gap-2">
-      <div className="space-y-0.5">
-        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-          {label} ({cand.wing_width}-Wide Alternate)
-        </div>
-        <div className="font-mono-num text-xs font-semibold text-slate-200">
-          SELL {fmtStrike(cand.short_strike)}
-          {cand.right} / BUY {fmtStrike(cand.long_strike)}
-          {cand.right} • Δ {Math.abs(cand.short_delta).toFixed(2)} • Lim{" "}
-          <span className="text-emerald-300">${cand.credit_limit.toFixed(2)}</span> (Nat $
-          {cand.credit_natural.toFixed(2)}) • Risk ${cand.max_risk_contract.toFixed(0)}
-        </div>
-      </div>
-      <button
-        type="button"
-        onClick={() => onSelectWidth(cand.wing_width)}
-        className="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/20 transition-colors"
-      >
-        Switch to {cand.wing_width}-Wide
-      </button>
-    </div>
-  );
+function isWithinAlertWindowCst(timeCst: string | undefined | null): boolean {
+  if (!timeCst) return false;
+  const match = timeCst.match(/(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (!match) return false;
+  const h = Number(match[1]);
+  const m = Number(match[2]);
+  const s = match[3] ? Number(match[3]) : 0;
+  const secs = h * 3600 + m * 60 + s;
+  return secs >= 14 * 3600 + 30 * 60 && secs < 14 * 3600 + 35 * 60;
 }
 
 export default function LiveLast30MinsPage() {
   const { marketState } = useMarketStreamContext();
-  const { config, updateConfig } = useLast30mConfig();
 
   const [liveData, setLiveData] = useState<Last30mLiveResponse | null>(null);
   const [liveLoading, setLiveLoading] = useState<boolean>(true);
@@ -131,20 +106,8 @@ export default function LiveLast30MinsPage() {
 
   const fetchLive = useCallback(async () => {
     setLiveError(null);
-    const params = new URLSearchParams({
-      ticker: "SPX",
-      wing_width: String(config.wingWidth),
-      delta_min: String(config.deltaMin),
-      delta_max: String(config.deltaMax),
-      entry_time_cst: config.entryTime,
-      require_gex_alignment: String(config.requireGex),
-      require_day_direction: String(config.requireDayDir),
-      require_wall_intact: String(config.requireWallIntact),
-      require_contango: String(config.requireContango),
-      anchor_to_wall: String(config.anchorToWall),
-    });
     try {
-      const res = await fetch(`${API_BASE}/api/last30m/live?${params.toString()}`);
+      const res = await fetch(`${API_BASE}/api/last30m/live?ticker=SPX`);
       if (!res.ok) throw new Error(`Live readiness HTTP ${res.status}`);
       const json = (await res.json()) as Last30mLiveResponse;
       setLiveData(json);
@@ -153,7 +116,7 @@ export default function LiveLast30MinsPage() {
     } finally {
       setLiveLoading(false);
     }
-  }, [config]);
+  }, []);
 
   useEffect(() => {
     void fetchLive();
@@ -169,13 +132,14 @@ export default function LiveLast30MinsPage() {
     }
   }, [marketState?.timestamp, marketState?.ticker, fetchLive]);
 
-  // Play browser chime once per session when live 14:30 alert fires or flips ACTIONABLE
+  // Play browser chime strictly once per session ONLY when the authoritative backend 10-Wide Strategy H alert fired prior to 14:35:00 CST
   useEffect(() => {
     if (!soundEnabled || !liveData) return;
     if (liveData.source !== "LIVE_FEED") return;
-    const isLiveAlert = Boolean(liveData.triggered_alert) || liveData.readiness === "ACTIONABLE";
-    if (!isLiveAlert) return;
-    const chimeKey = `${liveData.session_date}:${liveData.triggered_alert?.alert_id ?? "actionable"}`;
+    const triggered = liveData.triggered_alert;
+    if (!triggered) return;
+    if (!isWithinAlertWindowCst(triggered.triggered_time_cst)) return;
+    const chimeKey = `${liveData.session_date}:${triggered.alert_id}`;
     if (chimedSessionRef.current !== chimeKey) {
       chimedSessionRef.current = chimeKey;
       playAlertChime();
@@ -232,11 +196,11 @@ export default function LiveLast30MinsPage() {
           <div className="flex items-center gap-2">
             <Timer className="h-5 w-5 text-sky-400" />
             <h1 className="text-base font-bold tracking-wider text-white uppercase">
-              Live Last 30 Mins — {config.entryTime} CST GEX Wall-Intact Desk
+              Live Last 30 Mins — 14:30–14:32 CST GEX Wall-Intact Desk
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Real-time 25–35Δ credit spread readiness backed by intact dealer GEX walls + EOD mean reversion (POS GEX + Up Day → Bear Call; NEG GEX + Down Day → Bull Put; hold to 15:00 CST cash settlement).
+            Strictly locked 10-Wide • 25–35Δ Strategy H (GEX + Day-Direction aligned, Active Wall intact) • Prime 14:30–14:32 CST (hard cutoff 14:35:00 CST) • Hold to 15:00 CST cash settlement.
           </p>
         </div>
 
@@ -247,12 +211,12 @@ export default function LiveLast30MinsPage() {
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                 : "border-slate-700 bg-[#0b111b] text-slate-300"
             }`}
-            title="Backend automatically fires 1x/day at 14:30 CST when all Strategy H gates pass"
+            title="Backend fires 1x/day in prime 14:30–14:32 CST (late grace 14:33–14:34:59 CST), strictly hard-blocked at 14:35:00 CST"
           >
             <BellRing className="h-3.5 w-3.5" />
             {liveData?.webhooks_configured
-              ? "Auto 14:30 Alert • Gmail / Webhook + Log"
-              : "Auto 14:30 Alert • Log + Chime"}
+              ? "Auto Alert 14:30–14:32 (Cutoff 14:35) • Gmail / Webhook + Log"
+              : "Auto Alert 14:30–14:32 (Cutoff 14:35) • Log + Chime"}
           </span>
           <button
             type="button"
@@ -289,17 +253,45 @@ export default function LiveLast30MinsPage() {
         </div>
       </div>
 
-      {/* Synced Strategy Preset Strip */}
-      <Last30mControlsBar config={config} onChange={updateConfig} />
+      {/* Locked Production Alert Criteria Strip (Decoupled from Historical & Simulated) */}
+      <section
+        aria-label="Locked Live Last 30 Mins alert criteria"
+        className="rounded-lg border border-emerald-500/30 bg-[#0b111b] p-3 flex flex-wrap items-center gap-2.5"
+      >
+        <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+          <Lock className="h-3 w-3" />
+          Strict Alert Criteria Locked
+        </span>
+        <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px]">
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Strike:</span>{" "}
+            <strong className="text-white">25–35Δ Strategy H</strong>{" "}
+            <span className="text-emerald-300">(GEX + Day-Dir + Wall Intact)</span>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Width:</span>{" "}
+            <strong className="text-sky-300">10-Wide Only</strong>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Entry:</span>{" "}
+            <strong className="text-amber-300">14:30–14:32 CST</strong>{" "}
+            <span className="text-rose-300">(Hard Cutoff 14:35:00 CST)</span>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Exit:</span>{" "}
+            <strong className="text-emerald-300">Hold to 15:00 CST Cash Settle</strong>
+          </span>
+        </div>
+      </section>
 
-      {/* Today's Fired 14:30 CST Automatic Alert Card */}
+      {/* Today's Fired 10-Wide Strategy H Automatic Alert Card */}
       {liveData?.triggered_alert && (
         <section className="rounded-lg border border-emerald-500/50 bg-emerald-500/10 p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BellRing className="h-4 w-4 text-emerald-300" />
               <h2 className="text-xs font-bold tracking-wider text-emerald-200 uppercase">
-                14:30 CST Alert Fired Today ({liveData.triggered_alert.session_date} •{" "}
+                10-Wide Strategy H Alert Fired Today ({liveData.triggered_alert.session_date} •{" "}
                 {liveData.triggered_alert.triggered_time_cst})
               </h2>
             </div>
@@ -330,10 +322,10 @@ export default function LiveLast30MinsPage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 font-mono-num text-xs">
-            <div className="rounded-md border border-emerald-500/35 bg-[#070b11] p-3 space-y-1">
+          <div className="rounded-md border border-emerald-500/35 bg-[#070b11] p-3 font-mono-num text-xs flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
               <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-300">
-                Primary 10-Wide Ticket
+                Strict 10-Wide Strategy H Ticket (25–35Δ • Hold to 15:00 CST Cash Settlement)
               </div>
               <div className="text-sm font-bold text-white">
                 SELL {fmtStrike(liveData.triggered_alert.primary_10w.short_strike)}
@@ -341,39 +333,18 @@ export default function LiveLast30MinsPage() {
                 {fmtStrike(liveData.triggered_alert.primary_10w.long_strike)}
                 {liveData.triggered_alert.primary_10w.right}
               </div>
-              <div className="text-slate-300">
-                Lim{" "}
-                <strong className="text-emerald-300">
-                  ${liveData.triggered_alert.primary_10w.credit_limit.toFixed(2)}
-                </strong>{" "}
-                • Nat ${liveData.triggered_alert.primary_10w.credit_natural.toFixed(2)} • Risk $
-                {liveData.triggered_alert.primary_10w.max_risk_contract.toFixed(0)} • |Δ|{" "}
-                {Math.abs(liveData.triggered_alert.primary_10w.short_delta).toFixed(2)}
-              </div>
             </div>
-
-            {liveData.triggered_alert.alt_5w && (
-              <div className="rounded-md border border-slate-700 bg-[#070b11] p-3 space-y-1">
-                <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
-                  Alternate 5-Wide Ticket
-                </div>
-                <div className="text-sm font-bold text-white">
-                  SELL {fmtStrike(liveData.triggered_alert.alt_5w.short_strike)}
-                  {liveData.triggered_alert.alt_5w.right} / BUY{" "}
-                  {fmtStrike(liveData.triggered_alert.alt_5w.long_strike)}
-                  {liveData.triggered_alert.alt_5w.right}
-                </div>
-                <div className="text-slate-300">
-                  Lim{" "}
-                  <strong className="text-emerald-300">
-                    ${liveData.triggered_alert.alt_5w.credit_limit.toFixed(2)}
-                  </strong>{" "}
-                  • Nat ${liveData.triggered_alert.alt_5w.credit_natural.toFixed(2)} • Risk $
-                  {liveData.triggered_alert.alt_5w.max_risk_contract.toFixed(0)} • |Δ|{" "}
-                  {Math.abs(liveData.triggered_alert.alt_5w.short_delta).toFixed(2)}
-                </div>
-              </div>
-            )}
+            <div className="text-slate-300">
+              Lim{" "}
+              <strong className="text-emerald-300">
+                ${liveData.triggered_alert.primary_10w.credit_limit.toFixed(2)}
+              </strong>{" "}
+              • Nat ${liveData.triggered_alert.primary_10w.credit_natural.toFixed(2)} • Risk $
+              {liveData.triggered_alert.primary_10w.max_risk_contract.toFixed(0)} • |Δ|{" "}
+              {Math.abs(liveData.triggered_alert.primary_10w.short_delta).toFixed(2)} • Wall{" "}
+              {liveData.triggered_alert.wall_level.toFixed(1)} (+
+              {liveData.triggered_alert.wall_distance_pts.toFixed(1)}p)
+            </div>
           </div>
         </section>
       )}
@@ -386,7 +357,7 @@ export default function LiveLast30MinsPage() {
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-sky-400" />
               <h2 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
-                Live {config.entryTime} CST GEX Wall-Intact Readiness Tracker
+                Live 14:30–14:32 CST GEX Wall-Intact Readiness Tracker
               </h2>
             </div>
 
@@ -586,7 +557,16 @@ export default function LiveLast30MinsPage() {
               <div className="flex items-start gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
                 <span>
-                  <strong>Preview Only (Stand Down):</strong> One or more Strategy H gates failed. Strikes below are shown for reference only — do not trade unless all gates align at {config.entryTime} CST.
+                  <strong>Preview Only (Stand Down):</strong> One or more Strategy H gates failed. Strikes below are shown for reference only — no alert will trigger unless all gates align before the 14:35:00 CST hard cutoff.
+                </span>
+              </div>
+            )}
+
+            {liveData?.readiness === "POST_WINDOW" && rec && (
+              <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                <Lock className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
+                <span>
+                  <strong>Post-Cutoff (14:35:00 CST Locked):</strong> The 14:35 CST hard cutoff has passed — zero alerts will trigger for the rest of this session.
                 </span>
               </div>
             )}
@@ -693,14 +673,6 @@ export default function LiveLast30MinsPage() {
                     </button>
                   </div>
                 </div>
-
-                {liveData?.alt_width_recommendation && (
-                  <SpreadMiniSummary
-                    label="Compare Alternate Width"
-                    cand={liveData.alt_width_recommendation}
-                    onSelectWidth={(w) => updateConfig({ wingWidth: w })}
-                  />
-                )}
               </>
             ) : (
               <div className="rounded-lg border border-slate-800 bg-[#070b11] p-6 text-center text-xs text-slate-400">

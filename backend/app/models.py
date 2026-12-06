@@ -11,6 +11,8 @@ RegimeType = Literal["MEAN_REVERSION", "TREND_VOLATILE"]
 StrategyType = Literal[
     "BULL_PUT_SPREAD",
     "BEAR_CALL_SPREAD",
+    "BEAR_PUT_DEBIT",
+    "BULL_CALL_DEBIT",
     "LONG_CALL",
     "LONG_PUT",
     "IRON_CONDOR",
@@ -1000,3 +1002,384 @@ class MiddayButterflySimResponse(BaseModel):
     final_limit_pnl: Optional[float] = None
     final_natural_pnl: Optional[float] = None
     frames: list[MiddayButterflySimFrame] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Dynamic NEG_GEX Wall-Break Debit Vertical (Live + Simulated + Historical)
+# ==============================================================================
+
+WallBreakDirection = Literal["BEAR_PUT_DEBIT", "BULL_CALL_DEBIT"]
+WallBreakSideMode = Literal["BOTH", "PUT_ONLY"]
+
+
+class WallBreakCandidate(BaseModel):
+    strategy: WallBreakDirection
+    right: Literal["P", "C"]
+    expiration: str
+    long_strike: float
+    short_strike: float
+    wing_width: float
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    long_delta: float
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    short_delta: float
+    debit_mid: float
+    debit_limit: float
+    debit_natural: float
+    spread_cost: float
+    debit_pct_of_width: float
+    max_risk_contract: float
+    max_profit_contract: float
+    reward_to_risk: float
+    breakeven: float
+    wall_level: float
+    wall_distance_pts: float
+    passes_liquidity_guard: bool = True
+    passes_debit_cap: bool = True
+    order_ticket_text: str
+
+
+class WallBreakTriggeredAlert(BaseModel):
+    alert_id: int
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    direction: WallBreakDirection
+    spot_at_trigger: float
+    wall_level: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    primary_15w: WallBreakCandidate
+    alt_10w: Optional[WallBreakCandidate] = None
+    webhook_dispatched: bool = False
+    settled_spot: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+
+
+class WallBreakLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    window_start_cst: str
+    window_end_cst: str
+    minutes_to_window: Optional[int] = None
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_neg_gex: bool
+    is_contango: bool
+    wall_broken_side: Optional[Literal["PUT_WALL", "CALL_WALL"]] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[WallBreakCandidate] = None
+    alt_width_recommendation: Optional[WallBreakCandidate] = None
+    triggered_alert: Optional[WallBreakTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class WallBreakBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    wing_width: float = Field(default=15.0, ge=5.0, le=35.0)
+    window_start_cst: str = Field(default="12:30", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="14:30", pattern=r"^\d{2}:\d{2}$")
+    side_mode: WallBreakSideMode = "BOTH"
+    require_neg_gex: bool = True
+    require_contango: bool = True
+    require_liquidity_guard: bool = True
+    max_debit_pct: float = Field(default=0.45, ge=0.20, le=0.85)
+    max_spread_cost: float = Field(default=0.60, ge=0.10, le=5.0)
+    require_fresh_break: bool = False
+    max_wall_dist_past: float = Field(default=20.0, ge=2.0, le=200.0)
+    confirm_bars: int = Field(default=1, ge=1, le=5)
+    fill_delay_minutes: int = Field(default=1, ge=0, le=5)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class WallBreakTradeRecord(BaseModel):
+    date: str
+    trigger_time_cst: str
+    fill_time_cst: str
+    strategy: WallBreakDirection
+    right: Literal["P", "C"]
+    spot_entry: float
+    settle_spot: float
+    wall_level: float
+    move_in_favor_pts: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    long_strike: float
+    short_strike: float
+    wing_width: float
+    debit_mid: float
+    debit_limit: float
+    debit_natural: float
+    spread_cost: float
+    max_risk_contract: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+    is_max_profit: bool
+
+
+class WallBreakSideStats(BaseModel):
+    trades: int
+    wins: int
+    win_rate_pct: float
+    avg_debit_limit: float
+    limit_pnl: float
+    natural_pnl: float
+    profit_factor: float
+    t_stat: float
+
+
+class WallBreakBacktestSummary(BaseModel):
+    total_days_scanned: int
+    total_trades: int
+    skipped_days: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    avg_debit_limit: float
+    avg_debit_natural: float
+    avg_max_risk_contract: float
+    total_limit_pnl: float
+    total_natural_pnl: float
+    avg_trade_limit_pnl: float
+    profit_factor: float
+    max_drawdown: float
+    t_stat: float
+    sharpe_ratio: float
+    green_months: int
+    total_months: int
+    max_consecutive_losses: int
+    bear_put: WallBreakSideStats
+    bull_call: WallBreakSideStats
+
+
+class WallBreakBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    wing_width: float
+    window_start_cst: str
+    window_end_cst: str
+    side_mode: WallBreakSideMode
+    require_neg_gex: bool
+    require_contango: bool
+    require_liquidity_guard: bool
+    require_fresh_break: bool
+    confirm_bars: int
+    fill_delay_minutes: int
+    summary: WallBreakBacktestSummary
+    quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[WallBreakTradeRecord] = Field(default_factory=list)
+
+
+class WallBreakSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    wing_width: float = Field(default=15.0, ge=5.0, le=35.0)
+    window_start_cst: str = Field(default="12:30", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="14:30", pattern=r"^\d{2}:\d{2}$")
+    start_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
+    side_mode: WallBreakSideMode = "BOTH"
+    require_neg_gex: bool = True
+    require_contango: bool = True
+    require_liquidity_guard: bool = True
+    max_debit_pct: float = Field(default=0.45, ge=0.20, le=0.85)
+    max_spread_cost: float = Field(default=0.60, ge=0.10, le=5.0)
+    require_fresh_break: bool = False
+    max_wall_dist_past: float = Field(default=20.0, ge=2.0, le=200.0)
+    confirm_bars: int = Field(default=1, ge=1, le=5)
+    fill_delay_minutes: int = Field(default=1, ge=0, le=5)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class WallBreakSimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    trigger_time_cst: str
+    entry_time_cst: str
+    entry_spot: float
+    ticket: WallBreakCandidate
+    current_mark_value: float
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_be_pts: float
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class WallBreakSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_window: Optional[int] = None
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_neg_gex: bool
+    is_contango: bool
+    wall_broken_side: Optional[Literal["PUT_WALL", "CALL_WALL"]] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[WallBreakCandidate] = None
+    alt_width_recommendation: Optional[WallBreakCandidate] = None
+    position: Optional[WallBreakSimPositionState] = None
+
+
+class WallBreakSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    wing_width: float
+    window_start_cst: str
+    window_end_cst: str
+    start_time_cst: str
+    side_mode: WallBreakSideMode
+    require_neg_gex: bool
+    require_contango: bool
+    require_liquidity_guard: bool
+    require_fresh_break: bool
+    confirm_bars: int
+    fill_delay_minutes: int
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    settle_spot: float = 0.0
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[WallBreakSimFrame] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Simulated Last 30 Mins (Minute-by-Minute Replay)
+# ==============================================================================
+
+
+class Last30mSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    delta_min: float = Field(default=0.25, ge=0.05, le=0.45)
+    delta_max: float = Field(default=0.35, ge=0.10, le=0.49)
+    entry_time_cst: str = Field(default="14:30", pattern=r"^\d{2}:\d{2}$")
+    start_time_cst: str = Field(default="14:00", pattern=r"^\d{2}:\d{2}$")
+    require_gex_alignment: bool = True
+    require_day_direction: bool = True
+    require_wall_intact: bool = True
+    require_contango: bool = False
+    anchor_to_wall: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last30mSimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    entry_spot: float
+    ticket: Last30mSpreadCandidate
+    current_mark_debit: float
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    short_strike_cushion_pts: float
+    in_profit_zone: bool
+    dist_to_be_pts: float
+    wall_intact_now: bool
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class Last30mSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_entry: Optional[int] = None
+    spot: float
+    day_open: float
+    day_change_pts: float
+    day_change_pct: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    active_wall_name: Optional[Literal["CALL_WALL", "PUT_WALL"]] = None
+    active_wall_level: float = 0.0
+    active_wall_distance_pts: float = 0.0
+    active_wall_intact: bool = True
+    bias_strategy: Optional[Last30mSpreadStrategy] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[Last30mSpreadCandidate] = None
+    alt_width_recommendation: Optional[Last30mSpreadCandidate] = None
+    position: Optional[Last30mSimPositionState] = None
+
+
+class Last30mSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    wing_width: float
+    delta_min: float
+    delta_max: float
+    entry_time_cst: str
+    start_time_cst: str
+    require_gex_alignment: bool
+    require_day_direction: bool
+    require_wall_intact: bool
+    require_contango: bool
+    anchor_to_wall: bool
+    day_open: float = 0.0
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    settle_spot: float = 0.0
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[Last30mSimFrame] = Field(default_factory=list)

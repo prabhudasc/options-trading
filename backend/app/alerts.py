@@ -188,7 +188,7 @@ class AlertDispatcher:
             title="TEST ALERT • Gmail Delivery Verified",
             message=(
                 "Your 0DTE Quant Desk Gmail alert channel is working! Live alerts "
-                "(including Last 30 Mins 14:30 CST 10-Wide & 5-Wide tickets) will be delivered here."
+                "(including Last 30 Mins 14:30–14:32 CST 10-Wide Strategy H tickets, hard cutoff 14:35 CST) will be delivered here."
             ),
             details={
                 "source_tag": "TEST_EMAIL",

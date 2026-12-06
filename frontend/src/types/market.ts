@@ -2,6 +2,8 @@ export type RegimeType = "MEAN_REVERSION" | "TREND_VOLATILE";
 export type StrategyType =
   | "BULL_PUT_SPREAD"
   | "BEAR_CALL_SPREAD"
+  | "BEAR_PUT_DEBIT"
+  | "BULL_CALL_DEBIT"
   | "LONG_CALL"
   | "LONG_PUT"
   | "IRON_CONDOR"
@@ -953,4 +955,319 @@ export interface MiddayButterflySimResponse {
   final_limit_pnl: number | null;
   final_natural_pnl: number | null;
   frames: MiddayButterflySimFrame[];
+}
+
+export type WallBreakDirection = "BEAR_PUT_DEBIT" | "BULL_CALL_DEBIT";
+export type WallBreakSideMode = "BOTH" | "PUT_ONLY";
+
+export interface WallBreakCandidate {
+  strategy: WallBreakDirection;
+  right: "P" | "C";
+  expiration: string;
+  long_strike: number;
+  short_strike: number;
+  wing_width: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  long_delta: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  short_delta: number;
+  debit_mid: number;
+  debit_limit: number;
+  debit_natural: number;
+  spread_cost: number;
+  debit_pct_of_width: number;
+  max_risk_contract: number;
+  max_profit_contract: number;
+  reward_to_risk: number;
+  breakeven: number;
+  wall_level: number;
+  wall_distance_pts: number;
+  passes_liquidity_guard: boolean;
+  passes_debit_cap: boolean;
+  order_ticket_text: string;
+}
+
+export interface WallBreakTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  direction: WallBreakDirection;
+  spot_at_trigger: number;
+  wall_level: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  primary_15w: WallBreakCandidate;
+  alt_10w: WallBreakCandidate | null;
+  webhook_dispatched: boolean;
+  settled_spot: number | null;
+  settled_limit_pnl: number | null;
+}
+
+export interface WallBreakLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  window_start_cst: string;
+  window_end_cst: string;
+  minutes_to_window: number | null;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_neg_gex: boolean;
+  is_contango: boolean;
+  wall_broken_side: "PUT_WALL" | "CALL_WALL" | null;
+  gates: Last30mGateItem[];
+  recommendation: WallBreakCandidate | null;
+  alt_width_recommendation: WallBreakCandidate | null;
+  triggered_alert?: WallBreakTriggeredAlert | null;
+  webhooks_configured?: boolean;
+}
+
+export interface WallBreakTradeRecord {
+  date: string;
+  trigger_time_cst: string;
+  fill_time_cst: string;
+  strategy: WallBreakDirection;
+  right: "P" | "C";
+  spot_entry: number;
+  settle_spot: number;
+  wall_level: number;
+  move_in_favor_pts: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  long_strike: number;
+  short_strike: number;
+  wing_width: number;
+  debit_mid: number;
+  debit_limit: number;
+  debit_natural: number;
+  spread_cost: number;
+  max_risk_contract: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+  is_max_profit: boolean;
+}
+
+export interface WallBreakSideStats {
+  trades: number;
+  wins: number;
+  win_rate_pct: number;
+  avg_debit_limit: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  profit_factor: number;
+  t_stat: number;
+}
+
+export interface WallBreakBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_debit_limit: number;
+  avg_debit_natural: number;
+  avg_max_risk_contract: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  max_drawdown: number;
+  t_stat: number;
+  sharpe_ratio: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  bear_put: WallBreakSideStats;
+  bull_call: WallBreakSideStats;
+}
+
+export interface WallBreakBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  wing_width: number;
+  window_start_cst: string;
+  window_end_cst: string;
+  side_mode: WallBreakSideMode;
+  require_neg_gex: boolean;
+  require_contango: boolean;
+  require_liquidity_guard: boolean;
+  require_fresh_break: boolean;
+  confirm_bars: number;
+  fill_delay_minutes: number;
+  summary: WallBreakBacktestSummary;
+  quarterly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: WallBreakTradeRecord[];
+}
+
+export interface WallBreakSimPositionState {
+  status: "OPEN" | "SETTLED";
+  trigger_time_cst: string;
+  entry_time_cst: string;
+  entry_spot: number;
+  ticket: WallBreakCandidate;
+  current_mark_value: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_be_pts: number;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface WallBreakSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_window: number | null;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_neg_gex: boolean;
+  is_contango: boolean;
+  wall_broken_side: "PUT_WALL" | "CALL_WALL" | null;
+  gates: Last30mGateItem[];
+  recommendation: WallBreakCandidate | null;
+  alt_width_recommendation: WallBreakCandidate | null;
+  position: WallBreakSimPositionState | null;
+}
+
+export interface WallBreakSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  wing_width: number;
+  window_start_cst: string;
+  window_end_cst: string;
+  start_time_cst: string;
+  side_mode: WallBreakSideMode;
+  require_neg_gex: boolean;
+  require_contango: boolean;
+  require_liquidity_guard: boolean;
+  require_fresh_break: boolean;
+  confirm_bars: number;
+  fill_delay_minutes: number;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  settle_spot: number;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: WallBreakSimFrame[];
+}
+
+export interface Last30mSimPositionState {
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  entry_spot: number;
+  ticket: Last30mSpreadCandidate;
+  current_mark_debit: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  short_strike_cushion_pts: number;
+  in_profit_zone: boolean;
+  dist_to_be_pts: number;
+  wall_intact_now: boolean;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface Last30mSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_entry: number | null;
+  spot: number;
+  day_open: number;
+  day_change_pts: number;
+  day_change_pct: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  active_wall_name: "CALL_WALL" | "PUT_WALL" | null;
+  active_wall_level: number;
+  active_wall_distance_pts: number;
+  active_wall_intact: boolean;
+  bias_strategy: Last30mSpreadStrategy | null;
+  gates: Last30mGateItem[];
+  recommendation: Last30mSpreadCandidate | null;
+  alt_width_recommendation: Last30mSpreadCandidate | null;
+  position: Last30mSimPositionState | null;
+}
+
+export interface Last30mSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  wing_width: number;
+  delta_min: number;
+  delta_max: number;
+  entry_time_cst: string;
+  start_time_cst: string;
+  require_gex_alignment: boolean;
+  require_day_direction: boolean;
+  require_wall_intact: boolean;
+  require_contango: boolean;
+  anchor_to_wall: boolean;
+  day_open: number;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  settle_spot: number;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: Last30mSimFrame[];
 }
