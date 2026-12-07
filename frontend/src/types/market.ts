@@ -1271,3 +1271,328 @@ export interface Last30mSimResponse {
   final_natural_pnl: number | null;
   frames: Last30mSimFrame[];
 }
+
+// ==============================================================================
+// Gamma-Flip Cross Core Scalp (45Δ, VIX >= 16, -35% SL / Trail +40% / +150% TP / 45m)
+// ==============================================================================
+
+export type GammaFlipDirection = "LONG_CALL" | "LONG_PUT";
+export type GammaFlipSideMode = "BOTH" | "CALL_ONLY" | "PUT_ONLY";
+export type GammaFlipDeltaTier = "45D_OTM" | "60D_ITM" | "30D_OTM";
+export type GammaFlipExitReason =
+  | "TRAILING_STOP"
+  | "TAKE_PROFIT"
+  | "STOP_LOSS"
+  | "TIME_STOP"
+  | "EOD_FLATTEN";
+
+export interface GammaFlipConfig {
+  window_start_cst: string;
+  window_end_cst: string;
+  min_vix: number;
+  delta_tier: GammaFlipDeltaTier;
+  max_entry_ask: number | null;
+  side_mode: GammaFlipSideMode;
+  max_spread_pct: number;
+  require_vix_gate: boolean;
+  require_liquidity_guard: boolean;
+  auto_alert_enabled: boolean;
+}
+
+export interface GammaFlipCandidate {
+  strategy: GammaFlipDirection;
+  right: "C" | "P";
+  expiration: string;
+  strike: number;
+  delta_tier: GammaFlipDeltaTier;
+  bid: number;
+  ask: number;
+  mid: number;
+  limit_entry: number;
+  spread_cost: number;
+  spread_pct: number;
+  delta: number;
+  gamma: number;
+  iv: number;
+  max_risk_contract: number;
+  limit_risk_contract: number;
+  stop_loss_price: number;
+  stop_loss_risk_contract: number;
+  trail_arm_price: number;
+  trail_floor_price: number;
+  take_profit_price: number;
+  time_stop_minutes: number;
+  breakeven: number;
+  gamma_flip_level: number;
+  dist_from_gflip_pts: number;
+  passes_liquidity_guard: boolean;
+  passes_risk_cap: boolean;
+  order_ticket_text: string;
+}
+
+export interface GammaFlipTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  direction: GammaFlipDirection;
+  spot_at_trigger: number;
+  gamma_flip_level: number;
+  net_gex: number;
+  vix: number;
+  ema9: number;
+  atr14: number;
+  mom5: number;
+  primary: GammaFlipCandidate;
+  alt_tier: GammaFlipCandidate | null;
+  webhook_dispatched: boolean;
+  status: "OPEN" | "CLOSED";
+  current_bid: number | null;
+  peak_bid: number | null;
+  trail_armed: boolean;
+  active_stop_price: number | null;
+  unrealized_pnl: number | null;
+  unrealized_roi_pct: number | null;
+  minutes_held: number;
+  minutes_remaining: number;
+  exit_alert_id: number | null;
+  exit_time_cst: string | null;
+  exit_spot: number | null;
+  exit_bid: number | null;
+  exit_reason: GammaFlipExitReason | null;
+  exit_natural_pnl: number | null;
+  exit_limit_pnl: number | null;
+  exit_roi_pct: number | null;
+  exit_webhook_dispatched: boolean;
+}
+
+export interface GammaFlipLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  window_start_cst: string;
+  window_end_cst: string;
+  minutes_to_window: number | null;
+  min_vix: number;
+  delta_tier: GammaFlipDeltaTier;
+  max_entry_ask: number | null;
+  side_mode: GammaFlipSideMode;
+  spot: number;
+  prev_close: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  prev_gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  ema9: number;
+  atr14: number;
+  mom5: number;
+  bar_body: number;
+  warmup_bars: number;
+  cross_direction: GammaFlipDirection | null;
+  gates: Last30mGateItem[];
+  recommendation: GammaFlipCandidate | null;
+  alt_tier_recommendation: GammaFlipCandidate | null;
+  triggered_alert: GammaFlipTriggeredAlert | null;
+  webhooks_configured: boolean;
+  auto_alert_enabled: boolean;
+}
+
+export interface GammaFlipTradeRecord {
+  date: string;
+  trigger_time_cst: string;
+  fill_time_cst: string;
+  exit_time_cst: string;
+  hold_minutes: number;
+  strategy: GammaFlipDirection;
+  right: "C" | "P";
+  spot_entry: number;
+  exit_spot: number;
+  gamma_flip_level: number;
+  move_in_favor_pts: number;
+  net_gex: number;
+  vix: number;
+  ema9: number;
+  atr14: number;
+  mom5: number;
+  strike: number;
+  delta: number;
+  entry_mid: number;
+  entry_limit: number;
+  entry_ask: number;
+  peak_bid: number;
+  exit_bid: number;
+  exit_reason: GammaFlipExitReason;
+  trail_armed: boolean;
+  spread_pct: number;
+  max_risk_contract: number;
+  stop_loss_risk_contract: number;
+  natural_pnl: number;
+  limit_pnl: number;
+  roi_pct: number;
+  equal_1k_pnl: number;
+  cumulative_natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+}
+
+export interface GammaFlipSideStats {
+  trades: number;
+  wins: number;
+  win_rate_pct: number;
+  avg_entry_ask: number;
+  natural_pnl: number;
+  limit_pnl: number;
+  avg_roi_pct: number;
+  profit_factor: number;
+  t_stat: number;
+}
+
+export interface GammaFlipBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_entry_ask: number;
+  median_entry_ask: number;
+  avg_entry_limit: number;
+  avg_max_risk_contract: number;
+  avg_sl_risk_contract: number;
+  avg_hold_minutes: number;
+  trailing_stops: number;
+  take_profits: number;
+  stop_losses: number;
+  time_stops: number;
+  eod_flattens: number;
+  total_natural_pnl: number;
+  total_limit_pnl: number;
+  total_equal_1k_pnl: number;
+  avg_trade_natural_pnl: number;
+  avg_roi_pct: number;
+  profit_factor: number;
+  max_drawdown: number;
+  t_stat: number;
+  sharpe_ratio: number;
+  green_months: number;
+  total_months: number;
+  profitable_years: number;
+  total_years: number;
+  max_consecutive_losses: number;
+  long_call: GammaFlipSideStats;
+  long_put: GammaFlipSideStats;
+}
+
+export interface GammaFlipBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  window_start_cst: string;
+  window_end_cst: string;
+  min_vix: number;
+  delta_tier: GammaFlipDeltaTier;
+  max_entry_ask: number | null;
+  side_mode: GammaFlipSideMode;
+  require_vix_gate: boolean;
+  require_liquidity_guard: boolean;
+  fill_delay_minutes: number;
+  summary: GammaFlipBacktestSummary;
+  yearly: Last30mPeriodPnl[];
+  quarterly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: GammaFlipTradeRecord[];
+}
+
+export interface GammaFlipSimPositionState {
+  status: "OPEN" | "CLOSED";
+  trigger_time_cst: string;
+  entry_time_cst: string;
+  entry_spot: number;
+  ticket: GammaFlipCandidate;
+  current_mark_bid: number;
+  peak_bid: number;
+  trail_armed: boolean;
+  active_stop_price: number;
+  minutes_held: number;
+  minutes_remaining: number;
+  unrealized_pnl: number;
+  unrealized_roi_pct: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_be_pts: number;
+  exit_time_cst: string | null;
+  exit_spot: number | null;
+  exit_bid: number | null;
+  exit_reason: GammaFlipExitReason | null;
+  exit_natural_pnl: number | null;
+  exit_limit_pnl: number | null;
+}
+
+export interface GammaFlipSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_window: number | null;
+  spot: number;
+  net_gex: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  ema9: number;
+  atr14: number;
+  mom5: number;
+  bar_body: number;
+  cross_direction: GammaFlipDirection | null;
+  gates: Last30mGateItem[];
+  recommendation: GammaFlipCandidate | null;
+  alt_tier_recommendation: GammaFlipCandidate | null;
+  position: GammaFlipSimPositionState | null;
+}
+
+export interface GammaFlipSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  window_start_cst: string;
+  window_end_cst: string;
+  start_time_cst: string;
+  min_vix: number;
+  delta_tier: GammaFlipDeltaTier;
+  max_entry_ask: number | null;
+  side_mode: GammaFlipSideMode;
+  require_vix_gate: boolean;
+  require_liquidity_guard: boolean;
+  fill_delay_minutes: number;
+  total_frames: number;
+  entry_frame_index: number | null;
+  exit_frame_index: number | null;
+  triggered: boolean;
+  exit_reason: GammaFlipExitReason | null;
+  exit_time_cst: string | null;
+  exit_spot: number | null;
+  hold_minutes: number | null;
+  final_natural_pnl: number | null;
+  final_limit_pnl: number | null;
+  frames: GammaFlipSimFrame[];
+}

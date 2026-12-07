@@ -129,9 +129,17 @@ function Save-RuntimePids {
 
 try {
     Write-Host "[BACKEND]  Starting FastAPI on http://127.0.0.1:$BackendPort ..." -ForegroundColor Green
-    $BackendProc = Start-Process -FilePath "uv" `
-        -ArgumentList "run", "--directory", $BackendDir, "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort" `
-        -PassThru -NoNewWindow
+    $VenvUvicorn = Join-Path $BackendDir ".venv\Scripts\uvicorn.exe"
+    if (Test-Path $VenvUvicorn) {
+        $BackendProc = Start-Process -FilePath $VenvUvicorn `
+            -WorkingDirectory $BackendDir `
+            -ArgumentList "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort" `
+            -PassThru -NoNewWindow
+    } else {
+        $BackendProc = Start-Process -FilePath "uv" `
+            -ArgumentList "run", "--directory", $BackendDir, "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort" `
+            -PassThru -NoNewWindow
+    }
     Save-RuntimePids
 
     # Wait up to 20s for backend health endpoint

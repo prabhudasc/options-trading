@@ -6,6 +6,10 @@ import type { Last30mEquityPoint } from "@/types/market";
 
 interface Last30mEquityChartProps {
   points: Last30mEquityPoint[];
+  fallbackStrategyLabel?: string;
+  limitSeriesLabel?: string;
+  naturalSeriesLabel?: string;
+  dailyTitle?: string;
 }
 
 type ViewMode = "EQUITY" | "DAILY";
@@ -18,7 +22,13 @@ function fmtUsd(val: number): string {
   return `${val >= 0 ? "+" : "-"}$${abs}`;
 }
 
-export function Last30mEquityChart({ points }: Last30mEquityChartProps) {
+export function Last30mEquityChart({
+  points,
+  fallbackStrategyLabel = "Iron Butterfly",
+  limitSeriesLabel = "Limit Credit",
+  naturalSeriesLabel = "Natural Bid/Ask",
+  dailyTitle = "Daily Trade Net P&L (Limit Credit, 1 Contract)",
+}: Last30mEquityChartProps) {
   const [mode, setMode] = useState<ViewMode>("EQUITY");
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
@@ -105,7 +115,7 @@ export function Last30mEquityChart({ points }: Last30mEquityChartProps) {
           <h3 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
             {mode === "EQUITY"
               ? "Cumulative Equity Curve (Limit vs. Brutal Natural Bid/Ask)"
-              : "Daily Trade Net P&L (Limit Credit, 1 Contract)"}
+              : dailyTitle}
           </h3>
           {last && (
             <>
@@ -164,7 +174,7 @@ export function Last30mEquityChart({ points }: Last30mEquityChartProps) {
                 : active.pt.strategy === "BULL_PUT_SPREAD"
                   ? "Bull Put"
                   : active.pt.daily_limit_pnl !== 0
-                    ? "Iron Butterfly"
+                    ? fallbackStrategyLabel
                     : "Stand Down"}
             </span>
             <span
@@ -189,10 +199,10 @@ export function Last30mEquityChart({ points }: Last30mEquityChartProps) {
           <div className="flex flex-wrap items-center gap-4 text-slate-500">
             <span>Hover curve to inspect any session.</span>
             <span className="inline-flex items-center gap-1.5 text-emerald-400">
-              <span className="h-0.5 w-3 bg-emerald-400 inline-block" /> Limit Credit
+              <span className="h-0.5 w-3 bg-emerald-400 inline-block" /> {limitSeriesLabel}
             </span>
             <span className="inline-flex items-center gap-1.5 text-sky-400">
-              <span className="h-0.5 w-3 bg-sky-400 inline-block border-t border-dashed border-sky-400" /> Natural Bid/Ask
+              <span className="h-0.5 w-3 bg-sky-400 inline-block border-t border-dashed border-sky-400" /> {naturalSeriesLabel}
             </span>
           </div>
         )}

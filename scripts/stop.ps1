@@ -70,9 +70,12 @@ $Candidates = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Wher
     $_.ProcessId -ne $PID -and
     $_.ProcessId -ne $ParentPid -and
     $_.CommandLine -and
-    $_.CommandLine.ToLowerInvariant().Contains($NormalizedRoot) -and
     (
-        $_.CommandLine -match "uvicorn\s+app\.main:app" -or
+        $_.CommandLine.ToLowerInvariant().Contains($NormalizedRoot) -or
+        ($_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().Contains($NormalizedRoot))
+    ) -and
+    (
+        $_.CommandLine -match "uvicorn(\.exe)?\s+app\.main:app" -or
         $_.CommandLine -match "next(\.js|\s+dev|\s+start|\\dist\\bin\\next)" -or
         $_.CommandLine -match "-File\s+.*start\.ps1"
     )

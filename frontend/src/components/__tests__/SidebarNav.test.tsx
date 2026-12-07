@@ -39,6 +39,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
       "last-30-mins-group",
       "midday-butterfly-group",
       "wall-break-group",
+      "gamma-flip-group",
       "replay-backtest-group",
       "execution-risk-group",
       "system",
@@ -58,6 +59,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
       "last-30-mins-group",
       "midday-butterfly-group",
       "wall-break-group",
+      "gamma-flip-group",
       "replay-backtest-group",
       "execution-risk-group",
     ]) {
@@ -91,6 +93,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(container.querySelector('[data-nav-divider-after="last-30-mins-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="midday-butterfly-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="wall-break-group"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-nav-divider-after="gamma-flip-group"]')).toBeInTheDocument();
 
     // Strategy groups collapsed by default -> child links hidden initially
     expect(screen.queryByRole("link", { name: "Live Last 30 Mins" })).not.toBeInTheDocument();
@@ -113,6 +116,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(screen.getByRole("link", { name: "Simulated Live Terminal" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Live Midday Butterfly" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Live Wall-Break" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Live Gamma-Flip Cross" })).toBeInTheDocument();
 
     // Collapse all folds all collapsible groups back
     fireEvent.click(screen.getByRole("button", { name: /Collapse all/i }));

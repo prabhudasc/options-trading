@@ -48,6 +48,21 @@ from app.midday_butterfly import (
     run_midday_butterfly_backtest,
     simulate_midday_butterfly_day,
 )
+from app.gamma_flip import (
+    SCALP_TIME_STOP_MINUTES,
+    GammaFlipLiveBarTracker,
+    _extract_0dte_chain_full,
+    _mark_option_bid,
+    evaluate_gamma_flip_live,
+    evaluate_scalp_exit_step,
+    format_gamma_flip_alert_event,
+    format_gamma_flip_exit_alert_event,
+    list_gamma_flip_simulation_dates,
+    load_gamma_flip_config,
+    run_gamma_flip_backtest,
+    save_gamma_flip_config,
+    simulate_gamma_flip_day,
+)
 from app.wall_break import (
     evaluate_wall_break_live,
     format_wall_break_alert_event,
@@ -78,6 +93,15 @@ from app.models import (
     MiddayButterflySimRequest,
     MiddayButterflySimResponse,
     MiddayButterflyTriggeredAlert,
+    GammaFlipBacktestRequest,
+    GammaFlipBacktestResponse,
+    GammaFlipConfig,
+    GammaFlipDeltaTier,
+    GammaFlipLiveResponse,
+    GammaFlipSideMode,
+    GammaFlipSimRequest,
+    GammaFlipSimResponse,
+    GammaFlipTriggeredAlert,
     WallBreakBacktestRequest,
     WallBreakBacktestResponse,
     WallBreakLiveResponse,
@@ -218,6 +242,11 @@ class EngineRuntime:
         self._butterfly_fired_dates_from_db: set[str] = set()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
         self._wall_break_fired_dates_from_db: set[str] = set()
+        self._gamma_flip_config_path = self.settings.resolved_database_path.parent / "gamma_flip_config.json"
+        self._gamma_flip_config: GammaFlipConfig = load_gamma_flip_config(self._gamma_flip_config_path)
+        self._gamma_flip_bar_tracker = GammaFlipLiveBarTracker()
+        self._gamma_flip_fired_by_date: dict[str, GammaFlipTriggeredAlert] = {}
+        self._gamma_flip_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -245,6 +274,8 @@ class EngineRuntime:
                 self._butterfly_fired_dates_from_db.add(s_date)
             elif tag == "WALL_BREAK" and s_date:
                 self._wall_break_fired_dates_from_db.add(s_date)
+            elif tag == "GAMMA_FLIP" and s_date:
+                self._gamma_flip_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -480,6 +511,7 @@ class EngineRuntime:
                 greeks_tier=self.ingestion.live_greeks_tier,
                 warmup_feed=self.ingestion.live_feed,
             )
+            await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
@@ -809,6 +841,180 @@ class EngineRuntime:
         self._wall_break_fired_by_date[cst_date_str] = triggered
         self._wall_break_fired_dates_from_db.add(cst_date_str)
         logger.info("Fired NEG_GEX Wall-Break alert for %s: %s", cst_date_str, event.title)
+
+    async def _evaluate_gamma_flip_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        """Maintain causal 1m Gamma-Flip warmup and auto-fire 1x/day Gmail/Discord/Telegram alert."""
+        t_upper = snapshot.ticker.strip().upper()
+        if t_upper != "SPX" or snapshot.chain.is_empty() or snapshot.spot <= 0.0:
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+
+        # Always keep live 1m bar warmup fresh during RTH (08:30-15:05 CST)
+        if 510 <= cur_mins <= 905:
+            gex_now = await asyncio.to_thread(compute_gex_metrics, snapshot.chain, float(snapshot.spot), 1)
+            await asyncio.to_thread(
+                self._gamma_flip_bar_tracker.seed_from_recorded_ticks,
+                t_upper,
+                cst_date_str,
+                self.settings.resolved_live_ticks_dir,
+            )
+            await asyncio.to_thread(
+                self._gamma_flip_bar_tracker.update_snapshot,
+                snapshot,
+                snap_utc,
+                net_gex=gex_now.net_gex,
+                call_wall=gex_now.call_wall,
+                put_wall=gex_now.put_wall,
+                gamma_flip=gex_now.gamma_flip,
+                expected_move=gex_now.expected_move,
+            )
+
+        existing = self._gamma_flip_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if existing.status == "OPEN":
+                _, z_chain = await asyncio.to_thread(
+                    _extract_0dte_chain_full, snapshot.chain, existing.primary.expiration
+                )
+                spot_now = round(float(snapshot.spot), 2)
+                cur_bid = _mark_option_bid(existing.primary, z_chain, spot_now)
+                try:
+                    entry_dt = datetime.fromisoformat(existing.triggered_at.replace("Z", "+00:00"))
+                    mins_held = max(0, int((snap_utc - entry_dt).total_seconds() // 60))
+                except Exception:
+                    mins_held = existing.minutes_held
+
+                prev_peak = float(existing.peak_bid if existing.peak_bid is not None else existing.primary.ask)
+                new_peak, new_armed, new_stop, exit_reason = evaluate_scalp_exit_step(
+                    entry_ask=existing.primary.ask,
+                    current_bid=cur_bid,
+                    prev_peak_bid=prev_peak,
+                    prev_trail_armed=existing.trail_armed,
+                    minutes_held=mins_held,
+                    cur_mins_cst=cur_mins,
+                )
+                rt_fee = 2.60
+                nat_pnl = round((cur_bid - existing.primary.ask) * 100.0 - rt_fee, 2)
+                lim_pnl = round((cur_bid - existing.primary.limit_entry) * 100.0 - rt_fee, 2)
+                roi_pct = round((nat_pnl / max(existing.primary.ask * 100.0, 1.0)) * 100.0, 1)
+
+                existing.current_bid = cur_bid
+                existing.peak_bid = new_peak
+                existing.trail_armed = new_armed
+                existing.active_stop_price = new_stop
+                existing.unrealized_pnl = nat_pnl
+                existing.unrealized_roi_pct = roi_pct
+                existing.minutes_held = mins_held
+                existing.minutes_remaining = max(0, SCALP_TIME_STOP_MINUTES - mins_held)
+
+                if exit_reason is not None:
+                    existing.status = "CLOSED"
+                    existing.minutes_remaining = 0
+                    existing.exit_time_cst = dt_cst.strftime("%H:%M:%S CST")
+                    existing.exit_spot = spot_now
+                    existing.exit_bid = cur_bid
+                    existing.exit_reason = exit_reason
+                    existing.exit_natural_pnl = nat_pnl
+                    existing.exit_limit_pnl = lim_pnl
+                    existing.exit_roi_pct = roi_pct
+
+                    exit_event = format_gamma_flip_exit_alert_event(
+                        existing,
+                        exit_timestamp=snap_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    )
+                    persisted_exit = await self.alerts.emit(exit_event)
+                    existing.exit_alert_id = persisted_exit.id or 0
+                    existing.exit_webhook_dispatched = self.alerts.webhooks_configured
+                    logger.info(
+                        "Closed Dealer Gamma-Flip Core Scalp for %s [%s]: %s",
+                        cst_date_str,
+                        exit_reason,
+                        exit_event.title,
+                    )
+            return
+
+        if cst_date_str in self._gamma_flip_fired_dates_from_db:
+            return
+
+        cfg = self._gamma_flip_config
+        if not cfg.auto_alert_enabled:
+            return
+
+        try:
+            sh, sm = cfg.window_start_cst.split(":", 1)
+            eh, em = cfg.window_end_cst.split(":", 1)
+            win_start_m = int(sh) * 60 + int(sm)
+            win_end_m = int(eh) * 60 + int(em)
+        except Exception:
+            win_start_m, win_end_m = 535, 660
+
+        if cur_mins < win_start_m or cur_mins > win_end_m:
+            return
+
+        live_res = await asyncio.to_thread(
+            evaluate_gamma_flip_live,
+            ticker=t_upper,
+            latest_snapshot=snapshot,
+            live_ticks_dir=self.settings.resolved_live_ticks_dir,
+            cache_dir=self.settings.resolved_cache_dir,
+            bar_tracker=self._gamma_flip_bar_tracker,
+            window_start_cst=cfg.window_start_cst,
+            window_end_cst=cfg.window_end_cst,
+            min_vix=cfg.min_vix,
+            delta_tier=cfg.delta_tier,
+            max_entry_ask=cfg.max_entry_ask,
+            side_mode=cfg.side_mode,
+            max_spread_pct=cfg.max_spread_pct,
+            require_vix_gate=cfg.require_vix_gate,
+            require_liquidity_guard=cfg.require_liquidity_guard,
+            auto_alert_enabled=cfg.auto_alert_enabled,
+        )
+        if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
+            return
+
+        event = format_gamma_flip_alert_event(live_res)
+        persisted = await self.alerts.emit(event)
+        triggered = GammaFlipTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=live_res.session_date,
+            triggered_at=live_res.timestamp,
+            triggered_time_cst=live_res.time_cst,
+            ticker=live_res.ticker,
+            direction=live_res.recommendation.strategy,
+            spot_at_trigger=live_res.spot,
+            gamma_flip_level=live_res.gamma_flip,
+            net_gex=live_res.net_gex,
+            vix=live_res.vix,
+            ema9=live_res.ema9,
+            atr14=live_res.atr14,
+            mom5=live_res.mom5,
+            primary=live_res.recommendation,
+            alt_tier=live_res.alt_tier_recommendation,
+            webhook_dispatched=self.alerts.webhooks_configured,
+            status="OPEN",
+            current_bid=live_res.recommendation.bid,
+            peak_bid=live_res.recommendation.ask,
+            trail_armed=False,
+            active_stop_price=live_res.recommendation.stop_loss_price,
+            unrealized_pnl=round((live_res.recommendation.bid - live_res.recommendation.ask) * 100.0 - 2.60, 2),
+            unrealized_roi_pct=round(
+                ((live_res.recommendation.bid - live_res.recommendation.ask) * 100.0 - 2.60)
+                / max(live_res.recommendation.ask * 100.0, 1.0)
+                * 100.0,
+                1,
+            ),
+            minutes_held=0,
+            minutes_remaining=SCALP_TIME_STOP_MINUTES,
+        )
+        self._gamma_flip_fired_by_date[cst_date_str] = triggered
+        self._gamma_flip_fired_dates_from_db.add(cst_date_str)
+        logger.info("Fired Dealer Gamma-Flip Cross alert for %s: %s", cst_date_str, event.title)
 
     async def _evaluate_open_positions(
         self,
@@ -1275,6 +1481,110 @@ def create_app(
         try:
             return await asyncio.to_thread(
                 simulate_wall_break_day,
+                req,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/gamma-flip/config", response_model=GammaFlipConfig)
+    async def get_gamma_flip_config() -> GammaFlipConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._gamma_flip_config
+
+    @app.post("/api/gamma-flip/config", response_model=GammaFlipConfig)
+    async def post_gamma_flip_config(cfg: GammaFlipConfig) -> GammaFlipConfig:
+        rt: EngineRuntime = app.state.runtime
+        saved = await asyncio.to_thread(save_gamma_flip_config, rt._gamma_flip_config_path, cfg)
+        rt._gamma_flip_config = saved
+        return saved
+
+    @app.get("/api/gamma-flip/live", response_model=GammaFlipLiveResponse)
+    async def get_gamma_flip_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        window_start_cst: Optional[str] = Query(default=None, pattern=r"^\d{2}:\d{2}$"),
+        window_end_cst: Optional[str] = Query(default=None, pattern=r"^\d{2}:\d{2}$"),
+        min_vix: Optional[float] = Query(default=None, ge=0.0, le=80.0),
+        delta_tier: Optional[GammaFlipDeltaTier] = Query(default=None),
+        max_entry_ask: Optional[float] = Query(default=None, ge=2.0, le=100.0),
+        use_saved_cap: bool = Query(default=True),
+        side_mode: Optional[GammaFlipSideMode] = Query(default=None),
+        max_spread_pct: Optional[float] = Query(default=None, ge=0.02, le=0.35),
+        require_vix_gate: Optional[bool] = Query(default=None),
+        require_liquidity_guard: Optional[bool] = Query(default=None),
+    ) -> GammaFlipLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        cfg = rt._gamma_flip_config
+        t_upper = ticker.strip().upper()
+        snap = rt.latest_snapshots.get(t_upper)
+        eff_cap = cfg.max_entry_ask if (max_entry_ask is None and use_saved_cap) else max_entry_ask
+        res = await asyncio.to_thread(
+            evaluate_gamma_flip_live,
+            ticker=t_upper,
+            latest_snapshot=snap,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            cache_dir=rt.settings.resolved_cache_dir,
+            bar_tracker=rt._gamma_flip_bar_tracker,
+            window_start_cst=window_start_cst or cfg.window_start_cst,
+            window_end_cst=window_end_cst or cfg.window_end_cst,
+            min_vix=cfg.min_vix if min_vix is None else min_vix,
+            delta_tier=delta_tier or cfg.delta_tier,
+            max_entry_ask=eff_cap,
+            side_mode=side_mode or cfg.side_mode,
+            max_spread_pct=cfg.max_spread_pct if max_spread_pct is None else max_spread_pct,
+            require_vix_gate=cfg.require_vix_gate if require_vix_gate is None else require_vix_gate,
+            require_liquidity_guard=(
+                cfg.require_liquidity_guard if require_liquidity_guard is None else require_liquidity_guard
+            ),
+            auto_alert_enabled=cfg.auto_alert_enabled,
+        )
+        triggered = rt._gamma_flip_fired_by_date.get(res.session_date)
+        return res.model_copy(
+            update={
+                "triggered_alert": triggered,
+                "webhooks_configured": rt.alerts.webhooks_configured,
+                "auto_alert_enabled": cfg.auto_alert_enabled,
+            }
+        )
+
+    @app.post("/api/gamma-flip/backtest", response_model=GammaFlipBacktestResponse)
+    async def post_gamma_flip_backtest(req: GammaFlipBacktestRequest) -> GammaFlipBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_gamma_flip_backtest,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/gamma-flip/simulate/dates")
+    async def get_gamma_flip_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(
+            list_gamma_flip_simulation_dates,
+            ticker,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": ticker.strip().upper() or "SPX",
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/gamma-flip/simulate", response_model=GammaFlipSimResponse)
+    async def post_gamma_flip_simulate(req: GammaFlipSimRequest) -> GammaFlipSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_gamma_flip_day,
                 req,
                 live_ticks_dir=rt.settings.resolved_live_ticks_dir,
                 cache_dir=rt.settings.resolved_cache_dir,

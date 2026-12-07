@@ -1383,3 +1383,369 @@ class Last30mSimResponse(BaseModel):
     final_limit_pnl: Optional[float] = None
     final_natural_pnl: Optional[float] = None
     frames: list[Last30mSimFrame] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Gamma-Flip Cross Core Scalp (45Δ, VIX >= 16, -35% SL / Trail +40% / +150% TP / 45m)
+# ==============================================================================
+
+GammaFlipDirection = Literal["LONG_CALL", "LONG_PUT"]
+GammaFlipSideMode = Literal["BOTH", "CALL_ONLY", "PUT_ONLY"]
+GammaFlipDeltaTier = Literal["45D_OTM", "60D_ITM", "30D_OTM"]
+GammaFlipExitReason = Literal["TRAILING_STOP", "TAKE_PROFIT", "STOP_LOSS", "TIME_STOP", "EOD_FLATTEN"]
+
+
+class GammaFlipConfig(BaseModel):
+    """Shared Live & Auto-Alert configuration for Dealer Gamma-Flip Cross Core Scalp."""
+
+    window_start_cst: str = Field(default="08:55", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(
+        default="11:00",
+        pattern=r"^\d{2}:\d{2}$",
+        description="Cutoff in CST (11:00 CST = Morning-Only 12:00 ET; 14:00 CST = Full-Session 15:00 ET)",
+    )
+    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    delta_tier: GammaFlipDeltaTier = "45D_OTM"
+    max_entry_ask: Optional[float] = Field(
+        default=None,
+        ge=2.0,
+        le=100.0,
+        description="Optional max option Ask cap in dollars (e.g. 15.0 = $1,500 max outlay); None = Uncapped",
+    )
+    side_mode: GammaFlipSideMode = "BOTH"
+    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    require_vix_gate: bool = True
+    require_liquidity_guard: bool = True
+    auto_alert_enabled: bool = True
+
+
+class GammaFlipCandidate(BaseModel):
+    strategy: GammaFlipDirection
+    right: Literal["C", "P"]
+    expiration: str
+    strike: float
+    delta_tier: GammaFlipDeltaTier
+    bid: float
+    ask: float
+    mid: float
+    limit_entry: float
+    spread_cost: float
+    spread_pct: float
+    delta: float
+    gamma: float
+    iv: float
+    max_risk_contract: float
+    limit_risk_contract: float
+    stop_loss_price: float
+    stop_loss_risk_contract: float
+    trail_arm_price: float
+    trail_floor_price: float
+    take_profit_price: float
+    time_stop_minutes: int = 45
+    breakeven: float
+    gamma_flip_level: float
+    dist_from_gflip_pts: float
+    passes_liquidity_guard: bool
+    passes_risk_cap: bool
+    order_ticket_text: str
+
+
+class GammaFlipTriggeredAlert(BaseModel):
+    alert_id: int
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    direction: GammaFlipDirection
+    spot_at_trigger: float
+    gamma_flip_level: float
+    net_gex: float
+    vix: float
+    ema9: float
+    atr14: float
+    mom5: float
+    primary: GammaFlipCandidate
+    alt_tier: Optional[GammaFlipCandidate] = None
+    webhook_dispatched: bool = False
+    status: Literal["OPEN", "CLOSED"] = "OPEN"
+    current_bid: Optional[float] = None
+    peak_bid: Optional[float] = None
+    trail_armed: bool = False
+    active_stop_price: Optional[float] = None
+    unrealized_pnl: Optional[float] = None
+    unrealized_roi_pct: Optional[float] = None
+    minutes_held: int = 0
+    minutes_remaining: int = 45
+    exit_alert_id: Optional[int] = None
+    exit_time_cst: Optional[str] = None
+    exit_spot: Optional[float] = None
+    exit_bid: Optional[float] = None
+    exit_reason: Optional[GammaFlipExitReason] = None
+    exit_natural_pnl: Optional[float] = None
+    exit_limit_pnl: Optional[float] = None
+    exit_roi_pct: Optional[float] = None
+    exit_webhook_dispatched: bool = False
+
+
+class GammaFlipLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    window_start_cst: str
+    window_end_cst: str
+    minutes_to_window: Optional[int] = None
+    min_vix: float
+    delta_tier: GammaFlipDeltaTier
+    max_entry_ask: Optional[float] = None
+    side_mode: GammaFlipSideMode
+    spot: float
+    prev_close: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    prev_gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    ema9: float
+    atr14: float
+    mom5: float
+    bar_body: float
+    warmup_bars: int
+    cross_direction: Optional[GammaFlipDirection] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[GammaFlipCandidate] = None
+    alt_tier_recommendation: Optional[GammaFlipCandidate] = None
+    triggered_alert: Optional[GammaFlipTriggeredAlert] = None
+    webhooks_configured: bool = False
+    auto_alert_enabled: bool = True
+
+
+class GammaFlipBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    window_start_cst: str = Field(default="08:55", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="11:00", pattern=r"^\d{2}:\d{2}$")
+    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    delta_tier: GammaFlipDeltaTier = "45D_OTM"
+    max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    side_mode: GammaFlipSideMode = "BOTH"
+    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    require_vix_gate: bool = True
+    require_liquidity_guard: bool = True
+    fill_delay_minutes: int = Field(default=0, ge=0, le=3)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class GammaFlipTradeRecord(BaseModel):
+    date: str
+    trigger_time_cst: str
+    fill_time_cst: str
+    exit_time_cst: str
+    hold_minutes: int
+    strategy: GammaFlipDirection
+    right: Literal["C", "P"]
+    spot_entry: float
+    exit_spot: float
+    gamma_flip_level: float
+    move_in_favor_pts: float
+    net_gex: float
+    vix: float
+    ema9: float
+    atr14: float
+    mom5: float
+    strike: float
+    delta: float
+    entry_mid: float
+    entry_limit: float
+    entry_ask: float
+    peak_bid: float
+    exit_bid: float
+    exit_reason: GammaFlipExitReason
+    trail_armed: bool
+    spread_pct: float
+    max_risk_contract: float
+    stop_loss_risk_contract: float
+    natural_pnl: float
+    limit_pnl: float
+    roi_pct: float
+    equal_1k_pnl: float
+    cumulative_natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+
+
+class GammaFlipSideStats(BaseModel):
+    trades: int
+    wins: int
+    win_rate_pct: float
+    avg_entry_ask: float
+    natural_pnl: float
+    limit_pnl: float
+    avg_roi_pct: float
+    profit_factor: float
+    t_stat: float
+
+
+class GammaFlipBacktestSummary(BaseModel):
+    total_days_scanned: int
+    total_trades: int
+    skipped_days: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    avg_entry_ask: float
+    median_entry_ask: float
+    avg_entry_limit: float
+    avg_max_risk_contract: float
+    avg_sl_risk_contract: float
+    avg_hold_minutes: float
+    trailing_stops: int
+    take_profits: int
+    stop_losses: int
+    time_stops: int
+    eod_flattens: int
+    total_natural_pnl: float
+    total_limit_pnl: float
+    total_equal_1k_pnl: float
+    avg_trade_natural_pnl: float
+    avg_roi_pct: float
+    profit_factor: float
+    max_drawdown: float
+    t_stat: float
+    sharpe_ratio: float
+    green_months: int
+    total_months: int
+    profitable_years: int
+    total_years: int
+    max_consecutive_losses: int
+    long_call: GammaFlipSideStats
+    long_put: GammaFlipSideStats
+
+
+class GammaFlipBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    window_start_cst: str
+    window_end_cst: str
+    min_vix: float
+    delta_tier: GammaFlipDeltaTier
+    max_entry_ask: Optional[float] = None
+    side_mode: GammaFlipSideMode
+    require_vix_gate: bool
+    require_liquidity_guard: bool
+    fill_delay_minutes: int
+    summary: GammaFlipBacktestSummary
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[GammaFlipTradeRecord] = Field(default_factory=list)
+
+
+class GammaFlipSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    window_start_cst: str = Field(default="08:55", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="11:00", pattern=r"^\d{2}:\d{2}$")
+    start_time_cst: str = Field(default="08:45", pattern=r"^\d{2}:\d{2}$")
+    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    delta_tier: GammaFlipDeltaTier = "45D_OTM"
+    max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    side_mode: GammaFlipSideMode = "BOTH"
+    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    require_vix_gate: bool = True
+    require_liquidity_guard: bool = True
+    fill_delay_minutes: int = Field(default=0, ge=0, le=3)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class GammaFlipSimPositionState(BaseModel):
+    status: Literal["OPEN", "CLOSED"]
+    trigger_time_cst: str
+    entry_time_cst: str
+    entry_spot: float
+    ticket: GammaFlipCandidate
+    current_mark_bid: float
+    peak_bid: float
+    trail_armed: bool
+    active_stop_price: float
+    minutes_held: int
+    minutes_remaining: int
+    unrealized_pnl: float
+    unrealized_roi_pct: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_be_pts: float
+    exit_time_cst: Optional[str] = None
+    exit_spot: Optional[float] = None
+    exit_bid: Optional[float] = None
+    exit_reason: Optional[GammaFlipExitReason] = None
+    exit_natural_pnl: Optional[float] = None
+    exit_limit_pnl: Optional[float] = None
+
+
+class GammaFlipSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_window: Optional[int] = None
+    spot: float
+    net_gex: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    ema9: float
+    atr14: float
+    mom5: float
+    bar_body: float
+    cross_direction: Optional[GammaFlipDirection] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[GammaFlipCandidate] = None
+    alt_tier_recommendation: Optional[GammaFlipCandidate] = None
+    position: Optional[GammaFlipSimPositionState] = None
+
+
+class GammaFlipSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    window_start_cst: str
+    window_end_cst: str
+    start_time_cst: str
+    min_vix: float
+    delta_tier: GammaFlipDeltaTier
+    max_entry_ask: Optional[float] = None
+    side_mode: GammaFlipSideMode
+    require_vix_gate: bool
+    require_liquidity_guard: bool
+    fill_delay_minutes: int
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    exit_frame_index: Optional[int] = None
+    triggered: bool = False
+    exit_reason: Optional[GammaFlipExitReason] = None
+    exit_time_cst: Optional[str] = None
+    exit_spot: Optional[float] = None
+    hold_minutes: Optional[int] = None
+    final_natural_pnl: Optional[float] = None
+    final_limit_pnl: Optional[float] = None
+    frames: list[GammaFlipSimFrame] = Field(default_factory=list)
