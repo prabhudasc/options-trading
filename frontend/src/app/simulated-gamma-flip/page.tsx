@@ -182,6 +182,9 @@ export default function SimulatedGammaFlipPage() {
             max_spread_pct: config.maxSpreadPct,
             require_vix_gate: config.requireVixGate,
             require_liquidity_guard: config.requireLiquidityGuard,
+            require_fresh_flip: config.requireFreshFlip,
+            require_strong_close: config.requireStrongClose,
+            require_wall_room: config.requireWallRoom,
             fill_delay_minutes: config.fillDelayMinutes,
           }),
         });
@@ -488,6 +491,62 @@ export default function SimulatedGammaFlipPage() {
             Locked: -35% SL • Trail +40%/20% (+15% flr) • +150% TP • 45m
           </span>
         </div>
+
+        {/* Row 3: Sniper Pack Guard Pills */}
+        <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2">
+          <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
+            Sniper Pack Guards
+          </span>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireFreshFlip: !config.requireFreshFlip })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireFreshFlip
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Fresh Flip (0 Pre-08:55)
+          </button>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireStrongClose: !config.requireStrongClose })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireStrongClose
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Strong Close (≥70%)
+          </button>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireWallRoom: !config.requireWallRoom })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireWallRoom
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Wall Room (≥0.35 EM)
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              updateConfig({
+                requireLiquidityGuard: !config.requireLiquidityGuard,
+                maxSpreadPct: 0.05,
+              })
+            }
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireLiquidityGuard
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Tight Spread (≤{Math.round(config.maxSpreadPct * 100)}%)
+          </button>
+        </div>
       </section>
 
       {error && (
@@ -726,7 +785,7 @@ export default function SimulatedGammaFlipPage() {
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-4 w-4 text-sky-400" />
                 <h3 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
-                  6 Protective Gates ({currentFrame.time_cst})
+                  8 Protective Gates — Sniper Pack ({currentFrame.time_cst})
                 </h3>
               </div>
               <div className="space-y-2">

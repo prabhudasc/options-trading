@@ -10,6 +10,8 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
+    compute_close_strength,
+    compute_wall_room,
     detect_gamma_flip_cross,
     evaluate_scalp_exit_step,
     load_gamma_flip_config,
@@ -48,7 +50,12 @@ def _make_chain_for_spot(
 
     for k in strikes:
         c_oi = 25000 if k >= gamma_flip_target else 500
+        # Concentrate peak Call Wall +30 pts above Gamma Flip & Put Wall -30 pts below so Wall Room >= 0.35 EM passes cleanly
+        if abs(k - (gamma_flip_target + 30.0)) <= 2.6:
+            c_oi = 60000
         p_oi = 25000 if k < gamma_flip_target else 500
+        if abs(k - (gamma_flip_target - 30.0)) <= 2.6:
+            p_oi = 60000
 
         c_delta = max(0.05, min(0.95, 0.50 - (k - spot) * 0.012))
         p_delta = -max(0.05, min(0.95, 0.50 + (k - spot) * 0.012))
@@ -230,6 +237,19 @@ def test_detect_gamma_flip_cross_causal_rules() -> None:
         )
         is None
     )
+
+
+def test_sniper_pack_entry_guards_unit() -> None:
+    # Strong close >= 70% passes; big rejection wick < 70% fails
+    assert compute_close_strength(high=6010.0, low=6000.0, close=6008.5, right="C") == 0.85
+    assert compute_close_strength(high=6010.0, low=6000.0, close=6005.0, right="C") == 0.50
+    assert compute_close_strength(high=6010.0, low=6000.0, close=6001.5, right="P") == 0.85
+
+    # Opposing dealer wall room >= 0.35 * EM
+    pts_ok, em_ok = compute_wall_room(spot=6000.0, call_wall=6025.0, put_wall=5975.0, expected_move=30.0, right="C")
+    assert pts_ok == 25.0 and em_ok >= 0.35
+    pts_col, em_col = compute_wall_room(spot=6000.0, call_wall=6005.0, put_wall=5975.0, expected_move=30.0, right="C")
+    assert pts_col == 5.0 and em_col < 0.35
 
 
 def test_evaluate_scalp_exit_step_all_rules() -> None:

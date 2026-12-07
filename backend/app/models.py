@@ -1413,9 +1413,12 @@ class GammaFlipConfig(BaseModel):
         description="Optional max option Ask cap in dollars (e.g. 15.0 = $1,500 max outlay); None = Uncapped",
     )
     side_mode: GammaFlipSideMode = "BOTH"
-    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
     require_vix_gate: bool = True
     require_liquidity_guard: bool = True
+    require_fresh_flip: bool = True
+    require_strong_close: bool = True
+    require_wall_room: bool = True
     auto_alert_enabled: bool = True
 
 
@@ -1517,6 +1520,13 @@ class GammaFlipLiveResponse(BaseModel):
     atr14: float
     mom5: float
     bar_body: float
+    close_strength: float = 0.0
+    wall_room_pts: float = 0.0
+    wall_room_em_ratio: float = 0.0
+    prior_crosses_before_window: int = 0
+    dist_to_gflip_pts: float = 0.0
+    pre_armed: bool = False
+    pre_armed_direction: Optional[GammaFlipDirection] = None
     warmup_bars: int
     cross_direction: Optional[GammaFlipDirection] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
@@ -1537,9 +1547,12 @@ class GammaFlipBacktestRequest(BaseModel):
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
-    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
     require_vix_gate: bool = True
     require_liquidity_guard: bool = True
+    require_fresh_flip: bool = True
+    require_strong_close: bool = True
+    require_wall_room: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1644,6 +1657,9 @@ class GammaFlipBacktestResponse(BaseModel):
     side_mode: GammaFlipSideMode
     require_vix_gate: bool
     require_liquidity_guard: bool
+    require_fresh_flip: bool = True
+    require_strong_close: bool = True
+    require_wall_room: bool = True
     fill_delay_minutes: int
     summary: GammaFlipBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1663,9 +1679,12 @@ class GammaFlipSimRequest(BaseModel):
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
-    max_spread_pct: float = Field(default=0.10, ge=0.02, le=0.35)
+    max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
     require_vix_gate: bool = True
     require_liquidity_guard: bool = True
+    require_fresh_flip: bool = True
+    require_strong_close: bool = True
+    require_wall_room: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1737,6 +1756,9 @@ class GammaFlipSimResponse(BaseModel):
     side_mode: GammaFlipSideMode
     require_vix_gate: bool
     require_liquidity_guard: bool
+    require_fresh_flip: bool = True
+    require_strong_close: bool = True
+    require_wall_room: bool = True
     fill_delay_minutes: int
     total_frames: int
     entry_frame_index: Optional[int] = None

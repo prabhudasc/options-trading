@@ -35,9 +35,12 @@ const MOCK_GF_CONFIG = {
   delta_tier: "45D_OTM",
   max_entry_ask: null,
   side_mode: "BOTH",
-  max_spread_pct: 0.1,
+  max_spread_pct: 0.05,
   require_vix_gate: true,
   require_liquidity_guard: true,
+  require_fresh_flip: true,
+  require_strong_close: true,
+  require_wall_room: true,
   auto_alert_enabled: true,
 };
 
@@ -121,6 +124,13 @@ const MOCK_GF_LIVE = {
   atr14: 4.5,
   mom5: 5.8,
   bar_body: 4.2,
+  close_strength: 0.88,
+  wall_room_pts: 37.5,
+  wall_room_em_ratio: 1.17,
+  prior_crosses_before_window: 0,
+  dist_to_gflip_pts: 4.5,
+  pre_armed: false,
+  pre_armed_direction: null,
   warmup_bars: 60,
   cross_direction: "LONG_CALL",
   gates: [
@@ -468,6 +478,43 @@ describe("GammaFlipCoreScalpSuite", () => {
 
     const stored = JSON.parse(window.localStorage.getItem(GAMMA_FLIP_STORAGE_KEY) || "{}");
     expect(stored.maxEntryAsk).toBe(15);
+
+    // Toggle Sniper Pack Fresh Flip pill -> syncs require_fresh_flip=false to backend config
+    fireEvent.click(screen.getByRole("button", { name: /Fresh Flip \(0 Pre-08:55 Crosses\)/i }));
+    await waitFor(() => {
+      const postCalls = fetchMock.mock.calls.filter(
+        ([u, init]) => String(u).includes("/api/gamma-flip/config") && init?.method === "POST"
+      );
+      const lastBody = JSON.parse(String(postCalls[postCalls.length - 1]?.[1]?.body));
+      expect(lastBody.require_fresh_flip).toBe(false);
+    });
+  });
+
+  it("displays Pre-Armed staging banner on Live when SPX approaches within 5 points of Gamma Flip", async () => {
+    const preArmedLive = {
+      ...MOCK_GF_LIVE,
+      readiness: "READY_BEFORE_WINDOW",
+      cross_direction: null,
+      triggered_alert: null,
+      pre_armed: true,
+      pre_armed_direction: "LONG_CALL",
+      dist_to_gflip_pts: -2.4,
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/gamma-flip/config")) {
+        return new Response(JSON.stringify(MOCK_GF_CONFIG), { status: 200 });
+      }
+      return new Response(JSON.stringify(preArmedLive), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<LiveGammaFlipPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/PRE-ARMED \(SPX 2\.4p FROM GAMMA FLIP\)/i)).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: /Stage \/ Copy Ticket/i })).toBeInTheDocument();
   });
 
   it("runs Simulated Core Scalp replay and lets trader jump directly to Trailing Stop exit", async () => {

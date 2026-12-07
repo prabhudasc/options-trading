@@ -20,6 +20,9 @@ export interface GammaFlipUiConfig {
   maxSpreadPct: number;
   requireVixGate: boolean;
   requireLiquidityGuard: boolean;
+  requireFreshFlip: boolean;
+  requireStrongClose: boolean;
+  requireWallRoom: boolean;
   autoAlertEnabled: boolean;
   fillDelayMinutes: number;
 }
@@ -31,14 +34,17 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   deltaTier: "45D_OTM",
   maxEntryAsk: null,
   sideMode: "BOTH",
-  maxSpreadPct: 0.1,
+  maxSpreadPct: 0.05,
   requireVixGate: true,
   requireLiquidityGuard: true,
+  requireFreshFlip: true,
+  requireStrongClose: true,
+  requireWallRoom: true,
   autoAlertEnabled: true,
   fillDelayMinutes: 0,
 };
 
-export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v1";
+export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v2";
 
 export const GAMMA_FLIP_WINDOWS = [
   {
@@ -73,7 +79,7 @@ export const GAMMA_FLIP_WINDOWS = [
 
 export const GAMMA_FLIP_RISK_CAPS: Array<{ value: number | null; label: string }> = [
   { value: null, label: "Uncapped (Core)" },
-  { value: 15, label: "$15 Cap ($1,500 Max • 5/5 Yrs)" },
+  { value: 15, label: "$15 Cap (~$525 SL Risk)" },
   { value: 20, label: "$20 Cap" },
   { value: 25, label: "$25 Cap" },
 ];
@@ -95,6 +101,9 @@ function toApiConfig(cfg: GammaFlipUiConfig): ApiGammaFlipConfig {
     max_spread_pct: cfg.maxSpreadPct,
     require_vix_gate: cfg.requireVixGate,
     require_liquidity_guard: cfg.requireLiquidityGuard,
+    require_fresh_flip: cfg.requireFreshFlip,
+    require_strong_close: cfg.requireStrongClose,
+    require_wall_room: cfg.requireWallRoom,
     auto_alert_enabled: cfg.autoAlertEnabled,
   };
 }
@@ -107,10 +116,16 @@ function fromApiConfig(api: ApiGammaFlipConfig, prevFillDelay = 0): GammaFlipUiC
     deltaTier: api.delta_tier || "45D_OTM",
     maxEntryAsk: typeof api.max_entry_ask === "number" ? api.max_entry_ask : null,
     sideMode: api.side_mode || "BOTH",
-    maxSpreadPct: typeof api.max_spread_pct === "number" ? api.max_spread_pct : 0.1,
+    maxSpreadPct: typeof api.max_spread_pct === "number" ? api.max_spread_pct : 0.05,
     requireVixGate: typeof api.require_vix_gate === "boolean" ? api.require_vix_gate : true,
     requireLiquidityGuard:
       typeof api.require_liquidity_guard === "boolean" ? api.require_liquidity_guard : true,
+    requireFreshFlip:
+      typeof api.require_fresh_flip === "boolean" ? api.require_fresh_flip : true,
+    requireStrongClose:
+      typeof api.require_strong_close === "boolean" ? api.require_strong_close : true,
+    requireWallRoom:
+      typeof api.require_wall_room === "boolean" ? api.require_wall_room : true,
     autoAlertEnabled:
       typeof api.auto_alert_enabled === "boolean" ? api.auto_alert_enabled : true,
     fillDelayMinutes: prevFillDelay,
@@ -160,6 +175,18 @@ function readStoredConfig(): GammaFlipUiConfig {
         typeof parsed.requireLiquidityGuard === "boolean"
           ? parsed.requireLiquidityGuard
           : DEFAULT_GAMMA_FLIP_CONFIG.requireLiquidityGuard,
+      requireFreshFlip:
+        typeof parsed.requireFreshFlip === "boolean"
+          ? parsed.requireFreshFlip
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireFreshFlip,
+      requireStrongClose:
+        typeof parsed.requireStrongClose === "boolean"
+          ? parsed.requireStrongClose
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireStrongClose,
+      requireWallRoom:
+        typeof parsed.requireWallRoom === "boolean"
+          ? parsed.requireWallRoom
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireWallRoom,
       autoAlertEnabled:
         typeof parsed.autoAlertEnabled === "boolean"
           ? parsed.autoAlertEnabled
@@ -187,7 +214,6 @@ export function useGammaFlipConfig(options?: { syncWithBackend?: boolean }): {
   const [savedToast, setSavedToast] = useState<boolean>(false);
   const [backendSyncError, setBackendSyncError] = useState<string | null>(null);
 
-  // When mounted on Live page, hydrate from persisted backend alert config so UI & Gmail alerts match 100%
   useEffect(() => {
     if (!syncWithBackend) return;
     let active = true;
@@ -344,7 +370,7 @@ export function GammaFlipControlsBar({
         </div>
       </div>
 
-      {/* Row 2: Delta Tier, VIX Floor, Side Mode, Execution Tuning & Protective Gates */}
+      {/* Row 2: Delta Tier, VIX Floor, Side Mode, Execution Tuning & Auto-Alert */}
       <div className="flex flex-wrap items-center gap-3 border-t border-slate-800/80 pt-2">
         <div className="flex items-center gap-1.5">
           <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -403,18 +429,6 @@ export function GammaFlipControlsBar({
           </select>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onChange({ requireLiquidityGuard: !config.requireLiquidityGuard })}
-          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
-            config.requireLiquidityGuard
-              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
-              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          Spread ≤10% Mid Guard
-        </button>
-
         {showExecutionTuning && (
           <div className="flex items-center gap-1.5 ml-auto">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
@@ -461,6 +475,62 @@ export function GammaFlipControlsBar({
             ) : null}
           </div>
         )}
+      </div>
+
+      {/* Row 3: Sniper Pack Toggleable Pitfall-Avoidance Guard Pills (Default ALL ON) */}
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2">
+        <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
+          Sniper Pack Guards
+        </span>
+        <button
+          type="button"
+          onClick={() => onChange({ requireFreshFlip: !config.requireFreshFlip })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireFreshFlip
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Fresh Flip (0 Pre-08:55 Crosses)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ requireStrongClose: !config.requireStrongClose })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireStrongClose
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Strong Close (≥70% Bar)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ requireWallRoom: !config.requireWallRoom })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireWallRoom
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Wall Room (≥0.35 EM)
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            onChange({
+              requireLiquidityGuard: !config.requireLiquidityGuard,
+              maxSpreadPct: 0.05,
+            })
+          }
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireLiquidityGuard
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Tight Spread (≤{Math.round(config.maxSpreadPct * 100)}% Mid)
+        </button>
       </div>
     </section>
   );

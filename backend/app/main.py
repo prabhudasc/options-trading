@@ -973,6 +973,9 @@ class EngineRuntime:
             max_spread_pct=cfg.max_spread_pct,
             require_vix_gate=cfg.require_vix_gate,
             require_liquidity_guard=cfg.require_liquidity_guard,
+            require_fresh_flip=cfg.require_fresh_flip,
+            require_strong_close=cfg.require_strong_close,
+            require_wall_room=cfg.require_wall_room,
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
@@ -1515,6 +1518,9 @@ def create_app(
         max_spread_pct: Optional[float] = Query(default=None, ge=0.02, le=0.35),
         require_vix_gate: Optional[bool] = Query(default=None),
         require_liquidity_guard: Optional[bool] = Query(default=None),
+        require_fresh_flip: Optional[bool] = Query(default=None),
+        require_strong_close: Optional[bool] = Query(default=None),
+        require_wall_room: Optional[bool] = Query(default=None),
     ) -> GammaFlipLiveResponse:
         rt: EngineRuntime = app.state.runtime
         cfg = rt._gamma_flip_config
@@ -1539,6 +1545,9 @@ def create_app(
             require_liquidity_guard=(
                 cfg.require_liquidity_guard if require_liquidity_guard is None else require_liquidity_guard
             ),
+            require_fresh_flip=cfg.require_fresh_flip if require_fresh_flip is None else require_fresh_flip,
+            require_strong_close=cfg.require_strong_close if require_strong_close is None else require_strong_close,
+            require_wall_room=cfg.require_wall_room if require_wall_room is None else require_wall_room,
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
         triggered = rt._gamma_flip_fired_by_date.get(res.session_date)

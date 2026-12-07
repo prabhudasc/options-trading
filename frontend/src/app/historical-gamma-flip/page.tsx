@@ -106,6 +106,9 @@ export default function HistoricalGammaFlipPage() {
             max_spread_pct: config.maxSpreadPct,
             require_vix_gate: config.requireVixGate,
             require_liquidity_guard: config.requireLiquidityGuard,
+            require_fresh_flip: config.requireFreshFlip,
+            require_strong_close: config.requireStrongClose,
+            require_wall_room: config.requireWallRoom,
             fill_delay_minutes: config.fillDelayMinutes,
           }),
         });

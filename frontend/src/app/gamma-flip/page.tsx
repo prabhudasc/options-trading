@@ -97,6 +97,33 @@ function playGammaFlipChime(): void {
   }
 }
 
+function playPreArmedChime(): void {
+  if (typeof window === "undefined") return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    [440.0, 554.37].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.14);
+      gain.gain.exponentialRampToValueAtTime(0.1, now + idx * 0.14 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 0.24);
+    });
+  } catch {
+    // Ignore autoplay restrictions
+  }
+}
+
 function gateIcon(status: Last30mGateStatus) {
   if (status === "PASS") return <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />;
   if (status === "FAIL") return <XCircle className="h-4 w-4 text-rose-400 shrink-0" />;
@@ -154,6 +181,7 @@ export default function LiveGammaFlipPage() {
   const [copiedTicket, setCopiedTicket] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const chimedSessionRef = useRef<string | null>(null);
+  const preArmChimedRef = useRef<string | null>(null);
 
   const fetchLive = useCallback(async () => {
     setLiveError(null);
@@ -167,6 +195,9 @@ export default function LiveGammaFlipPage() {
       max_spread_pct: String(config.maxSpreadPct),
       require_vix_gate: String(config.requireVixGate),
       require_liquidity_guard: String(config.requireLiquidityGuard),
+      require_fresh_flip: String(config.requireFreshFlip),
+      require_strong_close: String(config.requireStrongClose),
+      require_wall_room: String(config.requireWallRoom),
       use_saved_cap: "false",
     });
     if (config.maxEntryAsk != null) {
@@ -206,6 +237,17 @@ export default function LiveGammaFlipPage() {
     if (chimedSessionRef.current !== key) {
       chimedSessionRef.current = key;
       playGammaFlipChime();
+    }
+  }, [soundEnabled, liveData]);
+
+  // Soft 2-note pre-alert chime when SPX enters <=5 pts of Gamma Flip with all Sniper Pack guards green
+  useEffect(() => {
+    if (!soundEnabled || !liveData || liveData.source !== "LIVE_FEED") return;
+    if (!liveData.pre_armed || liveData.triggered_alert) return;
+    const key = `${liveData.session_date}:${liveData.pre_armed_direction ?? "PRE"}`;
+    if (preArmChimedRef.current !== key) {
+      preArmChimedRef.current = key;
+      playPreArmedChime();
     }
   }, [soundEnabled, liveData]);
 
@@ -326,6 +368,37 @@ export default function LiveGammaFlipPage() {
         savedToast={savedToast}
         backendSyncError={backendSyncError}
       />
+
+      {/* Pre-Armed Heads-Up Banner (<= 5 pts to Gamma Flip, UI + Soft Chime Only) */}
+      {liveData?.pre_armed && !trig && liveData.recommendation && (
+        <section className="rounded-lg border border-amber-400/60 bg-amber-500/12 p-3.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex h-2.5 w-2.5 rounded-full bg-amber-400 animate-pulse" />
+              <h2 className="text-xs font-bold tracking-wider text-amber-200 uppercase">
+                PRE-ARMED (SPX {Math.abs(liveData.dist_to_gflip_pts).toFixed(1)}p FROM GAMMA FLIP) — STAGE{" "}
+                {liveData.pre_armed_direction === "LONG_CALL" ? "LONG CALL" : "LONG PUT"} NOW
+              </h2>
+            </div>
+            <div className="flex items-center gap-2">
+              <span className="rounded border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono-num text-[10px] font-bold text-amber-200">
+                UI Heads-Up Only • Gmail Fires on Bar Close
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleCopyTicket()}
+                className="inline-flex items-center gap-1 rounded border border-amber-400/50 bg-amber-500/20 px-2.5 py-1 text-[11px] font-bold text-amber-100 hover:bg-amber-500/30"
+              >
+                {copiedTicket ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                Stage / Copy Ticket
+              </button>
+            </div>
+          </div>
+          <div className="rounded border border-amber-500/30 bg-[#070b11] px-3 py-2 font-mono-num text-xs text-amber-100">
+            {liveData.recommendation.order_ticket_text}
+          </div>
+        </section>
+      )}
 
       {/* Full Live Scalp Monitor Banner (Active OPEN or Realized CLOSED Position) */}
       {trig && (
@@ -625,7 +698,7 @@ export default function LiveGammaFlipPage() {
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-sky-400" />
                   <h2 className="text-xs font-bold tracking-wider text-slate-200 uppercase">
-                    6 Protective Gates — Dealer Gamma-Flip Core Scalp
+                    8 Protective Gates — Sniper Pack + Core Scalp
                   </h2>
                 </div>
                 <span className="font-mono-num text-[10px] text-slate-400">

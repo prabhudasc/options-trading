@@ -1296,6 +1296,9 @@ export interface GammaFlipConfig {
   max_spread_pct: number;
   require_vix_gate: boolean;
   require_liquidity_guard: boolean;
+  require_fresh_flip: boolean;
+  require_strong_close: boolean;
+  require_wall_room: boolean;
   auto_alert_enabled: boolean;
 }
 
@@ -1397,6 +1400,13 @@ export interface GammaFlipLiveResponse {
   atr14: number;
   mom5: number;
   bar_body: number;
+  close_strength: number;
+  wall_room_pts: number;
+  wall_room_em_ratio: number;
+  prior_crosses_before_window: number;
+  dist_to_gflip_pts: number;
+  pre_armed: boolean;
+  pre_armed_direction: GammaFlipDirection | null;
   warmup_bars: number;
   cross_direction: GammaFlipDirection | null;
   gates: Last30mGateItem[];
@@ -1507,6 +1517,9 @@ export interface GammaFlipBacktestResponse {
   side_mode: GammaFlipSideMode;
   require_vix_gate: boolean;
   require_liquidity_guard: boolean;
+  require_fresh_flip: boolean;
+  require_strong_close: boolean;
+  require_wall_room: boolean;
   fill_delay_minutes: number;
   summary: GammaFlipBacktestSummary;
   yearly: Last30mPeriodPnl[];
@@ -1583,6 +1596,9 @@ export interface GammaFlipSimResponse {
   side_mode: GammaFlipSideMode;
   require_vix_gate: boolean;
   require_liquidity_guard: boolean;
+  require_fresh_flip: boolean;
+  require_strong_close: boolean;
+  require_wall_room: boolean;
   fill_delay_minutes: number;
   total_frames: number;
   entry_frame_index: number | null;
