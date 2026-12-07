@@ -316,7 +316,7 @@ export default function SimulatedMiddayButterflyPage() {
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            1:1 replay of the locked Live Midday Butterfly playbook (20-Wide ATM, POS_GEX + Contango, 12:00–12:15 CST window, hold to 15:00 CST European cash settlement).
+            1:1 replay of the locked Live Midday Butterfly playbook (20-Wide ATM, POS_GEX ≥ +$1.0B + Contango, 12:00–12:15 CST window, hold to 15:00 CST European cash settlement).
           </p>
         </div>
 
@@ -789,7 +789,11 @@ export default function SimulatedMiddayButterflyPage() {
                     <div className="text-[10px] text-slate-500 uppercase">Net GEX</div>
                     <div
                       className={`mt-0.5 text-sm font-bold ${
-                        currentFrame.net_gex > 0 ? "text-emerald-400" : "text-rose-400"
+                        currentFrame.is_pos_gex
+                          ? "text-emerald-400"
+                          : currentFrame.net_gex > 0
+                            ? "text-amber-400"
+                            : "text-rose-400"
                       }`}
                     >
                       {fmtGex(currentFrame.net_gex)}

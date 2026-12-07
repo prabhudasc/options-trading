@@ -190,7 +190,7 @@ export default function HistoricalMiddayButterflyPage() {
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Gates:</span>{" "}
-                <strong className="text-emerald-300">POS_GEX + Contango</strong>
+                <strong className="text-emerald-300">POS_GEX (≥ +$1.0B) + Contango</strong>
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Entry:</span>{" "}

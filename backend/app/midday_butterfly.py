@@ -45,6 +45,7 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 # Strictly enforced Midday Butterfly production playbook (CST / America/Chicago)
 BUTTERFLY_STRICT_WING_WIDTH = 20.0
 BUTTERFLY_STRICT_ENTRY_TIME_CST = "12:00"
+BUTTERFLY_MIN_POS_GEX = 1_000_000_000.0           # +$1.0B minimum dealer gamma pin buffer (avoids $0–$1B knife-edge flips)
 BUTTERFLY_WINDOW_START_SECS = 12 * 3600           # 12:00:00 CST inclusive
 BUTTERFLY_HARD_CUTOFF_SECS = 12 * 3600 + 15 * 60  # 12:15:00 CST exclusive -> 12:00:00–12:14:59 CST
 BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash settlement
@@ -74,7 +75,7 @@ def evaluate_midday_butterfly_gates(
     require_contango: bool = True,
 ) -> dict[str, bool]:
     """Single-source-of-truth Midday Butterfly structural gate evaluator shared by Live, Historical, and Simulated."""
-    is_pos_gex = net_gex > 0.0
+    is_pos_gex = net_gex >= BUTTERFLY_MIN_POS_GEX
     is_contango = vix1d < vix
     gex_ok = is_pos_gex or (not require_pos_gex)
     contango_ok = is_contango or (not require_contango)
@@ -213,8 +214,8 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         raise ValueError("format_midday_butterfly_alert_event requires an actionable candidate")
     if abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6:
         raise ValueError(f"Midday Butterfly alerts require strictly 20-Wide spreads (got {rec.wing_width}).")
-    if live_res.net_gex <= 0.0 or not live_res.is_contango:
-        raise ValueError("Midday Butterfly alerts strictly require POS_GEX (> $0) and Contango (VIX1D < VIX).")
+    if live_res.net_gex < BUTTERFLY_MIN_POS_GEX or not live_res.is_contango:
+        raise ValueError("Midday Butterfly alerts strictly require POS_GEX (>= +$1.0B) and Contango (VIX1D < VIX).")
 
     ts_utc = datetime.fromisoformat(live_res.timestamp.replace("Z", "+00:00"))
     if ts_utc.tzinfo is None:
@@ -510,13 +511,25 @@ def evaluate_midday_butterfly_live(
     gex_ok = gates_eval["gex_ok"]
     g_gex = Last30mGateItem(
         key="gex",
-        label="Positive Dealer Gamma",
+        label="Positive Dealer Gamma (≥ +$1.0B)",
         status="PASS" if gex_ok else "FAIL",
-        value="FLAT ($0)" if net_gex == 0.0 else f"{'POS GEX' if is_pos_gex else 'NEG GEX'} ({_fmt_gex(net_gex)})",
-        detail=(
-            "Long-gamma dealers dampen afternoon moves and pin SPX near midday price (59.5% WR)."
+        value=(
+            f"POS GEX ({_fmt_gex(net_gex)})"
             if is_pos_gex
-            else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX > $0 — stands down."
+            else (
+                f"THIN GEX ({_fmt_gex(net_gex)} < +$1.0B)"
+                if net_gex > 0.0
+                else ("FLAT ($0)" if net_gex == 0.0 else f"NEG GEX ({_fmt_gex(net_gex)})")
+            )
+        ),
+        detail=(
+            "Strong long-gamma dealer pin (≥ +$1.0B) dampens afternoon moves and pins SPX near midday price."
+            if is_pos_gex
+            else (
+                "THIN GAMMA BUFFER: Net GEX is below +$1.0B knife-edge floor — stands down to avoid gamma-flip breakdowns."
+                if net_gex > 0.0
+                else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX ≥ +$1.0B — stands down."
+            )
         ),
     )
 
@@ -1358,13 +1371,25 @@ def simulate_midday_butterfly_day(
         gex_ok = gates_eval["gex_ok"]
         g_gex = Last30mGateItem(
             key="gex",
-            label="Positive Dealer Gamma",
+            label="Positive Dealer Gamma (≥ +$1.0B)",
             status="PASS" if gex_ok else "FAIL",
-            value="FLAT ($0)" if net_gex == 0.0 else f"{'POS GEX' if is_pos else 'NEG GEX'} ({_fmt_gex(net_gex)})",
-            detail=(
-                "Long-gamma dealers dampen afternoon moves and pin SPX near midday price."
+            value=(
+                f"POS GEX ({_fmt_gex(net_gex)})"
                 if is_pos
-                else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX > $0 — stands down."
+                else (
+                    f"THIN GEX ({_fmt_gex(net_gex)} < +$1.0B)"
+                    if net_gex > 0.0
+                    else ("FLAT ($0)" if net_gex == 0.0 else f"NEG GEX ({_fmt_gex(net_gex)})")
+                )
+            ),
+            detail=(
+                "Strong long-gamma dealer pin (≥ +$1.0B) dampens afternoon moves and pins SPX near midday price."
+                if is_pos
+                else (
+                    "THIN GAMMA BUFFER: Net GEX is below +$1.0B knife-edge floor — stands down to avoid gamma-flip breakdowns."
+                    if net_gex > 0.0
+                    else "NON-POSITIVE GAMMA: Butterfly strictly requires Net GEX ≥ +$1.0B — stands down."
+                )
             ),
         )
 

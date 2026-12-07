@@ -584,3 +584,43 @@ async def test_midday_butterfly_strict_1215_cutoff_research_bounds_and_3way_pari
         assert sbody["require_pos_gex"] is True
         assert sbody["require_contango"] is True
         assert sbody["final_limit_pnl"] == tr.limit_pnl
+
+
+def test_midday_butterfly_thin_pos_gex_below_1b_stands_down(tmp_path: Path) -> None:
+    """Knife-edge positive GEX ($0 < Net GEX < +$1.0B) must stand down and block alert formatting."""
+    import pytest
+    from app.midday_butterfly import BUTTERFLY_MIN_POS_GEX, evaluate_midday_butterfly_gates
+
+    # Direct gate boundary verification
+    assert evaluate_midday_butterfly_gates(net_gex=999_999_999.0, vix=18.0, vix1d=12.0)["is_pos_gex"] is False
+    assert evaluate_midday_butterfly_gates(net_gex=BUTTERFLY_MIN_POS_GEX, vix=18.0, vix1d=12.0)["is_pos_gex"] is True
+
+    # Build a synthetic chain whose net GEX is positive (~+$0.4B) but strictly below +$1.0B
+    thin_chain = _build_butterfly_chain(6000.0, pos_gex=True).with_columns(
+        pl.when(pl.col("right") == "C").then(pl.lit(560)).otherwise(pl.lit(500)).alias("open_interest")
+    )
+    ts_1205 = datetime(2026, 12, 7, 18, 5, 0, tzinfo=timezone.utc)
+    snap_thin = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=ts_1205,
+        spot=6000.0,
+        vix=17.0,
+        vix1d=12.0,
+        chain=thin_chain,
+    )
+    res_thin = evaluate_midday_butterfly_live(
+        ticker="SPX",
+        latest_snapshot=snap_thin,
+        live_ticks_dir=tmp_path / "ticks",
+        cache_dir=tmp_path / "cache",
+        wing_width=20.0,
+        entry_time_cst="12:00",
+    )
+    assert 0.0 < res_thin.net_gex < BUTTERFLY_MIN_POS_GEX
+    assert res_thin.is_pos_gex is False
+    assert res_thin.readiness == "STAND_DOWN"
+    gex_gate = next(g for g in res_thin.gates if g.key == "gex")
+    assert gex_gate.status == "FAIL"
+    assert "THIN GEX" in gex_gate.value
+    with pytest.raises(ValueError, match="\\+\\$1\\.0B"):
+        format_midday_butterfly_alert_event(res_thin)

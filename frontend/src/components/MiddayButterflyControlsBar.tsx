@@ -148,7 +148,7 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
               : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
           }`}
         >
-          POS_GEX Only
+          POS_GEX ≥ +$1.0B
         </button>
         <button
           type="button"

@@ -37,6 +37,7 @@ from app.last30m import (
 )
 from app.midday_butterfly import (
     BUTTERFLY_HARD_CUTOFF_SECS,
+    BUTTERFLY_MIN_POS_GEX,
     BUTTERFLY_SETTLE_SECS,
     BUTTERFLY_STRICT_ENTRY_TIME_CST,
     BUTTERFLY_STRICT_WING_WIDTH,
@@ -744,7 +745,7 @@ class EngineRuntime:
         if (
             live_res.readiness != "ACTIONABLE"
             or rec is None
-            or live_res.net_gex <= 0.0
+            or live_res.net_gex < BUTTERFLY_MIN_POS_GEX
             or not live_res.is_contango
             or abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6
         ):

@@ -196,7 +196,7 @@ export default function LiveMiddayButterflyPage() {
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Strictly locked 20-Wide ATM Iron Butterfly (tie ↑) • POS_GEX (&gt; $0) + Contango (VIX1D &lt; VIX) • Entry 12:00–12:15 CST (hard cutoff 12:15:00 CST) • Hold to 15:00 CST cash settlement.
+            Strictly locked 20-Wide ATM Iron Butterfly (tie ↑) • POS_GEX (≥ +$1.0B) + Contango (VIX1D &lt; VIX) • Entry 12:00–12:15 CST (hard cutoff 12:15:00 CST) • Hold to 15:00 CST cash settlement.
           </p>
         </div>
 
@@ -412,7 +412,11 @@ export default function LiveMiddayButterflyPage() {
                 <div className="text-[10px] text-slate-500 uppercase">Net GEX</div>
                 <div
                   className={`mt-0.5 text-sm font-bold ${
-                    liveData.net_gex > 0 ? "text-emerald-400" : "text-rose-400"
+                    liveData.is_pos_gex
+                      ? "text-emerald-400"
+                      : liveData.net_gex > 0
+                        ? "text-amber-400"
+                        : "text-rose-400"
                   }`}
                 >
                   {fmtGex(liveData.net_gex)}
