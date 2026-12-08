@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -543,6 +544,12 @@ def _load_latest_wall_break_fallback(
             if day_data is None or not day_data["snaps"]:
                 continue
             snap = min(day_data["snaps"], key=lambda s: abs(s["mins"] - target_mins))
+            z_ch = snap["z_chain"]
+            if not z_ch or (not z_ch.get("C") and not z_ch.get("P")):
+                cp = cache_dir / f"{t_upper}_{d_str}_1m" / "chains.parquet"
+                if cp.exists():
+                    sub_df = pl.scan_parquet(cp).filter(pl.col("bar_epoch") == int(snap["ep"])).collect()
+                    _, z_ch = _extract_0dte_chain_dict(sub_df)
             return {
                 "source": "THETADATA_CACHE",
                 "session_date": d_str,
@@ -556,7 +563,7 @@ def _load_latest_wall_break_fallback(
                 "gamma_flip": snap["gf"],
                 "expected_move": snap["em"],
                 "expiration": day_data["min_exp"],
-                "z_chain": snap["z_chain"],
+                "z_chain": z_ch,
             }
     return None
 
@@ -818,7 +825,7 @@ def _load_cached_day_wall_break(
     date_str: str,
     cache_dir: Path,
 ) -> Optional[dict[str, Any]]:
-    """Load and cache 1-minute afternoon slices (11:30..15:00 CST) for fast Wall-Break backtest."""
+    """Load and cache 1-minute afternoon slices (11:30..15:00 CST) with versioned on-disk index."""
     cache_key = (str(cache_dir.resolve()), ticker, date_str)
     with _WB_CACHE_LOCK:
         cached = _WB_DAY_CACHE.get(cache_key)
@@ -830,6 +837,62 @@ def _load_cached_day_wall_break(
     cp = day_dir / "chains.parquet"
     if not (bp.exists() and cp.exists()):
         return None
+
+    bp_mtime = bp.stat().st_mtime_ns
+    cp_mtime = cp.stat().st_mtime_ns
+    index_dir = cache_dir / ".wall_break_index_v1"
+    index_path = index_dir / f"{ticker}_{date_str}.json"
+
+    # 1. Fast path: load tiny versioned on-disk index (auto-invalidated if Parquet changes)
+    if index_path.exists():
+        try:
+            raw_idx = json.loads(index_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(raw_idx, dict)
+                and raw_idx.get("v") == 1
+                and raw_idx.get("bp_mtime") == bp_mtime
+                and raw_idx.get("cp_mtime") == cp_mtime
+            ):
+                if raw_idx.get("empty"):
+                    return None
+                z_raw = raw_idx.get("z_chains") or {}
+                z_by_ep: dict[int, dict[str, dict[float, tuple[float, float, float, float]]]] = {}
+                for ep_s, sides in z_raw.items():
+                    ep_i = int(ep_s)
+                    c_map = {float(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in sides.get("C", ())}
+                    p_map = {float(r[0]): (float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in sides.get("P", ())}
+                    z_by_ep[ep_i] = {"C": c_map, "P": p_map}
+                empty_chain: dict[str, dict[float, tuple[float, float, float, float]]] = {"C": {}, "P": {}}
+                snaps_re: list[dict[str, Any]] = []
+                for row in raw_idx.get("snaps", ()):
+                    ep_i = int(row[0])
+                    snaps_re.append(
+                        {
+                            "ep": ep_i,
+                            "mins": int(row[1]),
+                            "time_cst": str(row[2]),
+                            "spot": float(row[3]),
+                            "vix": float(row[4]),
+                            "vix1d": float(row[5]),
+                            "net_gex": float(row[6]),
+                            "cw": float(row[7]),
+                            "pw": float(row[8]),
+                            "gf": float(row[9]),
+                            "em": float(row[10]),
+                            "z_chain": z_by_ep.get(ep_i, empty_chain),
+                        }
+                    )
+                res = {
+                    "date": str(raw_idx["date"]),
+                    "min_exp": str(raw_idx["min_exp"]),
+                    "settle_spot": float(raw_idx["settle_spot"]),
+                    "snaps": snaps_re,
+                }
+                with _WB_CACHE_LOCK:
+                    _WB_DAY_CACHE[cache_key] = res
+                return res
+        except Exception:
+            pass
 
     bars_df = pl.read_parquet(bp).sort("bar_epoch")
     if bars_df.is_empty():
@@ -918,6 +981,65 @@ def _load_cached_day_wall_break(
 
     if not snaps:
         return None
+
+    # 2. Persist compact on-disk index: all per-minute GEX/wall rows + sparse near-ATM chains ONLY on breach (+5m) bars
+    try:
+        need_chain_indices: set[int] = set()
+        n_snaps = len(snaps)
+        for idx, s in enumerate(snaps):
+            pw_v, cw_v, sp_v = s["pw"], s["cw"], s["spot"]
+            if (pw_v > 0.0 and sp_v <= pw_v) or (cw_v > 0.0 and sp_v >= cw_v):
+                for j in range(idx, min(n_snaps, idx + 6)):  # covers fill_delay_minutes 0..5
+                    need_chain_indices.add(j)
+
+        z_serialized: dict[str, dict[str, list[list[float]]]] = {}
+        for idx in sorted(need_chain_indices):
+            s = snaps[idx]
+            sp_v = s["spot"]
+            zc = s["z_chain"]
+            c_rows = [
+                [k, vals[0], vals[1], vals[2], vals[3]]
+                for k, vals in zc.get("C", {}).items()
+                if abs(k - sp_v) <= 65.0
+            ]
+            p_rows = [
+                [k, vals[0], vals[1], vals[2], vals[3]]
+                for k, vals in zc.get("P", {}).items()
+                if abs(k - sp_v) <= 65.0
+            ]
+            z_serialized[str(s["ep"])] = {"C": c_rows, "P": p_rows}
+
+        disk_payload = {
+            "v": 1,
+            "bp_mtime": bp_mtime,
+            "cp_mtime": cp_mtime,
+            "date": date_str,
+            "min_exp": min_exp,
+            "settle_spot": settle_spot,
+            "snaps": [
+                [
+                    s["ep"],
+                    s["mins"],
+                    s["time_cst"],
+                    s["spot"],
+                    s["vix"],
+                    s["vix1d"],
+                    s["net_gex"],
+                    s["cw"],
+                    s["pw"],
+                    s["gf"],
+                    s["em"],
+                ]
+                for s in snaps
+            ],
+            "z_chains": z_serialized,
+        }
+        index_dir.mkdir(parents=True, exist_ok=True)
+        tmp_path = index_dir / f".{ticker}_{date_str}.{threading.get_ident()}.tmp"
+        tmp_path.write_text(json.dumps(disk_payload, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(index_path)
+    except Exception:
+        pass
 
     res = {
         "date": date_str,
@@ -1034,10 +1156,73 @@ def run_wall_break_backtest(
         raise ValueError("start_date must be on or before end_date.")
 
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
+    resolved_cache = str(cache_dir.resolve())
+    index_dir = cache_dir / ".wall_break_index_v1"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v1.pkl"
+
+    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s after backend restart)
+    bundle_dirty = False
+    with _WB_CACHE_LOCK:
+        missing_in_ram = [d for d in target_dates if (resolved_cache, t_upper, d) not in _WB_DAY_CACHE]
+
+    if missing_in_ram and bundle_path.exists():
+        try:
+            b_data = pickle.loads(bundle_path.read_bytes())
+            if isinstance(b_data, dict) and b_data.get("v") == 1:
+                b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
+                hydrated: dict[tuple[str, str, str], dict[str, Any]] = {}
+                for ds in missing_in_ram:
+                    entry = b_days.get(ds)
+                    if entry is None:
+                        continue
+                    b_bp_mt, b_cp_mt, payload = entry
+                    day_dir = cache_dir / f"{t_upper}_{ds}_1m"
+                    bp = day_dir / "bars.parquet"
+                    cp = day_dir / "chains.parquet"
+                    if bp.exists() and cp.exists():
+                        if bp.stat().st_mtime_ns == b_bp_mt and cp.stat().st_mtime_ns == b_cp_mt:
+                            hydrated[(resolved_cache, t_upper, ds)] = payload
+                if hydrated:
+                    with _WB_CACHE_LOCK:
+                        _WB_DAY_CACHE.update(hydrated)
+                    if len(hydrated) < len(missing_in_ram):
+                        bundle_dirty = True
+            else:
+                bundle_dirty = True
+        except Exception:
+            bundle_dirty = True
+    elif missing_in_ram and not bundle_path.exists():
+        bundle_dirty = True
+
     with ThreadPoolExecutor(max_workers=6) as pool:
         loaded_days = [
             d for d in pool.map(lambda ds: _load_cached_day_wall_break(t_upper, ds, cache_dir), target_dates) if d is not None
         ]
+
+    # Persist/refresh 1-file binary bundle when new days were built (atomic replace)
+    if bundle_dirty and loaded_days:
+        try:
+            existing_days: dict[str, tuple[int, int, dict[str, Any]]] = {}
+            if bundle_path.exists():
+                try:
+                    prev = pickle.loads(bundle_path.read_bytes())
+                    if isinstance(prev, dict) and prev.get("v") == 1 and isinstance(prev.get("days"), dict):
+                        existing_days.update(prev["days"])
+                except Exception:
+                    pass
+            for d_obj in loaded_days:
+                ds = d_obj["date"]
+                day_dir = cache_dir / f"{t_upper}_{ds}_1m"
+                bp = day_dir / "bars.parquet"
+                cp = day_dir / "chains.parquet"
+                if bp.exists() and cp.exists():
+                    existing_days[ds] = (bp.stat().st_mtime_ns, cp.stat().st_mtime_ns, d_obj)
+            index_dir.mkdir(parents=True, exist_ok=True)
+            tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
+            tmp_b.write_bytes(pickle.dumps({"v": 1, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.replace(bundle_path)
+        except Exception:
+            pass
 
     fees = round(2.0 * req.fee_per_leg, 2)
     trades: list[WallBreakTradeRecord] = []

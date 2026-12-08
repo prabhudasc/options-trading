@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -1149,12 +1150,79 @@ def run_last30m_backtest(
         raise ValueError("start_date must be on or before end_date.")
 
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
+    index_dir = cache_dir / ".last30m_index_v1"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v1.pkl"
+
+    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s after restart)
+    bundle_dirty = False
+    missing_dates: list[str] = []
+    mtimes_by_date: dict[str, tuple[float, int, int]] = {}
+    for d_str in target_dates:
+        day_dir = cache_dir / f"{t_upper}_{d_str}_1m"
+        bp = day_dir / "bars.parquet"
+        cp = day_dir / "chains.parquet"
+        if bp.exists() and cp.exists():
+            cp_st = cp.stat()
+            bp_mt_ns = bp.stat().st_mtime_ns
+            mtimes_by_date[d_str] = (cp_st.st_mtime, bp_mt_ns, cp_st.st_mtime_ns)
+            with _DAY_CACHE_LOCK:
+                if (t_upper, d_str, cp_st.st_mtime) not in _DAY_CACHE:
+                    missing_dates.append(d_str)
+
+    if missing_dates and bundle_path.exists():
+        try:
+            b_data = pickle.loads(bundle_path.read_bytes())
+            if isinstance(b_data, dict) and b_data.get("v") == 1:
+                b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
+                hydrated: dict[tuple[str, str, float], dict[str, Any]] = {}
+                for ds in missing_dates:
+                    entry = b_days.get(ds)
+                    if entry is None:
+                        continue
+                    b_bp_ns, b_cp_ns, payload = entry
+                    cp_mt, bp_ns, cp_ns = mtimes_by_date[ds]
+                    if b_bp_ns == bp_ns and b_cp_ns == cp_ns:
+                        hydrated[(t_upper, ds, cp_mt)] = payload
+                if hydrated:
+                    with _DAY_CACHE_LOCK:
+                        _DAY_CACHE.update(hydrated)
+                if len(hydrated) < len(missing_dates):
+                    bundle_dirty = True
+            else:
+                bundle_dirty = True
+        except Exception:
+            bundle_dirty = True
+    elif missing_dates and not bundle_path.exists():
+        bundle_dirty = True
 
     def _load_one(d_str: str) -> Optional[dict[str, Any]]:
         return _load_cached_day_last35m(t_upper, d_str, cache_dir)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         loaded_days = [d for d in pool.map(_load_one, target_dates) if d is not None]
+
+    # Atomically persist/refresh 1-file binary bundle when new or modified days were built
+    if bundle_dirty and loaded_days:
+        try:
+            existing_days: dict[str, tuple[int, int, dict[str, Any]]] = {}
+            if bundle_path.exists():
+                try:
+                    prev = pickle.loads(bundle_path.read_bytes())
+                    if isinstance(prev, dict) and prev.get("v") == 1 and isinstance(prev.get("days"), dict):
+                        existing_days.update(prev["days"])
+                except Exception:
+                    pass
+            for d_obj in loaded_days:
+                ds = str(d_obj.get("date") or "")
+                if ds in mtimes_by_date:
+                    _, bp_ns, cp_ns = mtimes_by_date[ds]
+                    existing_days[ds] = (bp_ns, cp_ns, d_obj)
+            index_dir.mkdir(parents=True, exist_ok=True)
+            tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
+            tmp_b.write_bytes(pickle.dumps({"v": 1, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.replace(bundle_path)
+        except Exception:
+            pass
 
     entry_mins = _parse_cst_mins(req.entry_time_cst)
     fees = round(2.0 * req.fee_per_leg, 2)

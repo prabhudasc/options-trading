@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineChart, Lock, Play, RotateCcw, Timer, Unlock } from "lucide-react";
 import {
   DEFAULT_LAST30M_CONFIG,
@@ -50,9 +50,14 @@ export default function HistoricalLast30MinsPage() {
   const [tradeFilter, setTradeFilter] = useState<TradeFilter>("ALL");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [showAllTrades, setShowAllTrades] = useState<boolean>(false);
+  const abortRef = useRef<AbortController | null>(null);
 
   const runBacktest = useCallback(
     async (overrideStart?: string, overrideEnd?: string) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       setBtLoading(true);
       setBtError(null);
       const sDate = overrideStart !== undefined ? overrideStart : startDate;
@@ -61,6 +66,7 @@ export default function HistoricalLast30MinsPage() {
         const res = await fetch(`${API_BASE}/api/last30m/backtest`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
           body: JSON.stringify({
             ticker: "SPX",
             start_date: sDate || null,
@@ -81,6 +87,7 @@ export default function HistoricalLast30MinsPage() {
           throw new Error(`Backtest HTTP ${res.status}: ${text}`);
         }
         const json = (await res.json()) as Last30mBacktestResponse;
+        if (controller.signal.aborted) return;
         setBtData(json);
         setSelectedMonth((prev) =>
           prev && json.monthly.some((m) => m.period === prev) ? prev : null
@@ -88,9 +95,12 @@ export default function HistoricalLast30MinsPage() {
         if (!sDate && json.available_start_date) setStartDate(json.available_start_date);
         if (!eDate && json.available_end_date) setEndDate(json.available_end_date);
       } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
         setBtError(err instanceof Error ? err.message : "Failed to run historical backtest.");
       } finally {
-        setBtLoading(false);
+        if (abortRef.current === controller) {
+          setBtLoading(false);
+        }
       }
     },
     [startDate, endDate, activeConfig]
@@ -99,6 +109,9 @@ export default function HistoricalLast30MinsPage() {
   // Auto-run on page open (strict Live Parity) and whenever mode or Research config changes
   useEffect(() => {
     void runBacktest();
+    return () => {
+      abortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConfig]);
 
