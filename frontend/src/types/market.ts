@@ -1612,3 +1612,97 @@ export interface GammaFlipSimResponse {
   final_limit_pnl: number | null;
   frames: GammaFlipSimFrame[];
 }
+
+// ---------------------------------------------------------------------------
+// Consolidated Live Alerts — Multi-Desk Aggregator Types
+// ---------------------------------------------------------------------------
+
+export type ConsolidatedStrategyId =
+  | "LIVE_ALERTS"
+  | "GAMMA_FLIP"
+  | "MIDDAY_BUTTERFLY"
+  | "WALL_BREAK"
+  | "LAST_30_MINS";
+
+export type ConsolidatedDeskState =
+  | "FIRED"
+  | "ACTIONABLE"
+  | "PRE_ARMED"
+  | "WAIT"
+  | "STAND_DOWN"
+  | "CLOSED"
+  | "OFFLINE";
+
+export type ConsolidatedAlertStatus = "OPEN" | "ACTIVE" | "CLOSED" | "SETTLED";
+export type ConsolidatedDirection = "BULLISH" | "BEARISH" | "NEUTRAL";
+export type ConsolidatedOrderSide = "CREDIT" | "DEBIT";
+
+export interface ConsolidatedOrderLeg {
+  action: "BUY" | "SELL";
+  option_type: "CALL" | "PUT";
+  strike: number;
+  role: string;
+}
+
+export interface ConsolidatedDeskStatus {
+  strategy_id: ConsolidatedStrategyId;
+  label: string;
+  window_label: string;
+  href: string;
+  status: ConsolidatedDeskState;
+  status_text: string;
+  detail: string;
+  fired_count: number;
+  active_count: number;
+}
+
+export interface ConsolidatedAlertItem {
+  uid: string;
+  strategy_id: ConsolidatedStrategyId;
+  strategy_label: string;
+  strategy_href: string;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  direction: ConsolidatedDirection;
+  structure_label: string;
+  status: ConsolidatedAlertStatus;
+  status_detail: string;
+  spot_at_trigger: number;
+  headline: string;
+  order_ticket_text: string;
+  order_side: ConsolidatedOrderSide;
+  robinhood_strategy_name: string;
+  entry_price_label: string;
+  max_risk_label: string;
+  exit_rule_label: string;
+  exit_price_label: string | null;
+  live_pnl: number | null;
+  live_pnl_pct: number | null;
+  legs: ConsolidatedOrderLeg[];
+  context_tags: string[];
+}
+
+export interface ConsolidatedLiveAlertsSummary {
+  total_fired: number;
+  active_count: number;
+  closed_count: number;
+  realized_or_settled_pnl: number;
+  by_strategy: Record<string, number>;
+}
+
+export interface ConsolidatedLiveAlertsResponse {
+  session_date: string;
+  timestamp: string;
+  time_cst: string;
+  ticker_filter: string;
+  spot: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  is_live_feed: boolean;
+  desks: ConsolidatedDeskStatus[];
+  alerts: ConsolidatedAlertItem[];
+  summary: ConsolidatedLiveAlertsSummary;
+}

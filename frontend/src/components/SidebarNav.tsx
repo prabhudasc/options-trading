@@ -25,6 +25,7 @@ import {
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 
 export const SIDEBAR_GROUPS_STORAGE_KEY = "zero_dte_sidebar_groups_v1";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 interface SidebarNavProps {
   collapsed: boolean;
@@ -148,9 +149,67 @@ export function SidebarNav({
   const openPositionsCount = positions.filter((p) => p.status === "OPEN").length;
   const alertsCount = alerts.length;
   const breakerActive = marketState?.circuit_breaker.active ?? false;
+  const [consolidatedCounts, setConsolidatedCounts] = useState<{ active: number; total: number }>({
+    active: 0,
+    total: 0,
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    const pollCounts = async () => {
+      if (typeof fetch !== "function") return;
+      try {
+        const res = await fetch(`${API_BASE}/api/consolidated-live-alerts`);
+        if (!res || !res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          summary?: { active_count?: number; total_fired?: number };
+        };
+        if (cancelled) return;
+        setConsolidatedCounts({
+          active: Number(data?.summary?.active_count ?? 0),
+          total: Number(data?.summary?.total_fired ?? 0),
+        });
+      } catch {
+        // Ignore network errors in sidebar badge poll
+      }
+    };
+    void pollCounts();
+    const timer = window.setInterval(() => void pollCounts(), 10_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [alertsCount]);
 
   const renderBadge = (key?: NavBadgeKey, compact = false) => {
     if (!key) return null;
+    if (key === "consolidatedAlerts") {
+      const { active, total } = consolidatedCounts;
+      if (total === 0) return null;
+      if (active > 0) {
+        return compact ? (
+          <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+        ) : (
+          <span
+            data-testid="consolidated-alerts-badge"
+            className="inline-flex items-center gap-1 font-mono-num rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/40"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            {active}
+          </span>
+        );
+      }
+      return compact ? (
+        <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-sky-400" />
+      ) : (
+        <span
+          data-testid="consolidated-alerts-badge"
+          className="font-mono-num rounded-full bg-slate-800 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 border border-slate-700/80"
+        >
+          {total > 99 ? "99+" : total}
+        </span>
+      );
+    }
     if (key === "openPositions") {
       if (openPositionsCount === 0) return null;
       return compact ? (

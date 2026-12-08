@@ -1,0 +1,963 @@
+"""Read-only Consolidated Live Alerts aggregator across all 5 live alert desks.
+
+Zero mutation of existing strategy desks: consumes existing live alert records,
+triggered-alert snapshots, live readiness evaluations, and SQLite alert rows
+to present one unified, Robinhood-ready execution feed.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timezone
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+from app.last30m import _fmt_gex
+from app.models import (
+    AlertEvent,
+    ConsolidatedAlertItem,
+    ConsolidatedAlertStatus,
+    ConsolidatedDeskState,
+    ConsolidatedDeskStatus,
+    ConsolidatedDirection,
+    ConsolidatedLiveAlertsResponse,
+    ConsolidatedLiveAlertsSummary,
+    ConsolidatedOrderLeg,
+    ConsolidatedOrderSide,
+    GammaFlipLiveResponse,
+    GammaFlipTriggeredAlert,
+    Last30mLiveResponse,
+    Last30mTriggeredAlert,
+    LiveAlertRecord,
+    LiveSessionStatus,
+    MiddayButterflyLiveResponse,
+    MiddayButterflyTriggeredAlert,
+    WallBreakLiveResponse,
+    WallBreakTriggeredAlert,
+)
+from app.strategy import parse_iron_condor_strikes
+
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+
+_FLY_RE = re.compile(r"(\d+(?:\.\d+)?)P\s*/\s*(\d+(?:\.\d+)?)P\+C\s*/\s*(\d+(?:\.\d+)?)C", re.IGNORECASE)
+_VERT_RE = re.compile(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])", re.IGNORECASE)
+_SINGLE_RE = re.compile(r"\b(\d{3,5}(?:\.\d+)?)([CP])\b", re.IGNORECASE)
+
+
+def _fk(val: float) -> str:
+    return f"{int(val)}" if float(val).is_integer() else f"{val:.1f}"
+
+
+def _format_cst_time(iso_ts: str, fallback: str = "") -> str:
+    if fallback:
+        return fallback
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return "--:-- CST"
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(CENTRAL_TZ).strftime("%H:%M:%S CST")
+    except ValueError:
+        return fallback or raw
+
+
+def _parse_iso_epoch(iso_ts: str) -> float:
+    raw = (iso_ts or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _fmt_exit_reason(reason: Optional[str]) -> str:
+    mapping = {
+        "TAKE_PROFIT": "TP HIT",
+        "STOP_LOSS": "SL HIT",
+        "TRAILING_STOP": "TRAIL STOP",
+        "TIME_STOP": "TIME STOP",
+        "EOD_FLATTEN": "EOD FLATTEN",
+        "EOD_CLOSE": "EOD CLOSE",
+        "CASH_SETTLED": "CASH SETTLED",
+    }
+    if not reason:
+        return "CLOSED"
+    return mapping.get(reason, reason.replace("_", " "))
+
+
+# ---------------------------------------------------------------------------
+# Normalizers — 1 per live desk (in-memory / SQLite live records)
+# ---------------------------------------------------------------------------
+
+
+def normalize_live_alert_record(row: LiveAlertRecord) -> ConsolidatedAlertItem:
+    t_upper = row.ticker.strip().upper()
+    is_closed = row.status == "CLOSED"
+    status: ConsolidatedAlertStatus = "CLOSED" if is_closed else "OPEN"
+
+    legs: list[ConsolidatedOrderLeg] = []
+    if row.strategy == "IRON_CONDOR":
+        direction: ConsolidatedDirection = "NEUTRAL"
+        order_side: ConsolidatedOrderSide = "CREDIT"
+        robinhood_name = "Short Iron Condor"
+        structure_label = "10-Wide Iron Condor"
+        strikes = parse_iron_condor_strikes(row.contract)
+        if strikes is not None:
+            put_short, put_long, call_short, call_long = strikes
+            width = max(1.0, abs(put_short - put_long))
+            structure_label = f"{int(round(width))}-Wide Iron Condor"
+            legs = [
+                ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=put_long, role="Lower protective put wing"),
+                ConsolidatedOrderLeg(action="SELL", option_type="PUT", strike=put_short, role="Short put (inner floor)"),
+                ConsolidatedOrderLeg(action="SELL", option_type="CALL", strike=call_short, role="Short call (inner ceiling)"),
+                ConsolidatedOrderLeg(action="BUY", option_type="CALL", strike=call_long, role="Upper protective call wing"),
+            ]
+            ticket_text = (
+                f"IRON CONDOR 1x {t_upper} {row.expiration} • "
+                f"BUY {_fk(put_long)}P / SELL {_fk(put_short)}P • "
+                f"SELL {_fk(call_short)}C / BUY {_fk(call_long)}C "
+                f"@ ${row.entry_price:.2f} Credit • Hold to 15:00 CST Cash Settle"
+            )
+            max_risk_ct = max(0.0, (width - row.entry_price) * 100.0)
+        else:
+            ticket_text = f"IRON CONDOR 1x {row.contract} {row.expiration} @ ${row.entry_price:.2f} Credit"
+            max_risk_ct = max(0.0, (row.stop_loss - row.entry_price) * 100.0)
+        entry_label = f"${row.entry_price:.2f} Credit"
+        max_risk_label = f"${max_risk_ct:,.0f} / ct"
+        exit_rule_label = "Hold to 15:00 CST Cash Settle"
+        headline = f"{t_upper} IC · {row.contract.replace(t_upper, '').strip()}"
+    else:
+        is_call = row.strategy == "LONG_CALL"
+        direction = "BULLISH" if is_call else "BEARISH"
+        order_side = "DEBIT"
+        robinhood_name = "Long Call" if is_call else "Long Put"
+        opt_type = "CALL" if is_call else "PUT"
+        opt_letter = "C" if is_call else "P"
+        structure_label = f"Long OTM {'Call' if is_call else 'Put'} ({abs(row.delta) * 100:.0f}Δ)"
+        legs = [
+            ConsolidatedOrderLeg(
+                action="BUY",
+                option_type=opt_type,
+                strike=float(row.strike),
+                role=f"Single-leg OTM {'call' if is_call else 'put'}",
+            )
+        ]
+        ticket_text = (
+            f"BUY 1x {t_upper} {row.expiration} {_fk(row.strike)}{opt_letter} "
+            f"@ ${row.entry_price:.2f} • TP ${row.take_profit:.2f} · SL ${row.stop_loss:.2f}"
+        )
+        entry_label = f"${row.entry_price:.2f} Debit"
+        max_risk_ct = max(0.0, row.entry_price * 100.0)
+        max_risk_label = f"${max_risk_ct:,.0f} / ct"
+        exit_rule_label = f"TP ${row.take_profit:.2f} · SL ${row.stop_loss:.2f}"
+        headline = f"BUY {t_upper} {_fk(row.strike)}{opt_letter} ({row.sub_regime})"
+
+    exit_price_label = f"${row.exit_price:.2f}" if row.exit_price is not None else None
+    status_detail = _fmt_exit_reason(row.exit_reason) if is_closed else exit_rule_label
+    live_pnl = row.profit_loss_contract if is_closed else None
+    live_pnl_pct = row.profit_loss_pct if is_closed else None
+
+    tags = [
+        f"{t_upper} {row.ticker_price_at_alert:.2f}",
+        row.macro_regime,
+        row.sub_regime,
+    ]
+    if row.conviction_score is not None:
+        tags.append(f"Conviction {row.conviction_score}")
+
+    return ConsolidatedAlertItem(
+        uid=f"live_alerts:{row.id}",
+        strategy_id="LIVE_ALERTS",
+        strategy_label="Live Alerts",
+        strategy_href="/live-alerts",
+        session_date=row.trade_date,
+        triggered_at=row.triggered_at,
+        triggered_time_cst=_format_cst_time(row.triggered_at),
+        ticker=t_upper,
+        direction=direction,
+        structure_label=structure_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=row.ticker_price_at_alert,
+        headline=headline,
+        order_ticket_text=ticket_text,
+        order_side=order_side,
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=entry_label,
+        max_risk_label=max_risk_label,
+        exit_rule_label=exit_rule_label,
+        exit_price_label=exit_price_label,
+        live_pnl=live_pnl,
+        live_pnl_pct=live_pnl_pct,
+        legs=legs,
+        context_tags=tags,
+    )
+
+
+def normalize_last30m_alert(tr: Last30mTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.primary_10w
+    is_call = c.right == "C"
+    opt_type = "CALL" if is_call else "PUT"
+    direction: ConsolidatedDirection = "BEARISH" if is_call else "BULLISH"
+    robinhood_name = "Bear Call Credit Spread" if is_call else "Bull Put Credit Spread"
+    structure_label = f"{int(c.wing_width)}-Wide {'Bear Call' if is_call else 'Bull Put'} Credit Spread"
+    settled = tr.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {tr.settled_spot:.2f}" if settled and tr.settled_spot is not None else "Hold to 15:00 CST Cash Settle"
+    )
+
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type=opt_type,
+            strike=float(c.short_strike),
+            role=f"Short {abs(c.short_delta) * 100:.0f}Δ credit leg",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=opt_type,
+            strike=float(c.long_strike),
+            role=f"Outer {int(c.wing_width)}-pt protective wing",
+        ),
+    ]
+
+    return ConsolidatedAlertItem(
+        uid=f"last_30_mins:{tr.session_date}",
+        strategy_id="LAST_30_MINS",
+        strategy_label="Last 30 Mins",
+        strategy_href="/last-30-mins",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=structure_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{'BEAR CALL' if is_call else 'BULL PUT'} {_fk(c.short_strike)}/{_fk(c.long_strike)}{c.right} ({int(c.wing_width)}w)",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${c.credit_limit:.2f} Limit Credit (Nat ${c.credit_natural:.2f})",
+        max_risk_label=f"${c.max_risk_contract:,.0f} / ct",
+        exit_rule_label="Hold to 15:00 CST Cash Settle",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_limit_pnl,
+        live_pnl_pct=(
+            round((tr.settled_limit_pnl / c.max_risk_contract) * 100.0, 1)
+            if (tr.settled_limit_pnl is not None and c.max_risk_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"GEX {_fmt_gex(tr.net_gex)}",
+            f"Day {tr.day_change_pts:+.1f} pts",
+            f"Wall {tr.wall_level:.0f} ({tr.wall_distance_pts:.1f} pts)",
+        ],
+    )
+
+
+def normalize_midday_butterfly_alert(tr: MiddayButterflyTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.primary_20w
+    settled = tr.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {tr.settled_spot:.2f}" if settled and tr.settled_spot is not None else "Hold to 15:00 CST Cash Settle"
+    )
+    legs = [
+        ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=float(c.long_put_strike), role="Lower protective put wing"),
+        ConsolidatedOrderLeg(action="SELL", option_type="PUT", strike=float(c.center_strike), role="ATM short put body"),
+        ConsolidatedOrderLeg(action="SELL", option_type="CALL", strike=float(c.center_strike), role="ATM short call body"),
+        ConsolidatedOrderLeg(action="BUY", option_type="CALL", strike=float(c.long_call_strike), role="Upper protective call wing"),
+    ]
+
+    return ConsolidatedAlertItem(
+        uid=f"midday_butterfly:{tr.session_date}",
+        strategy_id="MIDDAY_BUTTERFLY",
+        strategy_label="Midday Butterfly",
+        strategy_href="/midday-butterfly",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="NEUTRAL",
+        structure_label=f"{int(c.wing_width)}-Wide ATM Iron Butterfly",
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"IRON FLY {_fk(c.long_put_strike)}P / {_fk(c.center_strike)}P+C / {_fk(c.long_call_strike)}C",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name="Short Iron Butterfly",
+        entry_price_label=f"${c.credit_limit:.2f} Limit Credit (Nat ${c.credit_natural:.2f})",
+        max_risk_label=f"${c.max_risk_contract:,.0f} / ct (Max +${c.net_credit_contract:,.0f})",
+        exit_rule_label=f"BE {c.lower_breakeven:.1f}–{c.upper_breakeven:.1f} · Hold to 15:00 CST",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_limit_pnl,
+        live_pnl_pct=(
+            round((tr.settled_limit_pnl / c.max_risk_contract) * 100.0, 1)
+            if (tr.settled_limit_pnl is not None and c.max_risk_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"GEX {_fmt_gex(tr.net_gex)}",
+            f"VIX1D {tr.vix1d:.2f} < VIX {tr.vix:.2f}",
+        ],
+    )
+
+
+def normalize_wall_break_alert(tr: WallBreakTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.primary_15w
+    is_call = c.right == "C"
+    opt_type = "CALL" if is_call else "PUT"
+    direction: ConsolidatedDirection = "BULLISH" if is_call else "BEARISH"
+    robinhood_name = "Bull Call Debit Spread" if is_call else "Bear Put Debit Spread"
+    structure_label = f"{int(c.wing_width)}-Wide {'Bull Call' if is_call else 'Bear Put'} Debit Vertical"
+    settled = tr.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {tr.settled_spot:.2f}" if settled and tr.settled_spot is not None else "Hold to 15:00 CST Cash Settle"
+    )
+    legs = [
+        ConsolidatedOrderLeg(action="BUY", option_type=opt_type, strike=float(c.long_strike), role="ATM long directional leg"),
+        ConsolidatedOrderLeg(action="SELL", option_type=opt_type, strike=float(c.short_strike), role=f"OTM {int(c.wing_width)}-pt cap leg"),
+    ]
+
+    return ConsolidatedAlertItem(
+        uid=f"wall_break:{tr.session_date}",
+        strategy_id="WALL_BREAK",
+        strategy_label="Wall-Break",
+        strategy_href="/wall-break",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=structure_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{'BULL CALL' if is_call else 'BEAR PUT'} {_fk(c.long_strike)}/{_fk(c.short_strike)}{c.right} ({int(c.wing_width)}w)",
+        order_ticket_text=c.order_ticket_text,
+        order_side="DEBIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${c.debit_limit:.2f} Limit Debit (Nat ${c.debit_natural:.2f})",
+        max_risk_label=f"${c.max_risk_contract:,.0f} / ct (Max +${c.max_profit_contract:,.0f})",
+        exit_rule_label=f"BE {c.breakeven:.1f} · Hold to 15:00 CST",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_limit_pnl,
+        live_pnl_pct=(
+            round((tr.settled_limit_pnl / c.max_risk_contract) * 100.0, 1)
+            if (tr.settled_limit_pnl is not None and c.max_risk_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"Wall {tr.wall_level:.0f} Broken",
+            f"GEX {_fmt_gex(tr.net_gex)}",
+        ],
+    )
+
+
+def normalize_gamma_flip_alert(tr: GammaFlipTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.primary
+    is_call = c.right == "C"
+    opt_type = "CALL" if is_call else "PUT"
+    direction: ConsolidatedDirection = "BULLISH" if is_call else "BEARISH"
+    robinhood_name = "Long Call" if is_call else "Long Put"
+    structure_label = f"45Δ Core Scalp {'Call' if is_call else 'Put'}"
+
+    is_closed = tr.status == "CLOSED"
+    status: ConsolidatedAlertStatus = "CLOSED" if is_closed else "OPEN"
+    if is_closed:
+        status_detail = _fmt_exit_reason(tr.exit_reason)
+        live_pnl = tr.exit_natural_pnl
+        live_pnl_pct = tr.exit_roi_pct
+        exit_price_label = f"${tr.exit_bid:.2f} ({tr.exit_time_cst or 'closed'})" if tr.exit_bid is not None else None
+    else:
+        stop_px = tr.active_stop_price if tr.active_stop_price is not None else c.stop_loss_price
+        if tr.trail_armed:
+            status_detail = f"TRAIL ARMED · Stop ${stop_px:.2f} · {tr.minutes_remaining}m left"
+        else:
+            status_detail = f"OPEN · SL ${stop_px:.2f} · {tr.minutes_remaining}m left"
+        live_pnl = tr.unrealized_pnl
+        live_pnl_pct = tr.unrealized_roi_pct
+        exit_price_label = f"Mark ${tr.current_bid:.2f}" if tr.current_bid is not None else None
+
+    legs = [
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=opt_type,
+            strike=float(c.strike),
+            role=f"Single-leg {abs(c.delta) * 100:.0f}Δ Core Scalp {'call' if is_call else 'put'}",
+        )
+    ]
+
+    return ConsolidatedAlertItem(
+        uid=f"gamma_flip:{tr.session_date}",
+        strategy_id="GAMMA_FLIP",
+        strategy_label="Gamma-Flip Cross",
+        strategy_href="/gamma-flip",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=structure_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"BUY {tr.ticker.upper()} {_fk(c.strike)}{c.right} · Flip {tr.gamma_flip_level:.0f}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="DEBIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${c.ask:.2f} Ask (Lim ${c.limit_entry:.2f})",
+        max_risk_label=f"SL Risk ~${c.stop_loss_risk_contract:,.0f} (Max ${c.max_risk_contract:,.0f})",
+        exit_rule_label=f"SL ${c.stop_loss_price:.2f} (-35%) · Trail ${c.trail_arm_price:.2f} · TP ${c.take_profit_price:.2f} · {c.time_stop_minutes}m",
+        exit_price_label=exit_price_label,
+        live_pnl=live_pnl,
+        live_pnl_pct=live_pnl_pct,
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"Flip {tr.gamma_flip_level:.1f}",
+            f"VIX {tr.vix:.1f}",
+            f"GEX {_fmt_gex(tr.net_gex)}",
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# SQLite Restart Rehydration Fallback (for the 4 scheduled desks)
+# ---------------------------------------------------------------------------
+
+
+def normalize_db_alert_fallback(
+    ev: AlertEvent,
+    *,
+    gamma_flip_exit_event: Optional[AlertEvent] = None,
+) -> Optional[ConsolidatedAlertItem]:
+    """Reconstruct a ConsolidatedAlertItem from a persisted SQLite AlertEvent after backend restart."""
+    details = ev.details or {}
+    tag = str(details.get("source_tag") or "").upper()
+    s_date = str(details.get("session_date") or "").strip()
+    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP"):
+        return None
+    # Skip exit-only AlertEvents (they annotate the corresponding entry alert instead)
+    if ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP"):
+        return None
+
+    ticker = (ev.ticker or "SPX").upper()
+    triggered_cst = str(details.get("triggered_cst") or details.get("time_cst") or "")
+    spot = float(details.get("spot_price") or details.get("spot") or 0.0)
+
+    if tag == "MIDDAY_BUTTERFLY":
+        spec = str(details.get("primary_20w") or ev.title)
+        legs: list[ConsolidatedOrderLeg] = []
+        m = _FLY_RE.search(spec)
+        if m:
+            lp, ctr, lc = float(m.group(1)), float(m.group(2)), float(m.group(3))
+            legs = [
+                ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=lp, role="Lower protective put wing"),
+                ConsolidatedOrderLeg(action="SELL", option_type="PUT", strike=ctr, role="ATM short put body"),
+                ConsolidatedOrderLeg(action="SELL", option_type="CALL", strike=ctr, role="ATM short call body"),
+                ConsolidatedOrderLeg(action="BUY", option_type="CALL", strike=lc, role="Upper protective call wing"),
+            ]
+        return ConsolidatedAlertItem(
+            uid=f"midday_butterfly:{s_date}",
+            strategy_id="MIDDAY_BUTTERFLY",
+            strategy_label="Midday Butterfly",
+            strategy_href="/midday-butterfly",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="NEUTRAL",
+            structure_label="20-Wide ATM Iron Butterfly",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side="CREDIT",
+            robinhood_strategy_name="Short Iron Butterfly",
+            entry_price_label=str(details.get("credit_20w") or "Limit Credit"),
+            max_risk_label=str(details.get("max_risk_20w") or "--"),
+            exit_rule_label=str(details.get("exit_rule") or "Hold to 15:00 CST Cash Settle"),
+            legs=legs,
+            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else "", f"GEX {details.get('net_gex')}" if details.get("net_gex") else ""] if t],
+        )
+
+    if tag == "LAST_30_MINS":
+        spec = str(details.get("primary_10w") or ev.title)
+        legs = []
+        m = _VERT_RE.search(spec)
+        is_call = "CALL" in ev.title.upper() or (m is not None and m.group(3).upper() == "C")
+        if m:
+            sk, lk = float(m.group(1)), float(m.group(2))
+            ot = "CALL" if m.group(3).upper() == "C" else "PUT"
+            legs = [
+                ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short credit leg"),
+                ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Protective wing"),
+            ]
+        return ConsolidatedAlertItem(
+            uid=f"last_30_mins:{s_date}",
+            strategy_id="LAST_30_MINS",
+            strategy_label="Last 30 Mins",
+            strategy_href="/last-30-mins",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BEARISH" if is_call else "BULLISH",
+            structure_label=f"10-Wide {'Bear Call' if is_call else 'Bull Put'} Credit Spread",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side="CREDIT",
+            robinhood_strategy_name="Bear Call Credit Spread" if is_call else "Bull Put Credit Spread",
+            entry_price_label=str(details.get("credit_10w") or "Limit Credit"),
+            max_risk_label=str(details.get("max_risk_10w") or "--"),
+            exit_rule_label="Hold to 15:00 CST Cash Settle",
+            legs=legs,
+            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else "", f"GEX {details.get('net_gex')}" if details.get("net_gex") else ""] if t],
+        )
+
+    if tag == "WALL_BREAK":
+        spec = str(details.get("primary_ticket") or ev.title)
+        legs = []
+        m = _VERT_RE.search(spec)
+        is_call = "CALL" in str(details.get("direction") or ev.title).upper()
+        if m:
+            lk, sk = float(m.group(1)), float(m.group(2))
+            ot = "CALL" if m.group(3).upper() == "C" else "PUT"
+            legs = [
+                ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Long directional leg"),
+                ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short cap wing"),
+            ]
+        return ConsolidatedAlertItem(
+            uid=f"wall_break:{s_date}",
+            strategy_id="WALL_BREAK",
+            strategy_label="Wall-Break",
+            strategy_href="/wall-break",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BULLISH" if is_call else "BEARISH",
+            structure_label=f"15-Wide {'Bull Call' if is_call else 'Bear Put'} Debit Vertical",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=str(details.get("primary_ticket") or ev.message),
+            order_side="DEBIT",
+            robinhood_strategy_name="Bull Call Debit Spread" if is_call else "Bear Put Debit Spread",
+            entry_price_label=f"${float(details['debit_limit']):.2f} Limit Debit" if "debit_limit" in details else "Limit Debit",
+            max_risk_label=f"${float(details['max_risk_contract']):,.0f} / ct" if "max_risk_contract" in details else "--",
+            exit_rule_label="Hold to 15:00 CST Cash Settle",
+            legs=legs,
+            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else ""] if t],
+        )
+
+    # GAMMA_FLIP
+    spec = str(details.get("primary_ticket") or ev.title)
+    legs = []
+    m = _SINGLE_RE.search(spec)
+    is_call = "CALL" in str(details.get("direction") or ev.title).upper()
+    if m:
+        legs = [
+            ConsolidatedOrderLeg(
+                action="BUY",
+                option_type="CALL" if m.group(2).upper() == "C" else "PUT",
+                strike=float(m.group(1)),
+                role="Single-leg Core Scalp option",
+            )
+        ]
+    gf_status: ConsolidatedAlertStatus = "OPEN"
+    gf_status_detail = "Restored from SQLite · Active Scalp"
+    gf_pnl: Optional[float] = None
+    gf_roi: Optional[float] = None
+    gf_exit_label: Optional[str] = None
+    if gamma_flip_exit_event is not None:
+        ex_det = gamma_flip_exit_event.details or {}
+        gf_status = "CLOSED"
+        gf_status_detail = _fmt_exit_reason(str(ex_det.get("exit_reason") or ""))
+        if "exit_natural_pnl" in ex_det:
+            gf_pnl = float(ex_det["exit_natural_pnl"])
+        if "exit_roi_pct" in ex_det:
+            gf_roi = float(ex_det["exit_roi_pct"])
+        if "exit_bid" in ex_det:
+            gf_exit_label = f"${float(ex_det['exit_bid']):.2f}"
+    return ConsolidatedAlertItem(
+        uid=f"gamma_flip:{s_date}",
+        strategy_id="GAMMA_FLIP",
+        strategy_label="Gamma-Flip Cross",
+        strategy_href="/gamma-flip",
+        session_date=s_date,
+        triggered_at=ev.timestamp,
+        triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+        ticker=ticker,
+        direction="BULLISH" if is_call else "BEARISH",
+        structure_label=f"45Δ Core Scalp {'Call' if is_call else 'Put'}",
+        status=gf_status,
+        status_detail=gf_status_detail,
+        spot_at_trigger=spot,
+        headline=ev.title,
+        order_ticket_text=str(details.get("primary_ticket") or ev.message),
+        order_side="DEBIT",
+        robinhood_strategy_name="Long Call" if is_call else "Long Put",
+        entry_price_label=f"${float(details['entry_ask']):.2f} Ask" if "entry_ask" in details else "Ask Debit",
+        max_risk_label=f"SL ~${float(details['stop_loss_risk_contract']):,.0f}" if "stop_loss_risk_contract" in details else "--",
+        exit_rule_label="SL -35% · Trail +40% · TP +150% · 45m",
+        exit_price_label=gf_exit_label,
+        live_pnl=gf_pnl,
+        live_pnl_pct=gf_roi,
+        legs=legs,
+        context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else ""] if t],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Readiness Strip Builders — 5 Desks in Intraday Schedule Order
+# ---------------------------------------------------------------------------
+
+
+def _map_readiness(readiness: str) -> ConsolidatedDeskState:
+    if readiness == "ACTIONABLE":
+        return "ACTIONABLE"
+    if readiness == "ARMED":
+        return "PRE_ARMED"
+    if readiness == "WAITING":
+        return "WAIT"
+    if readiness == "STAND_DOWN":
+        return "STAND_DOWN"
+    if readiness == "CLOSED":
+        return "CLOSED"
+    return "OFFLINE"
+
+
+def build_consolidated_live_alerts(
+    *,
+    session_date: str,
+    now_utc: datetime,
+    ticker_filter: str = "ALL",
+    spot: float = 0.0,
+    net_gex: float = 0.0,
+    vix: float = 0.0,
+    vix1d: float = 0.0,
+    is_live_feed: bool = False,
+    live_session_status: Optional[LiveSessionStatus] = None,
+    live_alert_rows: list[LiveAlertRecord] = (),  # type: ignore[assignment]
+    last30m_live: Optional[Last30mLiveResponse] = None,
+    last30m_fired: Optional[Last30mTriggeredAlert] = None,
+    butterfly_live: Optional[MiddayButterflyLiveResponse] = None,
+    butterfly_fired: Optional[MiddayButterflyTriggeredAlert] = None,
+    wall_break_live: Optional[WallBreakLiveResponse] = None,
+    wall_break_fired: Optional[WallBreakTriggeredAlert] = None,
+    gamma_flip_live: Optional[GammaFlipLiveResponse] = None,
+    gamma_flip_fired: Optional[GammaFlipTriggeredAlert] = None,
+    recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
+) -> ConsolidatedLiveAlertsResponse:
+    tf = (ticker_filter or "ALL").strip().upper()
+    if tf not in ("ALL", "SPX", "SPY"):
+        tf = "ALL"
+
+    items_by_uid: dict[str, ConsolidatedAlertItem] = {}
+
+    # 1. Live Alerts (/live-alerts) — SQLite live_alerts table for today
+    for row in live_alert_rows:
+        if row.trade_date != session_date:
+            continue
+        item = normalize_live_alert_record(row)
+        items_by_uid[item.uid] = item
+
+    # 2. In-memory fired rich alerts from the 4 specialized desks
+    if last30m_fired is not None and last30m_fired.session_date == session_date:
+        item = normalize_last30m_alert(last30m_fired)
+        items_by_uid[item.uid] = item
+    if butterfly_fired is not None and butterfly_fired.session_date == session_date:
+        item = normalize_midday_butterfly_alert(butterfly_fired)
+        items_by_uid[item.uid] = item
+    if wall_break_fired is not None and wall_break_fired.session_date == session_date:
+        item = normalize_wall_break_alert(wall_break_fired)
+        items_by_uid[item.uid] = item
+    if gamma_flip_fired is not None and gamma_flip_fired.session_date == session_date:
+        item = normalize_gamma_flip_alert(gamma_flip_fired)
+        items_by_uid[item.uid] = item
+
+    # 3. SQLite restart fallback for any of the 4 desks fired earlier today before a backend restart
+    gf_exit_ev: Optional[AlertEvent] = None
+    for ev in recent_db_alerts:
+        det = ev.details or {}
+        if (
+            str(det.get("source_tag") or "").upper() == "GAMMA_FLIP"
+            and str(det.get("session_date") or "").strip() == session_date
+            and ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP")
+        ):
+            gf_exit_ev = ev
+            break
+
+    for ev in recent_db_alerts:
+        det = ev.details or {}
+        if str(det.get("session_date") or "").strip() != session_date:
+            continue
+        fb = normalize_db_alert_fallback(ev, gamma_flip_exit_event=gf_exit_ev)
+        if fb is not None and fb.uid not in items_by_uid:
+            items_by_uid[fb.uid] = fb
+
+    # Apply ticker filter
+    all_alerts = list(items_by_uid.values())
+    if tf != "ALL":
+        all_alerts = [a for a in all_alerts if a.ticker == tf]
+
+    # Sort newest-first by triggered_at timestamp
+    all_alerts.sort(key=lambda a: (_parse_iso_epoch(a.triggered_at), a.uid), reverse=True)
+
+    # Per-strategy counts (using all today's filtered alerts)
+    counts_by_strat: dict[str, int] = {
+        "LIVE_ALERTS": 0,
+        "GAMMA_FLIP": 0,
+        "MIDDAY_BUTTERFLY": 0,
+        "WALL_BREAK": 0,
+        "LAST_30_MINS": 0,
+    }
+    active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
+    for a in all_alerts:
+        counts_by_strat[a.strategy_id] = counts_by_strat.get(a.strategy_id, 0) + 1
+        if a.status in ("OPEN", "ACTIVE"):
+            active_by_strat[a.strategy_id] = active_by_strat.get(a.strategy_id, 0) + 1
+
+    # Build the 5-Desk Readiness Strip in chronological intraday order
+    desks: list[ConsolidatedDeskStatus] = []
+
+    # Desk 1: Live Alerts
+    la_fired = counts_by_strat["LIVE_ALERTS"]
+    la_active = active_by_strat["LIVE_ALERTS"]
+    if la_active > 0:
+        la_state: ConsolidatedDeskState = "FIRED"
+        la_text = f"OPEN ({la_active})"
+        la_detail = f"{la_active} open · {la_fired} total today"
+    elif la_fired > 0:
+        la_state = "FIRED"
+        la_text = f"FIRED ({la_fired})"
+        la_detail = f"{la_fired} completed alert(s) today"
+    elif live_session_status is not None and live_session_status.active:
+        la_state = "WAIT" if live_session_status.feed_active else "OFFLINE"
+        la_text = "SCANNING" if live_session_status.feed_active else "FEED PAUSED"
+        la_detail = f"Mode: {live_session_status.strategy_mode} · {live_session_status.execution_mode}"
+    else:
+        la_state = "CLOSED"
+        la_text = "SESSION CLOSED"
+        la_detail = "Regular hours 08:30–15:00 CST"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="LIVE_ALERTS",
+            label="Live Alerts",
+            window_label="08:30–15:00 CST",
+            href="/live-alerts",
+            status=la_state,
+            status_text=la_text,
+            detail=la_detail,
+            fired_count=la_fired,
+            active_count=la_active,
+        )
+    )
+
+    # Desk 2: Gamma-Flip Cross
+    gf_fired_cnt = counts_by_strat["GAMMA_FLIP"]
+    gf_active_cnt = active_by_strat["GAMMA_FLIP"]
+    gf_win = (
+        f"{gamma_flip_live.window_start_cst}–{gamma_flip_live.window_end_cst} CST"
+        if gamma_flip_live is not None
+        else "08:55–11:00 CST"
+    )
+    if gf_fired_cnt > 0:
+        gf_state: ConsolidatedDeskState = "FIRED"
+        gf_text = "OPEN SCALP" if gf_active_cnt > 0 else "CLOSED"
+        gf_detail = (
+            f"Active Core Scalp · {gamma_flip_fired.minutes_remaining}m left"
+            if (gamma_flip_fired is not None and gamma_flip_fired.status == "OPEN")
+            else "1x/day Core Scalp completed"
+        )
+    elif gamma_flip_live is not None:
+        if gamma_flip_live.pre_armed:
+            gf_state = "PRE_ARMED"
+            gf_text = f"PRE-ARMED ({gamma_flip_live.dist_to_gflip_pts:.1f} pts)"
+            gf_detail = f"Approaching Flip {gamma_flip_live.gamma_flip:.0f} ({gamma_flip_live.pre_armed_direction or 'WATCH'})"
+        else:
+            gf_state = _map_readiness(gamma_flip_live.readiness)
+            gf_text = gamma_flip_live.readiness.replace("_", " ")
+            gf_detail = (
+                f"T-{gamma_flip_live.minutes_to_window}m to window"
+                if (gamma_flip_live.minutes_to_window is not None and gamma_flip_live.minutes_to_window > 0)
+                else f"Flip {gamma_flip_live.gamma_flip:.0f} · VIX {gamma_flip_live.vix:.1f}"
+            )
+    else:
+        gf_state = "OFFLINE"
+        gf_text = "OFFLINE"
+        gf_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="GAMMA_FLIP",
+            label="Gamma-Flip Cross",
+            window_label=gf_win,
+            href="/gamma-flip",
+            status=gf_state,
+            status_text=gf_text,
+            detail=gf_detail,
+            fired_count=gf_fired_cnt,
+            active_count=gf_active_cnt,
+        )
+    )
+
+    # Desk 3: Midday Butterfly
+    mb_fired_cnt = counts_by_strat["MIDDAY_BUTTERFLY"]
+    mb_active_cnt = active_by_strat["MIDDAY_BUTTERFLY"]
+    if mb_fired_cnt > 0:
+        mb_state: ConsolidatedDeskState = "FIRED"
+        mb_text = "FIRED" if mb_active_cnt > 0 else "SETTLED"
+        mb_detail = (
+            f"ATM {_fk(butterfly_fired.primary_20w.center_strike)} (20w) · {butterfly_fired.triggered_time_cst}"
+            if butterfly_fired is not None
+            else "1x/day Iron Butterfly fired"
+        )
+    elif butterfly_live is not None:
+        mb_state = _map_readiness(butterfly_live.readiness)
+        if butterfly_live.minutes_to_entry is not None and butterfly_live.minutes_to_entry > 0:
+            mb_text = f"T-{butterfly_live.minutes_to_entry}m"
+        else:
+            mb_text = butterfly_live.readiness.replace("_", " ")
+        mb_detail = f"GEX {_fmt_gex(butterfly_live.net_gex)} · VIX1D {butterfly_live.vix1d:.1f}/{butterfly_live.vix:.1f}"
+    else:
+        mb_state = "OFFLINE"
+        mb_text = "OFFLINE"
+        mb_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="MIDDAY_BUTTERFLY",
+            label="Midday Butterfly",
+            window_label="12:00–12:15 CST",
+            href="/midday-butterfly",
+            status=mb_state,
+            status_text=mb_text,
+            detail=mb_detail,
+            fired_count=mb_fired_cnt,
+            active_count=mb_active_cnt,
+        )
+    )
+
+    # Desk 4: Wall-Break
+    wb_fired_cnt = counts_by_strat["WALL_BREAK"]
+    wb_active_cnt = active_by_strat["WALL_BREAK"]
+    if wb_fired_cnt > 0:
+        wb_state: ConsolidatedDeskState = "FIRED"
+        wb_text = "FIRED" if wb_active_cnt > 0 else "SETTLED"
+        wb_detail = (
+            f"{wall_break_fired.direction.replace('_', ' ')} · {wall_break_fired.triggered_time_cst}"
+            if wall_break_fired is not None
+            else "1x/day Wall-Break fired"
+        )
+    elif wall_break_live is not None:
+        wb_state = _map_readiness(wall_break_live.readiness)
+        if wall_break_live.minutes_to_window is not None and wall_break_live.minutes_to_window > 0:
+            wb_text = f"T-{wall_break_live.minutes_to_window}m"
+        else:
+            wb_text = wall_break_live.readiness.replace("_", " ")
+        wb_detail = f"GEX {_fmt_gex(wall_break_live.net_gex)} · CW {wall_break_live.call_wall:.0f} / PW {wall_break_live.put_wall:.0f}"
+    else:
+        wb_state = "OFFLINE"
+        wb_text = "OFFLINE"
+        wb_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="WALL_BREAK",
+            label="Wall-Break",
+            window_label="12:30–14:30 CST",
+            href="/wall-break",
+            status=wb_state,
+            status_text=wb_text,
+            detail=wb_detail,
+            fired_count=wb_fired_cnt,
+            active_count=wb_active_cnt,
+        )
+    )
+
+    # Desk 5: Last 30 Mins
+    l30_fired_cnt = counts_by_strat["LAST_30_MINS"]
+    l30_active_cnt = active_by_strat["LAST_30_MINS"]
+    if l30_fired_cnt > 0:
+        l30_state: ConsolidatedDeskState = "FIRED"
+        l30_text = "FIRED" if l30_active_cnt > 0 else "SETTLED"
+        l30_detail = (
+            f"{last30m_fired.strategy.replace('_', ' ')} · {last30m_fired.triggered_time_cst}"
+            if last30m_fired is not None
+            else "1x/day Strategy H fired"
+        )
+    elif last30m_live is not None:
+        l30_state = _map_readiness(last30m_live.readiness)
+        if last30m_live.minutes_to_entry is not None and last30m_live.minutes_to_entry > 0:
+            l30_text = f"T-{last30m_live.minutes_to_entry}m"
+        else:
+            l30_text = last30m_live.readiness.replace("_", " ")
+        l30_detail = f"GEX {_fmt_gex(last30m_live.net_gex)} · Wall {'INTACT' if last30m_live.active_wall_intact else 'BREACHED'}"
+    else:
+        l30_state = "OFFLINE"
+        l30_text = "OFFLINE"
+        l30_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="LAST_30_MINS",
+            label="Last 30 Mins",
+            window_label="14:30–14:32 CST",
+            href="/last-30-mins",
+            status=l30_state,
+            status_text=l30_text,
+            detail=l30_detail,
+            fired_count=l30_fired_cnt,
+            active_count=l30_active_cnt,
+        )
+    )
+
+    active_total = sum(1 for a in all_alerts if a.status in ("OPEN", "ACTIVE"))
+    closed_total = len(all_alerts) - active_total
+    realized_pnl = round(
+        sum(float(a.live_pnl) for a in all_alerts if a.live_pnl is not None and a.status in ("CLOSED", "SETTLED")),
+        2,
+    )
+
+    dt_cst = now_utc.astimezone(CENTRAL_TZ)
+    return ConsolidatedLiveAlertsResponse(
+        session_date=session_date,
+        timestamp=now_utc.isoformat(),
+        time_cst=dt_cst.strftime("%H:%M:%S CST"),
+        ticker_filter=tf,
+        spot=round(spot, 2),
+        net_gex=round(net_gex, 2),
+        vix=round(vix, 2),
+        vix1d=round(vix1d, 2),
+        is_live_feed=is_live_feed,
+        desks=desks,
+        alerts=all_alerts,
+        summary=ConsolidatedLiveAlertsSummary(
+            total_fired=len(all_alerts),
+            active_count=active_total,
+            closed_count=closed_total,
+            realized_or_settled_pnl=realized_pnl,
+            by_strategy=counts_by_strat,
+        ),
+    )

@@ -72,6 +72,7 @@ from app.wall_break import (
     settle_wall_break_payout,
     simulate_wall_break_day,
 )
+from app.consolidated_alerts import build_consolidated_live_alerts
 from app.live_alerts import (
     CENTRAL_TZ,
     LiveAlertEngine,
@@ -81,6 +82,7 @@ from app.models import (
     AlertEvent,
     BlackoutWindow,
     CandleBar,
+    ConsolidatedLiveAlertsResponse,
     GexHistoryResponse,
     Last30mBacktestRequest,
     Last30mBacktestResponse,
@@ -1631,6 +1633,133 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=400, detail=message)
         return {"ok": True, "message": message}
+
+    @app.get("/api/consolidated-live-alerts", response_model=ConsolidatedLiveAlertsResponse)
+    async def get_consolidated_live_alerts(
+        ticker: str = Query(default="ALL", min_length=1, max_length=12),
+    ) -> ConsolidatedLiveAlertsResponse:
+        """Read-only consolidated feed merging today's gate-passed alerts + 5-desk readiness."""
+        rt: EngineRuntime = app.state.runtime
+        now_utc = datetime.now(timezone.utc)
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        tf = ticker.strip().upper() or "ALL"
+
+        # 1. Read today's Live Alerts (/live-alerts) + recent SQLite AlertEvents
+        allowed = rt.live_alerts.allowed_tickers
+        live_rows = [
+            a
+            for a in await rt.db.get_live_alerts(trade_date=today_cst)
+            if a.ticker.upper() in allowed
+        ]
+        recent_db_alerts = await rt.db.get_recent_alerts(limit=120)
+
+        # 2. Evaluate the 4 specialized SPX desks read-only in parallel
+        snap = rt.latest_snapshots.get("SPX")
+        day_open_override: Optional[float] = None
+        if snap is not None:
+            snap_utc = (
+                snap.timestamp.replace(tzinfo=timezone.utc)
+                if snap.timestamp.tzinfo is None
+                else snap.timestamp.astimezone(timezone.utc)
+            )
+            day_open_override = await rt._resolve_session_day_open("SPX", snap_utc, snap.spot)
+
+        cfg = rt._gamma_flip_config
+        results = await asyncio.gather(
+            asyncio.to_thread(
+                evaluate_last30m_live,
+                ticker="SPX",
+                latest_snapshot=snap,
+                day_open_override=day_open_override,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+                wing_width=LAST30M_STRICT_WING_WIDTH,
+                delta_min=LAST30M_STRICT_DELTA_MIN,
+                delta_max=LAST30M_STRICT_DELTA_MAX,
+                entry_time_cst=LAST30M_STRICT_ENTRY_TIME_CST,
+                require_gex_alignment=True,
+                require_day_direction=True,
+                require_wall_intact=True,
+                require_contango=False,
+                anchor_to_wall=False,
+                include_alt_width=False,
+            ),
+            asyncio.to_thread(
+                evaluate_midday_butterfly_live,
+                ticker="SPX",
+                latest_snapshot=snap,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+                wing_width=BUTTERFLY_STRICT_WING_WIDTH,
+                entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
+                require_pos_gex=True,
+                require_contango=True,
+                include_alt_width=False,
+            ),
+            asyncio.to_thread(
+                evaluate_wall_break_live,
+                ticker="SPX",
+                latest_snapshot=snap,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+            ),
+            asyncio.to_thread(
+                evaluate_gamma_flip_live,
+                ticker="SPX",
+                latest_snapshot=snap,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+                bar_tracker=rt._gamma_flip_bar_tracker,
+                window_start_cst=cfg.window_start_cst,
+                window_end_cst=cfg.window_end_cst,
+                min_vix=cfg.min_vix,
+                delta_tier=cfg.delta_tier,
+                max_entry_ask=cfg.max_entry_ask,
+                side_mode=cfg.side_mode,
+                max_spread_pct=cfg.max_spread_pct,
+                require_vix_gate=cfg.require_vix_gate,
+                require_liquidity_guard=cfg.require_liquidity_guard,
+                require_fresh_flip=cfg.require_fresh_flip,
+                require_strong_close=cfg.require_strong_close,
+                require_wall_room=cfg.require_wall_room,
+                auto_alert_enabled=cfg.auto_alert_enabled,
+            ),
+            return_exceptions=True,
+        )
+
+        l30_live = results[0] if isinstance(results[0], Last30mLiveResponse) else None
+        mb_live = results[1] if isinstance(results[1], MiddayButterflyLiveResponse) else None
+        wb_live = results[2] if isinstance(results[2], WallBreakLiveResponse) else None
+        gf_live = results[3] if isinstance(results[3], GammaFlipLiveResponse) else None
+
+        # Derive top-level market telemetry from latest live state / desk evaluation
+        st = rt.latest_states.get("SPX")
+        spot_v = st.spot if st is not None else (mb_live.spot if mb_live is not None else 0.0)
+        net_gex_v = st.gex.net_gex if st is not None else (mb_live.net_gex if mb_live is not None else 0.0)
+        vix_v = st.volatility.vix if st is not None else (mb_live.vix if mb_live is not None else 0.0)
+        vix1d_v = st.volatility.vix1d if st is not None else (mb_live.vix1d if mb_live is not None else 0.0)
+
+        return build_consolidated_live_alerts(
+            session_date=today_cst,
+            now_utc=now_utc,
+            ticker_filter=tf,
+            spot=spot_v,
+            net_gex=net_gex_v,
+            vix=vix_v,
+            vix1d=vix1d_v,
+            is_live_feed=snap is not None,
+            live_session_status=rt.live_alerts.get_status(),
+            live_alert_rows=live_rows,
+            last30m_live=l30_live,
+            last30m_fired=rt._last30m_fired_by_date.get(today_cst),
+            butterfly_live=mb_live,
+            butterfly_fired=rt._butterfly_fired_by_date.get(today_cst),
+            wall_break_live=wb_live,
+            wall_break_fired=rt._wall_break_fired_by_date.get(today_cst),
+            gamma_flip_live=gf_live,
+            gamma_flip_fired=rt._gamma_flip_fired_by_date.get(today_cst),
+            recent_db_alerts=recent_db_alerts,
+        )
 
     @app.get("/api/live-alerts", response_model=LiveAlertsSnapshotResponse)
     async def get_live_alerts(

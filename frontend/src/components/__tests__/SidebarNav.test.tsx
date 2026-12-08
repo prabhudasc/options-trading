@@ -45,11 +45,12 @@ describe("SidebarNav & NAV_SECTIONS", () => {
       "system",
     ]);
 
-    // Top Terminal section: Live Terminal -> GEX & Volatility -> demarcation divider
+    // Top Terminal section: Live Terminal -> GEX & Volatility -> Consolidated Live Alerts -> demarcation divider
     const terminal = NAV_SECTIONS[0];
     expect(terminal.items.map((i) => i.fullLabel)).toEqual([
       "Live Terminal",
       "GEX & Volatility",
+      "Consolidated Live Alerts",
     ]);
     expect(terminal.dividerAfter).toBe(true);
 
@@ -86,6 +87,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     // Core terminal links always visible
     expect(screen.getByRole("link", { name: "Live Terminal" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "GEX & Volatility" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Consolidated Live Alerts" })).toBeInTheDocument();
 
     // Demarcation lines exist after each demarcated section
     expect(container.querySelector('[data-nav-divider-after="terminal"]')).toBeInTheDocument();

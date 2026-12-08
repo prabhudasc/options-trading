@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   BarChart3,
   Bell,
+  BellRing,
   Briefcase,
   CalendarRange,
   Crosshair,
@@ -19,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 
-export type NavBadgeKey = "openPositions" | "alertsCount" | "breakerActive";
+export type NavBadgeKey = "openPositions" | "alertsCount" | "breakerActive" | "consolidatedAlerts";
 export type NavItemTone = "live" | "simulated" | "historical" | "default";
 
 export interface NavItem {
@@ -77,6 +78,17 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: BarChart3,
         tone: "default",
         description: "Dealer gamma walls, gamma flip & volatility term structure",
+      },
+      {
+        id: "consolidated-alerts",
+        label: "Consolidated Live Alerts",
+        fullLabel: "Consolidated Live Alerts",
+        shortLabel: "All Alerts",
+        href: "/consolidated-alerts",
+        icon: BellRing,
+        tone: "live",
+        badgeKey: "consolidatedAlerts",
+        description: "Unified real-time feed of gate-passed alerts across all 5 live strategy desks",
       },
     ],
   },

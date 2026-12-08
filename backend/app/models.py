@@ -1771,3 +1771,98 @@ class GammaFlipSimResponse(BaseModel):
     final_natural_pnl: Optional[float] = None
     final_limit_pnl: Optional[float] = None
     frames: list[GammaFlipSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Consolidated Live Alerts — Read-only Multi-Desk Aggregator Models
+# ---------------------------------------------------------------------------
+
+ConsolidatedStrategyId = Literal[
+    "LIVE_ALERTS",
+    "GAMMA_FLIP",
+    "MIDDAY_BUTTERFLY",
+    "WALL_BREAK",
+    "LAST_30_MINS",
+]
+ConsolidatedDeskState = Literal[
+    "FIRED",
+    "ACTIONABLE",
+    "PRE_ARMED",
+    "WAIT",
+    "STAND_DOWN",
+    "CLOSED",
+    "OFFLINE",
+]
+ConsolidatedAlertStatus = Literal["OPEN", "ACTIVE", "CLOSED", "SETTLED"]
+ConsolidatedDirection = Literal["BULLISH", "BEARISH", "NEUTRAL"]
+ConsolidatedOrderSide = Literal["CREDIT", "DEBIT"]
+
+
+class ConsolidatedOrderLeg(BaseModel):
+    action: Literal["BUY", "SELL"]
+    option_type: Literal["CALL", "PUT"]
+    strike: float
+    role: str
+
+
+class ConsolidatedDeskStatus(BaseModel):
+    strategy_id: ConsolidatedStrategyId
+    label: str
+    window_label: str
+    href: str
+    status: ConsolidatedDeskState
+    status_text: str
+    detail: str
+    fired_count: int = 0
+    active_count: int = 0
+
+
+class ConsolidatedAlertItem(BaseModel):
+    uid: str
+    strategy_id: ConsolidatedStrategyId
+    strategy_label: str
+    strategy_href: str
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    direction: ConsolidatedDirection
+    structure_label: str
+    status: ConsolidatedAlertStatus
+    status_detail: str
+    spot_at_trigger: float
+    headline: str
+    order_ticket_text: str
+    order_side: ConsolidatedOrderSide
+    robinhood_strategy_name: str
+    entry_price_label: str
+    max_risk_label: str
+    exit_rule_label: str
+    exit_price_label: Optional[str] = None
+    live_pnl: Optional[float] = None
+    live_pnl_pct: Optional[float] = None
+    legs: list[ConsolidatedOrderLeg] = Field(default_factory=list)
+    context_tags: list[str] = Field(default_factory=list)
+
+
+class ConsolidatedLiveAlertsSummary(BaseModel):
+    total_fired: int = 0
+    active_count: int = 0
+    closed_count: int = 0
+    realized_or_settled_pnl: float = 0.0
+    by_strategy: dict[str, int] = Field(default_factory=dict)
+
+
+class ConsolidatedLiveAlertsResponse(BaseModel):
+    session_date: str
+    timestamp: str
+    time_cst: str
+    ticker_filter: str = "ALL"
+    spot: float = 0.0
+    net_gex: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    is_live_feed: bool = False
+    desks: list[ConsolidatedDeskStatus] = Field(default_factory=list)
+    alerts: list[ConsolidatedAlertItem] = Field(default_factory=list)
+    summary: ConsolidatedLiveAlertsSummary
