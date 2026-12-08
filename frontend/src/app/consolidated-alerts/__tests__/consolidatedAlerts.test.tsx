@@ -206,6 +206,14 @@ describe("ConsolidatedLiveAlertsPage", () => {
     fireEvent.click(butterflyCard.querySelector("button:nth-of-type(1)") as HTMLButtonElement);
     expect(writeTextMock).toHaveBeenCalledWith(MOCK_RESPONSE.alerts[0].order_ticket_text);
 
+    // All 3 external-desk link locations (Radar icons, Active Cards 'Open Desk', Blotter Actions icons) open in a new tab
+    const allLinks = screen.getAllByRole("link");
+    expect(allLinks.length).toBeGreaterThanOrEqual(9); // 5 radar + 2 cards + 2 blotter rows
+    for (const link of allLinks) {
+      expect(link).toHaveAttribute("target", "_blank");
+      expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    }
+
     // Click Midday Butterfly desk card to filter feed strictly to Midday Butterfly
     fireEvent.click(screen.getByTestId("desk-card-MIDDAY_BUTTERFLY"));
     expect(screen.getByTestId("active-card-midday_butterfly:2026-12-07")).toBeInTheDocument();

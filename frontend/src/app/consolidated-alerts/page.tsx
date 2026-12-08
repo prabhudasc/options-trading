@@ -687,9 +687,11 @@ export default function ConsolidatedLiveAlertsPage() {
                   </div>
                   <Link
                     href={desk.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     onClick={(e) => e.stopPropagation()}
                     className="shrink-0 rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-sky-300 transition-colors"
-                    title={`Open ${desk.label} desk`}
+                    title={`Open ${desk.label} desk in new tab`}
                     aria-label={`Open ${desk.label} desk`}
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
@@ -924,6 +926,9 @@ export default function ConsolidatedLiveAlertsPage() {
 
                     <Link
                       href={alert.strategy_href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`Open ${alert.strategy_label} desk in new tab`}
                       className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-slate-400 hover:text-sky-300 transition-colors"
                     >
                       Open Desk
@@ -1109,8 +1114,10 @@ export default function ConsolidatedLiveAlertsPage() {
                             </button>
                             <Link
                               href={alert.strategy_href}
+                              target="_blank"
+                              rel="noopener noreferrer"
                               className="rounded border border-slate-700 bg-[#070b11] p-1 text-slate-400 hover:border-sky-500/40 hover:text-sky-300"
-                              title={`Open ${alert.strategy_label}`}
+                              title={`Open ${alert.strategy_label} in new tab`}
                               aria-label={`Open ${alert.strategy_label}`}
                             >
                               <ExternalLink className="h-3.5 w-3.5" />

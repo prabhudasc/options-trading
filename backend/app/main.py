@@ -1653,9 +1653,13 @@ def create_app(
         ]
         recent_db_alerts = await rt.db.get_recent_alerts(limit=120)
 
-        # 2. Evaluate the 4 specialized SPX desks read-only in parallel
+        # 2. Evaluate the 4 specialized SPX desks read-only in parallel when a live snapshot is present
+        #    (skip disk-heavy Parquet cache fallbacks on 3s standby/after-hours polling)
         snap = rt.latest_snapshots.get("SPX")
-        day_open_override: Optional[float] = None
+        l30_live: Optional[Last30mLiveResponse] = None
+        mb_live: Optional[MiddayButterflyLiveResponse] = None
+        wb_live: Optional[WallBreakLiveResponse] = None
+        gf_live: Optional[GammaFlipLiveResponse] = None
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -1664,73 +1668,73 @@ def create_app(
             )
             day_open_override = await rt._resolve_session_day_open("SPX", snap_utc, snap.spot)
 
-        cfg = rt._gamma_flip_config
-        results = await asyncio.gather(
-            asyncio.to_thread(
-                evaluate_last30m_live,
-                ticker="SPX",
-                latest_snapshot=snap,
-                day_open_override=day_open_override,
-                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
-                cache_dir=rt.settings.resolved_cache_dir,
-                wing_width=LAST30M_STRICT_WING_WIDTH,
-                delta_min=LAST30M_STRICT_DELTA_MIN,
-                delta_max=LAST30M_STRICT_DELTA_MAX,
-                entry_time_cst=LAST30M_STRICT_ENTRY_TIME_CST,
-                require_gex_alignment=True,
-                require_day_direction=True,
-                require_wall_intact=True,
-                require_contango=False,
-                anchor_to_wall=False,
-                include_alt_width=False,
-            ),
-            asyncio.to_thread(
-                evaluate_midday_butterfly_live,
-                ticker="SPX",
-                latest_snapshot=snap,
-                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
-                cache_dir=rt.settings.resolved_cache_dir,
-                wing_width=BUTTERFLY_STRICT_WING_WIDTH,
-                entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
-                require_pos_gex=True,
-                require_contango=True,
-                include_alt_width=False,
-            ),
-            asyncio.to_thread(
-                evaluate_wall_break_live,
-                ticker="SPX",
-                latest_snapshot=snap,
-                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
-                cache_dir=rt.settings.resolved_cache_dir,
-            ),
-            asyncio.to_thread(
-                evaluate_gamma_flip_live,
-                ticker="SPX",
-                latest_snapshot=snap,
-                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
-                cache_dir=rt.settings.resolved_cache_dir,
-                bar_tracker=rt._gamma_flip_bar_tracker,
-                window_start_cst=cfg.window_start_cst,
-                window_end_cst=cfg.window_end_cst,
-                min_vix=cfg.min_vix,
-                delta_tier=cfg.delta_tier,
-                max_entry_ask=cfg.max_entry_ask,
-                side_mode=cfg.side_mode,
-                max_spread_pct=cfg.max_spread_pct,
-                require_vix_gate=cfg.require_vix_gate,
-                require_liquidity_guard=cfg.require_liquidity_guard,
-                require_fresh_flip=cfg.require_fresh_flip,
-                require_strong_close=cfg.require_strong_close,
-                require_wall_room=cfg.require_wall_room,
-                auto_alert_enabled=cfg.auto_alert_enabled,
-            ),
-            return_exceptions=True,
-        )
+            cfg = rt._gamma_flip_config
+            results = await asyncio.gather(
+                asyncio.to_thread(
+                    evaluate_last30m_live,
+                    ticker="SPX",
+                    latest_snapshot=snap,
+                    day_open_override=day_open_override,
+                    live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    wing_width=LAST30M_STRICT_WING_WIDTH,
+                    delta_min=LAST30M_STRICT_DELTA_MIN,
+                    delta_max=LAST30M_STRICT_DELTA_MAX,
+                    entry_time_cst=LAST30M_STRICT_ENTRY_TIME_CST,
+                    require_gex_alignment=True,
+                    require_day_direction=True,
+                    require_wall_intact=True,
+                    require_contango=False,
+                    anchor_to_wall=False,
+                    include_alt_width=False,
+                ),
+                asyncio.to_thread(
+                    evaluate_midday_butterfly_live,
+                    ticker="SPX",
+                    latest_snapshot=snap,
+                    live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    wing_width=BUTTERFLY_STRICT_WING_WIDTH,
+                    entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
+                    require_pos_gex=True,
+                    require_contango=True,
+                    include_alt_width=False,
+                ),
+                asyncio.to_thread(
+                    evaluate_wall_break_live,
+                    ticker="SPX",
+                    latest_snapshot=snap,
+                    live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                ),
+                asyncio.to_thread(
+                    evaluate_gamma_flip_live,
+                    ticker="SPX",
+                    latest_snapshot=snap,
+                    live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    bar_tracker=rt._gamma_flip_bar_tracker,
+                    window_start_cst=cfg.window_start_cst,
+                    window_end_cst=cfg.window_end_cst,
+                    min_vix=cfg.min_vix,
+                    delta_tier=cfg.delta_tier,
+                    max_entry_ask=cfg.max_entry_ask,
+                    side_mode=cfg.side_mode,
+                    max_spread_pct=cfg.max_spread_pct,
+                    require_vix_gate=cfg.require_vix_gate,
+                    require_liquidity_guard=cfg.require_liquidity_guard,
+                    require_fresh_flip=cfg.require_fresh_flip,
+                    require_strong_close=cfg.require_strong_close,
+                    require_wall_room=cfg.require_wall_room,
+                    auto_alert_enabled=cfg.auto_alert_enabled,
+                ),
+                return_exceptions=True,
+            )
 
-        l30_live = results[0] if isinstance(results[0], Last30mLiveResponse) else None
-        mb_live = results[1] if isinstance(results[1], MiddayButterflyLiveResponse) else None
-        wb_live = results[2] if isinstance(results[2], WallBreakLiveResponse) else None
-        gf_live = results[3] if isinstance(results[3], GammaFlipLiveResponse) else None
+            l30_live = results[0] if isinstance(results[0], Last30mLiveResponse) else None
+            mb_live = results[1] if isinstance(results[1], MiddayButterflyLiveResponse) else None
+            wb_live = results[2] if isinstance(results[2], WallBreakLiveResponse) else None
+            gf_live = results[3] if isinstance(results[3], GammaFlipLiveResponse) else None
 
         # Derive top-level market telemetry from latest live state / desk evaluation
         st = rt.latest_states.get("SPX")
