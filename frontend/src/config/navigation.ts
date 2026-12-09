@@ -15,12 +15,18 @@ import {
   Radio,
   Settings,
   ShieldAlert,
+  Target,
   Timer,
   TrendingUp,
   Zap,
 } from "lucide-react";
 
-export type NavBadgeKey = "openPositions" | "alertsCount" | "breakerActive" | "consolidatedAlerts";
+export type NavBadgeKey =
+  | "openPositions"
+  | "alertsCount"
+  | "breakerActive"
+  | "consolidatedAlerts"
+  | "predictedCloseLive";
 export type NavItemTone = "live" | "simulated" | "historical" | "default";
 
 export interface NavItem {
@@ -89,6 +95,17 @@ export const NAV_SECTIONS: NavSection[] = [
         tone: "live",
         badgeKey: "consolidatedAlerts",
         description: "Unified real-time feed of gate-passed alerts across all 5 live strategy desks",
+      },
+      {
+        id: "predicted-close",
+        label: "Predicted Close Price",
+        fullLabel: "Predicted Close Price",
+        shortLabel: "Pred Close",
+        href: "/predicted-close",
+        icon: Target,
+        tone: "live",
+        badgeKey: "predictedCloseLive",
+        description: "14:45–15:00 CST Dealer GEX Gravity close-price prediction vs. actual SPX settlement",
       },
     ],
   },

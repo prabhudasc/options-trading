@@ -1783,6 +1783,7 @@ ConsolidatedStrategyId = Literal[
     "MIDDAY_BUTTERFLY",
     "WALL_BREAK",
     "LAST_30_MINS",
+    "POST_MOC",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -1866,3 +1867,162 @@ class ConsolidatedLiveAlertsResponse(BaseModel):
     desks: list[ConsolidatedDeskStatus] = Field(default_factory=list)
     alerts: list[ConsolidatedAlertItem] = Field(default_factory=list)
     summary: ConsolidatedLiveAlertsSummary
+
+
+# ---------------------------------------------------------------------------
+# Predicted Close Price — Dealer GEX Gravity Close-Price Estimator (14:45–15:00 CST)
+# ---------------------------------------------------------------------------
+
+PredictedClosePhase = Literal["PRE_WINDOW", "LIVE_WINDOW", "SETTLED", "NO_DATA"]
+PredictedCloseConfidence = Literal["HIGH", "MEDIUM", "LOW"]
+PostMocStatus = Literal["WAITING_1449", "WATCHING_SHOCK", "SIGNAL_FIRED", "NO_SHOCK", "SETTLED", "NO_DATA"]
+
+
+class PostMocSignal(BaseModel):
+    status: PostMocStatus
+    session_date: str
+    triggered_time_cst: Optional[str] = None
+    spot_1449: Optional[float] = None
+    spot_1451: Optional[float] = None
+    moc_shock_pts: Optional[float] = None
+    shock_threshold_pts: float = 3.5
+    direction: Optional[Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]] = None
+    right: Optional[Literal["P", "C"]] = None
+    expiration: Optional[str] = None
+    short_strike: Optional[float] = None
+    long_strike: Optional[float] = None
+    wing_width: float = 10.0
+    credit_mid: Optional[float] = None
+    credit_limit: Optional[float] = None
+    credit_natural: Optional[float] = None
+    net_credit_contract: Optional[float] = None
+    max_risk_contract: Optional[float] = None
+    breakeven: Optional[float] = None
+    order_ticket_text: Optional[str] = None
+    headline: str = ""
+    detail: str = ""
+    settled_spot: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+    is_win: Optional[bool] = None
+
+
+class PostMocTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    signal: PostMocSignal
+    webhook_dispatched: bool = False
+
+
+class PredictedCloseStrikeBar(BaseModel):
+    strike: float
+    net_gex: float
+    role: Literal["MAGNET", "REPELLER", "NEUTRAL"] = "NEUTRAL"
+
+
+class PredictedCloseMinuteRow(BaseModel):
+    time_epoch: int
+    time_cst: str
+    minutes_to_close: int
+    spot: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    net_gex: float
+    expected_move: float
+    vix: float
+    vix1d: float
+    primary_magnet_strike: Optional[float] = None
+    primary_magnet_gex: float = 0.0
+    repeller_strike: Optional[float] = None
+    repeller_gex: float = 0.0
+    predicted_close: float
+    predicted_low: float
+    predicted_high: float
+    gex_pull_pts: float
+    confidence: PredictedCloseConfidence = "MEDIUM"
+    actual_close: Optional[float] = None
+    diff_pts: Optional[float] = None
+    diff_pct: Optional[float] = None
+    naive_err_pts: Optional[float] = None
+    pred_err_pts: Optional[float] = None
+    beat_spot: Optional[bool] = None
+    regime_note: str = ""
+
+
+class PredictedCloseDaySummary(BaseModel):
+    rows_count: int = 0
+    first_predicted_close: Optional[float] = None
+    latest_predicted_close: Optional[float] = None
+    actual_close: Optional[float] = None
+    first_diff_pts: Optional[float] = None
+    first_diff_pct: Optional[float] = None
+    mean_abs_err_pts: Optional[float] = None
+    mean_abs_err_pct: Optional[float] = None
+    naive_mean_abs_err_pts: Optional[float] = None
+    beat_spot_rate_pct: Optional[float] = None
+
+
+class PredictedCloseDayResponse(BaseModel):
+    ticker: str
+    date: str
+    is_today: bool
+    source: Last30mDataSource
+    phase: PredictedClosePhase
+    current_time_cst: str
+    minutes_to_window: Optional[int] = None
+    available_dates: list[str] = Field(default_factory=list)
+    preview: Optional[PredictedCloseMinuteRow] = None
+    post_moc: Optional[PostMocSignal] = None
+    strike_profile: list[PredictedCloseStrikeBar] = Field(default_factory=list)
+    summary: PredictedCloseDaySummary
+    rows: list[PredictedCloseMinuteRow] = Field(default_factory=list)
+
+
+class PredictedCloseHistoryRow(BaseModel):
+    date: str
+    spot_1445: float
+    call_wall: float
+    put_wall: float
+    gamma_flip: float
+    net_gex: float
+    primary_magnet_strike: Optional[float] = None
+    predicted_close: float
+    predicted_low: float
+    predicted_high: float
+    actual_close: float
+    diff_pts: float
+    diff_pct: float
+    abs_err_pts: float
+    abs_err_pct: float
+    naive_err_pts: float
+    beat_spot: bool
+    in_predicted_range: bool
+    confidence: PredictedCloseConfidence = "MEDIUM"
+
+
+class PredictedCloseHistorySummary(BaseModel):
+    total_days: int = 0
+    mean_abs_err_pts: float = 0.0
+    median_abs_err_pts: float = 0.0
+    mean_abs_err_pct: float = 0.0
+    naive_mean_abs_err_pts: float = 0.0
+    edge_vs_spot_pts: float = 0.0
+    within_5pts_pct: float = 0.0
+    within_10pts_pct: float = 0.0
+    in_range_pct: float = 0.0
+    beat_spot_pct: float = 0.0
+    direction_accuracy_pct: float = 0.0
+    direction_sample_size: int = 0
+
+
+class PredictedCloseHistoryResponse(BaseModel):
+    ticker: str
+    range_key: str
+    start_date: str
+    end_date: str
+    summary: PredictedCloseHistorySummary
+    rows: list[PredictedCloseHistoryRow] = Field(default_factory=list)

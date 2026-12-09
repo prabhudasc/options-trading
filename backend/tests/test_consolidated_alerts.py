@@ -21,6 +21,8 @@ from app.models import (
     LiveSessionStatus,
     MiddayButterflyCandidate,
     MiddayButterflyTriggeredAlert,
+    PostMocSignal,
+    PostMocTriggeredAlert,
     WallBreakCandidate,
     WallBreakTriggeredAlert,
 )
@@ -251,12 +253,44 @@ def _sample_alerts(session_date: str = "2026-12-07"):
         settled_spot=7368.0,
         settled_limit_pnl=137.4,
     )
-    return [live_ic, live_spy], gf_fired, mb_fired, wb_fired, l30_fired
+    pm_sig = PostMocSignal(
+        status="SIGNAL_FIRED",
+        session_date=session_date,
+        triggered_time_cst="14:51:05 CST",
+        spot_1449=7360.0,
+        spot_1451=7365.2,
+        moc_shock_pts=5.2,
+        shock_threshold_pts=3.5,
+        direction="BULL_PUT_SPREAD",
+        right="P",
+        expiration=session_date,
+        short_strike=7365.0,
+        long_strike=7355.0,
+        wing_width=10.0,
+        credit_mid=2.10,
+        credit_limit=2.00,
+        credit_natural=1.85,
+        net_credit_contract=197.4,
+        max_risk_contract=802.6,
+        breakeven=7363.0,
+        order_ticket_text="POST-MOC BULL PUT 1x SPX 2026-12-07 • SELL 7365P / BUY 7355P (10-Wide) @ $2.00 Limit Credit",
+        headline="MOC BUY WAVE (+5.20 pts) → BULL PUT 7365/7355P (10w)",
+        detail="Hold 9m to 15:00 CST cash settle.",
+    )
+    pm_fired = PostMocTriggeredAlert(
+        alert_id=205,
+        session_date=session_date,
+        triggered_at=f"{session_date}T20:51:05+00:00",  # 14:51 CST
+        triggered_time_cst="14:51:05 CST",
+        ticker="SPX",
+        signal=pm_sig,
+    )
+    return [live_ic, live_spy], gf_fired, mb_fired, wb_fired, l30_fired, pm_fired
 
 
-def test_build_consolidated_merges_all_five_desks_with_legs_and_filters() -> None:
+def test_build_consolidated_merges_all_six_desks_with_legs_and_filters() -> None:
     session_date = "2026-12-07"
-    live_rows, gf_fired, mb_fired, wb_fired, l30_fired = _sample_alerts(session_date)
+    live_rows, gf_fired, mb_fired, wb_fired, l30_fired, pm_fired = _sample_alerts(session_date)
     now_utc = datetime(2026, 12, 7, 21, 5, 0, tzinfo=timezone.utc)
 
     res = build_consolidated_live_alerts(
@@ -271,7 +305,7 @@ def test_build_consolidated_merges_all_five_desks_with_legs_and_filters() -> Non
         live_session_status=LiveSessionStatus(
             active=True,
             session_date=session_date,
-            current_time_cst="14:35:00 CST",
+            current_time_cst="14:52:00 CST",
             feed_mode="THETADATA_AUTO",
             feed_active=True,
         ),
@@ -280,23 +314,26 @@ def test_build_consolidated_merges_all_five_desks_with_legs_and_filters() -> Non
         butterfly_fired=mb_fired,
         wall_break_fired=wb_fired,
         gamma_flip_fired=gf_fired,
+        post_moc_fired=pm_fired,
     )
 
-    assert len(res.desks) == 5
+    assert len(res.desks) == 6
     assert [d.strategy_id for d in res.desks] == [
         "LIVE_ALERTS",
         "GAMMA_FLIP",
         "MIDDAY_BUTTERFLY",
         "WALL_BREAK",
         "LAST_30_MINS",
+        "POST_MOC",
     ]
-    assert res.summary.total_fired == 6
-    assert res.summary.active_count == 4  # IC OPEN, GF OPEN, MB ACTIVE, WB ACTIVE
+    assert res.summary.total_fired == 7
+    assert res.summary.active_count == 5  # IC OPEN, GF OPEN, MB ACTIVE, WB ACTIVE, POST_MOC ACTIVE
     assert res.summary.closed_count == 2  # SPY CLOSED (+$60), Last 30m SETTLED (+$137.40)
     assert res.summary.realized_or_settled_pnl == 197.4
 
-    # Newest first order: Last 30m (14:30) -> Wall-Break (13:15) -> Butterfly (12:01) -> GF (10:10) -> IC (09:45) -> SPY (09:15)
+    # Newest first order: Post-MOC (14:51) -> Last 30m (14:30) -> Wall-Break (13:15) -> Butterfly (12:01) -> GF (10:10) -> IC (09:45) -> SPY (09:15)
     assert [a.strategy_id for a in res.alerts] == [
+        "POST_MOC",
         "LAST_30_MINS",
         "WALL_BREAK",
         "MIDDAY_BUTTERFLY",
@@ -304,6 +341,15 @@ def test_build_consolidated_merges_all_five_desks_with_legs_and_filters() -> Non
         "LIVE_ALERTS",
         "LIVE_ALERTS",
     ]
+
+    # Verify exact 2-leg Post-MOC Bull Put Spread checklist
+    pm_item = next(a for a in res.alerts if a.strategy_id == "POST_MOC")
+    assert [(l.action, l.option_type, l.strike) for l in pm_item.legs] == [
+        ("SELL", "PUT", 7365.0),
+        ("BUY", "PUT", 7355.0),
+    ]
+    assert pm_item.order_side == "CREDIT"
+    assert pm_item.strategy_href == "/predicted-close"
 
     # Verify exact 4-leg Robinhood checklists for Iron Butterfly & Iron Condor
     mb_item = next(a for a in res.alerts if a.strategy_id == "MIDDAY_BUTTERFLY")
@@ -397,18 +443,47 @@ def test_sqlite_restart_fallback_rehydrates_alerts_without_duplicates() -> None:
         },
     )
 
+    db_pm_entry = AlertEvent(
+        id=504,
+        timestamp=f"{session_date}T20:51:05+00:00",
+        ticker="SPX",
+        event_type="NEW_TICKET",
+        strategy="BEAR_CALL_SPREAD",
+        title="POST-MOC 14:51 CST (-4.8 pts) • BEAR CALL SPREAD 7360/7370C (10-Wide)",
+        message="POST-MOC BEAR CALL 1x SPX SELL 7360C / BUY 7370C (10-Wide) @ $1.95 Limit Credit",
+        details={
+            "source_tag": "POST_MOC",
+            "session_date": session_date,
+            "triggered_cst": "14:51:05 CST",
+            "direction": "BEAR_CALL_SPREAD",
+            "primary_10w": "7360/7370C (10-Wide)",
+            "moc_shock_pts": -4.8,
+            "spot_price": 7358.2,
+            "credit_10w": "$1.95 Lim / $1.80 Nat",
+            "max_risk_10w": "$808 (Max +$192)",
+        },
+    )
+
     rehydrated = normalize_db_alert_fallback(db_fly)
     assert rehydrated is not None
     assert len(rehydrated.legs) == 4
     assert rehydrated.legs[1].strike == 7400.0
 
-    # When built with empty in-memory dicts, SQLite fallback recovers both and merges GF exit cleanly
+    pm_rehydrated = normalize_db_alert_fallback(db_pm_entry)
+    assert pm_rehydrated is not None
+    assert pm_rehydrated.strategy_id == "POST_MOC"
+    assert [(l.action, l.option_type, l.strike) for l in pm_rehydrated.legs] == [
+        ("SELL", "CALL", 7360.0),
+        ("BUY", "CALL", 7370.0),
+    ]
+
+    # When built with empty in-memory dicts, SQLite fallback recovers all 3 and merges GF exit cleanly
     res = build_consolidated_live_alerts(
         session_date=session_date,
-        now_utc=datetime(2026, 12, 7, 19, 0, 0, tzinfo=timezone.utc),
-        recent_db_alerts=[db_gf_exit, db_fly, db_gf_entry],
+        now_utc=datetime(2026, 12, 7, 21, 0, 0, tzinfo=timezone.utc),
+        recent_db_alerts=[db_gf_exit, db_fly, db_gf_entry, db_pm_entry],
     )
-    assert res.summary.total_fired == 2
+    assert res.summary.total_fired == 3
     gf_item = next(a for a in res.alerts if a.strategy_id == "GAMMA_FLIP")
     assert gf_item.status == "CLOSED"
     assert gf_item.live_pnl == 420.0
@@ -416,17 +491,42 @@ def test_sqlite_restart_fallback_rehydrates_alerts_without_duplicates() -> None:
 
 
 def test_consolidated_live_alerts_rest_endpoint(tmp_path: Path) -> None:
+    from app.models import CircuitBreakerState, GexMetrics, MarketStatePayload
+
     settings = Settings(
         mock_mode=True,
         database_path=str(tmp_path / "test_consolidated.db"),
         thetadata_cache_dir=str(tmp_path / "cache"),
         live_ticks_dir=str(tmp_path / "ticks"),
     )
-    with TestClient(create_app(settings)) as client:
+    app = create_app(settings)
+    with TestClient(app) as client:
+        # Simulate live market state populated on SPX (regression guard for MarketStatePayload.vix/vix1d)
+        app.state.runtime.latest_states["SPX"] = MarketStatePayload(
+            timestamp="2026-12-08T14:31:00+00:00",
+            ticker="SPX",
+            spot=7450.25,
+            vix=19.4,
+            vix1d=15.1,
+            regime="TREND_VOLATILE",
+            gex=GexMetrics(
+                net_gex=-12_500_000_000.0,
+                call_wall=7500.0,
+                put_wall=7400.0,
+                gamma_flip=7480.0,
+                expected_move=42.5,
+                profile=[],
+            ),
+            active_ticket=None,
+            circuit_breaker=CircuitBreakerState(active=False, reasons=[]),
+        )
         resp = client.get("/api/consolidated-live-alerts")
         assert resp.status_code == 200
         body = resp.json()
-        assert len(body["desks"]) == 5
+        assert len(body["desks"]) == 6
         assert body["ticker_filter"] == "ALL"
+        assert body["spot"] > 0
+        assert body["vix"] > 0
+        assert body["vix1d"] > 0
         assert "summary" in body
         assert isinstance(body["alerts"], list)

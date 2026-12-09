@@ -69,6 +69,17 @@ const MOCK_RESPONSE: ConsolidatedLiveAlertsResponse = {
       fired_count: 0,
       active_count: 0,
     },
+    {
+      strategy_id: "POST_MOC",
+      label: "Post-MOC 14:51",
+      window_label: "14:51–14:53 CST",
+      href: "/predicted-close",
+      status: "WAIT",
+      status_text: "T-166m",
+      detail: "Locks 14:49 baseline · fires 14:51 ≥ ±3.5 pts",
+      fired_count: 0,
+      active_count: 0,
+    },
   ],
   alerts: [
     {
@@ -147,6 +158,7 @@ const MOCK_RESPONSE: ConsolidatedLiveAlertsResponse = {
       MIDDAY_BUTTERFLY: 1,
       WALL_BREAK: 0,
       LAST_30_MINS: 0,
+      POST_MOC: 0,
     },
   },
 };
@@ -181,11 +193,12 @@ describe("ConsolidatedLiveAlertsPage", () => {
       expect(screen.getByTestId("desk-card-MIDDAY_BUTTERFLY")).toBeInTheDocument();
     });
 
-    // All 5 desks rendered in readiness strip
+    // All 6 desks rendered in readiness strip
     expect(screen.getByTestId("desk-card-LIVE_ALERTS")).toBeInTheDocument();
     expect(screen.getByTestId("desk-card-GAMMA_FLIP")).toHaveTextContent("PRE-ARMED (2.8 pts)");
     expect(screen.getByTestId("desk-card-WALL_BREAK")).toBeInTheDocument();
     expect(screen.getByTestId("desk-card-LAST_30_MINS")).toBeInTheDocument();
+    expect(screen.getByTestId("desk-card-POST_MOC")).toHaveTextContent("T-166m");
 
     // Both active cards visible
     expect(screen.getByTestId("active-card-midday_butterfly:2026-12-07")).toBeInTheDocument();
@@ -208,7 +221,7 @@ describe("ConsolidatedLiveAlertsPage", () => {
 
     // All 3 external-desk link locations (Radar icons, Active Cards 'Open Desk', Blotter Actions icons) open in a new tab
     const allLinks = screen.getAllByRole("link");
-    expect(allLinks.length).toBeGreaterThanOrEqual(9); // 5 radar + 2 cards + 2 blotter rows
+    expect(allLinks.length).toBeGreaterThanOrEqual(10); // 6 radar + 2 cards + 2 blotter rows
     for (const link of allLinks) {
       expect(link).toHaveAttribute("target", "_blank");
       expect(link).toHaveAttribute("rel", "noopener noreferrer");

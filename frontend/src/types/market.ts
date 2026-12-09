@@ -1622,7 +1622,8 @@ export type ConsolidatedStrategyId =
   | "GAMMA_FLIP"
   | "MIDDAY_BUTTERFLY"
   | "WALL_BREAK"
-  | "LAST_30_MINS";
+  | "LAST_30_MINS"
+  | "POST_MOC";
 
 export type ConsolidatedDeskState =
   | "FIRED"
@@ -1705,4 +1706,158 @@ export interface ConsolidatedLiveAlertsResponse {
   desks: ConsolidatedDeskStatus[];
   alerts: ConsolidatedAlertItem[];
   summary: ConsolidatedLiveAlertsSummary;
+}
+
+// ---------------------------------------------------------------------------
+// Predicted Close Price — Dealer GEX Gravity Estimator Types (14:45–15:00 CST)
+// ---------------------------------------------------------------------------
+
+export type PredictedClosePhase = "PRE_WINDOW" | "LIVE_WINDOW" | "SETTLED" | "NO_DATA";
+export type PredictedCloseConfidence = "HIGH" | "MEDIUM" | "LOW";
+export type PostMocStatus =
+  | "WAITING_1449"
+  | "WATCHING_SHOCK"
+  | "SIGNAL_FIRED"
+  | "NO_SHOCK"
+  | "SETTLED"
+  | "NO_DATA";
+
+export interface PostMocSignal {
+  status: PostMocStatus;
+  session_date: string;
+  triggered_time_cst: string | null;
+  spot_1449: number | null;
+  spot_1451: number | null;
+  moc_shock_pts: number | null;
+  shock_threshold_pts: number;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | null;
+  right: "P" | "C" | null;
+  expiration: string | null;
+  short_strike: number | null;
+  long_strike: number | null;
+  wing_width: number;
+  credit_mid: number | null;
+  credit_limit: number | null;
+  credit_natural: number | null;
+  net_credit_contract: number | null;
+  max_risk_contract: number | null;
+  breakeven: number | null;
+  order_ticket_text: string | null;
+  headline: string;
+  detail: string;
+  settled_spot: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+  is_win: boolean | null;
+}
+
+export interface PredictedCloseStrikeBar {
+  strike: number;
+  net_gex: number;
+  role: "MAGNET" | "REPELLER" | "NEUTRAL";
+}
+
+export interface PredictedCloseMinuteRow {
+  time_epoch: number;
+  time_cst: string;
+  minutes_to_close: number;
+  spot: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  net_gex: number;
+  expected_move: number;
+  vix: number;
+  vix1d: number;
+  primary_magnet_strike: number | null;
+  primary_magnet_gex: number;
+  repeller_strike: number | null;
+  repeller_gex: number;
+  predicted_close: number;
+  predicted_low: number;
+  predicted_high: number;
+  gex_pull_pts: number;
+  confidence: PredictedCloseConfidence;
+  actual_close: number | null;
+  diff_pts: number | null;
+  diff_pct: number | null;
+  naive_err_pts: number | null;
+  pred_err_pts: number | null;
+  beat_spot: boolean | null;
+  regime_note: string;
+}
+
+export interface PredictedCloseDaySummary {
+  rows_count: number;
+  first_predicted_close: number | null;
+  latest_predicted_close: number | null;
+  actual_close: number | null;
+  first_diff_pts: number | null;
+  first_diff_pct: number | null;
+  mean_abs_err_pts: number | null;
+  mean_abs_err_pct: number | null;
+  naive_mean_abs_err_pts: number | null;
+  beat_spot_rate_pct: number | null;
+}
+
+export interface PredictedCloseDayResponse {
+  ticker: string;
+  date: string;
+  is_today: boolean;
+  source: Last30mDataSource;
+  phase: PredictedClosePhase;
+  current_time_cst: string;
+  minutes_to_window: number | null;
+  available_dates: string[];
+  preview: PredictedCloseMinuteRow | null;
+  post_moc: PostMocSignal | null;
+  strike_profile: PredictedCloseStrikeBar[];
+  summary: PredictedCloseDaySummary;
+  rows: PredictedCloseMinuteRow[];
+}
+
+export interface PredictedCloseHistoryRow {
+  date: string;
+  spot_1445: number;
+  call_wall: number;
+  put_wall: number;
+  gamma_flip: number;
+  net_gex: number;
+  primary_magnet_strike: number | null;
+  predicted_close: number;
+  predicted_low: number;
+  predicted_high: number;
+  actual_close: number;
+  diff_pts: number;
+  diff_pct: number;
+  abs_err_pts: number;
+  abs_err_pct: number;
+  naive_err_pts: number;
+  beat_spot: boolean;
+  in_predicted_range: boolean;
+  confidence: PredictedCloseConfidence;
+}
+
+export interface PredictedCloseHistorySummary {
+  total_days: number;
+  mean_abs_err_pts: number;
+  median_abs_err_pts: number;
+  mean_abs_err_pct: number;
+  naive_mean_abs_err_pts: number;
+  edge_vs_spot_pts: number;
+  within_5pts_pct: number;
+  within_10pts_pct: number;
+  in_range_pct: number;
+  beat_spot_pct: number;
+  direction_accuracy_pct: number;
+  direction_sample_size: number;
+}
+
+export interface PredictedCloseHistoryResponse {
+  ticker: string;
+  range_key: string;
+  start_date: string;
+  end_date: string;
+  summary: PredictedCloseHistorySummary;
+  rows: PredictedCloseHistoryRow[];
 }

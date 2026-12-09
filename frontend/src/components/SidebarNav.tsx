@@ -153,6 +153,29 @@ export function SidebarNav({
     active: 0,
     total: 0,
   });
+  const [inPredictedCloseWindow, setInPredictedCloseWindow] = useState(false);
+
+  useEffect(() => {
+    const checkWindow = () => {
+      try {
+        const parts = new Intl.DateTimeFormat("en-US", {
+          timeZone: "America/Chicago",
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+        }).formatToParts(new Date());
+        const h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
+        const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
+        const mins = h * 60 + m;
+        setInPredictedCloseWindow(mins >= 14 * 60 + 45 && mins < 15 * 60);
+      } catch {
+        setInPredictedCloseWindow(false);
+      }
+    };
+    checkWindow();
+    const t = window.setInterval(checkWindow, 30_000);
+    return () => window.clearInterval(t);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -183,6 +206,17 @@ export function SidebarNav({
 
   const renderBadge = (key?: NavBadgeKey, compact = false) => {
     if (!key) return null;
+    if (key === "predictedCloseLive") {
+      if (!inPredictedCloseWindow) return null;
+      return compact ? (
+        <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+      ) : (
+        <span className="inline-flex items-center gap-1 font-mono-num rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300 border border-emerald-500/40">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+          14:45
+        </span>
+      );
+    }
     if (key === "consolidatedAlerts") {
       const { active, total } = consolidatedCounts;
       if (total === 0) return null;

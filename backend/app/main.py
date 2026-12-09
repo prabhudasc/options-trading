@@ -27,6 +27,7 @@ from app.last30m import (
     LAST30M_STRICT_DELTA_MIN,
     LAST30M_STRICT_ENTRY_TIME_CST,
     LAST30M_STRICT_WING_WIDTH,
+    _extract_0dte_chain_dict,
     compute_last30m_settled_pnl,
     evaluate_last30m_live,
     format_last30m_alert_event,
@@ -73,6 +74,18 @@ from app.wall_break import (
     simulate_wall_break_day,
 )
 from app.consolidated_alerts import build_consolidated_live_alerts
+from app.predicted_close import (
+    POST_MOC_BASE_MINS,
+    POST_MOC_CUTOFF_SECS,
+    POST_MOC_TRIGGER_SECS,
+    build_post_moc_signal,
+    build_predicted_close_history,
+    evaluate_post_moc_live_status,
+    evaluate_predicted_close_day,
+    format_post_moc_alert_event,
+    read_recorded_spot_at_minute,
+    settle_post_moc_signal,
+)
 from app.live_alerts import (
     CENTRAL_TZ,
     LiveAlertEngine,
@@ -84,6 +97,10 @@ from app.models import (
     CandleBar,
     ConsolidatedLiveAlertsResponse,
     GexHistoryResponse,
+    PostMocSignal,
+    PostMocTriggeredAlert,
+    PredictedCloseDayResponse,
+    PredictedCloseHistoryResponse,
     Last30mBacktestRequest,
     Last30mBacktestResponse,
     Last30mLiveResponse,
@@ -250,6 +267,9 @@ class EngineRuntime:
         self._gamma_flip_bar_tracker = GammaFlipLiveBarTracker()
         self._gamma_flip_fired_by_date: dict[str, GammaFlipTriggeredAlert] = {}
         self._gamma_flip_fired_dates_from_db: set[str] = set()
+        self._post_moc_1449_spot: dict[tuple[str, str], float] = {}
+        self._post_moc_fired_by_date: dict[str, PostMocTriggeredAlert] = {}
+        self._post_moc_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -279,6 +299,8 @@ class EngineRuntime:
                 self._wall_break_fired_dates_from_db.add(s_date)
             elif tag == "GAMMA_FLIP" and s_date:
                 self._gamma_flip_fired_dates_from_db.add(s_date)
+            elif tag == "POST_MOC" and s_date:
+                self._post_moc_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -518,6 +540,7 @@ class EngineRuntime:
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
+            await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
         self,
@@ -677,6 +700,113 @@ class EngineRuntime:
         self._last30m_fired_by_date[cst_date_str] = triggered
         self._last30m_fired_dates_from_db.add(cst_date_str)
         logger.info("Fired strict Last 30 Mins 10-Wide alert for %s at %s: %s", cst_date_str, live_res.time_cst, event.title)
+
+    async def _evaluate_post_moc_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Auto-fire 1x/day 14:51 CST Post-MOC Imbalance Follow 10-Wide Credit Spread (|14:51 - 14:49| >= 3.5 pts)."""
+        t_upper = snapshot.ticker.strip().upper()
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
+
+        # Record live 14:49 CST baseline spot before the 14:50 NYSE MOC release
+        if cur_mins == POST_MOC_BASE_MINS:
+            self._post_moc_1449_spot[(t_upper, cst_date_str)] = round(float(snapshot.spot), 2)
+
+        # Settle already-fired Post-MOC spread at 15:00 CST cash close
+        existing = self._post_moc_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_secs >= LAST30M_SETTLE_SECS and existing.signal.settled_limit_pnl is None:
+                existing.signal = settle_post_moc_signal(existing.signal, float(snapshot.spot))
+            return
+
+        if cst_date_str in self._post_moc_fired_dates_from_db:
+            return
+
+        # Strict 14:51:00–14:53:59 CST trigger window (hard cutoff 14:54:00 CST)
+        if cur_secs < POST_MOC_TRIGGER_SECS or cur_secs >= POST_MOC_CUTOFF_SECS:
+            return
+
+        # Delayed-feed wall-clock guard: block late-arriving snapshots after 14:54:00 CST live clock
+        now_utc = (
+            wall_now_utc
+            if wall_now_utc is not None
+            else datetime.now(timezone.utc)
+        )
+        wall_cst = now_utc.astimezone(CENTRAL_TZ)
+        wall_secs = wall_cst.hour * 3600 + wall_cst.minute * 60 + wall_cst.second
+        if wall_cst.date() != dt_cst.date() or wall_secs >= POST_MOC_CUTOFF_SECS:
+            logger.info(
+                "Blocked delayed Post-MOC alert for %s (snap=%s, wall=%s >= 14:54:00 CST)",
+                cst_date_str,
+                dt_cst.strftime("%H:%M:%S"),
+                wall_cst.strftime("%H:%M:%S"),
+            )
+            return
+
+        # Resolve 14:49 CST baseline spot (memory first, else JSONL tick file fallback)
+        base_key = (t_upper, cst_date_str)
+        spot_1449 = self._post_moc_1449_spot.get(base_key)
+        if spot_1449 is None:
+            spot_1449 = await asyncio.to_thread(
+                read_recorded_spot_at_minute,
+                t_upper,
+                cst_date_str,
+                POST_MOC_BASE_MINS,
+                self.settings.resolved_live_ticks_dir,
+            )
+            if spot_1449 is not None:
+                self._post_moc_1449_spot[base_key] = spot_1449
+        if spot_1449 is None:
+            return
+
+        exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
+        triggered_cst = dt_cst.strftime("%H:%M:%S CST")
+        sig = build_post_moc_signal(
+            session_date=cst_date_str,
+            ticker=t_upper,
+            spot_1449=spot_1449,
+            spot_1451=float(snapshot.spot),
+            z_chain_1451=z_ch,
+            expiration=exp_s or cst_date_str,
+            triggered_time_cst=triggered_cst,
+            actual_close=None,
+        )
+        if sig.status != "SIGNAL_FIRED":
+            return
+
+        event = format_post_moc_alert_event(
+            sig,
+            ticker=t_upper,
+            timestamp_iso=snap_utc.isoformat(),
+        )
+        persisted = await self.alerts.emit(event)
+        triggered = PostMocTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=cst_date_str,
+            triggered_at=snap_utc.isoformat(),
+            triggered_time_cst=triggered_cst,
+            ticker=t_upper,
+            signal=sig,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._post_moc_fired_by_date[cst_date_str] = triggered
+        self._post_moc_fired_dates_from_db.add(cst_date_str)
+        logger.info("Fired 14:51 CST Post-MOC 10-Wide alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
 
     async def _evaluate_midday_butterfly_auto_alert(
         self,
@@ -1634,6 +1764,43 @@ def create_app(
             raise HTTPException(status_code=400, detail=message)
         return {"ok": True, "message": message}
 
+    @app.get("/api/predicted-close", response_model=PredictedCloseDayResponse)
+    async def get_predicted_close_day(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        date_str: Optional[str] = Query(default=None, alias="date"),
+    ) -> PredictedCloseDayResponse:
+        """Read-only 14:45–15:00 CST Dealer GEX Predicted Close Price vs. Actual Close + 14:51 Post-MOC signal."""
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        target_d = (date_str or "").strip() or datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        return await asyncio.to_thread(
+            evaluate_predicted_close_day,
+            ticker=t_upper,
+            date_str=date_str,
+            latest_snapshot=snap,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            cache_dir=rt.settings.resolved_cache_dir,
+            triggered_post_moc=rt._post_moc_fired_by_date.get(target_d),
+            spot_1449_override=rt._post_moc_1449_spot.get((t_upper, target_d)),
+        )
+
+    @app.get("/api/predicted-close/history", response_model=PredictedCloseHistoryResponse)
+    async def get_predicted_close_history(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        range_key: str = Query(default="3M", alias="range"),
+    ) -> PredictedCloseHistoryResponse:
+        """Multi-day 14:45 CST Predicted Close accuracy scorecard (1M / 3M / 6M / 1Y)."""
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        return await asyncio.to_thread(
+            build_predicted_close_history,
+            ticker=t_upper,
+            range_key=range_key,
+            cache_dir=rt.settings.resolved_cache_dir,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+        )
+
     @app.get("/api/consolidated-live-alerts", response_model=ConsolidatedLiveAlertsResponse)
     async def get_consolidated_live_alerts(
         ticker: str = Query(default="ALL", min_length=1, max_length=12),
@@ -1653,13 +1820,14 @@ def create_app(
         ]
         recent_db_alerts = await rt.db.get_recent_alerts(limit=120)
 
-        # 2. Evaluate the 4 specialized SPX desks read-only in parallel when a live snapshot is present
+        # 2. Evaluate the 5 specialized SPX desks read-only in parallel when a live snapshot is present
         #    (skip disk-heavy Parquet cache fallbacks on 3s standby/after-hours polling)
         snap = rt.latest_snapshots.get("SPX")
         l30_live: Optional[Last30mLiveResponse] = None
         mb_live: Optional[MiddayButterflyLiveResponse] = None
         wb_live: Optional[WallBreakLiveResponse] = None
         gf_live: Optional[GammaFlipLiveResponse] = None
+        pm_live: Optional[PostMocSignal] = None
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -1735,13 +1903,19 @@ def create_app(
             mb_live = results[1] if isinstance(results[1], MiddayButterflyLiveResponse) else None
             wb_live = results[2] if isinstance(results[2], WallBreakLiveResponse) else None
             gf_live = results[3] if isinstance(results[3], GammaFlipLiveResponse) else None
+            pm_live = evaluate_post_moc_live_status(
+                ticker="SPX",
+                latest_snapshot=snap,
+                spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
+                triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
+            )
 
         # Derive top-level market telemetry from latest live state / desk evaluation
         st = rt.latest_states.get("SPX")
         spot_v = st.spot if st is not None else (mb_live.spot if mb_live is not None else 0.0)
         net_gex_v = st.gex.net_gex if st is not None else (mb_live.net_gex if mb_live is not None else 0.0)
-        vix_v = st.volatility.vix if st is not None else (mb_live.vix if mb_live is not None else 0.0)
-        vix1d_v = st.volatility.vix1d if st is not None else (mb_live.vix1d if mb_live is not None else 0.0)
+        vix_v = st.vix if st is not None else (mb_live.vix if mb_live is not None else 0.0)
+        vix1d_v = st.vix1d if st is not None else (mb_live.vix1d if mb_live is not None else 0.0)
 
         return build_consolidated_live_alerts(
             session_date=today_cst,
@@ -1762,6 +1936,8 @@ def create_app(
             wall_break_fired=rt._wall_break_fired_by_date.get(today_cst),
             gamma_flip_live=gf_live,
             gamma_flip_fired=rt._gamma_flip_fired_by_date.get(today_cst),
+            post_moc_live=pm_live,
+            post_moc_fired=rt._post_moc_fired_by_date.get(today_cst),
             recent_db_alerts=recent_db_alerts,
         )
 

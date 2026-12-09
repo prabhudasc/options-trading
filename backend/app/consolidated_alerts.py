@@ -1,4 +1,4 @@
-"""Read-only Consolidated Live Alerts aggregator across all 5 live alert desks.
+"""Read-only Consolidated Live Alerts aggregator across all 6 live alert desks.
 
 Zero mutation of existing strategy desks: consumes existing live alert records,
 triggered-alert snapshots, live readiness evaluations, and SQLite alert rows
@@ -32,6 +32,8 @@ from app.models import (
     LiveSessionStatus,
     MiddayButterflyLiveResponse,
     MiddayButterflyTriggeredAlert,
+    PostMocSignal,
+    PostMocTriggeredAlert,
     WallBreakLiveResponse,
     WallBreakTriggeredAlert,
 )
@@ -439,8 +441,94 @@ def normalize_gamma_flip_alert(tr: GammaFlipTriggeredAlert) -> ConsolidatedAlert
     )
 
 
+def normalize_post_moc_alert(tr: PostMocTriggeredAlert) -> ConsolidatedAlertItem:
+    sig = tr.signal
+    is_call = (sig.right or "P").upper() == "C"
+    direction: ConsolidatedDirection = "BEARISH" if is_call else "BULLISH"
+    robinhood_name = "Bear Call Credit Spread" if is_call else "Bull Put Credit Spread"
+    wing = int(sig.wing_width)
+    structure_label = f"{wing}-Wide Post-MOC {'Bear Call' if is_call else 'Bull Put'} Credit Spread"
+    settled = sig.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {sig.settled_spot:.2f}"
+        if settled and sig.settled_spot is not None
+        else "Hold 9m to 15:00 CST Cash Settle"
+    )
+    legs: list[ConsolidatedOrderLeg] = []
+    if sig.short_strike is not None and sig.long_strike is not None:
+        ot = "CALL" if is_call else "PUT"
+        legs = [
+            ConsolidatedOrderLeg(
+                action="SELL",
+                option_type=ot,
+                strike=float(sig.short_strike),
+                role="Short credit leg (MOC follow)",
+            ),
+            ConsolidatedOrderLeg(
+                action="BUY",
+                option_type=ot,
+                strike=float(sig.long_strike),
+                role=f"Protective {wing}-wide wing",
+            ),
+        ]
+    max_risk = float(sig.max_risk_contract or 0.0)
+    net_cr = float(sig.net_credit_contract or 0.0)
+    cr_lim = float(sig.credit_limit or 0.0)
+    cr_nat = float(sig.credit_natural or 0.0)
+    shock = float(sig.moc_shock_pts or 0.0)
+    sk_s = _fk(sig.short_strike) if sig.short_strike is not None else "--"
+    lk_s = _fk(sig.long_strike) if sig.long_strike is not None else "--"
+    rt = sig.right or ("C" if is_call else "P")
+    spot_val = float(sig.spot_1451 or 0.0)
+    tags = [
+        f"{tr.ticker.upper()} {spot_val:.2f}",
+        f"MOC {shock:+.2f} pts",
+    ]
+    if sig.spot_1449 is not None:
+        tags.append(f"14:49 {sig.spot_1449:.2f}")
+    if sig.breakeven is not None:
+        tags.append(f"BE {sig.breakeven:.1f}")
+
+    return ConsolidatedAlertItem(
+        uid=f"post_moc:{tr.session_date}",
+        strategy_id="POST_MOC",
+        strategy_label="Post-MOC 14:51",
+        strategy_href="/predicted-close",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=structure_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=spot_val,
+        headline=f"POST-MOC {'BEAR CALL' if is_call else 'BULL PUT'} {sk_s}/{lk_s}{rt} ({wing}w · {shock:+.1f} pts)",
+        order_ticket_text=sig.order_ticket_text or sig.headline,
+        order_side="CREDIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${cr_lim:.2f} Limit Credit (Nat ${cr_nat:.2f})",
+        max_risk_label=f"${max_risk:,.0f} / ct (Max +${net_cr:,.0f})",
+        exit_rule_label=(
+            f"BE {sig.breakeven:.1f} · Hold 9m to 15:00 CST Cash Settle"
+            if sig.breakeven is not None
+            else "Hold 9m to 15:00 CST Cash Settle"
+        ),
+        exit_price_label=f"Settle {sig.settled_spot:.2f}" if sig.settled_spot is not None else None,
+        live_pnl=sig.settled_limit_pnl,
+        live_pnl_pct=(
+            round((sig.settled_limit_pnl / max_risk) * 100.0, 1)
+            if (sig.settled_limit_pnl is not None and max_risk > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=tags,
+    )
+
+
 # ---------------------------------------------------------------------------
-# SQLite Restart Rehydration Fallback (for the 4 scheduled desks)
+# SQLite Restart Rehydration Fallback (for the 5 scheduled desks)
 # ---------------------------------------------------------------------------
 
 
@@ -453,7 +541,7 @@ def normalize_db_alert_fallback(
     details = ev.details or {}
     tag = str(details.get("source_tag") or "").upper()
     s_date = str(details.get("session_date") or "").strip()
-    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP"):
+    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC"):
         return None
     # Skip exit-only AlertEvents (they annotate the corresponding entry alert instead)
     if ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP"):
@@ -574,6 +662,47 @@ def normalize_db_alert_fallback(
             context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else ""] if t],
         )
 
+    if tag == "POST_MOC":
+        spec = str(details.get("primary_10w") or ev.title)
+        legs = []
+        m = _VERT_RE.search(spec)
+        is_call = "CALL" in str(details.get("direction") or ev.title).upper() or (
+            m is not None and m.group(3).upper() == "C"
+        )
+        if m:
+            sk, lk = float(m.group(1)), float(m.group(2))
+            ot = "CALL" if m.group(3).upper() == "C" else "PUT"
+            legs = [
+                ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short credit leg (MOC follow)"),
+                ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Protective 10-wide wing"),
+            ]
+        shock_raw = details.get("moc_shock_pts")
+        shock_tag = f"MOC {float(shock_raw):+.2f} pts" if shock_raw is not None else ""
+        return ConsolidatedAlertItem(
+            uid=f"post_moc:{s_date}",
+            strategy_id="POST_MOC",
+            strategy_label="Post-MOC 14:51",
+            strategy_href="/predicted-close",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BEARISH" if is_call else "BULLISH",
+            structure_label=f"10-Wide Post-MOC {'Bear Call' if is_call else 'Bull Put'} Credit Spread",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side="CREDIT",
+            robinhood_strategy_name="Bear Call Credit Spread" if is_call else "Bull Put Credit Spread",
+            entry_price_label=str(details.get("credit_10w") or "Limit Credit"),
+            max_risk_label=str(details.get("max_risk_10w") or "--"),
+            exit_rule_label=str(details.get("exit_rule") or "Hold 9m to 15:00 CST Cash Settle"),
+            legs=legs,
+            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else "", shock_tag] if t],
+        )
+
     # GAMMA_FLIP
     spec = str(details.get("primary_ticket") or ev.title)
     legs = []
@@ -633,7 +762,7 @@ def normalize_db_alert_fallback(
 
 
 # ---------------------------------------------------------------------------
-# Readiness Strip Builders — 5 Desks in Intraday Schedule Order
+# Readiness Strip Builders — 6 Desks in Intraday Schedule Order
 # ---------------------------------------------------------------------------
 
 
@@ -671,6 +800,8 @@ def build_consolidated_live_alerts(
     wall_break_fired: Optional[WallBreakTriggeredAlert] = None,
     gamma_flip_live: Optional[GammaFlipLiveResponse] = None,
     gamma_flip_fired: Optional[GammaFlipTriggeredAlert] = None,
+    post_moc_live: Optional[PostMocSignal] = None,
+    post_moc_fired: Optional[PostMocTriggeredAlert] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -686,7 +817,7 @@ def build_consolidated_live_alerts(
         item = normalize_live_alert_record(row)
         items_by_uid[item.uid] = item
 
-    # 2. In-memory fired rich alerts from the 4 specialized desks
+    # 2. In-memory fired rich alerts from the 5 specialized desks
     if last30m_fired is not None and last30m_fired.session_date == session_date:
         item = normalize_last30m_alert(last30m_fired)
         items_by_uid[item.uid] = item
@@ -698,6 +829,9 @@ def build_consolidated_live_alerts(
         items_by_uid[item.uid] = item
     if gamma_flip_fired is not None and gamma_flip_fired.session_date == session_date:
         item = normalize_gamma_flip_alert(gamma_flip_fired)
+        items_by_uid[item.uid] = item
+    if post_moc_fired is not None and post_moc_fired.session_date == session_date:
+        item = normalize_post_moc_alert(post_moc_fired)
         items_by_uid[item.uid] = item
 
     # 3. SQLite restart fallback for any of the 4 desks fired earlier today before a backend restart
@@ -735,6 +869,7 @@ def build_consolidated_live_alerts(
         "MIDDAY_BUTTERFLY": 0,
         "WALL_BREAK": 0,
         "LAST_30_MINS": 0,
+        "POST_MOC": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -742,7 +877,7 @@ def build_consolidated_live_alerts(
         if a.status in ("OPEN", "ACTIVE"):
             active_by_strat[a.strategy_id] = active_by_strat.get(a.strategy_id, 0) + 1
 
-    # Build the 5-Desk Readiness Strip in chronological intraday order
+    # Build the 6-Desk Readiness Strip in chronological intraday order
     desks: list[ConsolidatedDeskStatus] = []
 
     # Desk 1: Live Alerts
@@ -930,6 +1065,71 @@ def build_consolidated_live_alerts(
             detail=l30_detail,
             fired_count=l30_fired_cnt,
             active_count=l30_active_cnt,
+        )
+    )
+
+    # Desk 6: Post-MOC 14:51 Imbalance Follow
+    pm_fired_cnt = counts_by_strat["POST_MOC"]
+    pm_active_cnt = active_by_strat["POST_MOC"]
+    if pm_fired_cnt > 0:
+        pm_state: ConsolidatedDeskState = "FIRED"
+        pm_text = "FIRED" if pm_active_cnt > 0 else "SETTLED"
+        if post_moc_fired is not None and post_moc_fired.signal.moc_shock_pts is not None:
+            dir_s = "BULL PUT" if post_moc_fired.signal.direction == "BULL_PUT_SPREAD" else "BEAR CALL"
+            pm_detail = f"{dir_s} · MOC {post_moc_fired.signal.moc_shock_pts:+.1f} pts · {post_moc_fired.triggered_time_cst}"
+        else:
+            pm_detail = "1x/day 14:51 Post-MOC fired"
+    elif post_moc_live is not None:
+        st_pm = post_moc_live.status
+        if st_pm == "SIGNAL_FIRED":
+            pm_state = "ACTIONABLE"
+            pm_text = "ACTIONABLE"
+            pm_detail = post_moc_live.headline
+        elif st_pm == "WATCHING_SHOCK":
+            pm_state = "PRE_ARMED"
+            pm_text = (
+                f"{post_moc_live.moc_shock_pts:+.1f} pts"
+                if post_moc_live.moc_shock_pts is not None
+                else "WATCHING"
+            )
+            pm_detail = "14:50 NYSE MOC drop live · fires ≥ ±3.5 pts"
+        elif st_pm == "WAITING_1449":
+            pm_state = "WAIT"
+            m_t = re.search(r"(T-\d+m)", post_moc_live.headline)
+            pm_text = m_t.group(1) if m_t else "WAIT 14:49"
+            pm_detail = "Locks 14:49 baseline · fires 14:51 ≥ ±3.5 pts"
+        elif st_pm == "NO_SHOCK":
+            is_closed_win = "window closed" in post_moc_live.headline.lower()
+            pm_state = "CLOSED" if is_closed_win else "STAND_DOWN"
+            pm_text = "CLOSED" if is_closed_win else "NO SHOCK"
+            pm_detail = (
+                f"MOC {post_moc_live.moc_shock_pts:+.2f} pts < ±{post_moc_live.shock_threshold_pts:.1f} pts"
+                if post_moc_live.moc_shock_pts is not None
+                else "No ≥ ±3.5 pt MOC shock today"
+            )
+        elif st_pm == "SETTLED":
+            pm_state = "FIRED"
+            pm_text = "SETTLED"
+            pm_detail = post_moc_live.headline
+        else:
+            pm_state = "OFFLINE"
+            pm_text = "NO DATA"
+            pm_detail = post_moc_live.detail or "Awaiting 14:49 baseline"
+    else:
+        pm_state = "OFFLINE"
+        pm_text = "OFFLINE"
+        pm_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="POST_MOC",
+            label="Post-MOC 14:51",
+            window_label="14:51–14:53 CST",
+            href="/predicted-close",
+            status=pm_state,
+            status_text=pm_text,
+            detail=pm_detail,
+            fired_count=pm_fired_cnt,
+            active_count=pm_active_cnt,
         )
     )
 
