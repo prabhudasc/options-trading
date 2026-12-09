@@ -1722,6 +1722,24 @@ export type PostMocStatus =
   | "SETTLED"
   | "NO_DATA";
 
+export interface PostMocAltSpread {
+  label: string;
+  otm_cushion_pts: number;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  net_credit_contract: number;
+  max_risk_contract: number;
+  breakeven: number;
+  order_ticket_text: string;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+  is_win: boolean | null;
+}
+
 export interface PostMocSignal {
   status: PostMocStatus;
   session_date: string;
@@ -1742,6 +1760,8 @@ export interface PostMocSignal {
   net_credit_contract: number | null;
   max_risk_contract: number | null;
   breakeven: number | null;
+  catastrophe_sl_debit: number | null;
+  catastrophe_sl_note: string | null;
   order_ticket_text: string | null;
   headline: string;
   detail: string;
@@ -1749,6 +1769,7 @@ export interface PostMocSignal {
   settled_limit_pnl: number | null;
   settled_natural_pnl: number | null;
   is_win: boolean | null;
+  conservative_otm: PostMocAltSpread | null;
 }
 
 export interface PredictedCloseStrikeBar {

@@ -489,6 +489,20 @@ def normalize_post_moc_alert(tr: PostMocTriggeredAlert) -> ConsolidatedAlertItem
         tags.append(f"14:49 {sig.spot_1449:.2f}")
     if sig.breakeven is not None:
         tags.append(f"BE {sig.breakeven:.1f}")
+    if sig.catastrophe_sl_debit is not None:
+        tags.append(f"3.0× SL ${sig.catastrophe_sl_debit:.2f}")
+    if sig.conservative_otm is not None:
+        otm = sig.conservative_otm
+        tags.append(
+            f"Alt +5pt OTM (90% WR): {_fk(otm.short_strike)}/{_fk(otm.long_strike)}{rt} @ ${otm.credit_limit:.2f}"
+        )
+
+    exit_rule_parts: list[str] = []
+    if sig.breakeven is not None:
+        exit_rule_parts.append(f"BE {sig.breakeven:.1f}")
+    if sig.catastrophe_sl_debit is not None:
+        exit_rule_parts.append(f"3.0× SL ${sig.catastrophe_sl_debit:.2f}")
+    exit_rule_parts.append("Hold 9m to 15:00 CST")
 
     return ConsolidatedAlertItem(
         uid=f"post_moc:{tr.session_date}",
@@ -510,11 +524,7 @@ def normalize_post_moc_alert(tr: PostMocTriggeredAlert) -> ConsolidatedAlertItem
         robinhood_strategy_name=robinhood_name,
         entry_price_label=f"${cr_lim:.2f} Limit Credit (Nat ${cr_nat:.2f})",
         max_risk_label=f"${max_risk:,.0f} / ct (Max +${net_cr:,.0f})",
-        exit_rule_label=(
-            f"BE {sig.breakeven:.1f} · Hold 9m to 15:00 CST Cash Settle"
-            if sig.breakeven is not None
-            else "Hold 9m to 15:00 CST Cash Settle"
-        ),
+        exit_rule_label=" · ".join(exit_rule_parts),
         exit_price_label=f"Settle {sig.settled_spot:.2f}" if sig.settled_spot is not None else None,
         live_pnl=sig.settled_limit_pnl,
         live_pnl_pct=(
@@ -678,6 +688,8 @@ def normalize_db_alert_fallback(
             ]
         shock_raw = details.get("moc_shock_pts")
         shock_tag = f"MOC {float(shock_raw):+.2f} pts" if shock_raw is not None else ""
+        sl_raw = str(details.get("catastrophe_sl") or "").strip()
+        otm_raw = str(details.get("conservative_otm_10w") or "").strip()
         return ConsolidatedAlertItem(
             uid=f"post_moc:{s_date}",
             strategy_id="POST_MOC",
@@ -700,7 +712,16 @@ def normalize_db_alert_fallback(
             max_risk_label=str(details.get("max_risk_10w") or "--"),
             exit_rule_label=str(details.get("exit_rule") or "Hold 9m to 15:00 CST Cash Settle"),
             legs=legs,
-            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else "", shock_tag] if t],
+            context_tags=[
+                t
+                for t in [
+                    f"{ticker} {spot:.2f}" if spot else "",
+                    shock_tag,
+                    f"SL {sl_raw}" if sl_raw and sl_raw != "--" else "",
+                    f"Alt +5pt OTM: {otm_raw}" if otm_raw else "",
+                ]
+                if t
+            ],
         )
 
     # GAMMA_FLIP

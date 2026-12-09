@@ -723,8 +723,8 @@ class EngineRuntime:
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
-        # Record live 14:49 CST baseline spot before the 14:50 NYSE MOC release
-        if cur_mins == POST_MOC_BASE_MINS:
+        # Lock exact 14:49:00 CST baseline spot (FIRST tick in 14:49 minute; never overwrite with 14:49:59)
+        if cur_mins == POST_MOC_BASE_MINS and (t_upper, cst_date_str) not in self._post_moc_1449_spot:
             self._post_moc_1449_spot[(t_upper, cst_date_str)] = round(float(snapshot.spot), 2)
 
         # Settle already-fired Post-MOC spread at 15:00 CST cash close

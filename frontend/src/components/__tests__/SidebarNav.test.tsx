@@ -51,7 +51,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
       "Live Terminal",
       "GEX & Volatility",
       "Consolidated Live Alerts",
-      "Predicted Close Price",
+      "SPX Close & Post-MOC",
     ]);
     expect(terminal.dividerAfter).toBe(true);
 
@@ -89,7 +89,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(screen.getByRole("link", { name: "Live Terminal" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "GEX & Volatility" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Consolidated Live Alerts" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Predicted Close Price" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "SPX Close & Post-MOC" })).toBeInTheDocument();
 
     // Demarcation lines exist after each demarcated section
     expect(container.querySelector('[data-nav-divider-after="terminal"]')).toBeInTheDocument();

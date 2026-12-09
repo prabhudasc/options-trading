@@ -36,14 +36,34 @@ const MOCK_DAY: PredictedCloseDayResponse = {
     net_credit_contract: 192.4,
     max_risk_contract: 807.6,
     breakeven: 7261.95,
+    catastrophe_sl_debit: 5.85,
+    catastrophe_sl_note: "3.0× Credit Catastrophe SL @ $5.85 mark",
     order_ticket_text:
-      "POST-MOC BEAR CALL 1x SPX 2026-12-08 • SELL 7260C / BUY 7270C (10-Wide) @ $1.95 Limit Credit (Nat $1.80, Risk $808) • Hold 9m to 15:00 CST Cash Settle",
+      "POST-MOC BEAR CALL 1x SPX 2026-12-08 • SELL 7260C / BUY 7270C (10-Wide) @ $1.95 Limit Credit (Nat $1.80, Risk $808, 3.0× SL $5.85) • Hold 9m to 15:00 CST Cash Settle",
     headline: "MOC SELL WAVE (-4.80 pts) → BEAR CALL 7260/7270C (10w)",
-    detail: "14:49 (7260.20) → 14:51 (7255.40) shock passed ±3.5 pt gate • Hold 9m to 15:00 CST cash settle.",
+    detail: "14:49:00 (7260.20) → 14:51:00 (7255.40) shock passed ±3.5 pt gate • 3.0× SL $5.85 • Hold 9m to 15:00 CST cash settle.",
     settled_spot: 7254.87,
     settled_limit_pnl: 192.4,
     settled_natural_pnl: 177.4,
     is_win: true,
+    conservative_otm: {
+      label: "CONSERVATIVE (+5pt OTM · 90.0% WR)",
+      otm_cushion_pts: 5,
+      short_strike: 7265,
+      long_strike: 7275,
+      wing_width: 10,
+      credit_mid: 1.0,
+      credit_limit: 0.95,
+      credit_natural: 0.85,
+      net_credit_contract: 92.4,
+      max_risk_contract: 907.6,
+      breakeven: 7265.95,
+      order_ticket_text:
+        "POST-MOC CONSERVATIVE (+5pt OTM) BEAR CALL 1x SPX 2026-12-08 • SELL 7265C / BUY 7275C (10-Wide) @ $0.95 Limit Credit (Nat $0.85, Risk $908) • Hold 9m to 15:00 CST Cash Settle",
+      settled_limit_pnl: 92.4,
+      settled_natural_pnl: 82.4,
+      is_win: true,
+    },
   },
   strike_profile: [
     { strike: 7255, net_gex: 612_000_000, role: "MAGNET" },
@@ -221,15 +241,24 @@ describe("PredictedClosePricePage", () => {
     expect(screen.getByTestId("hero-actual-close")).toHaveTextContent("7254.87");
     expect(screen.getByTestId("hero-diff-pct")).toHaveTextContent("-0.058%");
 
-    // Verify 14:51 CST Post-MOC Signal Card, settled P&L, and expandable 2-leg Robinhood checklist
+    // Verify 14:51 CST Post-MOC Signal Card, 3.0x SL, settled P&L, and expandable 2-leg Robinhood checklist
     expect(screen.getByTestId("post-moc-signal-card")).toBeInTheDocument();
     expect(screen.getByTestId("post-moc-shock-value")).toHaveTextContent("-4.80 pts");
     expect(screen.getByTestId("post-moc-settled-pnl")).toHaveTextContent("+$192.4 Lim");
+    expect(screen.getByTestId("post-moc-sl-level")).toHaveTextContent("SL $5.85");
     fireEvent.click(screen.getByTestId("post-moc-legs-toggle"));
     const rhChecklist = screen.getByTestId("post-moc-rh-checklist");
     expect(rhChecklist).toHaveTextContent("Bear Call Credit Spread");
     expect(rhChecklist).toHaveTextContent("7260");
     expect(rhChecklist).toHaveTextContent("7270");
+
+    // Verify Conservative +5pt OTM Cushion alternate sub-card & its 2-leg checklist
+    expect(screen.getByTestId("post-moc-conservative-card")).toBeInTheDocument();
+    expect(screen.getByTestId("post-moc-otm-settled-pnl")).toHaveTextContent("+$92.4 Lim");
+    fireEvent.click(screen.getByTestId("post-moc-otm-legs-toggle"));
+    const otmChecklist = screen.getByTestId("post-moc-otm-rh-checklist");
+    expect(otmChecklist).toHaveTextContent("7265");
+    expect(otmChecklist).toHaveTextContent("7275");
 
     const minuteTable = screen.getByTestId("predicted-close-minute-table");
     expect(minuteTable).toHaveTextContent("Predicted Close Spot Price");

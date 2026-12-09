@@ -208,15 +208,19 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
     z_chain = {
         "P": {
             7260.0: (2.30, 2.50, 2.40, -0.42),
+            7255.0: (1.15, 1.30, 1.225, -0.24),
             7250.0: (0.40, 0.50, 0.45, -0.10),
+            7245.0: (0.15, 0.25, 0.20, -0.05),
         },
         "C": {
             7255.0: (2.20, 2.40, 2.30, 0.41),
+            7260.0: (1.10, 1.25, 1.175, 0.23),
             7265.0: (0.35, 0.45, 0.40, 0.09),
+            7270.0: (0.12, 0.22, 0.17, 0.04),
         },
     }
 
-    # 1. Buy Wave (+4.60 pts >= +3.5 pts) -> Bull Put Spread SELL 7260P / BUY 7250P
+    # 1. Buy Wave (+4.60 pts >= +3.5 pts) -> Bull Put Spread SELL 7260P / BUY 7250P + Conservative +5pt OTM 7255/7245P
     bull = build_post_moc_signal(
         session_date="2026-12-08",
         ticker="SPX",
@@ -232,19 +236,26 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
     assert bull.long_strike == 7250.0
     assert bull.credit_limit is not None and bull.credit_limit > 1.5
     assert bull.credit_natural is not None and bull.credit_natural == 1.8
+    assert bull.catastrophe_sl_debit == round(bull.credit_limit * 3.0, 2)
+    assert bull.conservative_otm is not None
+    assert bull.conservative_otm.short_strike == 7255.0
+    assert bull.conservative_otm.long_strike == 7245.0
 
-    # Settle winning above 7260 -> keeps full limit/natural credit minus $2.60 fees
+    # Settle winning above 7260 -> BOTH primary and conservative OTM win
     settled_win = settle_post_moc_signal(bull, 7264.0)
     assert settled_win.status == "SETTLED"
     assert settled_win.is_win is True
     assert settled_win.settled_limit_pnl == round(bull.credit_limit * 100.0 - 2.60, 2)
+    assert settled_win.conservative_otm is not None
+    assert settled_win.conservative_otm.is_win is True
 
-    # Settle losing at 7255 -> 5 pt intrinsic payout
-    settled_loss = settle_post_moc_signal(bull, 7255.0)
-    assert settled_loss.is_win is False
-    assert settled_loss.settled_limit_pnl == round((bull.credit_limit - 5.0) * 100.0 - 2.60, 2)
+    # Settle at 7256 -> Primary ATM loses (-4pt payout), Conservative +5pt OTM (7255P) STILL WINS!
+    settled_cushion_save = settle_post_moc_signal(bull, 7256.0)
+    assert settled_cushion_save.is_win is False
+    assert settled_cushion_save.conservative_otm is not None
+    assert settled_cushion_save.conservative_otm.is_win is True
 
-    # 2. Sell Wave (-4.20 pts <= -3.5 pts) -> Bear Call Spread SELL 7255C / BUY 7265C
+    # 2. Sell Wave (-4.20 pts <= -3.5 pts) -> Bear Call Spread SELL 7255C / BUY 7265C + Conservative OTM 7260/7270C
     bear = build_post_moc_signal(
         session_date="2026-12-08",
         ticker="SPX",
@@ -258,11 +269,17 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
     assert bear.right == "C"
     assert bear.short_strike == 7255.0
     assert bear.long_strike == 7265.0
+    assert bear.conservative_otm is not None
+    assert bear.conservative_otm.short_strike == 7260.0
+    assert bear.conservative_otm.long_strike == 7270.0
 
     ev = format_post_moc_alert_event(bear, ticker="SPX", timestamp_iso="2026-12-08T20:51:05+00:00")
     assert ev.event_type == "NEW_TICKET"
     assert ev.details["source_tag"] == "POST_MOC"
     assert ev.details["primary_10w"] == "7255/7265C (10-Wide)"
+    assert "7260/7270C" in ev.details["conservative_otm_10w"]
+    assert "3.0×" in ev.details["catastrophe_sl"]
+    assert "CONSERVATIVE (+5pt OTM" in ev.message
 
     # 3. Sub-threshold move (+2.0 pts < 3.5 pts) -> NO_SHOCK
     quiet = build_post_moc_signal(
@@ -301,13 +318,19 @@ def test_post_moc_auto_alert_fires_once_and_respects_1454_cutoff(tmp_path: Path)
         await rt.db.init()
         await rt.alerts.start()
         try:
-            # 1. Record 14:49 CST baseline spot (7257.0)
-            t1449 = datetime(2026, 12, 8, 14, 49, 45, tzinfo=CST).astimezone(timezone.utc)
-            snap49 = RawMarketSnapshot(
-                ticker="SPX", timestamp=t1449, spot=7257.0, vix=19.0, vix1d=15.0,
+            # 1. Lock EXACT 14:49:00 CST baseline spot (7257.0) — subsequent 14:49:50 tick must NOT overwrite it
+            t1449_open = datetime(2026, 12, 8, 14, 49, 2, tzinfo=CST).astimezone(timezone.utc)
+            snap49_open = RawMarketSnapshot(
+                ticker="SPX", timestamp=t1449_open, spot=7257.0, vix=19.0, vix1d=15.0,
                 chain=_chain_for_moc(), source="THETADATA",
             )
-            await rt._evaluate_post_moc_auto_alert(snap49, t1449, wall_now_utc=t1449)
+            await rt._evaluate_post_moc_auto_alert(snap49_open, t1449_open, wall_now_utc=t1449_open)
+            t1449_late = datetime(2026, 12, 8, 14, 49, 50, tzinfo=CST).astimezone(timezone.utc)
+            snap49_late = RawMarketSnapshot(
+                ticker="SPX", timestamp=t1449_late, spot=7260.0, vix=19.0, vix1d=15.0,
+                chain=_chain_for_moc(), source="THETADATA",
+            )
+            await rt._evaluate_post_moc_auto_alert(snap49_late, t1449_late, wall_now_utc=t1449_late)
             assert rt._post_moc_1449_spot[("SPX", "2026-12-08")] == 7257.0
             assert "2026-12-08" not in rt._post_moc_fired_by_date
 

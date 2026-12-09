@@ -1878,6 +1878,24 @@ PredictedCloseConfidence = Literal["HIGH", "MEDIUM", "LOW"]
 PostMocStatus = Literal["WAITING_1449", "WATCHING_SHOCK", "SIGNAL_FIRED", "NO_SHOCK", "SETTLED", "NO_DATA"]
 
 
+class PostMocAltSpread(BaseModel):
+    label: str = "CONSERVATIVE (+5pt OTM · 90.0% WR)"
+    otm_cushion_pts: float = 5.0
+    short_strike: float
+    long_strike: float
+    wing_width: float = 10.0
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    net_credit_contract: float
+    max_risk_contract: float
+    breakeven: float
+    order_ticket_text: str
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+    is_win: Optional[bool] = None
+
+
 class PostMocSignal(BaseModel):
     status: PostMocStatus
     session_date: str
@@ -1898,6 +1916,8 @@ class PostMocSignal(BaseModel):
     net_credit_contract: Optional[float] = None
     max_risk_contract: Optional[float] = None
     breakeven: Optional[float] = None
+    catastrophe_sl_debit: Optional[float] = None
+    catastrophe_sl_note: Optional[str] = None
     order_ticket_text: Optional[str] = None
     headline: str = ""
     detail: str = ""
@@ -1905,6 +1925,7 @@ class PostMocSignal(BaseModel):
     settled_limit_pnl: Optional[float] = None
     settled_natural_pnl: Optional[float] = None
     is_win: Optional[bool] = None
+    conservative_otm: Optional[PostMocAltSpread] = None
 
 
 class PostMocTriggeredAlert(BaseModel):

@@ -21,6 +21,7 @@ from app.models import (
     LiveSessionStatus,
     MiddayButterflyCandidate,
     MiddayButterflyTriggeredAlert,
+    PostMocAltSpread,
     PostMocSignal,
     PostMocTriggeredAlert,
     WallBreakCandidate,
@@ -273,9 +274,23 @@ def _sample_alerts(session_date: str = "2026-12-07"):
         net_credit_contract=197.4,
         max_risk_contract=802.6,
         breakeven=7363.0,
+        catastrophe_sl_debit=6.00,
+        catastrophe_sl_note="3.0× Credit Catastrophe SL @ $6.00 mark",
         order_ticket_text="POST-MOC BULL PUT 1x SPX 2026-12-07 • SELL 7365P / BUY 7355P (10-Wide) @ $2.00 Limit Credit",
         headline="MOC BUY WAVE (+5.20 pts) → BULL PUT 7365/7355P (10w)",
         detail="Hold 9m to 15:00 CST cash settle.",
+        conservative_otm=PostMocAltSpread(
+            short_strike=7360.0,
+            long_strike=7350.0,
+            wing_width=10.0,
+            credit_mid=1.00,
+            credit_limit=0.95,
+            credit_natural=0.85,
+            net_credit_contract=92.4,
+            max_risk_contract=907.6,
+            breakeven=7359.05,
+            order_ticket_text="POST-MOC CONSERVATIVE (+5pt OTM) BULL PUT 1x SPX 2026-12-07 • SELL 7360P / BUY 7350P (10-Wide) @ $0.95 Limit Credit",
+        ),
     )
     pm_fired = PostMocTriggeredAlert(
         alert_id=205,
@@ -350,6 +365,8 @@ def test_build_consolidated_merges_all_six_desks_with_legs_and_filters() -> None
     ]
     assert pm_item.order_side == "CREDIT"
     assert pm_item.strategy_href == "/predicted-close"
+    assert "3.0× SL $6.00" in pm_item.exit_rule_label
+    assert any("Alt +5pt OTM" in t and "7360/7350P" in t for t in pm_item.context_tags)
 
     # Verify exact 4-leg Robinhood checklists for Iron Butterfly & Iron Condor
     mb_item = next(a for a in res.alerts if a.strategy_id == "MIDDAY_BUTTERFLY")

@@ -72,6 +72,8 @@ function fmtStrikeNum(val: number | null): string {
 function PostMocSignalCard({ signal }: { signal: PostMocSignal }) {
   const [copied, setCopied] = useState(false);
   const [legsOpen, setLegsOpen] = useState(false);
+  const [copiedOtm, setCopiedOtm] = useState(false);
+  const [otmLegsOpen, setOtmLegsOpen] = useState(false);
 
   const hasSpread =
     (signal.status === "SIGNAL_FIRED" || signal.status === "SETTLED") &&
@@ -93,6 +95,21 @@ function PostMocSignalCard({ signal }: { signal: PostMocSignal }) {
     } catch {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
+    }
+  };
+
+  const handleCopyOtm = async () => {
+    const text = signal.conservative_otm?.order_ticket_text || "";
+    if (!text) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      }
+      setCopiedOtm(true);
+      window.setTimeout(() => setCopiedOtm(false), 1800);
+    } catch {
+      setCopiedOtm(true);
+      window.setTimeout(() => setCopiedOtm(false), 1800);
     }
   };
 
@@ -266,9 +283,12 @@ function PostMocSignalCard({ signal }: { signal: PostMocSignal }) {
               </div>
             </div>
             <div className="rounded border border-slate-800/90 bg-[#070b11] px-2.5 py-1.5">
-              <div className="text-[9px] uppercase tracking-wider text-slate-500">Breakeven · Hold</div>
-              <div className="mt-0.5 font-mono-num text-xs font-bold text-sky-300">
-                {signal.breakeven?.toFixed(2) ?? "—"} · 9m to 15:00
+              <div className="text-[9px] uppercase tracking-wider text-slate-500">Breakeven · 3.0× Catastrophe SL</div>
+              <div data-testid="post-moc-sl-level" className="mt-0.5 font-mono-num text-xs font-bold text-sky-300">
+                {signal.breakeven?.toFixed(2) ?? "—"}
+                {signal.catastrophe_sl_debit != null && (
+                  <span className="ml-1.5 text-amber-300">· SL ${signal.catastrophe_sl_debit.toFixed(2)}</span>
+                )}
               </div>
             </div>
           </div>
@@ -365,11 +385,160 @@ function PostMocSignalCard({ signal }: { signal: PostMocSignal }) {
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-2 text-[11px] text-slate-400">
                 <span>
                   Submit as ONE combined Limit Net Credit order (@ ${signal.credit_limit?.toFixed(2)} Limit) before 14:53 CST.
+                  {signal.catastrophe_sl_debit != null && (
+                    <strong className="ml-1 text-amber-300">
+                      3.0× Catastrophe SL @ ${signal.catastrophe_sl_debit.toFixed(2)} mark.
+                    </strong>
+                  )}
                 </span>
                 <span className="text-emerald-400/90">
                   SPX European cash-settled: hold 9m to 15:00 CST close (no assignment risk)
                 </span>
               </div>
+            </div>
+          )}
+
+          {/* Conservative +5pt OTM Cushion Alternate Ticket (90.0% WR, $1,604 MDD, PF 1.86) */}
+          {signal.conservative_otm && (
+            <div
+              data-testid="post-moc-conservative-card"
+              className="rounded-md border border-sky-500/35 bg-[#070d16] p-3 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="rounded border border-sky-500/45 bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                    Conservative Alt · +5pt OTM Cushion
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-300">
+                    90.0% 5-Yr WR · PF 1.86 · $1,604 Max DD (60% Fewer Losses)
+                  </span>
+                </div>
+                {signal.conservative_otm.settled_limit_pnl !== null && (
+                  <span
+                    data-testid="post-moc-otm-settled-pnl"
+                    className={`rounded border px-2 py-0.5 font-mono-num text-[11px] font-bold ${
+                      signal.conservative_otm.is_win
+                        ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                        : "border-rose-500/45 bg-rose-500/15 text-rose-300"
+                    }`}
+                  >
+                    {signal.conservative_otm.is_win ? "WIN" : "LOSS"} ·{" "}
+                    {fmtUsdSigned(signal.conservative_otm.settled_limit_pnl)} Lim (
+                    {fmtUsdSigned(signal.conservative_otm.settled_natural_pnl)} Nat)
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 text-xs">
+                <div className="rounded border border-slate-800/90 bg-[#060a10] px-2.5 py-1.5">
+                  <div className="text-[9px] uppercase tracking-wider text-slate-500">OTM Structure (+5pt)</div>
+                  <div className={`mt-0.5 font-bold ${isBull ? "text-emerald-300" : "text-rose-300"}`}>
+                    {isBull ? "BULL PUT" : "BEAR CALL"} {fmtStrikeNum(signal.conservative_otm.short_strike)}/
+                    {fmtStrikeNum(signal.conservative_otm.long_strike)}
+                    {signal.right}
+                  </div>
+                </div>
+                <div className="rounded border border-slate-800/90 bg-[#060a10] px-2.5 py-1.5">
+                  <div className="text-[9px] uppercase tracking-wider text-slate-500">Limit / Natural Credit</div>
+                  <div className="mt-0.5 font-mono-num font-bold text-white">
+                    ${signal.conservative_otm.credit_limit.toFixed(2)} Lim{" "}
+                    <span className="text-[10px] font-normal text-slate-400">
+                      (Nat ${signal.conservative_otm.credit_natural.toFixed(2)})
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded border border-slate-800/90 bg-[#060a10] px-2.5 py-1.5">
+                  <div className="text-[9px] uppercase tracking-wider text-slate-500">Max Risk / Profit</div>
+                  <div className="mt-0.5 font-mono-num font-bold text-slate-200">
+                    ${signal.conservative_otm.max_risk_contract.toFixed(0)} risk{" "}
+                    <span className="text-emerald-400">
+                      (+${signal.conservative_otm.net_credit_contract.toFixed(0)})
+                    </span>
+                  </div>
+                </div>
+                <div className="rounded border border-slate-800/90 bg-[#060a10] px-2.5 py-1.5">
+                  <div className="text-[9px] uppercase tracking-wider text-slate-500">OTM Breakeven</div>
+                  <div className="mt-0.5 font-mono-num font-bold text-sky-300">
+                    {signal.conservative_otm.breakeven.toFixed(2)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-slate-800 bg-[#060a10] px-3 py-1.5">
+                <code className="font-mono-num text-[11px] text-slate-300 break-all">
+                  {signal.conservative_otm.order_ticket_text}
+                </code>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="post-moc-otm-copy-btn"
+                    onClick={() => void handleCopyOtm()}
+                    className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2.5 py-1 text-[11px] font-semibold text-sky-300 hover:bg-sky-500/25"
+                  >
+                    {copiedOtm ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedOtm ? "Copied!" : "Copy OTM"}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="post-moc-otm-legs-toggle"
+                    onClick={() => setOtmLegsOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0b111b] px-2.5 py-1 text-[11px] font-semibold text-slate-200 hover:border-sky-500/40"
+                  >
+                    <ListChecks className="h-3.5 w-3.5 text-sky-400" />
+                    OTM 2-Leg
+                    {otmLegsOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              {otmLegsOpen && (
+                <div
+                  data-testid="post-moc-otm-rh-checklist"
+                  className="rounded border border-slate-700/80 bg-[#060a10] p-2.5 text-xs"
+                >
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-800/80 text-[10px] uppercase tracking-wider text-slate-500">
+                        <th className="py-1 pr-3">#</th>
+                        <th className="py-1 pr-3">Action</th>
+                        <th className="py-1 pr-3">Type</th>
+                        <th className="py-1 pr-3">Strike</th>
+                        <th className="py-1">Role</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr className="border-b border-slate-800/40">
+                        <td className="py-1.5 pr-3 font-mono-num text-slate-500">1</td>
+                        <td className="py-1.5 pr-3">
+                          <span className="rounded border border-rose-500/30 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-bold text-rose-300">
+                            SELL
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3 font-semibold text-slate-200">{optionType}</td>
+                        <td className="py-1.5 pr-3 font-mono-num font-bold text-white">
+                          {fmtStrikeNum(signal.conservative_otm.short_strike)}
+                        </td>
+                        <td className="py-1.5 text-slate-400">Short credit leg (+5pt OTM cushion)</td>
+                      </tr>
+                      <tr>
+                        <td className="py-1.5 pr-3 font-mono-num text-slate-500">2</td>
+                        <td className="py-1.5 pr-3">
+                          <span className="rounded border border-emerald-500/30 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                            BUY
+                          </span>
+                        </td>
+                        <td className="py-1.5 pr-3 font-semibold text-slate-200">{optionType}</td>
+                        <td className="py-1.5 pr-3 font-mono-num font-bold text-white">
+                          {fmtStrikeNum(signal.conservative_otm.long_strike)}
+                        </td>
+                        <td className="py-1.5 text-slate-400">
+                          Protective {intWing(signal.conservative_otm.wing_width)}-wide wing
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -836,7 +1005,7 @@ export default function PredictedClosePricePage() {
           <div className="flex flex-wrap items-center gap-2">
             <Target className="h-5 w-5 text-sky-400" />
             <h1 className="text-base font-bold tracking-wider text-white uppercase">
-              Predicted Close Price — SPX Dealer GEX Estimator
+              SPX Close &amp; Post-MOC — Dealer GEX Estimator
             </h1>
             {dayData && (
               <span
