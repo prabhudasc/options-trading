@@ -1784,6 +1784,7 @@ ConsolidatedStrategyId = Literal[
     "WALL_BREAK",
     "LAST_30_MINS",
     "POST_MOC",
+    "CROWDED_FLOW",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -2047,3 +2048,308 @@ class PredictedCloseHistoryResponse(BaseModel):
     end_date: str
     summary: PredictedCloseHistorySummary
     rows: list[PredictedCloseHistoryRow] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Crowded-Flow Fade — OPRA Single-Leg Sweep Exhaustion 10-Wide Credit Spread
+# ---------------------------------------------------------------------------
+
+CrowdedFlowSideMode = Literal["BOTH", "BEAR_CALL_ONLY", "BULL_PUT_ONLY"]
+CrowdedFlowDirection = Literal["BEAR_CALL_SPREAD", "BULL_PUT_SPREAD"]
+
+
+class CrowdedFlowSpreadCandidate(BaseModel):
+    label: str = "STANDARD (15pt OTM · 10-Wide)"
+    direction: CrowdedFlowDirection
+    right: Literal["C", "P"]
+    expiration: str
+    otm_distance_pts: float
+    short_strike: float
+    long_strike: float
+    wing_width: float = 10.0
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    short_delta: float = 0.0
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    net_credit_contract: float
+    max_risk_contract: float
+    return_on_risk_pct: float
+    breakeven: float
+    distance_to_short_pts: float
+    order_ticket_text: str
+
+
+class CrowdedFlowMinutePoint(BaseModel):
+    time_epoch: int
+    time_cst: str
+    spot: float
+    aggr_ofi_1m: float
+    aggr_ofi_15m: float
+    sl_ofi_15m: float
+    kyles_lambda: float
+    amihud: float
+    markout_1m: float
+    atm_net_qi: float
+    sl_contracts: int = 0
+    cob_contracts: int = 0
+
+
+class CrowdedFlowTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    direction: CrowdedFlowDirection
+    spot_at_trigger: float
+    aggr_ofi_15m: float
+    kyles_lambda: float
+    amihud: float
+    markout_1m: float
+    primary: CrowdedFlowSpreadCandidate
+    conservative_alt: Optional[CrowdedFlowSpreadCandidate] = None
+    settled_spot: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+    alt_settled_limit_pnl: Optional[float] = None
+    webhook_dispatched: bool = False
+
+
+class CrowdedFlowLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    window_start_cst: str = "11:30"
+    window_end_cst: str = "14:15"
+    minutes_to_window: Optional[int] = None
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    aggr_ofi_15m: float = 0.0
+    ofi_threshold: float = 2500.0
+    kyles_lambda: float = 0.0
+    amihud: float = 0.0
+    markout_1m: float = 0.0
+    atm_net_qi: float = 0.0
+    atm_mp_edge_abs: float = 0.0
+    warmup_minutes: int = 0
+    flow_feed_active: bool = False
+    last_flow_sync_cst: Optional[str] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    primary_recommendation: Optional[CrowdedFlowSpreadCandidate] = None
+    conservative_alt_recommendation: Optional[CrowdedFlowSpreadCandidate] = None
+    triggered_alert: Optional[CrowdedFlowTriggeredAlert] = None
+    recent_bars: list[CrowdedFlowMinutePoint] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class CrowdedFlowSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    ofi_threshold: float = Field(default=2500.0, ge=500.0, le=15000.0)
+    otm_distance_pts: float = Field(default=15.0, ge=5.0, le=50.0)
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    max_kyles_lambda: Optional[float] = Field(default=None, ge=1.0, le=100.0)
+    window_start_cst: str = Field(default="11:30", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="14:15", pattern=r"^\d{2}:\d{2}$")
+    side_mode: CrowdedFlowSideMode = "BOTH"
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    auto_fetch_if_missing: bool = True
+
+
+class CrowdedFlowSimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    entry_spot: float
+    entry_aggr_ofi_15m: float
+    entry_kyles_lambda: float
+    ticket: CrowdedFlowSpreadCandidate
+    current_mark_debit: float
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_short_pts: float
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class CrowdedFlowSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    vix: float
+    vix1d: float
+    aggr_ofi_1m: float
+    aggr_ofi_15m: float
+    kyles_lambda: float
+    amihud: float
+    markout_1m: float
+    atm_net_qi: float
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[CrowdedFlowSpreadCandidate] = None
+    conservative_alt: Optional[CrowdedFlowSpreadCandidate] = None
+    position: Optional[CrowdedFlowSimPositionState] = None
+
+
+class CrowdedFlowSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    cached_dates: list[str] = Field(default_factory=list)
+    all_available_dates: list[str] = Field(default_factory=list)
+    ofi_threshold: float
+    otm_distance_pts: float
+    wing_width: float
+    max_kyles_lambda: Optional[float] = None
+    window_start_cst: str
+    window_end_cst: str
+    side_mode: CrowdedFlowSideMode
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    direction: Optional[CrowdedFlowDirection] = None
+    final_settle_spot: Optional[float] = None
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[CrowdedFlowSimFrame] = Field(default_factory=list)
+
+
+class CrowdedFlowBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    ofi_threshold: float = Field(default=2500.0, ge=500.0, le=15000.0)
+    otm_distance_pts: float = Field(default=15.0, ge=5.0, le=50.0)
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    max_kyles_lambda: Optional[float] = Field(default=None, ge=1.0, le=100.0)
+    window_start_cst: str = Field(default="11:30", pattern=r"^\d{2}:\d{2}$")
+    window_end_cst: str = Field(default="14:15", pattern=r"^\d{2}:\d{2}$")
+    side_mode: CrowdedFlowSideMode = "BOTH"
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class CrowdedFlowTradeRecord(BaseModel):
+    date: str
+    entry_time_cst: str
+    direction: CrowdedFlowDirection
+    right: Literal["C", "P"]
+    spot_entry: float
+    settle_spot: float
+    move_pts: float
+    aggr_ofi_15m: float
+    kyles_lambda: float
+    amihud: float
+    markout_1m: float
+    vix: float
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+
+
+class CrowdedFlowBacktestSummary(BaseModel):
+    total_days_scanned: int = 0
+    total_trades: int = 0
+    skipped_days: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    avg_credit_natural: float = 0.0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_trade_limit_pnl: float = 0.0
+    profit_factor: float = 0.0
+    profit_factor_natural: float = 0.0
+    max_drawdown: float = 0.0
+    t_stat: float = 0.0
+    green_months: int = 0
+    total_months: int = 0
+    max_consecutive_losses: int = 0
+    placebo_follow_trades: int = 0
+    placebo_follow_win_rate_pct: float = 0.0
+    placebo_follow_limit_pnl: float = 0.0
+    bear_call: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    bull_put: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+
+
+class CrowdedFlowBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    cached_days_count: int = 0
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    ofi_threshold: float
+    otm_distance_pts: float
+    wing_width: float
+    max_kyles_lambda: Optional[float] = None
+    window_start_cst: str
+    window_end_cst: str
+    side_mode: CrowdedFlowSideMode
+    summary: CrowdedFlowBacktestSummary
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[CrowdedFlowTradeRecord] = Field(default_factory=list)
+
+
+class CrowdedFlowSyncRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    max_days: int = Field(default=5, ge=1, le=20)
+
+
+class CrowdedFlowSyncResponse(BaseModel):
+    ticker: str
+    synced_dates: list[str] = Field(default_factory=list)
+    failed_dates: list[str] = Field(default_factory=list)
+    already_cached_count: int = 0
+    total_cached_count: int = 0

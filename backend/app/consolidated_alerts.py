@@ -24,6 +24,8 @@ from app.models import (
     ConsolidatedLiveAlertsSummary,
     ConsolidatedOrderLeg,
     ConsolidatedOrderSide,
+    CrowdedFlowLiveResponse,
+    CrowdedFlowTriggeredAlert,
     GammaFlipLiveResponse,
     GammaFlipTriggeredAlert,
     Last30mLiveResponse,
@@ -537,8 +539,82 @@ def normalize_post_moc_alert(tr: PostMocTriggeredAlert) -> ConsolidatedAlertItem
     )
 
 
+def normalize_crowded_flow_alert(tr: CrowdedFlowTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.primary
+    is_call = c.right == "C"
+    direction: ConsolidatedDirection = "BEARISH" if is_call else "BULLISH"
+    robinhood_name = "Bear Call Credit Spread" if is_call else "Bull Put Credit Spread"
+    wing = int(c.wing_width)
+    otm_d = int(c.otm_distance_pts)
+    settled = tr.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {tr.settled_spot:.2f}"
+        if settled and tr.settled_spot is not None
+        else "Hold to 15:00 CST Cash Settle"
+    )
+    ot = "CALL" if is_call else "PUT"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type=ot,
+            strike=float(c.short_strike),
+            role=f"Short {otm_d}pt OTM credit leg (fade sweeps)",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=ot,
+            strike=float(c.long_strike),
+            role=f"Protective {wing}-wide wing",
+        ),
+    ]
+    tags = [
+        f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+        f"15m OFI {tr.aggr_ofi_15m:+,.0f}",
+        f"λ {tr.kyles_lambda:.2f}",
+        f"BE {c.breakeven:.1f}",
+    ]
+    if tr.conservative_alt is not None:
+        alt = tr.conservative_alt
+        tags.append(
+            f"Alt 20pt OTM (96% WR): {_fk(alt.short_strike)}/{_fk(alt.long_strike)}{alt.right} @ ${alt.credit_limit:.2f}"
+        )
+
+    return ConsolidatedAlertItem(
+        uid=f"crowded_flow:{tr.session_date}",
+        strategy_id="CROWDED_FLOW",
+        strategy_label="Crowded-Flow Fade",
+        strategy_href="/crowded-flow",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=f"{wing}-Wide Crowded-Flow {'Bear Call' if is_call else 'Bull Put'} ({otm_d}pt OTM)",
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"FADE {'CALL' if is_call else 'PUT'} CHASERS · {_fk(c.short_strike)}/{_fk(c.long_strike)}{c.right} ({otm_d}pt OTM)",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${c.credit_limit:.2f} Limit Credit (Nat ${c.credit_natural:.2f})",
+        max_risk_label=f"${c.max_risk_contract:,.0f} / ct (Max +${c.net_credit_contract:,.0f})",
+        exit_rule_label=f"BE {c.breakeven:.1f} · Hold to 15:00 CST Cash Settle",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_limit_pnl,
+        live_pnl_pct=(
+            round((tr.settled_limit_pnl / c.max_risk_contract) * 100.0, 1)
+            if (tr.settled_limit_pnl is not None and c.max_risk_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=tags,
+    )
+
+
 # ---------------------------------------------------------------------------
-# SQLite Restart Rehydration Fallback (for the 5 scheduled desks)
+# SQLite Restart Rehydration Fallback (for the 6 scheduled desks)
 # ---------------------------------------------------------------------------
 
 
@@ -551,7 +627,7 @@ def normalize_db_alert_fallback(
     details = ev.details or {}
     tag = str(details.get("source_tag") or "").upper()
     s_date = str(details.get("session_date") or "").strip()
-    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC"):
+    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC", "CROWDED_FLOW"):
         return None
     # Skip exit-only AlertEvents (they annotate the corresponding entry alert instead)
     if ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP"):
@@ -724,6 +800,56 @@ def normalize_db_alert_fallback(
             ],
         )
 
+    if tag == "CROWDED_FLOW":
+        spec = str(details.get("primary_10w") or ev.title)
+        legs = []
+        m = _VERT_RE.search(spec)
+        is_call = "CALL" in str(details.get("direction") or ev.title).upper() or (
+            m is not None and m.group(3).upper() == "C"
+        )
+        if m:
+            sk, lk = float(m.group(1)), float(m.group(2))
+            ot = "CALL" if m.group(3).upper() == "C" else "PUT"
+            legs = [
+                ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short 15pt OTM credit leg (fade sweeps)"),
+                ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Protective 10-wide wing"),
+            ]
+        ofi_raw = details.get("aggr_ofi_15m")
+        ofi_tag = f"15m OFI {float(ofi_raw):+,.0f}" if ofi_raw is not None else ""
+        alt_raw = str(details.get("conservative_20pt_10w") or "").strip()
+        return ConsolidatedAlertItem(
+            uid=f"crowded_flow:{s_date}",
+            strategy_id="CROWDED_FLOW",
+            strategy_label="Crowded-Flow Fade",
+            strategy_href="/crowded-flow",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BEARISH" if is_call else "BULLISH",
+            structure_label=f"10-Wide Crowded-Flow {'Bear Call' if is_call else 'Bull Put'} (15pt OTM)",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side="CREDIT",
+            robinhood_strategy_name="Bear Call Credit Spread" if is_call else "Bull Put Credit Spread",
+            entry_price_label=str(details.get("credit_10w") or "Limit Credit"),
+            max_risk_label=str(details.get("max_risk_10w") or "--"),
+            exit_rule_label=str(details.get("exit_rule") or "Hold to 15:00 CST Cash Settle"),
+            legs=legs,
+            context_tags=[
+                t
+                for t in [
+                    f"{ticker} {spot:.2f}" if spot else "",
+                    ofi_tag,
+                    f"Alt 20pt OTM: {alt_raw}" if alt_raw else "",
+                ]
+                if t
+            ],
+        )
+
     # GAMMA_FLIP
     spec = str(details.get("primary_ticket") or ev.title)
     legs = []
@@ -823,6 +949,8 @@ def build_consolidated_live_alerts(
     gamma_flip_fired: Optional[GammaFlipTriggeredAlert] = None,
     post_moc_live: Optional[PostMocSignal] = None,
     post_moc_fired: Optional[PostMocTriggeredAlert] = None,
+    crowded_flow_live: Optional[CrowdedFlowLiveResponse] = None,
+    crowded_flow_fired: Optional[CrowdedFlowTriggeredAlert] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -853,6 +981,9 @@ def build_consolidated_live_alerts(
         items_by_uid[item.uid] = item
     if post_moc_fired is not None and post_moc_fired.session_date == session_date:
         item = normalize_post_moc_alert(post_moc_fired)
+        items_by_uid[item.uid] = item
+    if crowded_flow_fired is not None and crowded_flow_fired.session_date == session_date:
+        item = normalize_crowded_flow_alert(crowded_flow_fired)
         items_by_uid[item.uid] = item
 
     # 3. SQLite restart fallback for any of the 4 desks fired earlier today before a backend restart
@@ -891,6 +1022,7 @@ def build_consolidated_live_alerts(
         "WALL_BREAK": 0,
         "LAST_30_MINS": 0,
         "POST_MOC": 0,
+        "CROWDED_FLOW": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -1151,6 +1283,50 @@ def build_consolidated_live_alerts(
             detail=pm_detail,
             fired_count=pm_fired_cnt,
             active_count=pm_active_cnt,
+        )
+    )
+
+    # Desk 7: Crowded-Flow Fade (11:30–14:15 CST)
+    cf_fired_cnt = counts_by_strat["CROWDED_FLOW"]
+    cf_active_cnt = active_by_strat["CROWDED_FLOW"]
+    if cf_fired_cnt > 0:
+        cf_state: ConsolidatedDeskState = "FIRED"
+        cf_text = "FIRED" if cf_active_cnt > 0 else "SETTLED"
+        if crowded_flow_fired is not None:
+            dir_s = "BEAR CALL" if crowded_flow_fired.direction == "BEAR_CALL_SPREAD" else "BULL PUT"
+            cf_detail = f"{dir_s} · OFI {crowded_flow_fired.aggr_ofi_15m:+,.0f} · {crowded_flow_fired.triggered_time_cst}"
+        else:
+            cf_detail = "1x/day Crowded-Flow Fade fired"
+    elif crowded_flow_live is not None:
+        if crowded_flow_live.readiness == "READY_BEFORE_WINDOW":
+            if (crowded_flow_live.minutes_to_window or 0) > 0:
+                cf_state = "WAIT"
+                cf_text = f"T-{crowded_flow_live.minutes_to_window}m"
+            else:
+                cf_state = "PRE_ARMED"
+                cf_text = f"OFI {crowded_flow_live.aggr_ofi_15m:+,.0f}"
+        elif crowded_flow_live.readiness == "POST_WINDOW":
+            cf_state = "CLOSED"
+            cf_text = "CLOSED"
+        else:
+            cf_state = _map_readiness(crowded_flow_live.readiness)
+            cf_text = crowded_flow_live.readiness.replace("_", " ")
+        cf_detail = f"15m OFI {crowded_flow_live.aggr_ofi_15m:+,.0f} · λ {crowded_flow_live.kyles_lambda:.1f}"
+    else:
+        cf_state = "OFFLINE"
+        cf_text = "OFFLINE"
+        cf_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="CROWDED_FLOW",
+            label="Crowded-Flow",
+            window_label="11:30–14:15 CST",
+            href="/crowded-flow",
+            status=cf_state,
+            status_text=cf_text,
+            detail=cf_detail,
+            fired_count=cf_fired_cnt,
+            active_count=cf_active_cnt,
         )
     )
 

@@ -74,6 +74,22 @@ from app.wall_break import (
     simulate_wall_break_day,
 )
 from app.consolidated_alerts import build_consolidated_live_alerts
+from app.crowded_flow import (
+    CROWDED_FLOW_CUTOFF_SECS,
+    CROWDED_FLOW_DEFAULT_OFI_THRESHOLD,
+    CROWDED_FLOW_DEFAULT_OTM_PTS,
+    CROWDED_FLOW_SETTLE_SECS,
+    CROWDED_FLOW_WINDOW_START_SECS,
+    CROWDED_FLOW_WING_WIDTH,
+    CrowdedFlowLiveTracker,
+    compute_crowded_flow_settled_pnl,
+    evaluate_crowded_flow_live,
+    format_crowded_flow_alert_event,
+    list_crowded_flow_dates,
+    run_crowded_flow_backtest,
+    simulate_crowded_flow_day,
+    sync_crowded_flow_dates,
+)
 from app.predicted_close import (
     POST_MOC_BASE_MINS,
     POST_MOC_CUTOFF_SECS,
@@ -96,6 +112,14 @@ from app.models import (
     BlackoutWindow,
     CandleBar,
     ConsolidatedLiveAlertsResponse,
+    CrowdedFlowBacktestRequest,
+    CrowdedFlowBacktestResponse,
+    CrowdedFlowLiveResponse,
+    CrowdedFlowSimRequest,
+    CrowdedFlowSimResponse,
+    CrowdedFlowSyncRequest,
+    CrowdedFlowSyncResponse,
+    CrowdedFlowTriggeredAlert,
     GexHistoryResponse,
     PostMocSignal,
     PostMocTriggeredAlert,
@@ -270,6 +294,9 @@ class EngineRuntime:
         self._post_moc_1449_spot: dict[tuple[str, str], float] = {}
         self._post_moc_fired_by_date: dict[str, PostMocTriggeredAlert] = {}
         self._post_moc_fired_dates_from_db: set[str] = set()
+        self._crowded_flow_tracker = CrowdedFlowLiveTracker(self.settings.resolved_live_ticks_dir)
+        self._crowded_flow_fired_by_date: dict[str, CrowdedFlowTriggeredAlert] = {}
+        self._crowded_flow_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -301,6 +328,8 @@ class EngineRuntime:
                 self._gamma_flip_fired_dates_from_db.add(s_date)
             elif tag == "POST_MOC" and s_date:
                 self._post_moc_fired_dates_from_db.add(s_date)
+            elif tag == "CROWDED_FLOW" and s_date:
+                self._crowded_flow_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -541,6 +570,7 @@ class EngineRuntime:
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
+            await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
         self,
@@ -807,6 +837,128 @@ class EngineRuntime:
         self._post_moc_fired_by_date[cst_date_str] = triggered
         self._post_moc_fired_dates_from_db.add(cst_date_str)
         logger.info("Fired 14:51 CST Post-MOC 10-Wide alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
+
+    async def _evaluate_crowded_flow_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Auto-fire 1x/day 11:30–14:15 CST Crowded-Flow Fade 10-Wide Credit Spread (15pt OTM, |aggr_ofi_15m| >= 2,500)."""
+        t_upper = snapshot.ticker.strip().upper()
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
+
+        # Poll incremental OPRA SPXW trade_quote prints every 15s during 11:00–14:20 CST
+        spx_1m = self.candle_store.get_candles(t_upper, interval="1m")
+        minute_closes = {int(c.time) // 60 * 60: float(c.close) for c in spx_1m if c.close > 0.0}
+        await asyncio.to_thread(
+            self._crowded_flow_tracker.poll_if_due,
+            snapshot,
+            snap_utc,
+            self.settings.thetadata_api_key,
+            minute_closes=minute_closes,
+        )
+
+        # Settle already-fired Crowded-Flow Fade spread at 15:00 CST cash close
+        existing = self._crowded_flow_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_secs >= CROWDED_FLOW_SETTLE_SECS and existing.settled_spot is None:
+                settle_px = round(float(snapshot.spot), 2)
+                _, lim_p = compute_crowded_flow_settled_pnl(existing.primary, settle_px, use_natural=False)
+                _, nat_p = compute_crowded_flow_settled_pnl(existing.primary, settle_px, use_natural=True)
+                alt_p = None
+                if existing.conservative_alt is not None:
+                    _, alt_p = compute_crowded_flow_settled_pnl(existing.conservative_alt, settle_px, use_natural=False)
+                existing.settled_spot = settle_px
+                existing.settled_limit_pnl = lim_p
+                existing.settled_natural_pnl = nat_p
+                existing.alt_settled_limit_pnl = alt_p
+                await self.live_alerts.ws_hub.broadcast_json(
+                    {
+                        "type": "desk_alert_settled",
+                        "strategy_id": "CROWDED_FLOW",
+                        "session_date": cst_date_str,
+                        "ticker": t_upper,
+                        "settled_spot": settle_px,
+                        "settled_limit_pnl": lim_p,
+                    }
+                )
+            return
+
+        if cst_date_str in self._crowded_flow_fired_dates_from_db:
+            return
+
+        if cur_secs < CROWDED_FLOW_WINDOW_START_SECS or cur_secs >= CROWDED_FLOW_CUTOFF_SECS:
+            return
+
+        now_utc = wall_now_utc if wall_now_utc is not None else datetime.now(timezone.utc)
+        wall_cst = now_utc.astimezone(CENTRAL_TZ)
+        wall_secs = wall_cst.hour * 3600 + wall_cst.minute * 60 + wall_cst.second
+        if wall_cst.date() != dt_cst.date() or wall_secs >= CROWDED_FLOW_CUTOFF_SECS:
+            return
+
+        live_res = evaluate_crowded_flow_live(
+            ticker=t_upper,
+            latest_snapshot=snapshot,
+            tracker=self._crowded_flow_tracker,
+            ofi_threshold=CROWDED_FLOW_DEFAULT_OFI_THRESHOLD,
+            otm_distance_pts=CROWDED_FLOW_DEFAULT_OTM_PTS,
+            wing_width=CROWDED_FLOW_WING_WIDTH,
+            webhooks_configured=self.alerts.webhooks_configured,
+            now_utc=snap_utc,
+        )
+        rec = live_res.primary_recommendation
+        if (
+            live_res.readiness != "ACTIONABLE"
+            or rec is None
+            or abs(live_res.aggr_ofi_15m) < CROWDED_FLOW_DEFAULT_OFI_THRESHOLD
+        ):
+            return
+
+        event = format_crowded_flow_alert_event(live_res)
+        persisted = await self.alerts.emit(event)
+        triggered = CrowdedFlowTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=cst_date_str,
+            triggered_at=snap_utc.isoformat(),
+            triggered_time_cst=live_res.time_cst,
+            ticker=t_upper,
+            direction=rec.direction,
+            spot_at_trigger=live_res.spot,
+            aggr_ofi_15m=live_res.aggr_ofi_15m,
+            kyles_lambda=live_res.kyles_lambda,
+            amihud=live_res.amihud,
+            markout_1m=live_res.markout_1m,
+            primary=rec,
+            conservative_alt=live_res.conservative_alt_recommendation,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._crowded_flow_fired_by_date[cst_date_str] = triggered
+        self._crowded_flow_fired_dates_from_db.add(cst_date_str)
+        # Instant real-time WebSocket push to Consolidated Live Alerts (zero 3s poll wait)
+        await self.live_alerts.ws_hub.broadcast_json(
+            {
+                "type": "desk_alert_fired",
+                "strategy_id": "CROWDED_FLOW",
+                "session_date": cst_date_str,
+                "ticker": t_upper,
+                "triggered_time_cst": live_res.time_cst,
+                "direction": rec.direction,
+                "aggr_ofi_15m": live_res.aggr_ofi_15m,
+            }
+        )
+        logger.info("Fired Crowded-Flow Fade 10-Wide alert for %s at %s: %s", cst_date_str, live_res.time_cst, event.title)
 
     async def _evaluate_midday_butterfly_auto_alert(
         self,
@@ -1801,6 +1953,80 @@ def create_app(
             live_ticks_dir=rt.settings.resolved_live_ticks_dir,
         )
 
+    @app.get("/api/crowded-flow/live", response_model=CrowdedFlowLiveResponse)
+    async def get_crowded_flow_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        ofi_threshold: float = Query(default=CROWDED_FLOW_DEFAULT_OFI_THRESHOLD, ge=500.0, le=15000.0),
+        otm_distance_pts: float = Query(default=CROWDED_FLOW_DEFAULT_OTM_PTS, ge=5.0, le=50.0),
+    ) -> CrowdedFlowLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        return await asyncio.to_thread(
+            evaluate_crowded_flow_live,
+            ticker=t_upper,
+            latest_snapshot=snap,
+            tracker=rt._crowded_flow_tracker,
+            triggered_alert=rt._crowded_flow_fired_by_date.get(today_cst),
+            ofi_threshold=ofi_threshold,
+            otm_distance_pts=otm_distance_pts,
+            wing_width=CROWDED_FLOW_WING_WIDTH,
+            webhooks_configured=rt.alerts.webhooks_configured,
+        )
+
+    @app.post("/api/crowded-flow/backtest", response_model=CrowdedFlowBacktestResponse)
+    async def post_crowded_flow_backtest(req: CrowdedFlowBacktestRequest) -> CrowdedFlowBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            run_crowded_flow_backtest,
+            req,
+            cache_dir=rt.settings.resolved_cache_dir,
+        )
+
+    @app.get("/api/crowded-flow/simulate/dates")
+    async def get_crowded_flow_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        cached, all_dates = await asyncio.to_thread(
+            list_crowded_flow_dates,
+            t_upper,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": t_upper,
+            "cached_dates": cached,
+            "available_dates": all_dates,
+            "latest_date": cached[0] if cached else (all_dates[0] if all_dates else None),
+        }
+
+    @app.post("/api/crowded-flow/simulate", response_model=CrowdedFlowSimResponse)
+    async def post_crowded_flow_simulate(req: CrowdedFlowSimRequest) -> CrowdedFlowSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_crowded_flow_day,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+                api_key=rt.settings.thetadata_api_key,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/crowded-flow/sync", response_model=CrowdedFlowSyncResponse)
+    async def post_crowded_flow_sync(req: CrowdedFlowSyncRequest) -> CrowdedFlowSyncResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            sync_crowded_flow_dates,
+            req,
+            cache_dir=rt.settings.resolved_cache_dir,
+            api_key=rt.settings.thetadata_api_key,
+        )
+
     @app.get("/api/consolidated-live-alerts", response_model=ConsolidatedLiveAlertsResponse)
     async def get_consolidated_live_alerts(
         ticker: str = Query(default="ALL", min_length=1, max_length=12),
@@ -1828,6 +2054,7 @@ def create_app(
         wb_live: Optional[WallBreakLiveResponse] = None
         gf_live: Optional[GammaFlipLiveResponse] = None
         pm_live: Optional[PostMocSignal] = None
+        cf_live: Optional[CrowdedFlowLiveResponse] = None
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -1909,6 +2136,14 @@ def create_app(
                 spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
                 triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
             )
+            cf_live = evaluate_crowded_flow_live(
+                ticker="SPX",
+                latest_snapshot=snap,
+                tracker=rt._crowded_flow_tracker,
+                triggered_alert=rt._crowded_flow_fired_by_date.get(today_cst),
+                webhooks_configured=rt.alerts.webhooks_configured,
+                now_utc=snap_utc,
+            )
 
         # Derive top-level market telemetry from latest live state / desk evaluation
         st = rt.latest_states.get("SPX")
@@ -1938,6 +2173,8 @@ def create_app(
             gamma_flip_fired=rt._gamma_flip_fired_by_date.get(today_cst),
             post_moc_live=pm_live,
             post_moc_fired=rt._post_moc_fired_by_date.get(today_cst),
+            crowded_flow_live=cf_live,
+            crowded_flow_fired=rt._crowded_flow_fired_by_date.get(today_cst),
             recent_db_alerts=recent_db_alerts,
         )
 

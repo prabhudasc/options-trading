@@ -100,6 +100,7 @@ def test_gmail_config_secret_redaction_and_test_email_endpoint(tmp_path: Path) -
         database_path=str(tmp_path / "gmail_on.db"),
         gmail_smtp_user="trader@gmail.com",
         gmail_app_password="secret app pass",
+        gmail_alert_scope="ALL",
     )
     mock_smtp_cm = MagicMock()
     mock_smtp_cm.__enter__.return_value = MagicMock()

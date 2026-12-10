@@ -1623,7 +1623,8 @@ export type ConsolidatedStrategyId =
   | "MIDDAY_BUTTERFLY"
   | "WALL_BREAK"
   | "LAST_30_MINS"
-  | "POST_MOC";
+  | "POST_MOC"
+  | "CROWDED_FLOW";
 
 export type ConsolidatedDeskState =
   | "FIRED"
@@ -1881,4 +1882,251 @@ export interface PredictedCloseHistoryResponse {
   end_date: string;
   summary: PredictedCloseHistorySummary;
   rows: PredictedCloseHistoryRow[];
+}
+
+// ---------------------------------------------------------------------------
+// Crowded-Flow Fade — OPRA Single-Leg Sweep Exhaustion 10-Wide Credit Spread
+// ---------------------------------------------------------------------------
+
+export type CrowdedFlowSideMode = "BOTH" | "BEAR_CALL_ONLY" | "BULL_PUT_ONLY";
+export type CrowdedFlowDirection = "BEAR_CALL_SPREAD" | "BULL_PUT_SPREAD";
+
+export interface CrowdedFlowSpreadCandidate {
+  label: string;
+  direction: CrowdedFlowDirection;
+  right: "C" | "P";
+  expiration: string;
+  otm_distance_pts: number;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  short_delta: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  net_credit_contract: number;
+  max_risk_contract: number;
+  return_on_risk_pct: number;
+  breakeven: number;
+  distance_to_short_pts: number;
+  order_ticket_text: string;
+}
+
+export interface CrowdedFlowMinutePoint {
+  time_epoch: number;
+  time_cst: string;
+  spot: number;
+  aggr_ofi_1m: number;
+  aggr_ofi_15m: number;
+  sl_ofi_15m: number;
+  kyles_lambda: number;
+  amihud: number;
+  markout_1m: number;
+  atm_net_qi: number;
+  sl_contracts: number;
+  cob_contracts: number;
+}
+
+export interface CrowdedFlowTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  direction: CrowdedFlowDirection;
+  spot_at_trigger: number;
+  aggr_ofi_15m: number;
+  kyles_lambda: number;
+  amihud: number;
+  markout_1m: number;
+  primary: CrowdedFlowSpreadCandidate;
+  conservative_alt: CrowdedFlowSpreadCandidate | null;
+  settled_spot: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+  alt_settled_limit_pnl: number | null;
+  webhook_dispatched: boolean;
+}
+
+export interface CrowdedFlowLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  window_start_cst: string;
+  window_end_cst: string;
+  minutes_to_window: number | null;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  aggr_ofi_15m: number;
+  ofi_threshold: number;
+  kyles_lambda: number;
+  amihud: number;
+  markout_1m: number;
+  atm_net_qi: number;
+  atm_mp_edge_abs: number;
+  warmup_minutes: number;
+  flow_feed_active: boolean;
+  last_flow_sync_cst: string | null;
+  gates: Last30mGateItem[];
+  primary_recommendation: CrowdedFlowSpreadCandidate | null;
+  conservative_alt_recommendation: CrowdedFlowSpreadCandidate | null;
+  triggered_alert: CrowdedFlowTriggeredAlert | null;
+  recent_bars: CrowdedFlowMinutePoint[];
+  webhooks_configured: boolean;
+}
+
+export interface CrowdedFlowSimPositionState {
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  entry_spot: number;
+  entry_aggr_ofi_15m: number;
+  entry_kyles_lambda: number;
+  ticket: CrowdedFlowSpreadCandidate;
+  current_mark_debit: number;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_short_pts: number;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface CrowdedFlowSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  aggr_ofi_1m: number;
+  aggr_ofi_15m: number;
+  kyles_lambda: number;
+  amihud: number;
+  markout_1m: number;
+  atm_net_qi: number;
+  gates: Last30mGateItem[];
+  recommendation: CrowdedFlowSpreadCandidate | null;
+  conservative_alt: CrowdedFlowSpreadCandidate | null;
+  position: CrowdedFlowSimPositionState | null;
+}
+
+export interface CrowdedFlowSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  cached_dates: string[];
+  all_available_dates: string[];
+  ofi_threshold: number;
+  otm_distance_pts: number;
+  wing_width: number;
+  max_kyles_lambda: number | null;
+  window_start_cst: string;
+  window_end_cst: string;
+  side_mode: CrowdedFlowSideMode;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  direction: CrowdedFlowDirection | null;
+  final_settle_spot: number | null;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: CrowdedFlowSimFrame[];
+}
+
+export interface CrowdedFlowTradeRecord {
+  date: string;
+  entry_time_cst: string;
+  direction: CrowdedFlowDirection;
+  right: "C" | "P";
+  spot_entry: number;
+  settle_spot: number;
+  move_pts: number;
+  aggr_ofi_15m: number;
+  kyles_lambda: number;
+  amihud: number;
+  markout_1m: number;
+  vix: number;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+}
+
+export interface CrowdedFlowBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  profit_factor_natural: number;
+  max_drawdown: number;
+  t_stat: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  placebo_follow_trades: number;
+  placebo_follow_win_rate_pct: number;
+  placebo_follow_limit_pnl: number;
+  bear_call: Last30mSideStats;
+  bull_put: Last30mSideStats;
+}
+
+export interface CrowdedFlowBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  cached_days_count: number;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  ofi_threshold: number;
+  otm_distance_pts: number;
+  wing_width: number;
+  max_kyles_lambda: number | null;
+  window_start_cst: string;
+  window_end_cst: string;
+  side_mode: CrowdedFlowSideMode;
+  summary: CrowdedFlowBacktestSummary;
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: CrowdedFlowTradeRecord[];
+}
+
+export interface CrowdedFlowSyncResponse {
+  ticker: string;
+  synced_dates: string[];
+  failed_dates: string[];
+  already_cached_count: number;
+  total_cached_count: number;
 }

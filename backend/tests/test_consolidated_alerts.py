@@ -13,6 +13,8 @@ from app.consolidated_alerts import (
 from app.main import create_app
 from app.models import (
     AlertEvent,
+    CrowdedFlowSpreadCandidate,
+    CrowdedFlowTriggeredAlert,
     GammaFlipCandidate,
     GammaFlipTriggeredAlert,
     Last30mSpreadCandidate,
@@ -300,12 +302,79 @@ def _sample_alerts(session_date: str = "2026-12-07"):
         ticker="SPX",
         signal=pm_sig,
     )
-    return [live_ic, live_spy], gf_fired, mb_fired, wb_fired, l30_fired, pm_fired
+    cf_cand = CrowdedFlowSpreadCandidate(
+        label="STANDARD (15pt OTM · 91.7% WR)",
+        direction="BEAR_CALL_SPREAD",
+        right="C",
+        expiration=session_date,
+        short_strike=7415.0,
+        long_strike=7425.0,
+        wing_width=10.0,
+        otm_distance_pts=15.0,
+        short_delta=0.14,
+        short_bid=1.40,
+        short_ask=1.50,
+        short_mid=1.45,
+        long_bid=0.35,
+        long_ask=0.45,
+        long_mid=0.40,
+        credit_mid=1.05,
+        credit_limit=1.00,
+        credit_natural=0.95,
+        net_credit_contract=97.4,
+        max_risk_contract=902.6,
+        return_on_risk_pct=10.8,
+        breakeven=7416.0,
+        distance_to_short_pts=14.8,
+        order_ticket_text="CROWDED-FLOW FADE BEAR CALL 1x SPX 2026-12-07 • SELL 7415C / BUY 7425C (10-Wide, 15pt OTM) @ $1.00 Limit Credit",
+    )
+    cf_alt = CrowdedFlowSpreadCandidate(
+        label="CONSERVATIVE (20pt OTM · λ ≤ 8 · 96.4% WR)",
+        direction="BEAR_CALL_SPREAD",
+        right="C",
+        expiration=session_date,
+        short_strike=7420.0,
+        long_strike=7430.0,
+        wing_width=10.0,
+        otm_distance_pts=20.0,
+        short_delta=0.09,
+        short_bid=0.80,
+        short_ask=0.90,
+        short_mid=0.85,
+        long_bid=0.20,
+        long_ask=0.30,
+        long_mid=0.25,
+        credit_mid=0.60,
+        credit_limit=0.55,
+        credit_natural=0.50,
+        net_credit_contract=52.4,
+        max_risk_contract=947.6,
+        return_on_risk_pct=5.5,
+        breakeven=7420.55,
+        distance_to_short_pts=19.8,
+        order_ticket_text="CROWDED-FLOW CONSERVATIVE (20pt OTM, λ≤8) BEAR CALL 1x SPX 2026-12-07 • SELL 7420C / BUY 7430C (10-Wide) @ $0.55 Limit Credit",
+    )
+    cf_fired = CrowdedFlowTriggeredAlert(
+        alert_id=206,
+        session_date=session_date,
+        triggered_at=f"{session_date}T17:45:00+00:00",  # 11:45 CST
+        triggered_time_cst="11:45:00 CST",
+        ticker="SPX",
+        direction="BEAR_CALL_SPREAD",
+        spot_at_trigger=7400.2,
+        aggr_ofi_15m=3120.0,
+        kyles_lambda=5.4,
+        amihud=1.15,
+        markout_1m=-0.04,
+        primary=cf_cand,
+        conservative_alt=cf_alt,
+    )
+    return [live_ic, live_spy], gf_fired, mb_fired, wb_fired, l30_fired, pm_fired, cf_fired
 
 
-def test_build_consolidated_merges_all_six_desks_with_legs_and_filters() -> None:
+def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> None:
     session_date = "2026-12-07"
-    live_rows, gf_fired, mb_fired, wb_fired, l30_fired, pm_fired = _sample_alerts(session_date)
+    live_rows, gf_fired, mb_fired, wb_fired, l30_fired, pm_fired, cf_fired = _sample_alerts(session_date)
     now_utc = datetime(2026, 12, 7, 21, 5, 0, tzinfo=timezone.utc)
 
     res = build_consolidated_live_alerts(
@@ -330,9 +399,10 @@ def test_build_consolidated_merges_all_six_desks_with_legs_and_filters() -> None
         wall_break_fired=wb_fired,
         gamma_flip_fired=gf_fired,
         post_moc_fired=pm_fired,
+        crowded_flow_fired=cf_fired,
     )
 
-    assert len(res.desks) == 6
+    assert len(res.desks) == 7
     assert [d.strategy_id for d in res.desks] == [
         "LIVE_ALERTS",
         "GAMMA_FLIP",
@@ -340,22 +410,34 @@ def test_build_consolidated_merges_all_six_desks_with_legs_and_filters() -> None
         "WALL_BREAK",
         "LAST_30_MINS",
         "POST_MOC",
+        "CROWDED_FLOW",
     ]
-    assert res.summary.total_fired == 7
-    assert res.summary.active_count == 5  # IC OPEN, GF OPEN, MB ACTIVE, WB ACTIVE, POST_MOC ACTIVE
+    assert res.summary.total_fired == 8
+    assert res.summary.active_count == 6  # IC OPEN, GF OPEN, CF ACTIVE, MB ACTIVE, WB ACTIVE, POST_MOC ACTIVE
     assert res.summary.closed_count == 2  # SPY CLOSED (+$60), Last 30m SETTLED (+$137.40)
     assert res.summary.realized_or_settled_pnl == 197.4
 
-    # Newest first order: Post-MOC (14:51) -> Last 30m (14:30) -> Wall-Break (13:15) -> Butterfly (12:01) -> GF (10:10) -> IC (09:45) -> SPY (09:15)
+    # Newest first order: Post-MOC (14:51) -> Last 30m (14:30) -> Wall-Break (13:15) -> Butterfly (12:01) -> Crowded-Flow (11:45) -> GF (10:10) -> IC (09:45) -> SPY (09:15)
     assert [a.strategy_id for a in res.alerts] == [
         "POST_MOC",
         "LAST_30_MINS",
         "WALL_BREAK",
         "MIDDAY_BUTTERFLY",
+        "CROWDED_FLOW",
         "GAMMA_FLIP",
         "LIVE_ALERTS",
         "LIVE_ALERTS",
     ]
+
+    # Verify exact 2-leg Crowded-Flow Fade Bear Call Spread checklist
+    cf_item = next(a for a in res.alerts if a.strategy_id == "CROWDED_FLOW")
+    assert [(l.action, l.option_type, l.strike) for l in cf_item.legs] == [
+        ("SELL", "CALL", 7415.0),
+        ("BUY", "CALL", 7425.0),
+    ]
+    assert cf_item.order_side == "CREDIT"
+    assert cf_item.strategy_href == "/crowded-flow"
+    assert any("Alt 20pt OTM" in t and "7420/7430C" in t for t in cf_item.context_tags)
 
     # Verify exact 2-leg Post-MOC Bull Put Spread checklist
     pm_item = next(a for a in res.alerts if a.strategy_id == "POST_MOC")
@@ -481,6 +563,28 @@ def test_sqlite_restart_fallback_rehydrates_alerts_without_duplicates() -> None:
         },
     )
 
+    db_cf_entry = AlertEvent(
+        id=505,
+        timestamp=f"{session_date}T17:45:00+00:00",
+        ticker="SPX",
+        event_type="NEW_TICKET",
+        strategy="BEAR_CALL_SPREAD",
+        title="CROWDED-FLOW FADE (11:45:00 CST) • BEAR CALL 7415/7425C (15pt OTM)",
+        message="CROWDED-FLOW FADE BEAR CALL 1x SPX SELL 7415C / BUY 7425C (10-Wide, 15pt OTM) @ $1.00 Limit Credit",
+        details={
+            "source_tag": "CROWDED_FLOW",
+            "session_date": session_date,
+            "triggered_cst": "11:45:00 CST",
+            "direction": "BEAR_CALL_SPREAD",
+            "primary_10w": "7415/7425C (10-Wide, 15pt OTM)",
+            "aggr_ofi_15m": 3120.0,
+            "kyles_lambda": 5.4,
+            "spot_price": 7400.2,
+            "credit_10w": "$1.00 Lim / $0.95 Nat",
+            "max_risk_10w": "$903 (Max +$97)",
+        },
+    )
+
     rehydrated = normalize_db_alert_fallback(db_fly)
     assert rehydrated is not None
     assert len(rehydrated.legs) == 4
@@ -494,13 +598,22 @@ def test_sqlite_restart_fallback_rehydrates_alerts_without_duplicates() -> None:
         ("BUY", "CALL", 7370.0),
     ]
 
-    # When built with empty in-memory dicts, SQLite fallback recovers all 3 and merges GF exit cleanly
+    cf_rehydrated = normalize_db_alert_fallback(db_cf_entry)
+    assert cf_rehydrated is not None
+    assert cf_rehydrated.strategy_id == "CROWDED_FLOW"
+    assert cf_rehydrated.strategy_href == "/crowded-flow"
+    assert [(l.action, l.option_type, l.strike) for l in cf_rehydrated.legs] == [
+        ("SELL", "CALL", 7415.0),
+        ("BUY", "CALL", 7425.0),
+    ]
+
+    # When built with empty in-memory dicts, SQLite fallback recovers all 4 and merges GF exit cleanly
     res = build_consolidated_live_alerts(
         session_date=session_date,
         now_utc=datetime(2026, 12, 7, 21, 0, 0, tzinfo=timezone.utc),
-        recent_db_alerts=[db_gf_exit, db_fly, db_gf_entry, db_pm_entry],
+        recent_db_alerts=[db_gf_exit, db_fly, db_gf_entry, db_pm_entry, db_cf_entry],
     )
-    assert res.summary.total_fired == 3
+    assert res.summary.total_fired == 4
     gf_item = next(a for a in res.alerts if a.strategy_id == "GAMMA_FLIP")
     assert gf_item.status == "CLOSED"
     assert gf_item.live_pnl == 420.0
@@ -540,7 +653,7 @@ def test_consolidated_live_alerts_rest_endpoint(tmp_path: Path) -> None:
         resp = client.get("/api/consolidated-live-alerts")
         assert resp.status_code == 200
         body = resp.json()
-        assert len(body["desks"]) == 6
+        assert len(body["desks"]) == 7
         assert body["ticker_filter"] == "ALL"
         assert body["spot"] > 0
         assert body["vix"] > 0
