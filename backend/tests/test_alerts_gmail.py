@@ -1,20 +1,24 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
-from app.alerts import AlertDispatcher
+from app.alerts import LIVE_GMAIL_SOURCE_TAGS, AlertDispatcher
 from app.config import Settings
 from app.db import Database
 from app.main import create_app
 from app.models import AlertEvent
 
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+
 
 async def test_gmail_smtp_dispatch_and_scope_filtering(tmp_path: Path) -> None:
     settings = Settings(
-        mock_mode=True,
+        mock_mode=False,
         database_path=str(tmp_path / "gmail_test.db"),
         gmail_smtp_user="trader@gmail.com",
         gmail_app_password="abcd efgh ijkl mnop",
@@ -23,7 +27,9 @@ async def test_gmail_smtp_dispatch_and_scope_filtering(tmp_path: Path) -> None:
     )
     db = Database(settings.resolved_database_path)
     await db.init()
-    dispatcher = AlertDispatcher(settings, db)
+    # Monday 2026-12-07 14:30:15 CST (inside live RTH session)
+    live_now = datetime(2026, 12, 7, 14, 30, 15, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+    dispatcher = AlertDispatcher(settings, db, now_fn=lambda: live_now)
     assert dispatcher.webhooks_configured is True
 
     mock_smtp = MagicMock()
@@ -66,14 +72,125 @@ async def test_gmail_smtp_dispatch_and_scope_filtering(tmp_path: Path) -> None:
         assert dispatcher._should_send_gmail(ev_exit) is True
 
         settings_l30 = settings.model_copy(update={"gmail_alert_scope": "LAST_30_MINS"})
-        disp_l30 = AlertDispatcher(settings_l30, db)
+        disp_l30 = AlertDispatcher(settings_l30, db, now_fn=lambda: live_now)
         assert disp_l30._should_send_gmail(ev_last30m) is True
         assert disp_l30._should_send_gmail(ev_exit) is False
 
         settings_entries = settings.model_copy(update={"gmail_alert_scope": "ENTRIES_ONLY"})
-        disp_entries = AlertDispatcher(settings_entries, db)
+        disp_entries = AlertDispatcher(settings_entries, db, now_fn=lambda: live_now)
         assert disp_entries._should_send_gmail(ev_last30m) is True
         assert disp_entries._should_send_gmail(ev_exit) is False
+    finally:
+        await db.close()
+
+
+async def test_gmail_hard_blocks_mock_simulated_historical_after_hours_and_legacy_tickets(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gmail_guards.db")
+    await db.init()
+    live_now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)  # Monday 12:00 CST
+    live_ts = live_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    live_settings = Settings(
+        mock_mode=False,
+        database_path=str(tmp_path / "gmail_guards.db"),
+        gmail_smtp_user="trader@gmail.com",
+        gmail_app_password="abcd efgh ijkl mnop",
+        gmail_alert_scope="ENTRIES_ONLY",
+    )
+    disp_live = AlertDispatcher(live_settings, db, now_fn=lambda: live_now)
+
+    try:
+        # 1. All 7 official live desks PASS during live Mon–Fri RTH on today's trading day
+        for tag in sorted(LIVE_GMAIL_SOURCE_TAGS):
+            ev = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title=f"LIVE {tag}",
+                message="Live desk alert",
+                details={"source_tag": tag, "session_date": "2026-12-07"},
+            )
+            assert disp_live._should_send_gmail(ev) is True, f"Expected live desk {tag} to pass Gmail guard"
+
+        # Desk 1 (LiveAlertEngine) also passes via live_alert_id without source_tag
+        ev_live_engine = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="IRON_CONDOR",
+            title="Live IC",
+            message="Live IC",
+            details={"live_alert_id": 42},
+        )
+        assert disp_live._should_send_gmail(ev_live_engine) is True
+
+        # 2. MOCK_MODE=true ALWAYS blocks Gmail even for an official desk event
+        mock_settings = live_settings.model_copy(update={"mock_mode": True})
+        disp_mock = AlertDispatcher(mock_settings, db, now_fn=lambda: live_now)
+        assert disp_mock._should_send_gmail(ev_live_engine) is False
+
+        # 3. Simulated / Historical / Backtest / Replay / Cache metadata ALWAYS blocked
+        for bad_details in [
+            {"source_tag": "CROWDED_FLOW", "is_simulated": True},
+            {"source_tag": "CROWDED_FLOW", "is_historical": True},
+            {"source_tag": "SIM_LAST_30_MINS"},
+            {"source_tag": "LAST_30_MINS", "mode": "SIMULATED"},
+            {"source_tag": "MIDDAY_BUTTERFLY", "source": "THETADATA_CACHE"},
+            {"source_tag": "POST_MOC", "origin": "HISTORICAL_BACKTEST"},
+        ]:
+            ev_bad = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title="Sim/Hist",
+                message="Should never email",
+                details=bad_details,
+            )
+            assert disp_live._should_send_gmail(ev_bad) is False
+
+        # 4. Legacy Live Terminal paper ticket (no source_tag, no live_alert_id) -> BLOCKED
+        ev_legacy = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="IRON_CONDOR",
+            title="Legacy Live Terminal Paper Ticket",
+            message="Paper ticket",
+            details={"spot": 7400.0},
+        )
+        assert disp_live._should_send_gmail(ev_legacy) is False
+
+        # 5. Historical date (not today's CST trading day) -> BLOCKED
+        ev_old_date = AlertEvent(
+            timestamp="2026-12-04T18:00:00Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BEAR_CALL_SPREAD",
+            title="Old Replay",
+            message="Historical",
+            details={"source_tag": "CROWDED_FLOW", "session_date": "2026-12-04"},
+        )
+        assert disp_live._should_send_gmail(ev_old_date) is False
+
+        # 6. Weekend (Saturday), Pre-market (08:15 CST), and After-hours (15:20 CST) -> BLOCKED
+        for off_dt in [
+            datetime(2026, 12, 5, 12, 0, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc),  # Saturday
+            datetime(2026, 12, 7, 8, 15, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc),  # Pre-market
+            datetime(2026, 12, 7, 15, 20, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc),  # After-hours
+        ]:
+            disp_off = AlertDispatcher(live_settings, db, now_fn=lambda d=off_dt: d)
+            ev_off = AlertEvent(
+                timestamp=off_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title="Off-Hours",
+                message="Should not email",
+                details={"source_tag": "CROWDED_FLOW"},
+            )
+            assert disp_off._should_send_gmail(ev_off) is False
     finally:
         await db.close()
 

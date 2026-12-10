@@ -7,7 +7,7 @@ import smtplib
 import ssl
 from datetime import datetime, timezone
 from email.message import EmailMessage
-from typing import Optional
+from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -21,13 +21,36 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 GMAIL_SMTP_HOST = "smtp.gmail.com"
 GMAIL_SMTP_PORT = 465
 
+# Only alerts from the 7 live desks on Consolidated Live Alerts may ever trigger Gmail.
+LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
+    {
+        "LIVE_ALERTS",
+        "GAMMA_FLIP",
+        "MIDDAY_BUTTERFLY",
+        "WALL_BREAK",
+        "LAST_30_MINS",
+        "POST_MOC",
+        "CROWDED_FLOW",
+    }
+)
+_SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")
+_RTH_GMAIL_START_SECS = 8 * 3600 + 30 * 60   # 08:30:00 CST
+_RTH_GMAIL_END_SECS = 15 * 3600 + 5 * 60     # 15:05:00 CST (5m buffer for 15:00 CST close)
+
 
 class AlertDispatcher:
     """Non-blocking async Discord, Telegram & Gmail SMTP alert dispatcher."""
 
-    def __init__(self, settings: Settings, db: Database) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        *,
+        now_fn: Optional[Callable[[], datetime]] = None,
+    ) -> None:
         self._settings = settings
         self._db = db
+        self._now_fn: Callable[[], datetime] = now_fn or (lambda: datetime.now(timezone.utc))
         self._queue: asyncio.Queue[tuple[int, AlertEvent]] = asyncio.Queue(maxsize=256)
         self._client: Optional[httpx.AsyncClient] = None
         self._worker_task: Optional[asyncio.Task[None]] = None
@@ -92,7 +115,59 @@ class AlertDispatcher:
             sent_any = (await self._send_gmail(event)) or sent_any
         return sent_any
 
+    def _is_live_desk_event(self, event: AlertEvent) -> bool:
+        """True iff event belongs to one of the 7 live Consolidated Live Alerts desks (never sim/hist/mock/legacy)."""
+        if self._settings.mock_mode:
+            return False
+
+        details = event.details or {}
+        if bool(details.get("is_simulated")) or bool(details.get("is_historical")) or bool(details.get("is_mock")):
+            return False
+
+        for key in ("source_tag", "mode", "source", "origin", "feed_source"):
+            raw = str(details.get(key) or "").upper()
+            if raw and any(m in raw for m in _SIM_OR_HIST_MARKERS):
+                return False
+
+        source_tag = str(details.get("source_tag") or "").strip().upper()
+        is_official_desk = (source_tag in LIVE_GMAIL_SOURCE_TAGS) or (details.get("live_alert_id") is not None)
+        if not is_official_desk:
+            return False
+
+        # Must occur during today's live Mon–Fri RTH trading window (08:30–15:05 CST)
+        now_utc = self._now_fn()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        now_cst = now_utc.astimezone(CENTRAL_TZ)
+        if now_cst.weekday() >= 5:
+            return False
+        now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
+        if not (_RTH_GMAIL_START_SECS <= now_secs <= _RTH_GMAIL_END_SECS):
+            return False
+
+        try:
+            ev_dt = datetime.fromisoformat(event.timestamp.replace("Z", "+00:00"))
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=timezone.utc)
+            ev_cst = ev_dt.astimezone(CENTRAL_TZ)
+        except ValueError:
+            return False
+
+        if ev_cst.date() != now_cst.date():
+            return False
+        ev_secs = ev_cst.hour * 3600 + ev_cst.minute * 60 + ev_cst.second
+        if not (_RTH_GMAIL_START_SECS <= ev_secs <= _RTH_GMAIL_END_SECS):
+            return False
+
+        session_date = str(details.get("session_date") or "").strip()
+        if session_date and session_date != now_cst.date().isoformat():
+            return False
+
+        return True
+
     def _should_send_gmail(self, event: AlertEvent) -> bool:
+        if not self._is_live_desk_event(event):
+            return False
         scope = self._settings.gmail_alert_scope
         if scope == "LAST_30_MINS":
             return str(event.details.get("source_tag", "")).upper() == "LAST_30_MINS"
