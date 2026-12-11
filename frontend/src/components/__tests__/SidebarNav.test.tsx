@@ -37,6 +37,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
       "terminal",
       "live-alerts-group",
       "last-30-mins-group",
+      "last-10-mins-group",
       "midday-butterfly-group",
       "wall-break-group",
       "gamma-flip-group",
@@ -60,6 +61,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     for (const id of [
       "live-alerts-group",
       "last-30-mins-group",
+      "last-10-mins-group",
       "midday-butterfly-group",
       "wall-break-group",
       "gamma-flip-group",
@@ -97,6 +99,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(container.querySelector('[data-nav-divider-after="terminal"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="live-alerts-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="last-30-mins-group"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-nav-divider-after="last-10-mins-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="midday-butterfly-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="wall-break-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="gamma-flip-group"]')).toBeInTheDocument();
@@ -125,6 +128,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(screen.getByRole("link", { name: "Live Wall-Break" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Live Gamma-Flip Cross" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Live Crowded-Flow Fade" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Live Last 10 Mins" })).toBeInTheDocument();
 
     // Collapse all folds all collapsible groups back
     fireEvent.click(screen.getByRole("button", { name: /Collapse all/i }));

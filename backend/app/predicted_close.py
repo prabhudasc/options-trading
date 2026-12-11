@@ -10,13 +10,14 @@ Strictly Polars + Python stdlib (zero pandas).
 
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import pickle
 import statistics
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -51,10 +52,12 @@ PREDICT_CLOSE_MINS = 15 * 60              # 15:00 CST (900)
 
 # Verified 5-year (2022–2026) 14:51 CST Post-MOC Imbalance Follow constants
 POST_MOC_BASE_MINS = 14 * 60 + 49            # 14:49 CST baseline before 14:50 NYSE MOC drop
+POST_MOC_BAR50_MINS = 14 * 60 + 50           # 14:50 CST NYSE MOC release minute (890)
 POST_MOC_TRIGGER_MINS = 14 * 60 + 51         # 14:51 CST trigger minute (891)
 POST_MOC_TRIGGER_SECS = 14 * 3600 + 51 * 60  # 14:51:00 CST inclusive
 POST_MOC_CUTOFF_SECS = 14 * 3600 + 54 * 60   # 14:54:00 CST hard cutoff (14:51–14:53 verified window)
 POST_MOC_SHOCK_THRESHOLD = 3.5               # |Spot(14:51) - Spot(14:49)| >= 3.5 pts
+POST_MOC_MIN_1450_BAR_PTS = 1.5              # Option A+: 14:50->14:51 bar itself >= 1.5 pts in shock dir (blocks pre-14:50 drift)
 POST_MOC_WING_WIDTH = 10.0                   # 10-Wide Bull Put / Bear Call credit spread
 POST_MOC_OTM_CUSHION = 5.0                   # Conservative alt: 1 strike (5 pts) further OTM (90.0% WR, $1,604 MDD)
 POST_MOC_SL_MULT = 3.0                       # Catastrophe stop-loss at 3.0x entry credit (improves +1m delay PF & MDD)
@@ -391,6 +394,50 @@ def settle_post_moc_signal(
     )
 
 
+def _easter_sunday(year: int) -> date:
+    """Anonymous Gregorian algorithm for Easter Sunday (used strictly to locate Good Friday)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _is_nyse_month_end_holiday(d: date) -> bool:
+    """Return True for NYSE holidays that can fall on the final weekday of a month (Good Friday / Memorial Day)."""
+    if d.month == 5 and d.weekday() == 0 and d.day >= 25:  # Memorial Day (last Monday of May)
+        return True
+    if d == (_easter_sunday(d.year) - timedelta(days=2)):  # Good Friday (can fall Mar 29–31)
+        return True
+    return False
+
+
+def is_month_end_trading_day(date_str: str) -> bool:
+    """Return True iff date_str (YYYY-MM-DD) is the final NYSE trading day of its calendar month."""
+    try:
+        d = date.fromisoformat(date_str[:10])
+    except ValueError:
+        return False
+    if d.weekday() >= 5 or _is_nyse_month_end_holiday(d):
+        return False
+    last_dom = calendar.monthrange(d.year, d.month)[1]
+    for day_num in range(d.day + 1, last_dom + 1):
+        cand = date(d.year, d.month, day_num)
+        if cand.weekday() < 5 and not _is_nyse_month_end_holiday(cand):
+            return False
+    return True
+
+
 def build_post_moc_signal(
     *,
     session_date: str,
@@ -404,10 +451,59 @@ def build_post_moc_signal(
     wing_width: float = POST_MOC_WING_WIDTH,
     shock_threshold: float = POST_MOC_SHOCK_THRESHOLD,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
+    vix: Optional[float] = None,
+    vix1d: Optional[float] = None,
+    day_open: Optional[float] = None,
+    spot_1450: Optional[float] = None,
+    skip_month_end: bool = True,
+    require_contango: bool = True,
+    require_counter_day_trend: bool = True,
+    min_moc_bar_pts: float = POST_MOC_MIN_1450_BAR_PTS,
 ) -> PostMocSignal:
-    """Evaluate 14:51 CST Post-MOC Imbalance Follow 10-Wide Credit Spread (5/5 yrs green, t +3.18)."""
+    """Evaluate 14:51 CST Post-MOC Imbalance Follow 10-Wide Credit Spread (Option A+: Skip Month-End + Contango + Counter-Day Surprise + 14:50 Bar >= 1.5 pts)."""
     t_upper = ticker.strip().upper() or "SPX"
     shock = round(spot_1451 - spot_1449, 2)
+
+    if skip_month_end and is_month_end_trading_day(session_date):
+        return PostMocSignal(
+            status="NO_SHOCK",
+            session_date=session_date,
+            triggered_time_cst=triggered_time_cst,
+            spot_1449=round(spot_1449, 2),
+            spot_1451=round(spot_1451, 2),
+            moc_shock_pts=shock,
+            shock_threshold_pts=shock_threshold,
+            wing_width=wing_width,
+            headline=f"STAND DOWN — Month-End Rebalance Day ({shock:+.2f} pts)",
+            detail="Option A+ Guard: Final trading day of the month skipped (5-yr 66.7% WR, -$1,317 net due to 14:55 NYSE d-Quote rebalance fades).",
+            settled_spot=round(actual_close, 2) if actual_close is not None else None,
+        )
+
+    if (
+        require_contango
+        and vix is not None
+        and vix1d is not None
+        and vix > 0.0
+        and vix1d > 0.0
+        and vix1d >= vix
+    ):
+        return PostMocSignal(
+            status="NO_SHOCK",
+            session_date=session_date,
+            triggered_time_cst=triggered_time_cst,
+            spot_1449=round(spot_1449, 2),
+            spot_1451=round(spot_1451, 2),
+            moc_shock_pts=shock,
+            shock_threshold_pts=shock_threshold,
+            wing_width=wing_width,
+            headline=f"STAND DOWN — VIX Backwardation (VIX1D {vix1d:.1f} ≥ VIX {vix:.1f})",
+            detail=(
+                f"Option A+ Guard: 14:49→14:51 shock ({shock:+.2f} pts) blocked during VIX backwardation "
+                f"(5-yr 69.0% WR vs. 85.7% WR / PF 2.70 in Option A+)."
+            ),
+            settled_spot=round(actual_close, 2) if actual_close is not None else None,
+        )
+
     if abs(shock) < shock_threshold:
         return PostMocSignal(
             status="NO_SHOCK",
@@ -422,6 +518,50 @@ def build_post_moc_signal(
             detail="14:49→14:51 CST NYSE MOC move below ±3.5 pt threshold — Post-MOC stands down.",
             settled_spot=round(actual_close, 2) if actual_close is not None else None,
         )
+
+    sgn = 1.0 if shock > 0.0 else -1.0
+
+    # Option A+ Guard 3: True 14:50 NYSE MOC Bar Impulse >= 1.5 pts in shock direction (blocks pre-14:50 drift fakes like 2026-12-03)
+    if min_moc_bar_pts > 0.0 and spot_1450 is not None and spot_1450 > 0.0:
+        moc_bar_aligned = round(sgn * (spot_1451 - spot_1450), 2)
+        if moc_bar_aligned < min_moc_bar_pts:
+            return PostMocSignal(
+                status="NO_SHOCK",
+                session_date=session_date,
+                triggered_time_cst=triggered_time_cst,
+                spot_1449=round(spot_1449, 2),
+                spot_1451=round(spot_1451, 2),
+                moc_shock_pts=shock,
+                shock_threshold_pts=shock_threshold,
+                wing_width=wing_width,
+                headline=f"STAND DOWN — Weak 14:50 MOC Bar ({moc_bar_aligned:+.2f} pts < {min_moc_bar_pts:.1f} pts)",
+                detail=(
+                    f"Option A+ Guard: Most of the {shock:+.2f} pt move happened during 14:49 pre-drift; "
+                    f"actual 14:50→14:51 NYSE MOC bar ({moc_bar_aligned:+.2f} pts) below {min_moc_bar_pts:.1f} pt gate."
+                ),
+                settled_spot=round(actual_close, 2) if actual_close is not None else None,
+            )
+
+    # Option A+ Guard 4: Counter-Day Surprise Shock (MOC shock must OPPOSE the 08:30->14:49 session move)
+    if require_counter_day_trend and day_open is not None and day_open > 0.0:
+        day_chg = round(spot_1449 - day_open, 2)
+        if (sgn * day_chg) >= 0.0:
+            return PostMocSignal(
+                status="NO_SHOCK",
+                session_date=session_date,
+                triggered_time_cst=triggered_time_cst,
+                spot_1449=round(spot_1449, 2),
+                spot_1451=round(spot_1451, 2),
+                moc_shock_pts=shock,
+                shock_threshold_pts=shock_threshold,
+                wing_width=wing_width,
+                headline=f"STAND DOWN — Same-Day Trend Shock (Day {day_chg:+.1f} pts, MOC {shock:+.2f} pts)",
+                detail=(
+                    f"Option A+ Guard: Telegraphed same-direction MOC shock blocked (SPX already {day_chg:+.1f} pts from 08:30 open "
+                    f"— high 14:55 d-Quote fade risk; Option A+ requires Counter-Day Surprise: 85.7% 5-Yr WR, PF 2.70, Max DD $950)."
+                ),
+                settled_spot=round(actual_close, 2) if actual_close is not None else None,
+            )
 
     is_bull = shock > 0.0
     right = "P" if is_bull else "C"
@@ -679,6 +819,8 @@ def evaluate_post_moc_live_status(
     ticker: str = "SPX",
     latest_snapshot: RawMarketSnapshot,
     spot_1449: Optional[float] = None,
+    spot_1450: Optional[float] = None,
+    day_open: Optional[float] = None,
     triggered_post_moc: Optional[PostMocTriggeredAlert] = None,
 ) -> PostMocSignal:
     """Fast (<1ms, zero-disk-I/O) live Post-MOC readiness evaluation for Consolidated Live Alerts."""
@@ -696,13 +838,31 @@ def evaluate_post_moc_live_status(
     if triggered_post_moc is not None and triggered_post_moc.session_date == s_date:
         return triggered_post_moc.signal
 
+    if is_month_end_trading_day(s_date):
+        return PostMocSignal(
+            status="NO_SHOCK",
+            session_date=s_date,
+            headline="STAND DOWN — Month-End Rebalance Day",
+            detail="Option A Guard: Final trading day of the month is skipped to avoid 14:55 NYSE d-Quote rebalance reversals.",
+        )
+
+    vix_now = float(latest_snapshot.vix)
+    vix1d_now = float(latest_snapshot.vix1d)
+    if vix_now > 0.0 and vix1d_now > 0.0 and vix1d_now >= vix_now:
+        return PostMocSignal(
+            status="NO_SHOCK",
+            session_date=s_date,
+            headline=f"STAND DOWN — VIX Backwardation (VIX1D {vix1d_now:.1f} ≥ VIX {vix_now:.1f})",
+            detail="Option A Guard: Requires VIX1D < VIX (Contango) at 14:51 CST (82.8% 5-yr WR, PF 2.00).",
+        )
+
     if snap_mins < POST_MOC_BASE_MINS:
         rem = max(1, POST_MOC_TRIGGER_MINS - snap_mins)
         return PostMocSignal(
             status="WAITING_1449",
             session_date=s_date,
             headline=f"WAITING FOR 14:49→14:51 CST MOC DROP (T-{rem}m)",
-            detail="Locks 14:49 CST baseline; fires 10-Wide Credit Spread at 14:51 CST if |MOC Shock| ≥ 3.5 pts.",
+            detail="Locks 14:49 CST baseline; fires 10-Wide Credit Spread at 14:51 CST if |MOC Shock| ≥ 3.5 pts & Contango.",
         )
 
     if snap_mins < POST_MOC_TRIGGER_MINS:
@@ -715,7 +875,7 @@ def evaluate_post_moc_live_status(
             spot_1451=round(float(latest_snapshot.spot), 2),
             moc_shock_pts=live_shock,
             headline=f"WATCHING 14:50 NYSE MOC DROP ({live_shock:+.2f} pts live)",
-            detail="Triggers at 14:51 CST if |14:51 − 14:49 Spot| ≥ 3.5 pts.",
+            detail="Triggers at 14:51 CST if |14:51 − 14:49 Spot| ≥ 3.5 pts & VIX1D < VIX (Contango).",
         )
 
     if snap_secs < POST_MOC_CUTOFF_SECS:
@@ -730,6 +890,10 @@ def evaluate_post_moc_live_status(
                 expiration=exp_s or s_date,
                 triggered_time_cst=snap_cst.strftime("%H:%M:%S CST"),
                 actual_close=None,
+                vix=vix_now,
+                vix1d=vix1d_now,
+                day_open=day_open,
+                spot_1450=spot_1450,
             )
         return PostMocSignal(
             status="NO_DATA",
@@ -777,13 +941,19 @@ def _load_parquet_day_rows(
     actual_close = round(float(raw_bars[-1]["close"]), 2)
 
     spot_by_min: dict[int, float] = {}
+    open_by_min: dict[int, float] = {}
+    day_open_px: Optional[float] = None
     win_bars: list[tuple[int, int, str, float, float, float]] = []
     for r in raw_bars:
         ep = int(r["bar_epoch"])
         dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
         m = dt_c.hour * 60 + dt_c.minute
+        op = float(r.get("open", r["close"]))
         sp = float(r["close"])
+        if day_open_px is None and m >= 510:
+            day_open_px = op
         spot_by_min[m] = sp
+        open_by_min[m] = op
         if PREDICT_WINDOW_START_MINS <= m < PREDICT_CLOSE_MINS:
             win_bars.append((ep, m, dt_c.strftime("%H:%M CST"), sp, float(r["vix"]), float(r["vix1d"])))
 
@@ -836,15 +1006,22 @@ def _load_parquet_day_rows(
         # with chains aligned to c_ep = ep + 60 = 14:51:00 (matches 5-yr +$17,099 / 90.0% OTM backtest 1:1)
         if m == (POST_MOC_TRIGGER_MINS - 1) and (POST_MOC_BASE_MINS - 1) in spot_by_min:
             exp_s, z_ch = _extract_0dte_chain_dict(ch_df)
+            s49_v = open_by_min.get(POST_MOC_BASE_MINS, spot_by_min[POST_MOC_BASE_MINS - 1])
+            s50_v = open_by_min.get(POST_MOC_BAR50_MINS, spot_by_min.get(POST_MOC_BASE_MINS))
+            s51_v = open_by_min.get(POST_MOC_TRIGGER_MINS, sp)
             post_moc_sig = build_post_moc_signal(
                 session_date=date_str,
                 ticker=ticker,
-                spot_1449=spot_by_min[POST_MOC_BASE_MINS - 1],
-                spot_1451=sp,
+                spot_1449=s49_v,
+                spot_1451=s51_v,
                 z_chain_1451=z_ch,
                 expiration=exp_s or date_str,
                 triggered_time_cst="14:51:00 CST",
                 actual_close=actual_close,
+                vix=vix_v,
+                vix1d=vix1d_v,
+                day_open=day_open_px,
+                spot_1450=s50_v,
             )
 
     if not rows:
@@ -879,6 +1056,7 @@ def _load_recorded_live_day_rows(
     tick_by_min_ep: dict[int, tuple[float, float, float]] = {}
     spot_by_min: dict[int, float] = {}
     first_spot_by_min: dict[int, float] = {}
+    day_open_rec: Optional[float] = None
     last_tick_spot: Optional[float] = None
     last_tick_mins = -1
 
@@ -896,6 +1074,8 @@ def _load_recorded_live_day_rows(
                 tick_by_min_ep[m_ep] = (sp, vix_v, vix1d_v)
                 dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
                 m = dt_c.hour * 60 + dt_c.minute
+                if day_open_rec is None and m >= 510:
+                    day_open_rec = sp
                 if m not in first_spot_by_min:
                     first_spot_by_min[m] = sp
                 spot_by_min[m] = sp
@@ -965,6 +1145,10 @@ def _load_recorded_live_day_rows(
                 expiration=exp_s or date_str,
                 triggered_time_cst="14:51:00 CST",
                 actual_close=actual_close,
+                vix=vix_v,
+                vix1d=vix1d_v,
+                day_open=day_open_rec,
+                spot_1450=first_spot_by_min.get(POST_MOC_BAR50_MINS),
             )
 
     return {
@@ -974,6 +1158,8 @@ def _load_recorded_live_day_rows(
         "strike_profile": last_bars,
         "post_moc": post_moc_sig,
         "spot_1449": first_spot_by_min.get(POST_MOC_BASE_MINS),
+        "spot_1450": first_spot_by_min.get(POST_MOC_BAR50_MINS),
+        "day_open": day_open_rec,
     }
 
 
@@ -987,6 +1173,8 @@ def evaluate_predicted_close_day(
     now_utc: Optional[datetime] = None,
     triggered_post_moc: Optional[PostMocTriggeredAlert] = None,
     spot_1449_override: Optional[float] = None,
+    spot_1450_override: Optional[float] = None,
+    day_open_override: Optional[float] = None,
 ) -> PredictedCloseDayResponse:
     """Evaluate Predicted Close Price (14:45–15:00 CST) for Today (live) or any historical date."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -1129,6 +1317,8 @@ def evaluate_predicted_close_day(
                 )
             elif post_moc_sig is None and s1449 is not None and latest_snapshot is not None and not latest_snapshot.chain.is_empty():
                 exp_s, z_ch = _extract_0dte_chain_dict(latest_snapshot.chain)
+                s1450 = spot_1450_override or (loaded.get("spot_1450") if loaded is not None else None)
+                d_open = day_open_override or (loaded.get("day_open") if loaded is not None else None)
                 post_moc_sig = build_post_moc_signal(
                     session_date=target_date,
                     ticker=t_upper,
@@ -1138,6 +1328,10 @@ def evaluate_predicted_close_day(
                     expiration=exp_s or target_date,
                     triggered_time_cst=now_cst.strftime("%H:%M:%S CST"),
                     actual_close=None,
+                    vix=float(latest_snapshot.vix),
+                    vix1d=float(latest_snapshot.vix1d),
+                    day_open=d_open,
+                    spot_1450=s1450,
                 )
 
     if not rows:

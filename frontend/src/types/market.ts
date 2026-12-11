@@ -2130,3 +2130,198 @@ export interface CrowdedFlowSyncResponse {
   already_cached_count: number;
   total_cached_count: number;
 }
+
+export interface PostMocTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  signal: PostMocSignal;
+  webhook_dispatched: boolean;
+}
+
+export type Last10mSideMode = "BOTH" | "BULL_PUT_ONLY" | "BEAR_CALL_ONLY";
+
+export interface Last10mLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_trigger: number | null;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  is_month_end: boolean;
+  spot_1449: number | null;
+  spot_1450?: number | null;
+  spot_1451: number | null;
+  day_open?: number | null;
+  day_change_pts?: number | null;
+  moc_shock_pts: number | null;
+  moc_bar_pts?: number | null;
+  shock_threshold_pts: number;
+  min_moc_bar_pts?: number;
+  gates: Last30mGateItem[];
+  signal: PostMocSignal;
+  triggered_alert: PostMocTriggeredAlert | null;
+  webhooks_configured: boolean;
+}
+
+export interface Last10mSimPositionState {
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  entry_spot: number;
+  moc_shock_pts: number;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
+  right: "P" | "C";
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  net_credit_contract: number;
+  breakeven: number;
+  catastrophe_sl_debit: number;
+  order_ticket_text: string;
+  current_mark_debit: number;
+  sl_breached: boolean;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_short_pts: number;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface Last10mSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  spot_1449: number | null;
+  live_shock_pts: number | null;
+  gates: Last30mGateItem[];
+  signal: PostMocSignal | null;
+  position: Last10mSimPositionState | null;
+}
+
+export interface Last10mSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  wing_width: number;
+  shock_threshold_pts: number;
+  otm_cushion_pts: number;
+  skip_month_end: boolean;
+  require_contango: boolean;
+  require_counter_day_trend?: boolean;
+  min_moc_bar_pts?: number;
+  side_mode: Last10mSideMode;
+  is_month_end: boolean;
+  day_open?: number | null;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | null;
+  spot_1449: number | null;
+  spot_1451: number | null;
+  moc_shock_pts: number | null;
+  final_settle_spot: number | null;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: Last10mSimFrame[];
+}
+
+export interface Last10mTradeRecord {
+  date: string;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
+  right: "P" | "C";
+  day_open?: number;
+  spot_1449: number;
+  spot_1450?: number;
+  spot_1451: number;
+  moc_shock_pts: number;
+  moc_bar_pts?: number;
+  is_counter_day?: boolean;
+  settle_spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  is_month_end: boolean;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+  dquote_reversal: boolean;
+  dquote_reversal_time_cst: string | null;
+}
+
+export interface Last10mBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  profit_factor_natural: number;
+  max_drawdown: number;
+  t_stat: number;
+  green_years: number;
+  total_years: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  bull_put: Last30mSideStats;
+  bear_call: Last30mSideStats;
+}
+
+export interface Last10mBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  wing_width: number;
+  shock_threshold_pts: number;
+  otm_cushion_pts: number;
+  skip_month_end: boolean;
+  require_contango: boolean;
+  require_counter_day_trend?: boolean;
+  min_moc_bar_pts?: number;
+  side_mode: Last10mSideMode;
+  summary: Last10mBacktestSummary;
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: Last10mTradeRecord[];
+}

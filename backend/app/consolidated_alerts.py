@@ -1252,13 +1252,19 @@ def build_consolidated_live_alerts(
             pm_text = m_t.group(1) if m_t else "WAIT 14:49"
             pm_detail = "Locks 14:49 baseline · fires 14:51 ≥ ±3.5 pts"
         elif st_pm == "NO_SHOCK":
-            is_closed_win = "window closed" in post_moc_live.headline.lower()
+            hl_low = post_moc_live.headline.lower()
+            is_closed_win = "window closed" in hl_low
+            is_guard_stand_down = "stand down" in hl_low
             pm_state = "CLOSED" if is_closed_win else "STAND_DOWN"
-            pm_text = "CLOSED" if is_closed_win else "NO SHOCK"
+            pm_text = "CLOSED" if is_closed_win else ("STAND DOWN" if is_guard_stand_down else "NO SHOCK")
             pm_detail = (
-                f"MOC {post_moc_live.moc_shock_pts:+.2f} pts < ±{post_moc_live.shock_threshold_pts:.1f} pts"
-                if post_moc_live.moc_shock_pts is not None
-                else "No ≥ ±3.5 pt MOC shock today"
+                post_moc_live.headline
+                if is_guard_stand_down
+                else (
+                    f"MOC {post_moc_live.moc_shock_pts:+.2f} pts < ±{post_moc_live.shock_threshold_pts:.1f} pts"
+                    if post_moc_live.moc_shock_pts is not None
+                    else "No ≥ ±3.5 pt MOC shock today"
+                )
             )
         elif st_pm == "SETTLED":
             pm_state = "FIRED"

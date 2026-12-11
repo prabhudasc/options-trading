@@ -14,8 +14,10 @@ from app.predicted_close import (
     build_post_moc_signal,
     build_predicted_close_history,
     compute_gex_predicted_close,
+    evaluate_post_moc_live_status,
     evaluate_predicted_close_day,
     format_post_moc_alert_event,
+    is_month_end_trading_day,
     settle_post_moc_signal,
 )
 
@@ -292,6 +294,111 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
     )
     assert quiet.status == "NO_SHOCK"
     assert quiet.short_strike is None
+
+    # 4. Option A Guard: Month-End last trading day -> STAND DOWN (even with +5.0 pt shock & Contango)
+    assert is_month_end_trading_day("2026-12-31") is True
+    assert is_month_end_trading_day("2026-10-30") is True   # Oct 31, 2026 is Saturday
+    assert is_month_end_trading_day("2026-12-08") is False
+    me_blocked = build_post_moc_signal(
+        session_date="2026-12-31",
+        ticker="SPX",
+        spot_1449=7256.0,
+        spot_1451=7261.0,
+        z_chain_1451=z_chain,
+        expiration="2026-12-31",
+        vix=17.5,
+        vix1d=14.0,
+    )
+    assert me_blocked.status == "NO_SHOCK"
+    assert "Month-End" in me_blocked.headline
+
+    # 5. Option A Guard: VIX Backwardation (VIX1D >= VIX) -> STAND DOWN
+    back_blocked = build_post_moc_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=7256.0,
+        spot_1451=7261.0,
+        z_chain_1451=z_chain,
+        expiration="2026-12-08",
+        vix=18.0,
+        vix1d=19.2,
+    )
+    assert back_blocked.status == "NO_SHOCK"
+    assert "Backwardation" in back_blocked.headline
+
+    # 6. Option A+ Pass: Non-Month-End + Contango + Counter-Day Surprise (day down -> bull shock) + 14:50 bar >= 1.5p -> SIGNAL_FIRED
+    contango_ok = build_post_moc_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=7256.0,
+        spot_1451=7261.0,
+        z_chain_1451=z_chain,
+        expiration="2026-12-08",
+        vix=18.0,
+        vix1d=15.2,
+        day_open=7275.0,   # SPX down -19 pts on day -> +5 pt bull shock is Counter-Day Surprise!
+        spot_1450=7257.0,  # 14:50 bar contributed +4.0 pts >= 1.5 pts!
+    )
+    assert contango_ok.status == "SIGNAL_FIRED"
+
+    # 6b. Option A+ Guard: Same-Day Trend Shock (SPX already UP +20 pts -> bull shock) -> STAND DOWN
+    same_day_blocked = build_post_moc_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=7256.0,
+        spot_1451=7261.0,
+        z_chain_1451=z_chain,
+        expiration="2026-12-08",
+        vix=18.0,
+        vix1d=15.2,
+        day_open=7236.0,   # SPX already up +20 pts on day -> same-direction shock blocked!
+        spot_1450=7257.0,
+    )
+    assert same_day_blocked.status == "NO_SHOCK"
+    assert "Same-Day Trend" in same_day_blocked.headline
+
+    # 6c. Option A+ Guard: Weak 14:50 MOC Bar (< 1.5 pts, like 2026-12-03 pre-14:50 drift) -> STAND DOWN
+    weak_bar50_blocked = build_post_moc_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=7256.0,
+        spot_1451=7261.0,
+        z_chain_1451=z_chain,
+        expiration="2026-12-08",
+        vix=18.0,
+        vix1d=15.2,
+        day_open=7275.0,
+        spot_1450=7260.2,  # Only +0.8 pt on 14:50 bar (< 1.5 pt gate)
+    )
+    assert weak_bar50_blocked.status == "NO_SHOCK"
+    assert "Weak 14:50 MOC Bar" in weak_bar50_blocked.headline
+
+    # 7. Live status immediately surfaces Month-End and Backwardation stand-downs before 14:51 CST
+    snap_me = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=datetime(2026, 12, 31, 18, 0, 0, tzinfo=timezone.utc),  # 12:00 CST on Dec 31
+        spot=7260.0,
+        vix=16.0,
+        vix1d=13.0,
+        chain=pl.DataFrame(),
+        source="THETADATA",
+    )
+    live_me = evaluate_post_moc_live_status(ticker="SPX", latest_snapshot=snap_me)
+    assert live_me.status == "NO_SHOCK"
+    assert "Month-End" in live_me.headline
+
+    snap_bw = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=datetime(2026, 12, 8, 18, 0, 0, tzinfo=timezone.utc),  # 12:00 CST on Dec 8
+        spot=7260.0,
+        vix=18.0,
+        vix1d=20.5,
+        chain=pl.DataFrame(),
+        source="THETADATA",
+    )
+    live_bw = evaluate_post_moc_live_status(ticker="SPX", latest_snapshot=snap_bw)
+    assert live_bw.status == "NO_SHOCK"
+    assert "Backwardation" in live_bw.headline
 
 
 def test_post_moc_auto_alert_fires_once_and_respects_1454_cutoff(tmp_path: Path) -> None:

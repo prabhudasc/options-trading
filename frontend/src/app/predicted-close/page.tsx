@@ -172,7 +172,7 @@ function PostMocSignalCard({ signal }: { signal: PostMocSignal }) {
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-400">
           <span className="rounded border border-fuchsia-500/35 bg-fuchsia-500/10 px-2 py-0.5 font-semibold text-fuchsia-300">
-            5/5 Yrs Green · 76.9% WR · t +3.18
+            Option A+ · 85.7% WR · PF 2.70 · Max DD $950 · Counter-Day + 14:50 ≥ 1.5p
           </span>
           <span className="hidden sm:inline text-slate-500">
             Auto-routed to Consolidated Alerts &amp; Gmail

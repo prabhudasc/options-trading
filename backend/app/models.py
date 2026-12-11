@@ -2353,3 +2353,244 @@ class CrowdedFlowSyncResponse(BaseModel):
     failed_dates: list[str] = Field(default_factory=list)
     already_cached_count: int = 0
     total_cached_count: int = 0
+
+
+# ==============================================================================
+# Last 10 Mins (14:51 CST Post-MOC Imbalance Follow) Dedicated Desk Models
+# ==============================================================================
+
+Last10mSideMode = Literal["BOTH", "BULL_PUT_ONLY", "BEAR_CALL_ONLY"]
+
+
+class Last10mLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_trigger: Optional[int] = None
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    is_contango: bool = True
+    is_month_end: bool = False
+    spot_1449: Optional[float] = None
+    spot_1450: Optional[float] = None
+    spot_1451: Optional[float] = None
+    day_open: Optional[float] = None
+    day_change_pts: Optional[float] = None
+    moc_shock_pts: Optional[float] = None
+    moc_bar_pts: Optional[float] = None
+    shock_threshold_pts: float = 3.5
+    min_moc_bar_pts: float = 1.5
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    signal: PostMocSignal
+    triggered_alert: Optional[PostMocTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class Last10mSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    shock_threshold_pts: float = Field(default=3.5, ge=1.0, le=15.0)
+    otm_cushion_pts: float = Field(default=0.0, ge=0.0, le=15.0)
+    skip_month_end: bool = True
+    require_contango: bool = True
+    require_counter_day_trend: bool = True
+    min_moc_bar_pts: float = Field(default=1.5, ge=0.0, le=10.0)
+    side_mode: Last10mSideMode = "BOTH"
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last10mSimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    entry_spot: float
+    moc_shock_pts: float
+    direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
+    right: Literal["P", "C"]
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    net_credit_contract: float
+    breakeven: float
+    catastrophe_sl_debit: float
+    order_ticket_text: str
+    current_mark_debit: float
+    sl_breached: bool = False
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_short_pts: float
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class Last10mSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    spot_1449: Optional[float] = None
+    live_shock_pts: Optional[float] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    signal: Optional[PostMocSignal] = None
+    position: Optional[Last10mSimPositionState] = None
+
+
+class Last10mSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    wing_width: float
+    shock_threshold_pts: float
+    otm_cushion_pts: float
+    skip_month_end: bool
+    require_contango: bool
+    require_counter_day_trend: bool = True
+    min_moc_bar_pts: float = 1.5
+    side_mode: Last10mSideMode
+    is_month_end: bool = False
+    day_open: Optional[float] = None
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    direction: Optional[Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]] = None
+    spot_1449: Optional[float] = None
+    spot_1451: Optional[float] = None
+    moc_shock_pts: Optional[float] = None
+    final_settle_spot: Optional[float] = None
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[Last10mSimFrame] = Field(default_factory=list)
+
+
+class Last10mBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    shock_threshold_pts: float = Field(default=3.5, ge=1.0, le=15.0)
+    otm_cushion_pts: float = Field(default=0.0, ge=0.0, le=15.0)
+    skip_month_end: bool = True
+    require_contango: bool = True
+    require_counter_day_trend: bool = True
+    min_moc_bar_pts: float = Field(default=1.5, ge=0.0, le=10.0)
+    side_mode: Last10mSideMode = "BOTH"
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last10mTradeRecord(BaseModel):
+    date: str
+    direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
+    right: Literal["P", "C"]
+    day_open: float = 0.0
+    spot_1449: float
+    spot_1450: float = 0.0
+    spot_1451: float
+    moc_shock_pts: float
+    moc_bar_pts: float = 0.0
+    is_counter_day: bool = True
+    settle_spot: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    is_month_end: bool
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+    dquote_reversal: bool = False
+    dquote_reversal_time_cst: Optional[str] = None
+
+
+class Last10mBacktestSummary(BaseModel):
+    total_days_scanned: int = 0
+    total_trades: int = 0
+    skipped_days: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    avg_credit_natural: float = 0.0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_trade_limit_pnl: float = 0.0
+    profit_factor: float = 0.0
+    profit_factor_natural: float = 0.0
+    max_drawdown: float = 0.0
+    t_stat: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    green_months: int = 0
+    total_months: int = 0
+    max_consecutive_losses: int = 0
+    bull_put: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    bear_call: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+
+
+class Last10mBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    wing_width: float
+    shock_threshold_pts: float
+    otm_cushion_pts: float
+    skip_month_end: bool
+    require_contango: bool
+    require_counter_day_trend: bool = True
+    min_moc_bar_pts: float = 1.5
+    side_mode: Last10mSideMode
+    summary: Last10mBacktestSummary
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[Last10mTradeRecord] = Field(default_factory=list)

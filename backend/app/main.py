@@ -18,6 +18,12 @@ from app.alerts import AlertDispatcher
 from app.config import Settings, get_settings
 from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
+from app.last10m import (
+    evaluate_last10m_live,
+    list_predicted_close_dates,
+    run_last10m_backtest,
+    simulate_last10m_day,
+)
 from app.last30m import (
     LAST30M_HARD_CUTOFF_SECS,
     LAST30M_PRIME_END_SECS,
@@ -91,6 +97,7 @@ from app.crowded_flow import (
     sync_crowded_flow_dates,
 )
 from app.predicted_close import (
+    POST_MOC_BAR50_MINS,
     POST_MOC_BASE_MINS,
     POST_MOC_CUTOFF_SECS,
     POST_MOC_TRIGGER_SECS,
@@ -125,6 +132,11 @@ from app.models import (
     PostMocTriggeredAlert,
     PredictedCloseDayResponse,
     PredictedCloseHistoryResponse,
+    Last10mBacktestRequest,
+    Last10mBacktestResponse,
+    Last10mLiveResponse,
+    Last10mSimRequest,
+    Last10mSimResponse,
     Last30mBacktestRequest,
     Last30mBacktestResponse,
     Last30mLiveResponse,
@@ -292,6 +304,7 @@ class EngineRuntime:
         self._gamma_flip_fired_by_date: dict[str, GammaFlipTriggeredAlert] = {}
         self._gamma_flip_fired_dates_from_db: set[str] = set()
         self._post_moc_1449_spot: dict[tuple[str, str], float] = {}
+        self._post_moc_1450_spot: dict[tuple[str, str], float] = {}
         self._post_moc_fired_by_date: dict[str, PostMocTriggeredAlert] = {}
         self._post_moc_fired_dates_from_db: set[str] = set()
         self._crowded_flow_tracker = CrowdedFlowLiveTracker(self.settings.resolved_live_ticks_dir)
@@ -753,9 +766,11 @@ class EngineRuntime:
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
-        # Lock exact 14:49:00 CST baseline spot (FIRST tick in 14:49 minute; never overwrite with 14:49:59)
+        # Lock exact 14:49:00 and 14:50:00 CST anchor spots (FIRST tick in each minute; never overwrite)
         if cur_mins == POST_MOC_BASE_MINS and (t_upper, cst_date_str) not in self._post_moc_1449_spot:
             self._post_moc_1449_spot[(t_upper, cst_date_str)] = round(float(snapshot.spot), 2)
+        if cur_mins == POST_MOC_BAR50_MINS and (t_upper, cst_date_str) not in self._post_moc_1450_spot:
+            self._post_moc_1450_spot[(t_upper, cst_date_str)] = round(float(snapshot.spot), 2)
 
         # Settle already-fired Post-MOC spread at 15:00 CST cash close
         existing = self._post_moc_fired_by_date.get(cst_date_str)
@@ -804,6 +819,20 @@ class EngineRuntime:
         if spot_1449 is None:
             return
 
+        spot_1450 = self._post_moc_1450_spot.get(base_key)
+        if spot_1450 is None:
+            spot_1450 = await asyncio.to_thread(
+                read_recorded_spot_at_minute,
+                t_upper,
+                cst_date_str,
+                POST_MOC_BAR50_MINS,
+                self.settings.resolved_live_ticks_dir,
+            )
+            if spot_1450 is not None:
+                self._post_moc_1450_spot[base_key] = spot_1450
+
+        day_open = await self._resolve_session_day_open(t_upper, snap_utc, float(snapshot.spot))
+
         exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
         triggered_cst = dt_cst.strftime("%H:%M:%S CST")
         sig = build_post_moc_signal(
@@ -815,6 +844,10 @@ class EngineRuntime:
             expiration=exp_s or cst_date_str,
             triggered_time_cst=triggered_cst,
             actual_close=None,
+            vix=float(snapshot.vix),
+            vix1d=float(snapshot.vix1d),
+            day_open=day_open,
+            spot_1450=spot_1450,
         )
         if sig.status != "SIGNAL_FIRED":
             return
@@ -836,6 +869,16 @@ class EngineRuntime:
         )
         self._post_moc_fired_by_date[cst_date_str] = triggered
         self._post_moc_fired_dates_from_db.add(cst_date_str)
+        await self.live_alerts.ws_hub.broadcast_json(
+            {
+                "type": "desk_alert_fired",
+                "strategy_id": "POST_MOC",
+                "session_date": cst_date_str,
+                "ticker": t_upper,
+                "triggered_time_cst": triggered_cst,
+                "direction": sig.direction,
+            }
+        )
         logger.info("Fired 14:51 CST Post-MOC 10-Wide alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
 
     async def _evaluate_crowded_flow_auto_alert(
@@ -1935,6 +1978,8 @@ def create_app(
             cache_dir=rt.settings.resolved_cache_dir,
             triggered_post_moc=rt._post_moc_fired_by_date.get(target_d),
             spot_1449_override=rt._post_moc_1449_spot.get((t_upper, target_d)),
+            spot_1450_override=rt._post_moc_1450_spot.get((t_upper, target_d)),
+            day_open_override=rt._session_day_opens.get((t_upper, target_d)),
         )
 
     @app.get("/api/predicted-close/history", response_model=PredictedCloseHistoryResponse)
@@ -2026,6 +2071,78 @@ def create_app(
             cache_dir=rt.settings.resolved_cache_dir,
             api_key=rt.settings.thetadata_api_key,
         )
+
+    @app.get("/api/last10m/live", response_model=Last10mLiveResponse)
+    async def get_last10m_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> Last10mLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        now_utc = datetime.now(timezone.utc)
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        spot_1449 = rt._post_moc_1449_spot.get((t_upper, today_cst))
+        spot_1450 = rt._post_moc_1450_spot.get((t_upper, today_cst))
+        day_open = (
+            await rt._resolve_session_day_open(t_upper, now_utc, float(snap.spot))
+            if snap is not None
+            else rt._session_day_opens.get((t_upper, today_cst))
+        )
+        return evaluate_last10m_live(
+            ticker=t_upper,
+            latest_snapshot=snap,
+            spot_1449=spot_1449,
+            spot_1450=spot_1450,
+            day_open=day_open,
+            triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
+            webhooks_configured=rt.alerts.webhooks_configured,
+            now_utc=now_utc,
+        )
+
+    @app.get("/api/last10m/simulate/dates")
+    async def get_last10m_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(
+            list_predicted_close_dates,
+            t_upper,
+            cache_dir=rt.settings.resolved_cache_dir,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+        )
+        return {
+            "ticker": t_upper,
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/last10m/simulate", response_model=Last10mSimResponse)
+    async def post_last10m_simulate(req: Last10mSimRequest) -> Last10mSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_last10m_day,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/last10m/backtest", response_model=Last10mBacktestResponse)
+    async def post_last10m_backtest(req: Last10mBacktestRequest) -> Last10mBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_last10m_backtest,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/consolidated-live-alerts", response_model=ConsolidatedLiveAlertsResponse)
     async def get_consolidated_live_alerts(
@@ -2134,6 +2251,8 @@ def create_app(
                 ticker="SPX",
                 latest_snapshot=snap,
                 spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
+                spot_1450=rt._post_moc_1450_spot.get(("SPX", today_cst)),
+                day_open=day_open_override,
                 triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
             )
             cf_live = evaluate_crowded_flow_live(
