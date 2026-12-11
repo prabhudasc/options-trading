@@ -28,6 +28,8 @@ from app.models import (
     CrowdedFlowTriggeredAlert,
     GammaFlipLiveResponse,
     GammaFlipTriggeredAlert,
+    Last5mLiveResponse,
+    Last5mTriggeredAlert,
     Last30mLiveResponse,
     Last30mTriggeredAlert,
     LiveAlertRecord,
@@ -613,8 +615,96 @@ def normalize_crowded_flow_alert(tr: CrowdedFlowTriggeredAlert) -> ConsolidatedA
     )
 
 
+def normalize_last5m_alert(tr: Last5mTriggeredAlert) -> ConsolidatedAlertItem:
+    sig = tr.signal
+    is_bull = sig.direction == "BULL_PUT_SPREAD"
+    direction: ConsolidatedDirection = "BULLISH" if is_bull else "BEARISH"
+    robinhood_name = "Bull Put Credit Spread" if is_bull else "Bear Call Credit Spread"
+    wing = int(sig.wing_width or 10)
+    cush = int(sig.otm_cushion_pts or 0)
+    cush_lbl = f"+{cush}pt OTM" if cush > 0 else "OTM0"
+    settled = sig.settled_limit_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    status_detail = (
+        f"Cash Settled @ {sig.settled_spot:.2f}"
+        if settled and sig.settled_spot is not None
+        else "Hold 4m to 15:00 CST Cash Settle"
+    )
+    ot = "PUT" if is_bull else "CALL"
+    legs: list[ConsolidatedOrderLeg] = []
+    if sig.short_strike is not None and sig.long_strike is not None:
+        legs = [
+            ConsolidatedOrderLeg(
+                action="SELL",
+                option_type=ot,
+                strike=float(sig.short_strike),
+                role=f"Short {cush_lbl} credit leg (follows 14:55 d-Quote)",
+            ),
+            ConsolidatedOrderLeg(
+                action="BUY",
+                option_type=ot,
+                strike=float(sig.long_strike),
+                role=f"Protective {wing}-wide wing",
+            ),
+        ]
+    tags: list[str] = []
+    if sig.spot_1456 is not None:
+        tags.append(f"{tr.ticker.upper()} {sig.spot_1456:.2f}")
+    if sig.bar55_pts is not None:
+        tags.append(f"14:55 d-Quote {sig.bar55_pts:+.2f}p")
+    if sig.dquote_type:
+        tags.append(sig.dquote_type)
+    if sig.breakeven is not None:
+        tags.append(f"BE {sig.breakeven:.1f}")
+    if sig.alt_otm0_spread is not None:
+        alt = sig.alt_otm0_spread
+        tags.append(
+            f"Alt OTM0: {_fk(alt.short_strike)}/{_fk(alt.long_strike)}{alt.right} @ ${alt.credit_limit:.2f}"
+        )
+
+    cr_lim = sig.credit_limit or 0.0
+    cr_nat = sig.credit_natural or 0.0
+    max_risk = sig.max_risk_contract or 0.0
+    net_cr = sig.net_credit_contract or 0.0
+    return ConsolidatedAlertItem(
+        uid=f"last5m:{tr.session_date}",
+        strategy_id="LAST_5_MINS",
+        strategy_label="Last 5 Mins (d-Quote)",
+        strategy_href="/last-5-mins",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=direction,
+        structure_label=f"{wing}-Wide d-Quote Follow {'Bull Put' if is_bull else 'Bear Call'} ({cush_lbl})",
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=sig.spot_1456 or 0.0,
+        headline=sig.headline,
+        order_ticket_text=sig.order_ticket_text or sig.headline,
+        order_side="CREDIT",
+        robinhood_strategy_name=robinhood_name,
+        entry_price_label=f"${cr_lim:.2f} Limit Credit (Nat ${cr_nat:.2f})",
+        max_risk_label=f"${max_risk:,.0f} / ct (Max +${net_cr:,.0f})",
+        exit_rule_label=(
+            f"3.0× Catastrophe SL @ ${sig.catastrophe_sl_debit:.2f} · Hold 4m to 15:00 CST"
+            if sig.catastrophe_sl_debit is not None
+            else "Hold 4m to 15:00 CST Cash Settle"
+        ),
+        exit_price_label=f"Settle {sig.settled_spot:.2f}" if sig.settled_spot is not None else None,
+        live_pnl=sig.settled_limit_pnl,
+        live_pnl_pct=(
+            round((sig.settled_limit_pnl / max_risk) * 100.0, 1)
+            if (sig.settled_limit_pnl is not None and max_risk > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=tags,
+    )
+
+
 # ---------------------------------------------------------------------------
-# SQLite Restart Rehydration Fallback (for the 6 scheduled desks)
+# SQLite Restart Rehydration Fallback (for the 7 scheduled desks)
 # ---------------------------------------------------------------------------
 
 
@@ -627,7 +717,7 @@ def normalize_db_alert_fallback(
     details = ev.details or {}
     tag = str(details.get("source_tag") or "").upper()
     s_date = str(details.get("session_date") or "").strip()
-    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC", "CROWDED_FLOW"):
+    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC", "CROWDED_FLOW", "LAST_5_MINS"):
         return None
     # Skip exit-only AlertEvents (they annotate the corresponding entry alert instead)
     if ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP"):
@@ -850,6 +940,58 @@ def normalize_db_alert_fallback(
             ],
         )
 
+    if tag == "LAST_5_MINS":
+        spec = str(details.get("primary_10w") or ev.title)
+        legs = []
+        m = _VERT_RE.search(spec)
+        is_bull = "BULL_PUT" in str(details.get("direction") or ev.title).upper() or (
+            m is not None and m.group(3).upper() == "P"
+        )
+        if m:
+            sk, lk = float(m.group(1)), float(m.group(2))
+            ot = "PUT" if m.group(3).upper() == "P" else "CALL"
+            legs = [
+                ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short +5pt OTM credit leg (follows 14:55 d-Quote)"),
+                ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Protective 10-wide wing"),
+            ]
+        bar55_raw = details.get("bar55_pts")
+        bar55_tag = f"14:55 d-Quote {float(bar55_raw):+.2f}p" if bar55_raw is not None else ""
+        dq_tag = str(details.get("dquote_type") or "").strip()
+        alt_raw = str(details.get("alt_otm0_10w") or "").strip()
+        return ConsolidatedAlertItem(
+            uid=f"last5m:{s_date}",
+            strategy_id="LAST_5_MINS",
+            strategy_label="Last 5 Mins (d-Quote)",
+            strategy_href="/last-5-mins",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BULLISH" if is_bull else "BEARISH",
+            structure_label=f"10-Wide d-Quote Follow {'Bull Put' if is_bull else 'Bear Call'} (+5pt OTM)",
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Hold 4m to 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side="CREDIT",
+            robinhood_strategy_name="Bull Put Credit Spread" if is_bull else "Bear Call Credit Spread",
+            entry_price_label=str(details.get("credit_10w") or "Limit Credit"),
+            max_risk_label=str(details.get("max_risk_10w") or "--"),
+            exit_rule_label=str(details.get("exit_rule") or "Hold 4m to 15:00 CST Cash Settle"),
+            legs=legs,
+            context_tags=[
+                t
+                for t in [
+                    f"{ticker} {spot:.2f}" if spot else "",
+                    bar55_tag,
+                    dq_tag,
+                    f"Alt OTM0: {alt_raw}" if alt_raw else "",
+                ]
+                if t
+            ],
+        )
+
     # GAMMA_FLIP
     spec = str(details.get("primary_ticket") or ev.title)
     legs = []
@@ -951,6 +1093,8 @@ def build_consolidated_live_alerts(
     post_moc_fired: Optional[PostMocTriggeredAlert] = None,
     crowded_flow_live: Optional[CrowdedFlowLiveResponse] = None,
     crowded_flow_fired: Optional[CrowdedFlowTriggeredAlert] = None,
+    last5m_live: Optional[Last5mLiveResponse] = None,
+    last5m_fired: Optional[Last5mTriggeredAlert] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -984,6 +1128,9 @@ def build_consolidated_live_alerts(
         items_by_uid[item.uid] = item
     if crowded_flow_fired is not None and crowded_flow_fired.session_date == session_date:
         item = normalize_crowded_flow_alert(crowded_flow_fired)
+        items_by_uid[item.uid] = item
+    if last5m_fired is not None and last5m_fired.session_date == session_date:
+        item = normalize_last5m_alert(last5m_fired)
         items_by_uid[item.uid] = item
 
     # 3. SQLite restart fallback for any of the 4 desks fired earlier today before a backend restart
@@ -1023,6 +1170,7 @@ def build_consolidated_live_alerts(
         "LAST_30_MINS": 0,
         "POST_MOC": 0,
         "CROWDED_FLOW": 0,
+        "LAST_5_MINS": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -1333,6 +1481,56 @@ def build_consolidated_live_alerts(
             detail=cf_detail,
             fired_count=cf_fired_cnt,
             active_count=cf_active_cnt,
+        )
+    )
+
+    # Desk 8: Last 5 Mins d-Quote Follow (14:56–14:58 CST)
+    l5_fired_cnt = counts_by_strat["LAST_5_MINS"]
+    l5_active_cnt = active_by_strat["LAST_5_MINS"]
+    if l5_fired_cnt > 0:
+        l5_state: ConsolidatedDeskState = "FIRED"
+        l5_text = "FIRED" if l5_active_cnt > 0 else "SETTLED"
+        if last5m_fired is not None:
+            sig5 = last5m_fired.signal
+            dir_s = "BULL PUT" if sig5.direction == "BULL_PUT_SPREAD" else "BEAR CALL"
+            b55_s = f"{sig5.bar55_pts:+.1f}p" if sig5.bar55_pts is not None else ""
+            l5_detail = f"{dir_s} · 14:55 {b55_s} ({sig5.dquote_type or 'd-Quote'}) · {last5m_fired.triggered_time_cst}"
+        else:
+            l5_detail = "1x/day 14:56 d-Quote Follow fired"
+    elif last5m_live is not None:
+        if last5m_live.readiness == "READY_BEFORE_WINDOW":
+            if (last5m_live.minutes_to_trigger or 0) > 1:
+                l5_state = "WAIT"
+                l5_text = f"T-{last5m_live.minutes_to_trigger}m"
+            else:
+                l5_state = "PRE_ARMED"
+                l5_text = (
+                    f"{last5m_live.bar55_pts:+.1f}p"
+                    if last5m_live.bar55_pts is not None
+                    else "14:55 LIVE"
+                )
+        elif last5m_live.readiness == "POST_WINDOW":
+            l5_state = "CLOSED"
+            l5_text = "CLOSED"
+        else:
+            l5_state = _map_readiness(last5m_live.readiness)
+            l5_text = last5m_live.readiness.replace("_", " ")
+        l5_detail = last5m_live.headline
+    else:
+        l5_state = "OFFLINE"
+        l5_text = "OFFLINE"
+        l5_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="LAST_5_MINS",
+            label="Last 5 Mins",
+            window_label="14:56–14:58 CST",
+            href="/last-5-mins",
+            status=l5_state,
+            status_text=l5_text,
+            detail=l5_detail,
+            fired_count=l5_fired_cnt,
+            active_count=l5_active_cnt,
         )
     )
 

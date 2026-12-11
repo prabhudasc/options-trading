@@ -402,7 +402,7 @@ def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> No
         crowded_flow_fired=cf_fired,
     )
 
-    assert len(res.desks) == 7
+    assert len(res.desks) == 8
     assert [d.strategy_id for d in res.desks] == [
         "LIVE_ALERTS",
         "GAMMA_FLIP",
@@ -411,6 +411,7 @@ def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> No
         "LAST_30_MINS",
         "POST_MOC",
         "CROWDED_FLOW",
+        "LAST_5_MINS",
     ]
     assert res.summary.total_fired == 8
     assert res.summary.active_count == 6  # IC OPEN, GF OPEN, CF ACTIVE, MB ACTIVE, WB ACTIVE, POST_MOC ACTIVE
@@ -653,7 +654,7 @@ def test_consolidated_live_alerts_rest_endpoint(tmp_path: Path) -> None:
         resp = client.get("/api/consolidated-live-alerts")
         assert resp.status_code == 200
         body = resp.json()
-        assert len(body["desks"]) == 7
+        assert len(body["desks"]) == 8
         assert body["ticker_filter"] == "ALL"
         assert body["spot"] > 0
         assert body["vix"] > 0

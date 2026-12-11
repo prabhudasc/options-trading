@@ -1785,6 +1785,7 @@ ConsolidatedStrategyId = Literal[
     "LAST_30_MINS",
     "POST_MOC",
     "CROWDED_FLOW",
+    "LAST_5_MINS",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -2594,3 +2595,353 @@ class Last10mBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[Last10mTradeRecord] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Last 5 Mins — 14:56 CST d-Quote Follow Credit Spread Desk Models
+# ---------------------------------------------------------------------------
+
+Last5mDquoteType = Literal["ACCEL", "REVERSAL", "FRESH"]
+Last5mDquoteFilter = Literal["ALL", "ACCEL", "REVERSAL", "FRESH"]
+Last5mSignalStatus = Literal[
+    "NO_DATA",
+    "WAITING_1455",
+    "WATCHING_DQUOTE",
+    "NO_SIGNAL",
+    "SIGNAL_FIRED",
+    "SETTLED",
+]
+
+
+class Last5mAltSpread(BaseModel):
+    label: str
+    wing_width: float
+    otm_cushion_pts: float
+    short_strike: float
+    long_strike: float
+    right: Literal["P", "C"]
+    credit_mid: float
+    credit_limit: float
+    credit_natural: float
+    net_credit_contract: float
+    max_risk_contract: float
+    breakeven: float
+    order_ticket_text: str
+
+
+class Last5mSignal(BaseModel):
+    status: Last5mSignalStatus
+    session_date: str
+    triggered_time_cst: Optional[str] = None
+    headline: str
+    detail: str
+    spot_1449: Optional[float] = None
+    spot_1454: Optional[float] = None
+    spot_1456: Optional[float] = None
+    moc_pre_pts: Optional[float] = None
+    bar55_pts: Optional[float] = None
+    bar55_threshold_pts: float = 3.0
+    dquote_type: Optional[Last5mDquoteType] = None
+    direction: Optional[Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]] = None
+    right: Optional[Literal["P", "C"]] = None
+    expiration: Optional[str] = None
+    short_strike: Optional[float] = None
+    long_strike: Optional[float] = None
+    wing_width: float = 10.0
+    otm_cushion_pts: float = 5.0
+    credit_mid: Optional[float] = None
+    credit_limit: Optional[float] = None
+    credit_natural: Optional[float] = None
+    net_credit_contract: Optional[float] = None
+    max_risk_contract: Optional[float] = None
+    breakeven: Optional[float] = None
+    catastrophe_sl_debit: Optional[float] = None
+    order_ticket_text: Optional[str] = None
+    alt_otm0_spread: Optional[Last5mAltSpread] = None
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class Last5mTriggeredAlert(BaseModel):
+    alert_id: int
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str = "SPX"
+    signal: Last5mSignal
+    webhook_dispatched: bool = False
+
+
+class Last5mLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    minutes_to_trigger: Optional[int] = None
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    is_contango: bool = True
+    is_month_end: bool = False
+    spot_1449: Optional[float] = None
+    spot_1454: Optional[float] = None
+    spot_1456: Optional[float] = None
+    moc_pre_pts: Optional[float] = None
+    bar55_pts: Optional[float] = None
+    bar55_threshold_pts: float = 3.0
+    min_credit_limit: float = 0.20
+    dquote_type: Optional[Last5mDquoteType] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    signal: Last5mSignal
+    triggered_alert: Optional[Last5mTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class Last5mSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    otm_cushion_pts: float = Field(default=5.0, ge=0.0, le=15.0)
+    bar55_threshold_pts: float = Field(default=3.0, ge=1.0, le=15.0)
+    min_credit_limit: float = Field(default=0.20, ge=0.05, le=5.0)
+    dquote_filter: Last5mDquoteFilter = "ALL"
+    side_mode: Last10mSideMode = "BOTH"
+    skip_month_end: bool = False
+    require_contango: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last5mSimPositionState(BaseModel):
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    entry_spot: float
+    bar55_pts: float
+    dquote_type: Last5mDquoteType
+    direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
+    right: Literal["P", "C"]
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    otm_cushion_pts: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    net_credit_contract: float
+    breakeven: float
+    catastrophe_sl_debit: float
+    order_ticket_text: str
+    current_mark_debit: float
+    sl_breached: bool = False
+    unrealized_pnl: float
+    unrealized_pnl_pct_of_max: float
+    peak_unrealized_pnl: float
+    trough_unrealized_pnl: float
+    in_profit_zone: bool
+    dist_to_short_pts: float
+    settled_spot: Optional[float] = None
+    settled_payout: Optional[float] = None
+    settled_limit_pnl: Optional[float] = None
+    settled_natural_pnl: Optional[float] = None
+
+
+class Last5mSimFrame(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    spot_1449: Optional[float] = None
+    spot_1454: Optional[float] = None
+    live_bar55_pts: Optional[float] = None
+    dquote_type: Optional[Last5mDquoteType] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    signal: Optional[Last5mSignal] = None
+    position: Optional[Last5mSimPositionState] = None
+
+
+class Last5mSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    wing_width: float
+    otm_cushion_pts: float
+    bar55_threshold_pts: float
+    min_credit_limit: float
+    dquote_filter: Last5mDquoteFilter
+    side_mode: Last10mSideMode
+    skip_month_end: bool = False
+    require_contango: bool = False
+    is_month_end: bool = False
+    total_frames: int
+    entry_frame_index: Optional[int] = None
+    triggered: bool = False
+    direction: Optional[Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]] = None
+    dquote_type: Optional[Last5mDquoteType] = None
+    spot_1449: Optional[float] = None
+    spot_1454: Optional[float] = None
+    spot_1456: Optional[float] = None
+    moc_pre_pts: Optional[float] = None
+    bar55_pts: Optional[float] = None
+    final_settle_spot: Optional[float] = None
+    final_limit_pnl: Optional[float] = None
+    final_natural_pnl: Optional[float] = None
+    frames: list[Last5mSimFrame] = Field(default_factory=list)
+
+
+class Last5mBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
+    otm_cushion_pts: float = Field(default=5.0, ge=0.0, le=15.0)
+    bar55_threshold_pts: float = Field(default=3.0, ge=1.0, le=15.0)
+    min_credit_limit: float = Field(default=0.20, ge=0.05, le=5.0)
+    dquote_filter: Last5mDquoteFilter = "ALL"
+    side_mode: Last10mSideMode = "BOTH"
+    skip_month_end: bool = False
+    require_contango: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class Last5mTradeRecord(BaseModel):
+    date: str
+    direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
+    right: Literal["P", "C"]
+    dquote_type: Last5mDquoteType
+    spot_1449: float
+    spot_1454: float
+    spot_1456: float
+    moc_pre_pts: float
+    bar55_pts: float
+    settle_spot: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    is_month_end: bool
+    short_strike: float
+    long_strike: float
+    wing_width: float
+    otm_cushion_pts: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    payout: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+
+
+class Last5mBacktestSummary(BaseModel):
+    total_days_scanned: int = 0
+    total_trades: int = 0
+    skipped_days: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    avg_credit_natural: float = 0.0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_trade_limit_pnl: float = 0.0
+    profit_factor: float = 0.0
+    profit_factor_natural: float = 0.0
+    max_drawdown: float = 0.0
+    t_stat: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    green_months: int = 0
+    total_months: int = 0
+    max_consecutive_losses: int = 0
+    bull_put: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    bear_call: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    accel: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    reversal: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+    fresh: Last30mSideStats = Field(
+        default_factory=lambda: Last30mSideStats(
+            trades=0,
+            wins=0,
+            win_rate_pct=0.0,
+            avg_credit_limit=0.0,
+            limit_pnl=0.0,
+            natural_pnl=0.0,
+            profit_factor=0.0,
+            t_stat=0.0,
+        )
+    )
+
+
+class Last5mBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    wing_width: float
+    otm_cushion_pts: float
+    bar55_threshold_pts: float
+    min_credit_limit: float
+    dquote_filter: Last5mDquoteFilter
+    side_mode: Last10mSideMode
+    skip_month_end: bool = False
+    require_contango: bool = False
+    summary: Last5mBacktestSummary
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[Last5mTradeRecord] = Field(default_factory=list)

@@ -24,6 +24,19 @@ from app.last10m import (
     run_last10m_backtest,
     simulate_last10m_day,
 )
+from app.last5m import (
+    LAST5M_BAR55_MINS,
+    LAST5M_CUTOFF_SECS,
+    LAST5M_MOC_BASE_MINS,
+    LAST5M_PRE_DQUOTE_MINS,
+    LAST5M_TRIGGER_SECS,
+    build_last5m_signal,
+    evaluate_last5m_live,
+    format_last5m_alert_event,
+    run_last5m_backtest,
+    settle_last5m_signal,
+    simulate_last5m_day,
+)
 from app.last30m import (
     LAST30M_HARD_CUTOFF_SECS,
     LAST30M_PRIME_END_SECS,
@@ -132,6 +145,12 @@ from app.models import (
     PostMocTriggeredAlert,
     PredictedCloseDayResponse,
     PredictedCloseHistoryResponse,
+    Last5mBacktestRequest,
+    Last5mBacktestResponse,
+    Last5mLiveResponse,
+    Last5mSimRequest,
+    Last5mSimResponse,
+    Last5mTriggeredAlert,
     Last10mBacktestRequest,
     Last10mBacktestResponse,
     Last10mLiveResponse,
@@ -310,6 +329,9 @@ class EngineRuntime:
         self._crowded_flow_tracker = CrowdedFlowLiveTracker(self.settings.resolved_live_ticks_dir)
         self._crowded_flow_fired_by_date: dict[str, CrowdedFlowTriggeredAlert] = {}
         self._crowded_flow_fired_dates_from_db: set[str] = set()
+        self._last5m_1454_spot: dict[tuple[str, str], float] = {}
+        self._last5m_fired_by_date: dict[str, Last5mTriggeredAlert] = {}
+        self._last5m_fired_dates_from_db: set[str] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -343,6 +365,8 @@ class EngineRuntime:
                 self._post_moc_fired_dates_from_db.add(s_date)
             elif tag == "CROWDED_FLOW" and s_date:
                 self._crowded_flow_fired_dates_from_db.add(s_date)
+            elif tag == "LAST_5_MINS" and s_date:
+                self._last5m_fired_dates_from_db.add(s_date)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -584,6 +608,7 @@ class EngineRuntime:
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
             await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
+            await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
         self,
@@ -880,6 +905,143 @@ class EngineRuntime:
             }
         )
         logger.info("Fired 14:51 CST Post-MOC 10-Wide alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
+
+    async def _evaluate_last5m_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Auto-fire 1x/day 14:56 CST Last 5 Mins d-Quote Follow 10-Wide +5pt OTM Credit Spread."""
+        t_upper = snapshot.ticker.strip().upper()
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
+        base_key = (t_upper, cst_date_str)
+
+        # Capture 14:54 close (updated through 14:54:59) or first 14:55 tick fallback
+        if cur_mins == LAST5M_PRE_DQUOTE_MINS:
+            self._last5m_1454_spot[base_key] = round(float(snapshot.spot), 2)
+        elif cur_mins == LAST5M_BAR55_MINS and base_key not in self._last5m_1454_spot:
+            self._last5m_1454_spot[base_key] = round(float(snapshot.spot), 2)
+
+        # Settle already-fired Last 5 Mins spread at 15:00 CST cash close
+        existing = self._last5m_fired_by_date.get(cst_date_str)
+        if existing is not None:
+            if cur_secs >= LAST30M_SETTLE_SECS and existing.signal.settled_limit_pnl is None:
+                existing.signal = settle_last5m_signal(existing.signal, float(snapshot.spot))
+                await self.live_alerts.ws_hub.broadcast_json(
+                    {
+                        "type": "desk_alert_settled",
+                        "strategy_id": "LAST_5_MINS",
+                        "session_date": cst_date_str,
+                        "ticker": t_upper,
+                        "settled_spot": existing.signal.settled_spot,
+                        "settled_limit_pnl": existing.signal.settled_limit_pnl,
+                    }
+                )
+            return
+
+        if cst_date_str in self._last5m_fired_dates_from_db:
+            return
+
+        # Strict 14:56:00–14:57:59 CST trigger window (hard cutoff 14:58:00 CST)
+        if cur_secs < LAST5M_TRIGGER_SECS or cur_secs >= LAST5M_CUTOFF_SECS:
+            return
+
+        now_utc = wall_now_utc if wall_now_utc is not None else datetime.now(timezone.utc)
+        wall_cst = now_utc.astimezone(CENTRAL_TZ)
+        wall_secs = wall_cst.hour * 3600 + wall_cst.minute * 60 + wall_cst.second
+        if wall_cst.date() != dt_cst.date() or wall_secs >= LAST5M_CUTOFF_SECS:
+            logger.info(
+                "Blocked delayed Last 5 Mins alert for %s (snap=%s, wall=%s >= 14:58:00 CST)",
+                cst_date_str,
+                dt_cst.strftime("%H:%M:%S"),
+                wall_cst.strftime("%H:%M:%S"),
+            )
+            return
+
+        spot_1454 = self._last5m_1454_spot.get(base_key)
+        if spot_1454 is None:
+            spot_1454 = await asyncio.to_thread(
+                read_recorded_spot_at_minute,
+                t_upper,
+                cst_date_str,
+                LAST5M_BAR55_MINS,
+                self.settings.resolved_live_ticks_dir,
+            )
+            if spot_1454 is not None:
+                self._last5m_1454_spot[base_key] = spot_1454
+        if spot_1454 is None:
+            return
+
+        spot_1449 = self._post_moc_1449_spot.get(base_key)
+        if spot_1449 is None:
+            spot_1449 = await asyncio.to_thread(
+                read_recorded_spot_at_minute,
+                t_upper,
+                cst_date_str,
+                LAST5M_MOC_BASE_MINS,
+                self.settings.resolved_live_ticks_dir,
+            )
+            if spot_1449 is not None:
+                self._post_moc_1449_spot[base_key] = spot_1449
+
+        exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
+        triggered_cst = dt_cst.strftime("%H:%M:%S CST")
+        sig = build_last5m_signal(
+            session_date=cst_date_str,
+            ticker=t_upper,
+            spot_1454=spot_1454,
+            spot_1456=float(snapshot.spot),
+            z_chain_1456=z_ch,
+            expiration=exp_s or cst_date_str,
+            triggered_time_cst=triggered_cst,
+            spot_1449=spot_1449,
+            vix=float(snapshot.vix),
+            vix1d=float(snapshot.vix1d),
+        )
+        if sig.status != "SIGNAL_FIRED":
+            return
+
+        event = format_last5m_alert_event(
+            sig,
+            ticker=t_upper,
+            timestamp_iso=snap_utc.isoformat(),
+        )
+        persisted = await self.alerts.emit(event)
+        triggered = Last5mTriggeredAlert(
+            alert_id=persisted.id or 0,
+            session_date=cst_date_str,
+            triggered_at=snap_utc.isoformat(),
+            triggered_time_cst=triggered_cst,
+            ticker=t_upper,
+            signal=sig,
+            webhook_dispatched=self.alerts.webhooks_configured,
+        )
+        self._last5m_fired_by_date[cst_date_str] = triggered
+        self._last5m_fired_dates_from_db.add(cst_date_str)
+        await self.live_alerts.ws_hub.broadcast_json(
+            {
+                "type": "desk_alert_fired",
+                "strategy_id": "LAST_5_MINS",
+                "session_date": cst_date_str,
+                "ticker": t_upper,
+                "triggered_time_cst": triggered_cst,
+                "direction": sig.direction,
+            }
+        )
+        logger.info("Fired 14:56 CST Last 5 Mins d-Quote alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
 
     async def _evaluate_crowded_flow_auto_alert(
         self,
@@ -2144,6 +2306,70 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/last5m/live", response_model=Last5mLiveResponse)
+    async def get_last5m_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> Last5mLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        now_utc = datetime.now(timezone.utc)
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        return evaluate_last5m_live(
+            ticker=t_upper,
+            latest_snapshot=snap,
+            spot_1449=rt._post_moc_1449_spot.get((t_upper, today_cst)),
+            spot_1454=rt._last5m_1454_spot.get((t_upper, today_cst)),
+            triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
+            webhooks_configured=rt.alerts.webhooks_configured,
+            now_utc=now_utc,
+        )
+
+    @app.get("/api/last5m/simulate/dates")
+    async def get_last5m_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(
+            list_predicted_close_dates,
+            t_upper,
+            cache_dir=rt.settings.resolved_cache_dir,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+        )
+        return {
+            "ticker": t_upper,
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/last5m/simulate", response_model=Last5mSimResponse)
+    async def post_last5m_simulate(req: Last5mSimRequest) -> Last5mSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_last5m_day,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/last5m/backtest", response_model=Last5mBacktestResponse)
+    async def post_last5m_backtest(req: Last5mBacktestRequest) -> Last5mBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_last5m_backtest,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/consolidated-live-alerts", response_model=ConsolidatedLiveAlertsResponse)
     async def get_consolidated_live_alerts(
         ticker: str = Query(default="ALL", min_length=1, max_length=12),
@@ -2172,6 +2398,7 @@ def create_app(
         gf_live: Optional[GammaFlipLiveResponse] = None
         pm_live: Optional[PostMocSignal] = None
         cf_live: Optional[CrowdedFlowLiveResponse] = None
+        l5_live: Optional[Last5mLiveResponse] = None
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -2263,6 +2490,15 @@ def create_app(
                 webhooks_configured=rt.alerts.webhooks_configured,
                 now_utc=snap_utc,
             )
+            l5_live = evaluate_last5m_live(
+                ticker="SPX",
+                latest_snapshot=snap,
+                spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
+                spot_1454=rt._last5m_1454_spot.get(("SPX", today_cst)),
+                triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
+                webhooks_configured=rt.alerts.webhooks_configured,
+                now_utc=snap_utc,
+            )
 
         # Derive top-level market telemetry from latest live state / desk evaluation
         st = rt.latest_states.get("SPX")
@@ -2294,6 +2530,8 @@ def create_app(
             post_moc_fired=rt._post_moc_fired_by_date.get(today_cst),
             crowded_flow_live=cf_live,
             crowded_flow_fired=rt._crowded_flow_fired_by_date.get(today_cst),
+            last5m_live=l5_live,
+            last5m_fired=rt._last5m_fired_by_date.get(today_cst),
             recent_db_alerts=recent_db_alerts,
         )
 

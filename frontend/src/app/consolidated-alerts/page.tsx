@@ -10,6 +10,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clock,
   Copy,
   Crosshair,
   ExternalLink,
@@ -154,6 +155,12 @@ const STRATEGY_META: Record<
     badgeCls: "border-teal-500/40 bg-teal-500/15 text-teal-300",
     accentBorder: "border-l-teal-400",
     Icon: Waves,
+  },
+  LAST_5_MINS: {
+    shortLabel: "Last 5m",
+    badgeCls: "border-orange-500/40 bg-orange-500/15 text-orange-300",
+    accentBorder: "border-l-orange-400",
+    Icon: Clock,
   },
 };
 
@@ -577,7 +584,7 @@ export default function ConsolidatedLiveAlertsPage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Unified real-time feed of gate-passed alerts across all 7 live desks (Live Alerts, Gamma-Flip, Midday Butterfly, Wall-Break, Last 30 Mins, Post-MOC 14:51, Crowded-Flow Fade).
+            Unified real-time feed of gate-passed alerts across all 8 live desks (Live Alerts, Gamma-Flip, Midday Butterfly, Wall-Break, Last 30 Mins, Post-MOC 14:51, Crowded-Flow Fade, Last 5 Mins d-Quote).
             {data && data.spot > 0 && (
               <span className="ml-2 font-mono-num text-slate-300">
                 SPX {data.spot.toFixed(2)} · GEX {fmtGex(data.net_gex)} · VIX {data.vix.toFixed(1)}/{data.vix1d.toFixed(1)}
@@ -655,11 +662,11 @@ export default function ConsolidatedLiveAlertsPage() {
         </div>
       )}
 
-      {/* 7-Desk Readiness Strip */}
-      <section aria-label="7-Desk Readiness Strip">
+      {/* 8-Desk Readiness Strip */}
+      <section aria-label="8-Desk Readiness Strip">
         <div className="mb-1.5 flex items-center justify-between">
           <h2 className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-            7-Desk Readiness Radar{" "}
+            8-Desk Readiness Radar{" "}
             <span className="font-normal normal-case text-slate-500">
               (click a desk to filter feed · ↗ opens full desk)
             </span>
@@ -675,7 +682,7 @@ export default function ConsolidatedLiveAlertsPage() {
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4 2xl:grid-cols-8">
           {(data?.desks ?? []).map((desk) => {
             const meta = STRATEGY_META[desk.strategy_id];
             const Icon = meta.Icon;

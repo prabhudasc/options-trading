@@ -21,7 +21,7 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 GMAIL_SMTP_HOST = "smtp.gmail.com"
 GMAIL_SMTP_PORT = 465
 
-# Only alerts from the 7 live desks on Consolidated Live Alerts may ever trigger Gmail.
+# Only alerts from the 8 live desks on Consolidated Live Alerts may ever trigger Gmail.
 LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     {
         "LIVE_ALERTS",
@@ -31,6 +31,7 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "LAST_30_MINS",
         "POST_MOC",
         "CROWDED_FLOW",
+        "LAST_5_MINS",
     }
 )
 _SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")

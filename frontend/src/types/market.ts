@@ -1624,7 +1624,8 @@ export type ConsolidatedStrategyId =
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
-  | "CROWDED_FLOW";
+  | "CROWDED_FLOW"
+  | "LAST_5_MINS";
 
 export type ConsolidatedDeskState =
   | "FIRED"
@@ -2324,4 +2325,268 @@ export interface Last10mBacktestResponse {
   monthly: Last30mPeriodPnl[];
   equity_curve: Last30mEquityPoint[];
   trades: Last10mTradeRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// Last 5 Mins — 14:56 CST d-Quote Follow Credit Spread Desk Types
+// ---------------------------------------------------------------------------
+
+export type Last5mDquoteType = "ACCEL" | "REVERSAL" | "FRESH";
+export type Last5mDquoteFilter = "ALL" | "ACCEL" | "REVERSAL" | "FRESH";
+export type Last5mSignalStatus =
+  | "NO_DATA"
+  | "WAITING_1455"
+  | "WATCHING_DQUOTE"
+  | "NO_SIGNAL"
+  | "SIGNAL_FIRED"
+  | "SETTLED";
+
+export interface Last5mAltSpread {
+  label: string;
+  wing_width: number;
+  otm_cushion_pts: number;
+  short_strike: number;
+  long_strike: number;
+  right: "P" | "C";
+  credit_mid: number;
+  credit_limit: number;
+  credit_natural: number;
+  net_credit_contract: number;
+  max_risk_contract: number;
+  breakeven: number;
+  order_ticket_text: string;
+}
+
+export interface Last5mSignal {
+  status: Last5mSignalStatus;
+  session_date: string;
+  triggered_time_cst: string | null;
+  headline: string;
+  detail: string;
+  spot_1449: number | null;
+  spot_1454: number | null;
+  spot_1456: number | null;
+  moc_pre_pts: number | null;
+  bar55_pts: number | null;
+  bar55_threshold_pts: number;
+  dquote_type: Last5mDquoteType | null;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | null;
+  right: "P" | "C" | null;
+  expiration: string | null;
+  short_strike: number | null;
+  long_strike: number | null;
+  wing_width: number;
+  otm_cushion_pts: number;
+  credit_mid: number | null;
+  credit_limit: number | null;
+  credit_natural: number | null;
+  net_credit_contract: number | null;
+  max_risk_contract: number | null;
+  breakeven: number | null;
+  catastrophe_sl_debit: number | null;
+  order_ticket_text: string | null;
+  alt_otm0_spread: Last5mAltSpread | null;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface Last5mTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  signal: Last5mSignal;
+  webhook_dispatched: boolean;
+}
+
+export interface Last5mLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  minutes_to_trigger: number | null;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  is_month_end: boolean;
+  spot_1449: number | null;
+  spot_1454: number | null;
+  spot_1456: number | null;
+  moc_pre_pts: number | null;
+  bar55_pts: number | null;
+  bar55_threshold_pts: number;
+  min_credit_limit: number;
+  dquote_type: Last5mDquoteType | null;
+  gates: Last30mGateItem[];
+  signal: Last5mSignal;
+  triggered_alert: Last5mTriggeredAlert | null;
+  webhooks_configured: boolean;
+}
+
+export interface Last5mSimPositionState {
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  entry_spot: number;
+  bar55_pts: number;
+  dquote_type: Last5mDquoteType;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
+  right: "P" | "C";
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  otm_cushion_pts: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  net_credit_contract: number;
+  breakeven: number;
+  catastrophe_sl_debit: number;
+  order_ticket_text: string;
+  current_mark_debit: number;
+  sl_breached: boolean;
+  unrealized_pnl: number;
+  unrealized_pnl_pct_of_max: number;
+  peak_unrealized_pnl: number;
+  trough_unrealized_pnl: number;
+  in_profit_zone: boolean;
+  dist_to_short_pts: number;
+  settled_spot: number | null;
+  settled_payout: number | null;
+  settled_limit_pnl: number | null;
+  settled_natural_pnl: number | null;
+}
+
+export interface Last5mSimFrame {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  spot_1449: number | null;
+  spot_1454: number | null;
+  live_bar55_pts: number | null;
+  dquote_type: Last5mDquoteType | null;
+  gates: Last30mGateItem[];
+  signal: Last5mSignal | null;
+  position: Last5mSimPositionState | null;
+}
+
+export interface Last5mSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  wing_width: number;
+  otm_cushion_pts: number;
+  bar55_threshold_pts: number;
+  min_credit_limit: number;
+  dquote_filter: Last5mDquoteFilter;
+  side_mode: Last10mSideMode;
+  skip_month_end: boolean;
+  require_contango: boolean;
+  is_month_end: boolean;
+  total_frames: number;
+  entry_frame_index: number | null;
+  triggered: boolean;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | null;
+  dquote_type: Last5mDquoteType | null;
+  spot_1449: number | null;
+  spot_1454: number | null;
+  spot_1456: number | null;
+  moc_pre_pts: number | null;
+  bar55_pts: number | null;
+  final_settle_spot: number | null;
+  final_limit_pnl: number | null;
+  final_natural_pnl: number | null;
+  frames: Last5mSimFrame[];
+}
+
+export interface Last5mTradeRecord {
+  date: string;
+  direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
+  right: "P" | "C";
+  dquote_type: Last5mDquoteType;
+  spot_1449: number;
+  spot_1454: number;
+  spot_1456: number;
+  moc_pre_pts: number;
+  bar55_pts: number;
+  settle_spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  is_month_end: boolean;
+  short_strike: number;
+  long_strike: number;
+  wing_width: number;
+  otm_cushion_pts: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  payout: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+}
+
+export interface Last5mBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  profit_factor_natural: number;
+  max_drawdown: number;
+  t_stat: number;
+  green_years: number;
+  total_years: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  bull_put: Last30mSideStats;
+  bear_call: Last30mSideStats;
+  accel: Last30mSideStats;
+  reversal: Last30mSideStats;
+  fresh: Last30mSideStats;
+}
+
+export interface Last5mBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  wing_width: number;
+  otm_cushion_pts: number;
+  bar55_threshold_pts: number;
+  min_credit_limit: number;
+  dquote_filter: Last5mDquoteFilter;
+  side_mode: Last10mSideMode;
+  skip_month_end: boolean;
+  require_contango: boolean;
+  summary: Last5mBacktestSummary;
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: Last5mTradeRecord[];
 }
