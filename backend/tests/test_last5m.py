@@ -14,6 +14,7 @@ from app.last5m import (
     classify_dquote_type,
     evaluate_last5m_live,
     format_last5m_alert_event,
+    is_triple_conflict_reversal,
     price_last5m_credit_spread,
     run_last5m_backtest,
     settle_last5m_signal,
@@ -36,14 +37,16 @@ def _sample_chain_dict() -> dict[str, dict[float, tuple[float, float, float, flo
         "P": {
             6000.0: (1.50, 1.70, 1.60, -0.45),
             5995.0: (0.70, 0.85, 0.775, -0.22),
-            5990.0: (0.20, 0.30, 0.25, -0.09),
+            5990.0: (0.30, 0.40, 0.35, -0.10),
             5985.0: (0.00, 0.00, 0.00, -0.02),  # Zero ask tests CBOE $0.05 min protective-wing enforcement!
+            5980.0: (0.00, 0.05, 0.025, -0.01),
         },
         "C": {
             6005.0: (1.40, 1.60, 1.50, 0.42),
             6010.0: (0.65, 0.80, 0.725, 0.20),
-            6015.0: (0.15, 0.25, 0.20, 0.08),
+            6015.0: (0.30, 0.40, 0.35, 0.10),
             6020.0: (0.00, 0.05, 0.025, 0.02),
+            6025.0: (0.00, 0.05, 0.025, 0.01),
         },
     }
 
@@ -76,6 +79,87 @@ def test_classify_dquote_type() -> None:
     assert classify_dquote_type(-3.0, 3.2) == "REVERSAL"
     assert classify_dquote_type(1.0, 4.0) == "FRESH"
     assert classify_dquote_type(None, -4.0) == "FRESH"
+
+
+def test_triple_conflict_guard_step_out_10pt_and_skip() -> None:
+    # Day trend DOWN (open 6050 -> 14:54 5998), MOC DOWN (14:49 6004 -> 14:54 5998), 14:55 UP (+4.0 REVERSAL), Neg GEX
+    assert is_triple_conflict_reversal(
+        dquote_type="REVERSAL", bar55_pts=4.0, spot_1454=5998.0, day_open=6050.0, net_gex=-10e9
+    )
+    # Not triple-conflict if Positive GEX, or aligned with day trend, or ACCEL/FRESH
+    assert not is_triple_conflict_reversal(
+        dquote_type="REVERSAL", bar55_pts=4.0, spot_1454=5998.0, day_open=6050.0, net_gex=5e9
+    )
+    assert not is_triple_conflict_reversal(
+        dquote_type="REVERSAL", bar55_pts=4.0, spot_1454=5998.0, day_open=5950.0, net_gex=-10e9
+    )
+    assert not is_triple_conflict_reversal(
+        dquote_type="ACCEL", bar55_pts=4.0, spot_1454=5998.0, day_open=6050.0, net_gex=-10e9
+    )
+
+    z = _sample_chain_dict()
+    # Option A (default STEP_OUT_10PT): steps out Bull Put from 5995/5985P (+5pt) -> 5990/5980P (+10pt)
+    sig_step = build_last5m_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=6004.0,
+        spot_1454=5998.0,
+        spot_1456=6002.0,
+        day_open=6050.0,
+        net_gex=-15e9,
+        z_chain_1456=z,
+        expiration="2026-12-08",
+        triggered_time_cst="14:56:00 CST",
+    )
+    assert sig_step.status == "SIGNAL_FIRED"
+    assert sig_step.triple_conflict is True
+    assert sig_step.stepped_out_10pt is True
+    assert sig_step.otm_cushion_pts == 10.0
+    assert sig_step.short_strike == 5990.0
+    assert sig_step.long_strike == 5980.0
+    assert sig_step.catastrophe_sl_debit is not None
+    assert "+10pt TC GUARD" in sig_step.headline
+
+    ev_step = format_last5m_alert_event(sig_step, ticker="SPX", timestamp_iso="2026-12-08T20:56:00+00:00")
+    assert ev_step.details["triple_conflict"] is True
+    assert ev_step.details["stepped_out_10pt"] is True
+    assert "+10pt TC GUARD" in ev_step.title
+
+    # Option B (SKIP): stands down cleanly
+    sig_skip = build_last5m_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=6004.0,
+        spot_1454=5998.0,
+        spot_1456=6002.0,
+        day_open=6050.0,
+        net_gex=-15e9,
+        triple_conflict_mode="SKIP",
+        z_chain_1456=z,
+        expiration="2026-12-08",
+        triggered_time_cst="14:56:00 CST",
+    )
+    assert sig_skip.status == "NO_SIGNAL"
+    assert sig_skip.triple_conflict is True
+    assert "Triple-Conflict" in sig_skip.headline
+
+    # OFF (Baseline): keeps standard +5pt OTM (5995/5985P)
+    sig_off = build_last5m_signal(
+        session_date="2026-12-08",
+        ticker="SPX",
+        spot_1449=6004.0,
+        spot_1454=5998.0,
+        spot_1456=6002.0,
+        day_open=6050.0,
+        net_gex=-15e9,
+        triple_conflict_mode="OFF",
+        z_chain_1456=z,
+        expiration="2026-12-08",
+        triggered_time_cst="14:56:00 CST",
+    )
+    assert sig_off.status == "SIGNAL_FIRED"
+    assert sig_off.stepped_out_10pt is False
+    assert sig_off.short_strike == 5995.0
 
 
 def test_price_credit_spread_enforces_cboe_min_wing_and_min_credit() -> None:
@@ -181,7 +265,7 @@ def test_evaluate_last5m_live_phases_and_consolidated_desk() -> None:
         last5m_live=res_fire,
         last5m_fired=tr,
     )
-    assert len(cons.desks) == 8
+    assert len(cons.desks) == 9
     desk8 = [d for d in cons.desks if d.strategy_id == "LAST_5_MINS"]
     assert len(desk8) == 1 and desk8[0].status == "FIRED"
     assert any(a.strategy_id == "LAST_5_MINS" for a in cons.alerts)
@@ -205,7 +289,8 @@ def test_last5m_api_routes_smoke() -> None:
         assert r_live.status_code == 200
         body = r_live.json()
         assert body["ticker"] == "SPX"
-        assert "gates" in body and len(body["gates"]) == 5
+        assert "gates" in body and len(body["gates"]) == 6
+        assert any(g["key"] == "triple_conflict" for g in body["gates"])
 
         r_dates = client.get("/api/last5m/simulate/dates?ticker=SPX")
         assert r_dates.status_code == 200
@@ -216,15 +301,47 @@ def test_production_cache_parity_if_present() -> None:
     cache_dir = Path("backend/data/thetadata_cache")
     if not cache_dir.exists() or len(list(cache_dir.glob("SPX_*_1m"))) < 1000:
         return
+    # Default Option A (±2.0p, STEP_OUT_10PT): 200 trades, 9L, 95.5% WR, +$9,272 Lim / +$8,447 Nat, PF 6.92, MDD $600
     res = run_last5m_backtest(Last5mBacktestRequest(ticker="SPX"), cache_dir=cache_dir)
     s = res.summary
-    assert s.total_trades == 152
-    assert s.win_rate_pct == 92.1
+    assert s.total_trades == 200
+    assert s.losses == 9
+    assert s.win_rate_pct == 95.5
     assert s.green_years == 5 and s.total_years == 5
-    assert s.total_limit_pnl > 6000.0
-    assert s.total_natural_pnl > 5500.0
+    assert s.total_limit_pnl > 9200.0
+    assert s.total_natural_pnl > 8400.0
+    assert s.profit_factor >= 6.8
+    assert s.max_drawdown < 620.0
 
-    # Also verify Simulated Replay matches a known triggered date from the backtest
+    # Strict ±3.0p reference parity checks (141t/7L Option A, 152t/12L OFF, 130t/6L SKIP)
+    res_3p = run_last5m_backtest(
+        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0), cache_dir=cache_dir
+    )
+    assert res_3p.summary.total_trades == 141 and res_3p.summary.losses == 7
+
+    res_off = run_last5m_backtest(
+        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0, triple_conflict_mode="OFF"), cache_dir=cache_dir
+    )
+    assert res_off.summary.total_trades == 152 and res_off.summary.losses == 12
+
+    res_skip = run_last5m_backtest(
+        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0, triple_conflict_mode="SKIP"), cache_dir=cache_dir
+    )
+    assert res_skip.summary.total_trades == 130 and res_skip.summary.losses == 6
+
+    # Verify 2.0-2.99p trade (2026-11-23, -2.02p) now fires in both Historical & Simulated 1:1
+    nov23 = next((t for t in res.trades if t.date == "2026-11-23"), None)
+    assert nov23 is not None and nov23.is_win is True
+    sim_nov23 = simulate_last5m_day(
+        Last5mSimRequest(ticker="SPX", date="2026-11-23"),
+        cache_dir=cache_dir,
+        live_ticks_dir=Path("backend/data/live_ticks"),
+    )
+    assert sim_nov23.triggered is True
+    assert sim_nov23.final_limit_pnl == nov23.limit_pnl
+
+    # Verify Simulated Replay matches Historical 1:1 on:
+    # 1) Most recent trade, 2) Stepped-out Triple-Conflict trade (2026-07-24), 3) Skipped Triple-Conflict day (2025-12-31)
     first_trade = res.trades[0]
     sim = simulate_last5m_day(
         Last5mSimRequest(ticker="SPX", date=first_trade.date),
@@ -234,3 +351,22 @@ def test_production_cache_parity_if_present() -> None:
     assert sim.triggered is True
     assert sim.direction == first_trade.direction
     assert sim.final_limit_pnl == first_trade.limit_pnl
+
+    tc_trade = next((t for t in res.trades if t.date == "2026-07-24"), None)
+    assert tc_trade is not None and tc_trade.stepped_out_10pt is True and tc_trade.otm_cushion_pts == 10.0
+    sim_tc = simulate_last5m_day(
+        Last5mSimRequest(ticker="SPX", date="2026-07-24"),
+        cache_dir=cache_dir,
+        live_ticks_dir=Path("backend/data/live_ticks"),
+    )
+    assert sim_tc.triple_conflict is True
+    assert sim_tc.triggered is True
+    assert sim_tc.final_limit_pnl == tc_trade.limit_pnl
+
+    sim_skip_cr = simulate_last5m_day(
+        Last5mSimRequest(ticker="SPX", date="2025-12-31"),
+        cache_dir=cache_dir,
+        live_ticks_dir=Path("backend/data/live_ticks"),
+    )
+    assert sim_skip_cr.triple_conflict is True
+    assert sim_skip_cr.triggered is False

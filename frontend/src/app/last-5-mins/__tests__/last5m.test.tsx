@@ -23,15 +23,20 @@ const MOCK_LIVE: Last5mLiveResponse = {
   spot_1456: 7262.0,
   moc_pre_pts: -3.8,
   bar55_pts: -4.2,
-  bar55_threshold_pts: 3.0,
+  bar55_threshold_pts: 2.0,
   min_credit_limit: 0.2,
   dquote_type: "ACCEL",
+  day_open: 7275.0,
+  net_gex: 12e9,
+  triple_conflict: false,
+  triple_conflict_mode: "STEP_OUT_10PT",
   gates: [
     { key: "clock", label: "14:55 d-Quote → 14:56 Trigger", status: "PASS", value: "14:56:05 CST", detail: "Active" },
     { key: "anchor_1454", label: "14:54 Close / 14:55 Open Anchor", status: "PASS", value: "7266.20", detail: "Locked" },
-    { key: "bar55", label: "|14:55 d-Quote Bar| ≥ ±3.0 pts", status: "PASS", value: "-4.20 pts", detail: "Sell wave" },
+    { key: "bar55", label: "|14:55 d-Quote Bar| ≥ ±2.0 pts", status: "PASS", value: "-4.20 pts", detail: "Sell wave" },
     { key: "min_credit", label: "10w +5pt OTM Credit ≥ $0.20", status: "PASS", value: "$0.75 Lim", detail: "Qualified" },
     { key: "dquote_type", label: "d-Quote Regime Tag (Info)", status: "PASS", value: "ACCEL (MOC -3.8p)", detail: "Accel" },
+    { key: "triple_conflict", label: "Triple-Conflict Guard (Opt A)", status: "PASS", value: "CLEAR (+5pt · +12.0B)", detail: "Clear" },
   ],
   signal: {
     status: "SIGNAL_FIRED",
@@ -44,7 +49,7 @@ const MOCK_LIVE: Last5mLiveResponse = {
     spot_1456: 7262.0,
     moc_pre_pts: -3.8,
     bar55_pts: -4.2,
-    bar55_threshold_pts: 3.0,
+    bar55_threshold_pts: 2.0,
     dquote_type: "ACCEL",
     direction: "BEAR_CALL_SPREAD",
     right: "C",
@@ -108,7 +113,9 @@ describe("LiveLast5MinsPage", () => {
 
     expect(screen.getByTestId("l5-primary-card")).toHaveTextContent("BEAR CALL SPREAD 7270/7280C");
     expect(screen.getByTestId("l5-primary-card")).toHaveTextContent("ACCEL");
+    expect(screen.getByTestId("l5-primary-card")).toHaveTextContent("95.5% WR · PF 6.92");
     expect(screen.getByTestId("l5-alt-card")).toHaveTextContent("BEAR CALL 7265/7275C");
+    expect(screen.getByText("Triple-Conflict Guard (Opt A)")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("l5-primary-legs-toggle"));
     const checklist = screen.getByTestId("l5-primary-rh-checklist");

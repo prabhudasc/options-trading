@@ -36,6 +36,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(NAV_SECTIONS.map((s) => s.id)).toEqual([
       "terminal",
       "live-alerts-group",
+      "iron-condor-group",
       "last-30-mins-group",
       "last-10-mins-group",
       "last-5-mins-group",
@@ -61,6 +62,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     // Each strategy section ends with a demarcation line
     for (const id of [
       "live-alerts-group",
+      "iron-condor-group",
       "last-30-mins-group",
       "last-10-mins-group",
       "last-5-mins-group",
@@ -100,6 +102,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     // Demarcation lines exist after each demarcated section
     expect(container.querySelector('[data-nav-divider-after="terminal"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="live-alerts-group"]')).toBeInTheDocument();
+    expect(container.querySelector('[data-nav-divider-after="iron-condor-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="last-30-mins-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="last-10-mins-group"]')).toBeInTheDocument();
     expect(container.querySelector('[data-nav-divider-after="last-5-mins-group"]')).toBeInTheDocument();

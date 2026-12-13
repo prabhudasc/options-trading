@@ -1779,6 +1779,7 @@ class GammaFlipSimResponse(BaseModel):
 
 ConsolidatedStrategyId = Literal[
     "LIVE_ALERTS",
+    "IRON_CONDOR",
     "GAMMA_FLIP",
     "MIDDAY_BUTTERFLY",
     "WALL_BREAK",
@@ -2603,6 +2604,7 @@ class Last10mBacktestResponse(BaseModel):
 
 Last5mDquoteType = Literal["ACCEL", "REVERSAL", "FRESH"]
 Last5mDquoteFilter = Literal["ALL", "ACCEL", "REVERSAL", "FRESH"]
+Last5mTripleConflictMode = Literal["STEP_OUT_10PT", "SKIP", "OFF"]
 Last5mSignalStatus = Literal[
     "NO_DATA",
     "WAITING_1455",
@@ -2640,8 +2642,12 @@ class Last5mSignal(BaseModel):
     spot_1456: Optional[float] = None
     moc_pre_pts: Optional[float] = None
     bar55_pts: Optional[float] = None
-    bar55_threshold_pts: float = 3.0
+    bar55_threshold_pts: float = 2.0
     dquote_type: Optional[Last5mDquoteType] = None
+    day_open: Optional[float] = None
+    net_gex: Optional[float] = None
+    triple_conflict: bool = False
+    stepped_out_10pt: bool = False
     direction: Optional[Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]] = None
     right: Optional[Literal["P", "C"]] = None
     expiration: Optional[str] = None
@@ -2694,9 +2700,13 @@ class Last5mLiveResponse(BaseModel):
     spot_1456: Optional[float] = None
     moc_pre_pts: Optional[float] = None
     bar55_pts: Optional[float] = None
-    bar55_threshold_pts: float = 3.0
+    bar55_threshold_pts: float = 2.0
     min_credit_limit: float = 0.20
     dquote_type: Optional[Last5mDquoteType] = None
+    day_open: Optional[float] = None
+    net_gex: Optional[float] = None
+    triple_conflict: bool = False
+    triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     gates: list[Last30mGateItem] = Field(default_factory=list)
     signal: Last5mSignal
     triggered_alert: Optional[Last5mTriggeredAlert] = None
@@ -2708,10 +2718,11 @@ class Last5mSimRequest(BaseModel):
     date: str = Field(description="Trading date YYYY-MM-DD")
     wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
     otm_cushion_pts: float = Field(default=5.0, ge=0.0, le=15.0)
-    bar55_threshold_pts: float = Field(default=3.0, ge=1.0, le=15.0)
+    bar55_threshold_pts: float = Field(default=2.0, ge=1.0, le=15.0)
     min_credit_limit: float = Field(default=0.20, ge=0.05, le=5.0)
     dquote_filter: Last5mDquoteFilter = "ALL"
     side_mode: Last10mSideMode = "BOTH"
+    triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     skip_month_end: bool = False
     require_contango: bool = False
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
@@ -2723,6 +2734,8 @@ class Last5mSimPositionState(BaseModel):
     entry_spot: float
     bar55_pts: float
     dquote_type: Last5mDquoteType
+    triple_conflict: bool = False
+    stepped_out_10pt: bool = False
     direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
     right: Literal["P", "C"]
     short_strike: float
@@ -2780,9 +2793,13 @@ class Last5mSimResponse(BaseModel):
     min_credit_limit: float
     dquote_filter: Last5mDquoteFilter
     side_mode: Last10mSideMode
+    triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     skip_month_end: bool = False
     require_contango: bool = False
     is_month_end: bool = False
+    day_open: Optional[float] = None
+    net_gex: Optional[float] = None
+    triple_conflict: bool = False
     total_frames: int
     entry_frame_index: Optional[int] = None
     triggered: bool = False
@@ -2805,10 +2822,11 @@ class Last5mBacktestRequest(BaseModel):
     end_date: Optional[str] = None
     wing_width: float = Field(default=10.0, ge=5.0, le=25.0)
     otm_cushion_pts: float = Field(default=5.0, ge=0.0, le=15.0)
-    bar55_threshold_pts: float = Field(default=3.0, ge=1.0, le=15.0)
+    bar55_threshold_pts: float = Field(default=2.0, ge=1.0, le=15.0)
     min_credit_limit: float = Field(default=0.20, ge=0.05, le=5.0)
     dquote_filter: Last5mDquoteFilter = "ALL"
     side_mode: Last10mSideMode = "BOTH"
+    triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     skip_month_end: bool = False
     require_contango: bool = False
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
@@ -2819,6 +2837,10 @@ class Last5mTradeRecord(BaseModel):
     direction: Literal["BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
     right: Literal["P", "C"]
     dquote_type: Last5mDquoteType
+    day_open: float = 0.0
+    net_gex: float = 0.0
+    triple_conflict: bool = False
+    stepped_out_10pt: bool = False
     spot_1449: float
     spot_1454: float
     spot_1456: float
@@ -2938,6 +2960,7 @@ class Last5mBacktestResponse(BaseModel):
     min_credit_limit: float
     dquote_filter: Last5mDquoteFilter
     side_mode: Last10mSideMode
+    triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     skip_month_end: bool = False
     require_contango: bool = False
     summary: Last5mBacktestSummary
@@ -2945,3 +2968,143 @@ class Last5mBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[Last5mTradeRecord] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Iron Condor Multi-Year Backtest Models
+# ---------------------------------------------------------------------------
+
+IronCondorTrancheMode = Literal["BOTH", "MORNING", "AFTERNOON"]
+IronCondorExitMode = Literal["HOLD_TO_CLOSE", "TP50_SL2X", "SPOT_TOUCH_TESTED"]
+IronCondorRegimeFilter = Literal["ALL", "POS_GEX", "CONTANGO"]
+
+
+class IronCondorBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    tranche_mode: IronCondorTrancheMode = "BOTH"
+    wing_width: float = Field(default=10.0, ge=1.0, le=50.0)
+    exit_mode: IronCondorExitMode = "HOLD_TO_CLOSE"
+    regime_filter: IronCondorRegimeFilter = "ALL"
+    skip_fomc: bool = True
+    skip_thursday: bool = True
+    skip_month_end: bool = True
+    skip_nfp_morning: bool = True
+    max_morning_eff_ratio: float = Field(default=0.28, ge=0.0, le=1.0)
+    min_short_dist_pct: float = Field(default=0.40, ge=0.0, le=5.0)
+    afternoon_skip_morning_breach: bool = True
+    afternoon_max_vix_chg: float = Field(default=1.0, ge=0.0, le=20.0)
+    min_side_credit: float = Field(default=0.25, ge=0.05, le=5.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class IronCondorLiveReadiness(BaseModel):
+    session_date: str
+    time_cst: str
+    ticker: str
+    spot: float
+    vix: float
+    vix1d: float
+    is_contango: bool
+    morning_eff_ratio: float
+    vix_change_from_open: Optional[float] = None
+    morning_ref_put_short: Optional[float] = None
+    morning_ref_call_short: Optional[float] = None
+    g3_all_clear: bool
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+
+
+class IronCondorTradeRecord(BaseModel):
+    date: str
+    tranche: Literal["MORNING", "AFTERNOON"]
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_entry: float
+    settle_spot: float
+    vix: float
+    vix1d: float
+    net_gex: float
+    is_pos_gex: bool
+    is_contango: bool
+    eff_ratio: float = 0.0
+    min_short_dist_pct: float = 0.0
+    put_long_strike: float
+    put_short_strike: float
+    call_short_strike: float
+    call_long_strike: float
+    put_short_delta: float
+    call_short_delta: float
+    wing_width: float
+    credit_limit: float
+    credit_natural: float
+    max_risk_contract: float
+    exit_cost_limit: float
+    exit_cost_natural: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float
+    is_win: bool
+
+
+class IronCondorTrancheStats(BaseModel):
+    trades: int = 0
+    wins: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    limit_pnl: float = 0.0
+    natural_pnl: float = 0.0
+    profit_factor: float = 0.0
+    t_stat: float = 0.0
+
+
+class IronCondorBacktestSummary(BaseModel):
+    total_days_scanned: int = 0
+    total_trades: int = 0
+    skipped_days: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_credit_limit: float = 0.0
+    avg_credit_natural: float = 0.0
+    avg_max_risk_contract: float = 0.0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_trade_limit_pnl: float = 0.0
+    profit_factor: float = 0.0
+    profit_factor_natural: float = 0.0
+    max_drawdown: float = 0.0
+    t_stat: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    green_months: int = 0
+    total_months: int = 0
+    max_consecutive_losses: int = 0
+    morning: IronCondorTrancheStats = Field(default_factory=IronCondorTrancheStats)
+    afternoon: IronCondorTrancheStats = Field(default_factory=IronCondorTrancheStats)
+
+
+class IronCondorBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    tranche_mode: IronCondorTrancheMode
+    wing_width: float
+    exit_mode: IronCondorExitMode
+    regime_filter: IronCondorRegimeFilter
+    skip_fomc: bool = True
+    skip_thursday: bool = True
+    skip_month_end: bool = True
+    skip_nfp_morning: bool = True
+    max_morning_eff_ratio: float = 0.28
+    min_short_dist_pct: float = 0.40
+    afternoon_skip_morning_breach: bool = True
+    afternoon_max_vix_chg: float = 1.0
+    summary: IronCondorBacktestSummary
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[IronCondorTradeRecord] = Field(default_factory=list)

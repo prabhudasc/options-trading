@@ -15,6 +15,7 @@ import {
   Crosshair,
   ExternalLink,
   Flame,
+  Layers,
   ListChecks,
   Radio,
   RefreshCw,
@@ -119,6 +120,12 @@ const STRATEGY_META: Record<
     badgeCls: "border-sky-500/40 bg-sky-500/15 text-sky-300",
     accentBorder: "border-l-sky-400",
     Icon: Radio,
+  },
+  IRON_CONDOR: {
+    shortLabel: "Iron Condor",
+    badgeCls: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300",
+    accentBorder: "border-l-indigo-400",
+    Icon: Layers,
   },
   GAMMA_FLIP: {
     shortLabel: "Gamma-Flip",

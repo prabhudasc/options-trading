@@ -22,6 +22,7 @@ import type {
   Last5mDquoteFilter,
   Last5mSimFrame,
   Last5mSimResponse,
+  Last5mTripleConflictMode,
 } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -178,10 +179,11 @@ function SimulatedLast5MinsInner() {
 
   const [wingWidth, setWingWidth] = useState<number>(10);
   const [otmCushion, setOtmCushion] = useState<number>(5);
-  const [bar55Thresh, setBar55Thresh] = useState<number>(3.0);
+  const [bar55Thresh, setBar55Thresh] = useState<number>(2.0);
   const [minCredit, setMinCredit] = useState<number>(0.20);
   const [dquoteFilter, setDquoteFilter] = useState<Last5mDquoteFilter>("ALL");
   const [sideMode, setSideMode] = useState<Last10mSideMode>("BOTH");
+  const [tripleConflictMode, setTripleConflictMode] = useState<Last5mTripleConflictMode>("STEP_OUT_10PT");
   const [skipMonthEnd, setSkipMonthEnd] = useState<boolean>(false);
   const [requireContango, setRequireContango] = useState<boolean>(false);
 
@@ -222,10 +224,11 @@ function SimulatedLast5MinsInner() {
           date: selectedDate,
           wing_width: researchMode ? wingWidth : 10,
           otm_cushion_pts: researchMode ? otmCushion : 5,
-          bar55_threshold_pts: researchMode ? bar55Thresh : 3.0,
+          bar55_threshold_pts: researchMode ? bar55Thresh : 2.0,
           min_credit_limit: researchMode ? minCredit : 0.20,
           dquote_filter: researchMode ? dquoteFilter : "ALL",
           side_mode: researchMode ? sideMode : "BOTH",
+          triple_conflict_mode: researchMode ? tripleConflictMode : "STEP_OUT_10PT",
           skip_month_end: researchMode ? skipMonthEnd : false,
           require_contango: researchMode ? requireContango : false,
         }),
@@ -242,7 +245,7 @@ function SimulatedLast5MinsInner() {
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, skipMonthEnd, requireContango]);
+  }, [selectedDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango]);
 
   useEffect(() => {
     void runSim();
@@ -316,7 +319,7 @@ function SimulatedLast5MinsInner() {
               }`}
             >
               {researchMode ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-              {researchMode ? "Research Mode (Unlocked)" : "Live Parity Lock (10w +5pt OTM)"}
+              {researchMode ? "Research Mode (Unlocked)" : "Live Parity Lock (10w +5pt / +10pt TC)"}
             </button>
           </div>
 
@@ -403,7 +406,9 @@ function SimulatedLast5MinsInner() {
                 onChange={(e) => setBar55Thresh(Number(e.target.value))}
                 className="rounded border border-slate-700 bg-[#060a10] px-2 py-1 text-slate-100"
               >
-                <option value={2.0}>±2.0 pts</option>
+                <option value={1.5}>±1.5 pts</option>
+                <option value={2.0}>±2.0 pts (Default)</option>
+                <option value={2.5}>±2.5 pts</option>
                 <option value={3.0}>±3.0 pts</option>
                 <option value={4.0}>±4.0 pts</option>
                 <option value={5.0}>±5.0 pts</option>
@@ -445,6 +450,18 @@ function SimulatedLast5MinsInner() {
                 <option value="BOTH">Both</option>
                 <option value="BULL_PUT_ONLY">Bull Put Only</option>
                 <option value="BEAR_CALL_ONLY">Bear Call Only</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-1.5 text-slate-400">
+              Triple-Conflict:
+              <select
+                value={tripleConflictMode}
+                onChange={(e) => setTripleConflictMode(e.target.value as Last5mTripleConflictMode)}
+                className="rounded border border-slate-700 bg-[#060a10] px-2 py-1 text-slate-100"
+              >
+                <option value="STEP_OUT_10PT">Auto +10pt OTM (Option A)</option>
+                <option value="SKIP">Skip (Stand Down)</option>
+                <option value="OFF">Off (Baseline)</option>
               </select>
             </label>
             <label className="inline-flex items-center gap-1.5 text-slate-300">
@@ -558,6 +575,11 @@ function SimulatedLast5MinsInner() {
                   <span className="rounded border border-orange-500/45 bg-orange-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-orange-200">
                     {currentFrame.position.status} · {currentFrame.position.dquote_type}
                   </span>
+                  {currentFrame.position.stepped_out_10pt && (
+                    <span className="rounded border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold uppercase text-amber-300">
+                      +10pt TC Guard
+                    </span>
+                  )}
                   <span className="font-bold text-white">
                     {currentFrame.position.direction.replace("_", " ")} {fmtStrike(currentFrame.position.short_strike)}/
                     {fmtStrike(currentFrame.position.long_strike)}

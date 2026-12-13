@@ -173,7 +173,9 @@ function PrimaryTicketCard({ sig }: { sig: Last5mSignal }) {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="rounded border border-orange-500/45 bg-orange-500/15 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-orange-200">
-            Primary · 10-Wide +5pt OTM (92.1% WR · PF 4.37 · MDD $522)
+            {sig.stepped_out_10pt
+              ? "Primary · 10-Wide +10pt OTM · TRIPLE-CONFLICT GUARD (95.5% WR · PF 6.92)"
+              : `Primary · 10-Wide +${Math.round(sig.otm_cushion_pts)}pt OTM (95.5% WR · PF 6.92 · MDD $600)`}
           </span>
           <span className={`text-xs font-bold ${isPut ? "text-emerald-300" : "text-rose-300"}`}>
             {isPut ? "BULL PUT SPREAD" : "BEAR CALL SPREAD"} {fmtStrike(sig.short_strike)}/{fmtStrike(sig.long_strike)}
@@ -422,10 +424,10 @@ export default function LiveLast5MinsPage() {
           <p className="mt-0.5 text-xs text-slate-400">
             Strictly causal 14:56:00–14:57:59 CST NYSE d-Quote Follow desk:{" "}
             <strong className="text-orange-300">
-              |14:55 Bar| ≥ ±3.0 pts → 10-Wide +5pt OTM Credit Spread (Min $0.20 Cr)
+              |14:55 Bar| ≥ ±2.0 pts → 10-Wide +5pt OTM (Auto +10pt on Triple-Conflict · Min $0.20 Cr)
             </strong>{" "}
             held 4m to 15:00 CST European cash settlement. 5-Yr Parity:{" "}
-            <strong className="text-emerald-300">92.1% WR · PF 4.37 · t = +5.84 · Max DD $522 · 5/5 Green Yrs</strong>.
+            <strong className="text-emerald-300">95.5% WR · PF 6.92 · t = +7.43 · Max DD $600 · 5/5 Green Yrs</strong>.
           </p>
         </div>
 
@@ -584,12 +586,12 @@ export default function LiveLast5MinsPage() {
             )
           )}
 
-          {/* 5-Gate Readiness Checklist */}
+          {/* 6-Gate Readiness Checklist */}
           <section className="rounded-lg border border-slate-800 bg-[#0b111b] p-3.5">
             <h3 className="mb-2.5 text-xs font-bold uppercase tracking-wider text-slate-300">
-              14:56 CST d-Quote Follow Gate Checklist
+              14:56 CST d-Quote Follow Gate Checklist (Option A)
             </h3>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-3 lg:grid-cols-6">
               {data.gates.map((g) => (
                 <div
                   key={g.key}

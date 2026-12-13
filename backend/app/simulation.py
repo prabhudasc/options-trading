@@ -75,6 +75,7 @@ from app.strategy import (
     check_circuit_breakers,
     check_time_blackout_breakers,
     compute_iron_condor_settlement,
+    compute_kaufman_efficiency_ratio,
     compute_position_pnl,
     evaluate_mechanical_exit,
     format_exit_alert_copy,
@@ -83,9 +84,12 @@ from app.strategy import (
     is_fomc_decision_date,
     is_long_option_strategy,
     is_long_otm_regime_allowed,
+    is_month_end_trading_date,
+    is_nfp_friday_date,
     is_panic_volatility,
     is_pos_gex_regime,
     is_sweet_spot_regime,
+    is_thursday_date,
     parse_hhmm_minutes,
     select_credit_spread,
     select_iron_condor,
@@ -2119,6 +2123,8 @@ class LiveAlertReplaySession:
         self._open_contract_quotes: dict[int, float] = {}
         self._open_ic_alerts: dict[int, tuple[LiveAlertRecord, tuple[float, float, float, float]]] = {}
         self._ic_tranches_fired: set[str] = set()
+        self._ic_morning_ref_range: Optional[tuple[float, float]] = None
+        self._ic_open_vix: Optional[float] = None
         self._next_alert_id: int = 1
         self._cooldown_until_epoch: float = 0.0
         self._daily_trades: int = 0
@@ -2251,6 +2257,8 @@ class LiveAlertReplaySession:
             self._open_contract_quotes = {}
             self._open_ic_alerts = {}
             self._ic_tranches_fired = set()
+            self._ic_morning_ref_range = None
+            self._ic_open_vix = None
             self._next_alert_id = 1
             self._cooldown_until_epoch = 0.0
             self._daily_trades = 0
@@ -2554,23 +2562,65 @@ class LiveAlertReplaySession:
             blackout_windows=blackout_windows,
         )
 
-        # Step B1: 0DTE Iron Condor Morning (09:45 CST) + Afternoon (12:45 CST) tranches
+        # Step B1: 0DTE Iron Condor Morning (09:45 CST) + Afternoon (12:45 CST) tranches (G3+ guards)
+        mins_cst = local_cst.hour * 60 + local_cst.minute
+        morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+        afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
+        window_mins = max(1, int(self._settings.ic_entry_window_minutes))
+        if self._ic_open_vix is None and mins_cst >= 8 * 60 + 30 and bar.vix > 0.0:
+            self._ic_open_vix = float(bar.vix)
+        if (
+            self._ic_morning_ref_range is None
+            and morning_min <= mins_cst < (morning_min + window_mins)
+        ):
+            ref_setup = select_iron_condor(
+                chain=bar.chain,
+                spot=bar.spot,
+                ticker=ticker,
+                tranche="MORNING",
+                wing_width=self._settings.ic_wing_width,
+                delta_min=self._settings.ic_morning_delta_min,
+                delta_max=self._settings.ic_morning_delta_max,
+                min_side_credit=self._settings.ic_min_side_credit,
+                min_short_dist_pct=0.0,
+                entry_label=self._settings.ic_morning_entry_cst,
+            )
+            if ref_setup is not None:
+                self._ic_morning_ref_range = (
+                    float(ref_setup.put_short_strike),
+                    float(ref_setup.call_short_strike),
+                )
+
+        ic_calendar_blocked = (
+            is_fomc_decision_date(trade_date_cst)
+            or (self._settings.ic_skip_thursday and is_thursday_date(trade_date_cst))
+            or (self._settings.ic_skip_month_end and is_month_end_trading_date(trade_date_cst))
+        )
         if (
             self.strategy_mode in ("IRON_CONDOR", "BOTH")
             and not is_last_bar
             and not time_cb.active
-            and not is_fomc_decision_date(trade_date_cst)
+            and not ic_calendar_blocked
         ):
-            mins_cst = local_cst.hour * 60 + local_cst.minute
-            morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
-            afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
-            window_mins = max(1, int(self._settings.ic_entry_window_minutes))
             in_morning = "MORNING" not in self._ic_tranches_fired and morning_min <= mins_cst < (
                 morning_min + window_mins
             )
             in_afternoon = "AFTERNOON" not in self._ic_tranches_fired and afternoon_min <= mins_cst < (
                 afternoon_min + window_mins
             )
+            morning_eff = 0.0
+            if in_morning and self._settings.ic_max_morning_eff_ratio > 0.0:
+                m_closes_by_min: dict[int, float] = {}
+                for b_prev in self.dataset.bars[: self.bar_index + 1]:
+                    b_cst = b_prev.timestamp_utc.astimezone(CENTRAL_TZ)
+                    b_m = b_cst.hour * 60 + b_cst.minute
+                    if 8 * 60 + 30 <= b_m <= morning_min:
+                        if not m_closes_by_min:
+                            m_closes_by_min[b_m - 1] = float(b_prev.candle.open)
+                        m_closes_by_min[b_m] = float(b_prev.spot)
+                morning_eff = compute_kaufman_efficiency_ratio(
+                    [m_closes_by_min[k] for k in sorted(m_closes_by_min.keys())]
+                )
             for tranche_name, active, d_min, d_max, entry_lbl in (
                 (
                     "MORNING",
@@ -2589,10 +2639,33 @@ class LiveAlertReplaySession:
             ):
                 if not active:
                     continue
+                if tranche_name == "MORNING":
+                    if self._settings.ic_skip_nfp_morning and is_nfp_friday_date(trade_date_cst):
+                        continue
+                    if (
+                        self._settings.ic_max_morning_eff_ratio > 0.0
+                        and morning_eff > self._settings.ic_max_morning_eff_ratio
+                    ):
+                        continue
+                else:
+                    if (
+                        self._settings.ic_afternoon_skip_morning_breach
+                        and self._ic_morning_ref_range is not None
+                        and (bar.spot <= self._ic_morning_ref_range[0] or bar.spot >= self._ic_morning_ref_range[1])
+                    ):
+                        continue
+                    if (
+                        self._settings.ic_afternoon_max_vix_chg > 0.0
+                        and self._ic_open_vix is not None
+                        and self._ic_open_vix > 0.0
+                        and (bar.vix - self._ic_open_vix) > self._settings.ic_afternoon_max_vix_chg
+                    ):
+                        continue
+                contango_ok = (bar.vix1d < bar.vix) if self._settings.ic_require_contango else True
                 regime_ok = (
-                    (bar.vix1d < bar.vix and bar.vix1d < 26.0)
+                    (contango_ok and bar.vix1d < 26.0)
                     if tranche_name == "MORNING"
-                    else (bar.vix1d < self._settings.long_otm_panic_vix1d_threshold)
+                    else (contango_ok and bar.vix1d < self._settings.long_otm_panic_vix1d_threshold)
                 )
                 if not regime_ok:
                     continue
@@ -2605,6 +2678,9 @@ class LiveAlertReplaySession:
                     delta_min=d_min,
                     delta_max=d_max,
                     min_side_credit=self._settings.ic_min_side_credit,
+                    min_short_dist_pct=(
+                        self._settings.ic_min_short_dist_pct if tranche_name == "MORNING" else 0.0
+                    ),
                     entry_label=entry_lbl,
                 )
                 if setup is None:

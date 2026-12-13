@@ -132,7 +132,7 @@ export default function SimulatedLiveAlertsPage() {
     getLastTradingDayBefore(getTodayCstDate())
   );
   const [selectedResolution, setSelectedResolution] = useState<SimLiveAlertResolution>("5s");
-  const [selectedStrategyMode, setSelectedStrategyMode] = useState<LiveStrategyMode>("BOTH");
+  const [selectedStrategyMode] = useState<LiveStrategyMode>("LONG_OTM");
   const [dataSource, setDataSource] = useState<SimLiveAlertDataSource>("HISTORICAL");
   const [selectedSpeed, setSelectedSpeed] = useState<SimLiveAlertSpeed>("5x");
 
@@ -193,9 +193,6 @@ export default function SimulatedLiveAlertsPage() {
           if (frame.resolution) {
             setSelectedResolution(frame.resolution);
           }
-          if (frame.strategy_mode) {
-            setSelectedStrategyMode(frame.strategy_mode);
-          }
           if (frame.data_source) {
             setDataSource(frame.data_source);
           }
@@ -206,7 +203,7 @@ export default function SimulatedLiveAlertsPage() {
           setCurrentTimestamp(frame.current_timestamp);
           setTelemetry(frame.telemetry);
           setSummary(frame.summary);
-          setAlerts(frame.alerts);
+          setAlerts(frame.alerts.filter((a) => a.strategy !== "IRON_CONDOR"));
 
           if (frame.error_message) {
             setError(frame.error_message);
@@ -527,34 +524,6 @@ export default function SimulatedLiveAlertsPage() {
                   placeholder="SPX"
                   className="font-mono-num w-24 rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1.5 text-xs font-bold uppercase text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                 />
-              </div>
-            </div>
-
-            {/* Strategy Mode Selector */}
-            <div>
-              <label className="mb-1 block text-[10px] font-bold tracking-wider text-slate-400 uppercase">
-                Strategy
-              </label>
-              <div
-                role="group"
-                aria-label="Replay Strategy Mode"
-                className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5"
-              >
-                {SIM_STRATEGY_MODES.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    disabled={isLoading}
-                    onClick={() => setSelectedStrategyMode(opt.value)}
-                    className={`rounded px-2.5 py-1 font-mono-num text-xs font-bold transition-colors ${
-                      selectedStrategyMode === opt.value
-                        ? opt.activeCls
-                        : "text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
               </div>
             </div>
 

@@ -177,11 +177,12 @@ def normalize_live_alert_record(row: LiveAlertRecord) -> ConsolidatedAlertItem:
     if row.conviction_score is not None:
         tags.append(f"Conviction {row.conviction_score}")
 
+    is_ic = row.strategy == "IRON_CONDOR"
     return ConsolidatedAlertItem(
-        uid=f"live_alerts:{row.id}",
-        strategy_id="LIVE_ALERTS",
-        strategy_label="Live Alerts",
-        strategy_href="/live-alerts",
+        uid=f"iron_condor:{row.id}" if is_ic else f"live_alerts:{row.id}",
+        strategy_id="IRON_CONDOR" if is_ic else "LIVE_ALERTS",
+        strategy_label="Iron Condor" if is_ic else "Live Alerts",
+        strategy_href="/iron-condor" if is_ic else "/live-alerts",
         session_date=row.trade_date,
         triggered_at=row.triggered_at,
         triggered_time_cst=_format_cst_time(row.triggered_at),
@@ -1164,6 +1165,7 @@ def build_consolidated_live_alerts(
     # Per-strategy counts (using all today's filtered alerts)
     counts_by_strat: dict[str, int] = {
         "LIVE_ALERTS": 0,
+        "IRON_CONDOR": 0,
         "GAMMA_FLIP": 0,
         "MIDDAY_BUTTERFLY": 0,
         "WALL_BREAK": 0,
@@ -1204,13 +1206,46 @@ def build_consolidated_live_alerts(
         ConsolidatedDeskStatus(
             strategy_id="LIVE_ALERTS",
             label="Live Alerts",
-            window_label="08:30–15:00 CST",
+            window_label="09:05–11:00 CST",
             href="/live-alerts",
             status=la_state,
             status_text=la_text,
             detail=la_detail,
             fired_count=la_fired,
             active_count=la_active,
+        )
+    )
+
+    # Desk 2: Iron Condor (09:45 & 12:45 CST 2-Tranche Cash-Settled)
+    ic_fired = counts_by_strat["IRON_CONDOR"]
+    ic_active = active_by_strat["IRON_CONDOR"]
+    if ic_active > 0:
+        ic_state: ConsolidatedDeskState = "FIRED"
+        ic_text = f"OPEN ({ic_active})"
+        ic_detail = f"{ic_active} open · {ic_fired} total today"
+    elif ic_fired > 0:
+        ic_state = "FIRED"
+        ic_text = f"FIRED ({ic_fired})"
+        ic_detail = f"{ic_fired} settled Iron Condor(s) today"
+    elif live_session_status is not None and live_session_status.active:
+        ic_state = "WAIT" if live_session_status.feed_active else "OFFLINE"
+        ic_text = "SCANNING" if live_session_status.feed_active else "FEED PAUSED"
+        ic_detail = "2-Tranche 10w IC · 09:45 & 12:45 CST"
+    else:
+        ic_state = "CLOSED"
+        ic_text = "SESSION CLOSED"
+        ic_detail = "2-Tranche windows 09:45 & 12:45 CST"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="IRON_CONDOR",
+            label="Iron Condor",
+            window_label="09:45 & 12:45 CST",
+            href="/iron-condor",
+            status=ic_state,
+            status_text=ic_text,
+            detail=ic_detail,
+            fired_count=ic_fired,
+            active_count=ic_active,
         )
     )
 

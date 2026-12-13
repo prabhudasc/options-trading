@@ -51,6 +51,39 @@ class Settings(BaseSettings):
     ic_entry_window_minutes: int = Field(default=4, ge=1, le=30)
     ic_min_side_credit: float = Field(default=0.25, gt=0.0)
     ic_fee_per_leg: float = Field(default=1.30, ge=0.0)
+    # Iron Condor G3+ Robustness Guards (5Y validated: 5/5 green years Limit & Natural, PF 1.60, t=+6.08)
+    ic_skip_thursday: bool = Field(default=True, description="Skip Thursday IC entries (5/5 losing years)")
+    ic_skip_month_end: bool = Field(default=True, description="Skip last trading day of month rebalance flows")
+    ic_skip_nfp_morning: bool = Field(
+        default=True,
+        description="Skip Morning 09:45 IC on 1st Friday of month (US NFP employment release)",
+    )
+    ic_max_morning_eff_ratio: float = Field(
+        default=0.28,
+        ge=0.0,
+        le=1.0,
+        description="Max 08:30-09:45 CST Kaufman Efficiency Ratio for Morning IC (blocks straight-line trend days)",
+    )
+    ic_min_short_dist_pct: float = Field(
+        default=0.40,
+        ge=0.0,
+        le=5.0,
+        description="Min % OTM cushion from spot to nearest short strike on Morning IC (blocks vol-compressed traps)",
+    )
+    ic_afternoon_skip_morning_breach: bool = Field(
+        default=True,
+        description="Skip Afternoon 12:45 IC if spot has already breached Morning 09:45 10-15d short strike",
+    )
+    ic_afternoon_max_vix_chg: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=20.0,
+        description="Max intraday 30-day VIX increase (12:45 - 08:30 CST) allowed for Afternoon IC (0 = disabled)",
+    )
+    ic_require_contango: bool = Field(
+        default=False,
+        description="Optional G4 gate: require VIX1D < VIX contango",
+    )
 
     # Strategy & risk gatekeeper parameters
     spx_spread_width: float = Field(default=5.0, gt=0.0)

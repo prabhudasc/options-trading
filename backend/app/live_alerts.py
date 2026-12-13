@@ -36,6 +36,7 @@ from app.strategy import (
     IntradaySignalSnapshot,
     check_time_blackout_breakers,
     compute_iron_condor_settlement,
+    compute_kaufman_efficiency_ratio,
     evaluate_mechanical_exit,
     format_exit_alert_copy,
     format_iron_condor_alert_copy,
@@ -43,7 +44,10 @@ from app.strategy import (
     is_calm_contango_regime,
     is_fomc_decision_date,
     is_long_otm_regime_allowed,
+    is_month_end_trading_date,
+    is_nfp_friday_date,
     is_panic_volatility,
+    is_thursday_date,
     parse_hhmm_minutes,
     parse_iron_condor_strikes,
     select_iron_condor,
@@ -176,6 +180,9 @@ class LiveAlertEngine:
         self._open_alerts: dict[int, LiveAlertRecord] = {}
         self._open_meta: dict[int, dict[str, Any]] = {}
         self._ic_tranches_fired: set[tuple[str, str, str]] = set()
+        self._ic_morning_closes: dict[tuple[str, str], dict[int, float]] = {}
+        self._ic_morning_ref_range: dict[tuple[str, str], tuple[float, float]] = {}
+        self._ic_open_vix: dict[tuple[str, str], float] = {}
         self._cooldown_until: dict[str, float] = {}
         self._daily_counts: dict[tuple[str, str], int] = {}
         self._consecutive_losses: dict[tuple[str, str], int] = {}
@@ -187,6 +194,51 @@ class LiveAlertEngine:
         self._on_demand_enabled: bool = False
         self._on_demand_task: Optional[asyncio.Task[None]] = None
         self._eod_task: Optional[asyncio.Task[None]] = None
+
+    def get_ic_morning_closes(self, ticker: str, trade_date_cst: str) -> list[float]:
+        """Return ordered 1m closes collected up to 09:45 CST for Kaufman Efficiency Ratio."""
+        key = (ticker.strip().upper(), trade_date_cst)
+        by_min = self._ic_morning_closes.get(key)
+        if by_min:
+            return [by_min[m] for m in sorted(by_min.keys())]
+        # Fallback to candle_store bars for today <= 09:45 CST
+        bars = self._candle_store.get_candles(ticker.strip().upper(), "1m")
+        closes: list[float] = []
+        morning_end = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+        for b in bars:
+            dt_cst = datetime.fromtimestamp(b.time, tz=timezone.utc).astimezone(CENTRAL_TZ)
+            if dt_cst.date().isoformat() != trade_date_cst:
+                continue
+            mins = dt_cst.hour * 60 + dt_cst.minute
+            if 8 * 60 + 30 <= mins <= morning_end:
+                if not closes:
+                    closes.append(float(b.open))
+                closes.append(float(b.close))
+        return closes
+
+    def get_ic_morning_ref_range(self, ticker: str, trade_date_cst: str) -> Optional[tuple[float, float]]:
+        """Return (put_short, call_short) 09:45 10-15d reference range for the afternoon breach guard."""
+        t_upper = ticker.strip().upper()
+        ref = self._ic_morning_ref_range.get((t_upper, trade_date_cst))
+        if ref is not None:
+            return ref
+        for alert in self._open_alerts.values():
+            if (
+                alert.ticker == t_upper
+                and alert.trade_date == trade_date_cst
+                and alert.strategy == "IRON_CONDOR"
+                and self._infer_ic_tranche(alert) == "MORNING"
+            ):
+                strikes = self._open_meta.get(alert.id, {}).get("ic_strikes") or parse_iron_condor_strikes(
+                    alert.contract
+                )
+                if strikes is not None:
+                    return (float(strikes[0]), float(strikes[2]))
+        return None
+
+    def get_ic_open_vix(self, ticker: str, trade_date_cst: str) -> Optional[float]:
+        """Return first recorded 30-day VIX at/after 08:30 CST for the afternoon VIX surge guard."""
+        return self._ic_open_vix.get((ticker.strip().upper(), trade_date_cst))
 
     @property
     def allowed_tickers(self) -> set[str]:
@@ -830,6 +882,37 @@ class LiveAlertEngine:
                 emitted_alert_event = True
 
         # 2a. Scan for 0DTE Iron Condor tranches (09:45 + 12:45 CST) when IRON_CONDOR or BOTH is active
+        if session_active:
+            mins_cst_live = local_cst.hour * 60 + local_cst.minute
+            morning_min_live = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
+            window_mins_live = max(1, int(self._settings.ic_entry_window_minutes))
+            if mins_cst_live >= 8 * 60 + 30 and snapshot.vix > 0.0:
+                self._ic_open_vix.setdefault((t_upper, trade_date_cst), float(snapshot.vix))
+            if 8 * 60 + 30 <= mins_cst_live <= morning_min_live:
+                m_map = self._ic_morning_closes.setdefault((t_upper, trade_date_cst), {})
+                m_map[mins_cst_live] = float(snapshot.spot)
+            if (
+                (t_upper, trade_date_cst) not in self._ic_morning_ref_range
+                and morning_min_live <= mins_cst_live < (morning_min_live + window_mins_live)
+            ):
+                ref_setup = select_iron_condor(
+                    chain=snapshot.chain,
+                    spot=snapshot.spot,
+                    ticker=t_upper,
+                    tranche="MORNING",
+                    wing_width=self._settings.ic_wing_width,
+                    delta_min=self._settings.ic_morning_delta_min,
+                    delta_max=self._settings.ic_morning_delta_max,
+                    min_side_credit=self._settings.ic_min_side_credit,
+                    min_short_dist_pct=0.0,
+                    entry_label=self._settings.ic_morning_entry_cst,
+                )
+                if ref_setup is not None:
+                    self._ic_morning_ref_range[(t_upper, trade_date_cst)] = (
+                        float(ref_setup.put_short_strike),
+                        float(ref_setup.call_short_strike),
+                    )
+
         if session_active and self._strategy_mode in ("IRON_CONDOR", "BOTH"):
             mins_cst = local_cst.hour * 60 + local_cst.minute
             morning_min = parse_hhmm_minutes(self._settings.ic_morning_entry_cst, 585)
@@ -844,7 +927,12 @@ class LiveAlertEngine:
                 (t_upper, trade_date_cst, "AFTERNOON") not in self._ic_tranches_fired
                 and afternoon_min <= mins_cst < (afternoon_min + window_mins)
             )
-            if (in_morning or in_afternoon) and not is_fomc_decision_date(trade_date_cst):
+            calendar_blocked = (
+                is_fomc_decision_date(trade_date_cst)
+                or (self._settings.ic_skip_thursday and is_thursday_date(trade_date_cst))
+                or (self._settings.ic_skip_month_end and is_month_end_trading_date(trade_date_cst))
+            )
+            if (in_morning or in_afternoon) and not calendar_blocked:
                 windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
                 time_cb = check_time_blackout_breakers(
                     timestamp_utc=snap_utc,
@@ -853,6 +941,11 @@ class LiveAlertEngine:
                     force_blackout_reason=snapshot.force_blackout_reason,
                 )
                 if not time_cb.active:
+                    morning_eff = compute_kaufman_efficiency_ratio(
+                        self.get_ic_morning_closes(t_upper, trade_date_cst)
+                    )
+                    morning_ref_range = self.get_ic_morning_ref_range(t_upper, trade_date_cst)
+                    open_vix = self.get_ic_open_vix(t_upper, trade_date_cst)
                     for tranche_name, active, d_min, d_max, entry_lbl in (
                         (
                             "MORNING",
@@ -872,9 +965,31 @@ class LiveAlertEngine:
                         if not active:
                             continue
                         if tranche_name == "MORNING":
-                            regime_ok = snapshot.vix1d < snapshot.vix and snapshot.vix1d < 26.0
+                            if self._settings.ic_skip_nfp_morning and is_nfp_friday_date(trade_date_cst):
+                                continue
+                            if (
+                                self._settings.ic_max_morning_eff_ratio > 0.0
+                                and morning_eff > self._settings.ic_max_morning_eff_ratio
+                            ):
+                                continue
+                            contango_ok = (snapshot.vix1d < snapshot.vix) if self._settings.ic_require_contango else True
+                            regime_ok = contango_ok and snapshot.vix1d < 26.0
                         else:
-                            regime_ok = snapshot.vix1d < self._settings.long_otm_panic_vix1d_threshold
+                            if (
+                                self._settings.ic_afternoon_skip_morning_breach
+                                and morning_ref_range is not None
+                                and (snapshot.spot <= morning_ref_range[0] or snapshot.spot >= morning_ref_range[1])
+                            ):
+                                continue
+                            if (
+                                self._settings.ic_afternoon_max_vix_chg > 0.0
+                                and open_vix is not None
+                                and open_vix > 0.0
+                                and (snapshot.vix - open_vix) > self._settings.ic_afternoon_max_vix_chg
+                            ):
+                                continue
+                            contango_ok = (snapshot.vix1d < snapshot.vix) if self._settings.ic_require_contango else True
+                            regime_ok = contango_ok and snapshot.vix1d < self._settings.long_otm_panic_vix1d_threshold
                         if not regime_ok:
                             continue
 
@@ -887,6 +1002,9 @@ class LiveAlertEngine:
                             delta_min=d_min,
                             delta_max=d_max,
                             min_side_credit=self._settings.ic_min_side_credit,
+                            min_short_dist_pct=(
+                                self._settings.ic_min_short_dist_pct if tranche_name == "MORNING" else 0.0
+                            ),
                             entry_label=entry_lbl,
                         )
                         if setup is None:

@@ -1619,6 +1619,7 @@ export interface GammaFlipSimResponse {
 
 export type ConsolidatedStrategyId =
   | "LIVE_ALERTS"
+  | "IRON_CONDOR"
   | "GAMMA_FLIP"
   | "MIDDAY_BUTTERFLY"
   | "WALL_BREAK"
@@ -2333,6 +2334,7 @@ export interface Last10mBacktestResponse {
 
 export type Last5mDquoteType = "ACCEL" | "REVERSAL" | "FRESH";
 export type Last5mDquoteFilter = "ALL" | "ACCEL" | "REVERSAL" | "FRESH";
+export type Last5mTripleConflictMode = "STEP_OUT_10PT" | "SKIP" | "OFF";
 export type Last5mSignalStatus =
   | "NO_DATA"
   | "WAITING_1455"
@@ -2370,6 +2372,10 @@ export interface Last5mSignal {
   bar55_pts: number | null;
   bar55_threshold_pts: number;
   dquote_type: Last5mDquoteType | null;
+  day_open?: number | null;
+  net_gex?: number | null;
+  triple_conflict?: boolean;
+  stepped_out_10pt?: boolean;
   direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD" | null;
   right: "P" | "C" | null;
   expiration: string | null;
@@ -2425,6 +2431,10 @@ export interface Last5mLiveResponse {
   bar55_threshold_pts: number;
   min_credit_limit: number;
   dquote_type: Last5mDquoteType | null;
+  day_open?: number | null;
+  net_gex?: number | null;
+  triple_conflict?: boolean;
+  triple_conflict_mode?: Last5mTripleConflictMode;
   gates: Last30mGateItem[];
   signal: Last5mSignal;
   triggered_alert: Last5mTriggeredAlert | null;
@@ -2437,6 +2447,8 @@ export interface Last5mSimPositionState {
   entry_spot: number;
   bar55_pts: number;
   dquote_type: Last5mDquoteType;
+  triple_conflict?: boolean;
+  stepped_out_10pt?: boolean;
   direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
   right: "P" | "C";
   short_strike: number;
@@ -2494,9 +2506,13 @@ export interface Last5mSimResponse {
   min_credit_limit: number;
   dquote_filter: Last5mDquoteFilter;
   side_mode: Last10mSideMode;
+  triple_conflict_mode?: Last5mTripleConflictMode;
   skip_month_end: boolean;
   require_contango: boolean;
   is_month_end: boolean;
+  day_open?: number | null;
+  net_gex?: number | null;
+  triple_conflict?: boolean;
   total_frames: number;
   entry_frame_index: number | null;
   triggered: boolean;
@@ -2518,6 +2534,10 @@ export interface Last5mTradeRecord {
   direction: "BULL_PUT_SPREAD" | "BEAR_CALL_SPREAD";
   right: "P" | "C";
   dquote_type: Last5mDquoteType;
+  day_open?: number;
+  net_gex?: number;
+  triple_conflict?: boolean;
+  stepped_out_10pt?: boolean;
   spot_1449: number;
   spot_1454: number;
   spot_1456: number;
@@ -2582,6 +2602,7 @@ export interface Last5mBacktestResponse {
   min_credit_limit: number;
   dquote_filter: Last5mDquoteFilter;
   side_mode: Last10mSideMode;
+  triple_conflict_mode?: Last5mTripleConflictMode;
   skip_month_end: boolean;
   require_contango: boolean;
   summary: Last5mBacktestSummary;
@@ -2589,4 +2610,123 @@ export interface Last5mBacktestResponse {
   monthly: Last30mPeriodPnl[];
   equity_curve: Last30mEquityPoint[];
   trades: Last5mTradeRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Iron Condor Multi-Year Backtest Types
+// ---------------------------------------------------------------------------
+
+export type IronCondorTrancheMode = "BOTH" | "MORNING" | "AFTERNOON";
+export type IronCondorExitMode = "HOLD_TO_CLOSE" | "TP50_SL2X" | "SPOT_TOUCH_TESTED";
+export type IronCondorRegimeFilter = "ALL" | "POS_GEX" | "CONTANGO";
+
+export interface IronCondorLiveReadiness {
+  session_date: string;
+  time_cst: string;
+  ticker: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  is_contango: boolean;
+  morning_eff_ratio: number;
+  vix_change_from_open?: number | null;
+  morning_ref_put_short?: number | null;
+  morning_ref_call_short?: number | null;
+  g3_all_clear: boolean;
+  gates: Last30mGateItem[];
+}
+
+export interface IronCondorTradeRecord {
+  date: string;
+  tranche: "MORNING" | "AFTERNOON";
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_entry: number;
+  settle_spot: number;
+  vix: number;
+  vix1d: number;
+  net_gex: number;
+  is_pos_gex: boolean;
+  is_contango: boolean;
+  eff_ratio?: number;
+  min_short_dist_pct?: number;
+  put_long_strike: number;
+  put_short_strike: number;
+  call_short_strike: number;
+  call_long_strike: number;
+  put_short_delta: number;
+  call_short_delta: number;
+  wing_width: number;
+  credit_limit: number;
+  credit_natural: number;
+  max_risk_contract: number;
+  exit_cost_limit: number;
+  exit_cost_natural: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  is_win: boolean;
+}
+
+export interface IronCondorTrancheStats {
+  trades: number;
+  wins: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  profit_factor: number;
+  t_stat: number;
+}
+
+export interface IronCondorBacktestSummary {
+  total_days_scanned: number;
+  total_trades: number;
+  skipped_days: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_credit_limit: number;
+  avg_credit_natural: number;
+  avg_max_risk_contract: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  profit_factor_natural: number;
+  max_drawdown: number;
+  t_stat: number;
+  green_years: number;
+  total_years: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  morning: IronCondorTrancheStats;
+  afternoon: IronCondorTrancheStats;
+}
+
+export interface IronCondorBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  tranche_mode: IronCondorTrancheMode;
+  wing_width: number;
+  exit_mode: IronCondorExitMode;
+  regime_filter: IronCondorRegimeFilter;
+  skip_fomc: boolean;
+  skip_thursday: boolean;
+  skip_month_end: boolean;
+  skip_nfp_morning: boolean;
+  max_morning_eff_ratio: number;
+  min_short_dist_pct: number;
+  afternoon_skip_morning_breach: boolean;
+  afternoon_max_vix_chg: number;
+  summary: IronCondorBacktestSummary;
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: IronCondorTradeRecord[];
 }

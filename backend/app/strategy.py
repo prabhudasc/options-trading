@@ -6,7 +6,7 @@ import logging
 import re
 from collections import deque
 from dataclasses import dataclass
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Literal, Optional
 from zoneinfo import ZoneInfo
@@ -1093,6 +1093,58 @@ def is_fomc_decision_date(trade_date_iso: str) -> bool:
     return trade_date_iso.strip() in FOMC_DECISION_DATES
 
 
+def is_thursday_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso (YYYY-MM-DD) falls on a Thursday."""
+    try:
+        return datetime.strptime(trade_date_iso.strip()[:10], "%Y-%m-%d").weekday() == 3
+    except ValueError:
+        return False
+
+
+def is_month_end_trading_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso is the last weekday (Mon-Fri) of its calendar month."""
+    try:
+        dt = datetime.strptime(trade_date_iso.strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    nxt = dt + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    return nxt.month != dt.month
+
+
+def is_nfp_friday_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso (YYYY-MM-DD) is the 1st Friday of the month (US NFP)."""
+    try:
+        dt = datetime.strptime(trade_date_iso.strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return dt.weekday() == 4 and 1 <= dt.day <= 7
+
+
+def compute_kaufman_efficiency_ratio(
+    closes: list[float],
+    open_px: Optional[float] = None,
+) -> float:
+    """Compute Kaufman Efficiency Ratio |close[-1]-start| / sum(|diff(close)|) in [0, 1]."""
+    if len(closes) < 2:
+        return 0.0
+    start_px = float(open_px) if open_px is not None else float(closes[0])
+    net_move = abs(float(closes[-1]) - start_px)
+    path_len = sum(abs(float(closes[i]) - float(closes[i - 1])) for i in range(1, len(closes)))
+    if path_len <= 1e-9:
+        return 0.0
+    return round(min(1.0, net_move / path_len), 4)
+
+
+def compute_ic_min_short_dist_pct(spot: float, put_short: float, call_short: float) -> float:
+    """Return distance to nearest IC short strike as % of spot."""
+    if spot <= 0.0:
+        return 0.0
+    min_pts = min(spot - put_short, call_short - spot)
+    return round((min_pts / spot) * 100.0, 4)
+
+
 def parse_hhmm_minutes(hhmm: str, fallback: int) -> int:
     """Parse 'HH:MM' into minutes since midnight."""
     try:
@@ -1137,6 +1189,7 @@ def select_iron_condor(
     delta_max: float = 0.15,
     min_side_credit: float = 0.25,
     max_credit_ratio: float = 0.75,
+    min_short_dist_pct: float = 0.0,
     entry_label: str = "",
 ) -> Optional[IronCondorSetup]:
     """Select the highest-quality nearest-0DTE Iron Condor with fixed defined-risk wings.
@@ -1219,6 +1272,9 @@ def select_iron_condor(
 
     psk, plk, psd, pcr, psp = put_side
     csk, clk, csd, ccr, csp = call_side
+    if min_short_dist_pct > 0.0:
+        if compute_ic_min_short_dist_pct(spot, psk, csk) < min_short_dist_pct:
+            return None
     total_credit_mid = round(pcr + ccr, 2)
     if total_credit_mid >= wing_width * max_credit_ratio:
         return None

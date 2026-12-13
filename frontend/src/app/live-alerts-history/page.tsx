@@ -159,8 +159,23 @@ export default function LiveAlertsHistoryPage() {
         throw new Error(detail);
       }
       const data = body as LiveAlertsHistoryResponse;
-      setAlerts(data.alerts);
-      setSummary(data.summary);
+      const otmOnly = data.alerts.filter((a) => a.strategy !== "IRON_CONDOR");
+      const openCnt = otmOnly.filter((a) => a.status === "OPEN").length;
+      const closedList = otmOnly.filter((a) => a.status === "CLOSED" && a.profit_loss !== null);
+      const winCnt = closedList.filter((a) => (a.profit_loss ?? 0) > 0).length;
+      const lossCnt = closedList.length - winCnt;
+      const netPnl = Number(closedList.reduce((acc, a) => acc + (a.profit_loss ?? 0), 0).toFixed(2));
+      setAlerts(otmOnly);
+      setSummary({
+        total_alerts: otmOnly.length,
+        open_alerts: openCnt,
+        closed_alerts: closedList.length,
+        wins: winCnt,
+        losses: lossCnt,
+        win_rate_pct: closedList.length > 0 ? Number(((winCnt / closedList.length) * 100).toFixed(1)) : 0,
+        net_pnl: netPnl,
+        net_pnl_contract: Number((netPnl * 100).toFixed(2)),
+      });
       if (Array.isArray(data.available_dates)) {
         setAvailableDates(data.available_dates);
       }

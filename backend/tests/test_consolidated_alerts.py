@@ -402,9 +402,10 @@ def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> No
         crowded_flow_fired=cf_fired,
     )
 
-    assert len(res.desks) == 8
+    assert len(res.desks) == 9
     assert [d.strategy_id for d in res.desks] == [
         "LIVE_ALERTS",
+        "IRON_CONDOR",
         "GAMMA_FLIP",
         "MIDDAY_BUTTERFLY",
         "WALL_BREAK",
@@ -426,7 +427,7 @@ def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> No
         "MIDDAY_BUTTERFLY",
         "CROWDED_FLOW",
         "GAMMA_FLIP",
-        "LIVE_ALERTS",
+        "IRON_CONDOR",
         "LIVE_ALERTS",
     ]
 
@@ -461,7 +462,9 @@ def test_build_consolidated_merges_all_seven_desks_with_legs_and_filters() -> No
     ]
     assert mb_item.order_side == "CREDIT"
 
-    ic_item = next(a for a in res.alerts if a.uid == "live_alerts:101")
+    ic_item = next(a for a in res.alerts if a.uid == "iron_condor:101")
+    assert ic_item.strategy_id == "IRON_CONDOR"
+    assert ic_item.strategy_href == "/iron-condor"
     assert [(l.action, l.option_type, l.strike) for l in ic_item.legs] == [
         ("BUY", "PUT", 7605.0),
         ("SELL", "PUT", 7615.0),
@@ -654,7 +657,7 @@ def test_consolidated_live_alerts_rest_endpoint(tmp_path: Path) -> None:
         resp = client.get("/api/consolidated-live-alerts")
         assert resp.status_code == 200
         body = resp.json()
-        assert len(body["desks"]) == 8
+        assert len(body["desks"]) == 9
         assert body["ticker_filter"] == "ALL"
         assert body["spot"] > 0
         assert body["vix"] > 0

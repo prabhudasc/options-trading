@@ -18,6 +18,11 @@ from app.alerts import AlertDispatcher
 from app.config import Settings, get_settings
 from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
+from app.iron_condor import (
+    evaluate_iron_condor_readiness,
+    list_iron_condor_dates,
+    run_iron_condor_backtest,
+)
 from app.last10m import (
     evaluate_last10m_live,
     list_predicted_close_dates,
@@ -147,6 +152,9 @@ from app.models import (
     PredictedCloseHistoryResponse,
     Last5mBacktestRequest,
     Last5mBacktestResponse,
+    IronCondorBacktestRequest,
+    IronCondorBacktestResponse,
+    IronCondorLiveReadiness,
     Last5mLiveResponse,
     Last5mSimRequest,
     Last5mSimResponse,
@@ -997,6 +1005,8 @@ class EngineRuntime:
             if spot_1449 is not None:
                 self._post_moc_1449_spot[base_key] = spot_1449
 
+        day_open = await self._resolve_session_day_open(t_upper, snap_utc, float(snapshot.spot))
+        gex_now = compute_gex_metrics(snapshot.chain, float(snapshot.spot))
         exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
         triggered_cst = dt_cst.strftime("%H:%M:%S CST")
         sig = build_last5m_signal(
@@ -1008,6 +1018,8 @@ class EngineRuntime:
             expiration=exp_s or cst_date_str,
             triggered_time_cst=triggered_cst,
             spot_1449=spot_1449,
+            day_open=day_open,
+            net_gex=float(gex_now.net_gex),
             vix=float(snapshot.vix),
             vix1d=float(snapshot.vix1d),
         )
@@ -2315,11 +2327,18 @@ def create_app(
         snap = rt.latest_snapshots.get(t_upper)
         now_utc = datetime.now(timezone.utc)
         today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        day_open_v = rt._session_day_opens.get((t_upper, today_cst))
+        if day_open_v is None and snap is not None and snap.spot > 0.0:
+            snap_u = snap.timestamp if snap.timestamp.tzinfo is not None else snap.timestamp.replace(tzinfo=timezone.utc)
+            day_open_v = await rt._resolve_session_day_open(t_upper, snap_u, float(snap.spot))
+        st_l5 = rt.latest_states.get(t_upper)
         return evaluate_last5m_live(
             ticker=t_upper,
             latest_snapshot=snap,
             spot_1449=rt._post_moc_1449_spot.get((t_upper, today_cst)),
             spot_1454=rt._last5m_1454_spot.get((t_upper, today_cst)),
+            day_open=day_open_v,
+            net_gex=st_l5.gex.net_gex if st_l5 is not None else None,
             triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
             webhooks_configured=rt.alerts.webhooks_configured,
             now_utc=now_utc,
@@ -2366,6 +2385,66 @@ def create_app(
                 run_last5m_backtest,
                 req,
                 cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/iron-condor/readiness", response_model=IronCondorLiveReadiness)
+    async def get_iron_condor_readiness(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> IronCondorLiveReadiness:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper()
+        now_utc = datetime.now(timezone.utc)
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        raw = rt.latest_snapshots.get(t_upper)
+        state = rt.latest_states.get(t_upper)
+        spot = float(raw.spot) if raw is not None else (float(state.spot) if state is not None else 0.0)
+        vix = float(raw.vix) if raw is not None else (float(state.vix) if state is not None else 0.0)
+        vix1d = float(raw.vix1d) if raw is not None else (float(state.vix1d) if state is not None else 0.0)
+        chain = raw.chain if raw is not None else None
+        closes = rt.live_alerts.get_ic_morning_closes(t_upper, today_cst)
+        morning_ref_range = rt.live_alerts.get_ic_morning_ref_range(t_upper, today_cst)
+        open_vix = rt.live_alerts.get_ic_open_vix(t_upper, today_cst)
+        return evaluate_iron_condor_readiness(
+            now_utc=now_utc,
+            ticker=t_upper,
+            spot=spot,
+            vix=vix,
+            vix1d=vix1d,
+            chain=chain,
+            intraday_closes=closes,
+            settings=rt.settings,
+            morning_ref_range=morning_ref_range,
+            open_vix=open_vix,
+        )
+
+    @app.get("/api/iron-condor/dates")
+    async def get_iron_condor_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper()
+        dates = await asyncio.to_thread(
+            list_iron_condor_dates,
+            rt.settings.resolved_cache_dir,
+            t_upper,
+        )
+        return {
+            "ticker": t_upper,
+            "available_dates": dates,
+            "latest_date": dates[-1] if dates else None,
+            "earliest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/iron-condor/backtest", response_model=IronCondorBacktestResponse)
+    async def post_iron_condor_backtest(req: IronCondorBacktestRequest) -> IronCondorBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_iron_condor_backtest,
+                rt.settings.resolved_cache_dir,
+                req,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2490,11 +2569,17 @@ def create_app(
                 webhooks_configured=rt.alerts.webhooks_configured,
                 now_utc=snap_utc,
             )
+            st_spx = rt.latest_states.get("SPX")
+            l5_day_open = rt._session_day_opens.get(("SPX", today_cst))
+            if l5_day_open is None and snap.spot > 0.0:
+                l5_day_open = await rt._resolve_session_day_open("SPX", snap_utc, float(snap.spot))
             l5_live = evaluate_last5m_live(
                 ticker="SPX",
                 latest_snapshot=snap,
                 spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
                 spot_1454=rt._last5m_1454_spot.get(("SPX", today_cst)),
+                day_open=l5_day_open,
+                net_gex=st_spx.gex.net_gex if st_spx is not None else None,
                 triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
                 webhooks_configured=rt.alerts.webhooks_configured,
                 now_utc=snap_utc,

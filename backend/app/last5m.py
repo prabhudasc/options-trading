@@ -1,11 +1,12 @@
 """Last 5 Mins — Dedicated 14:56 CST d-Quote Follow Credit Spread Live, Simulated & Historical Engine.
 
 Empirical 5-year (2022–2026, 1,203 SPX sessions) discovery:
-- When the 14:55 CST NYSE d-Quote imbalance bar moves >= ±3.0 pts, SPX refuses to snap back 75%–92% of the time
+- When the 14:55 CST NYSE d-Quote imbalance bar moves >= ±2.0 pts, SPX refuses to snap back 75%–95.5% of the time
   across the final 4 minutes (14:56:00 → 15:00:00 CST European cash settlement).
-- Default structure: 10-Wide +5pt OTM Credit Spread (Bull Put after >= +3.0 pt UP d-Quote, Bear Call after
-  <= -3.0 pt DOWN d-Quote, min limit credit >= $0.20, CBOE $0.05 minimum protective-wing ask).
-  5-Year Parity: 152 trades (92.1% WR), +$6,500 Limit / +$5,816 Natural, PF 4.37, t = +5.84, Max DD $522, 5/5 Green Years.
+- Default structure (Option A · Triple-Conflict Guard): 10-Wide +5pt OTM Credit Spread, automatically stepping
+  out to +10pt OTM on Triple-Conflict Short-Gamma Reversals (REVERSAL + Opposes 08:30→14:54 Day Trend + Net GEX < 0,
+  min limit credit >= $0.20, CBOE $0.05 minimum protective-wing ask).
+  5-Year Parity: 200 trades (95.5% WR, 9L), +$9,272 Limit / +$8,447 Natural, PF 6.92, t = +7.43, Max DD $600, 5/5 Green Years.
 - Alternate reference structure shown on Live ticket: 10-Wide OTM0 (floor5/ceil5) — 274 trades (79.9% WR),
   +$11,561 Limit / +$9,998 Natural, PF 1.86, t = +3.90, 5/5 Green Years.
 
@@ -42,6 +43,7 @@ from app.models import (
     Last5mSimResponse,
     Last5mTradeRecord,
     Last5mTriggeredAlert,
+    Last5mTripleConflictMode,
     Last30mDataSource,
     Last30mEquityPoint,
     Last30mGateItem,
@@ -57,6 +59,7 @@ from app.predicted_close import (
     is_month_end_trading_day,
     list_predicted_close_dates,
 )
+from app.quant_engine import compute_gex_metrics
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
@@ -68,14 +71,16 @@ LAST5M_TRIGGER_SECS = 14 * 3600 + 56 * 60 # 14:56:00 CST
 LAST5M_CUTOFF_SECS = 14 * 3600 + 58 * 60  # 14:58:00 CST (2-minute live entry window: 14:56–14:57)
 LAST5M_SIM_START_MINS = 14 * 60 + 45      # 14:45 CST (15-minute closing replay window)
 
-LAST5M_BAR55_THRESHOLD = 3.0
+LAST5M_BAR55_THRESHOLD = 2.0
 LAST5M_DEFAULT_WING_WIDTH = 10.0
 LAST5M_DEFAULT_OTM_CUSHION = 5.0
+LAST5M_TRIPLE_CONFLICT_OTM_CUSHION = 10.0
+LAST5M_DEFAULT_TRIPLE_CONFLICT_MODE: Last5mTripleConflictMode = "STEP_OUT_10PT"
 LAST5M_DEFAULT_MIN_CREDIT = 0.20
 LAST5M_SL_MULT = 3.0
 LAST5M_MOC_CLASSIFY_PTS = 2.5
 
-LAST5M_INDEX_DIRNAME = ".last5m_index_v1"
+LAST5M_INDEX_DIRNAME = ".last5m_index_v2"
 _L5_CACHE_LOCK = threading.Lock()
 _L5_DAY_INDEX_MEM: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
 
@@ -87,6 +92,34 @@ def classify_dquote_type(moc_pre_pts: Optional[float], bar55_pts: float) -> Last
     if moc_pre_pts * bar55_pts > 0.0:
         return "ACCEL"
     return "REVERSAL"
+
+
+def is_triple_conflict_reversal(
+    *,
+    dquote_type: Optional[Last5mDquoteType],
+    bar55_pts: Optional[float],
+    spot_1454: Optional[float],
+    day_open: Optional[float],
+    net_gex: Optional[float],
+) -> bool:
+    """Detect the Triple-Conflict Short-Gamma Reversal trap (strictly causal at 14:56:00).
+
+    True when ALL 3 scale-invariant conditions hold:
+      1. dquote_type == "REVERSAL" (14:55 d-Quote opposes the 14:49→14:54 MOC wave)
+      2. (spot_1454 - day_open) * bar55_pts < 0 (14:55 d-Quote also opposes the 08:30→14:54 full-day trend)
+      3. net_gex < 0 (dealers are Short Gamma and amplify snapbacks back into the dominant trend)
+    """
+    if (
+        dquote_type != "REVERSAL"
+        or bar55_pts is None
+        or spot_1454 is None
+        or day_open is None
+        or day_open <= 0.0
+        or net_gex is None
+    ):
+        return False
+    day_ret = spot_1454 - day_open
+    return (day_ret * bar55_pts < 0.0) and (net_gex < 0.0)
 
 
 def price_last5m_credit_spread(
@@ -226,6 +259,8 @@ def build_last5m_signal(
     expiration: str,
     triggered_time_cst: str,
     spot_1449: Optional[float] = None,
+    day_open: Optional[float] = None,
+    net_gex: Optional[float] = None,
     actual_close: Optional[float] = None,
     wing_width: float = LAST5M_DEFAULT_WING_WIDTH,
     otm_cushion_pts: float = LAST5M_DEFAULT_OTM_CUSHION,
@@ -233,17 +268,27 @@ def build_last5m_signal(
     min_credit_limit: float = LAST5M_DEFAULT_MIN_CREDIT,
     dquote_filter: str = "ALL",
     side_mode: str = "BOTH",
+    triple_conflict_mode: Last5mTripleConflictMode = LAST5M_DEFAULT_TRIPLE_CONFLICT_MODE,
     vix: float = 0.0,
     vix1d: float = 0.0,
     skip_month_end: bool = False,
     require_contango: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> Last5mSignal:
-    """Evaluate 14:56 CST d-Quote Follow trigger (default: |14:55| >= 3.0p -> 10-Wide +5pt OTM Credit Spread)."""
+    """Evaluate 14:56 CST d-Quote Follow trigger (Option A: +5pt OTM, auto +10pt OTM on Triple-Conflict)."""
     t_upper = ticker.strip().upper() or "SPX"
     bar55 = round(spot_1456 - spot_1454, 2)
     moc_pre = round(spot_1454 - spot_1449, 2) if spot_1449 is not None else None
     dq_type = classify_dquote_type(moc_pre, bar55)
+    day_open_r = round(float(day_open), 2) if (day_open is not None and day_open > 0.0) else None
+    net_gex_r = round(float(net_gex), 2) if net_gex is not None else None
+    triple_conflict = is_triple_conflict_reversal(
+        dquote_type=dq_type,
+        bar55_pts=bar55,
+        spot_1454=spot_1454,
+        day_open=day_open_r,
+        net_gex=net_gex_r,
+    )
 
     if skip_month_end and is_month_end_trading_day(session_date):
         return Last5mSignal(
@@ -344,15 +389,49 @@ def build_last5m_signal(
             bar55_pts=bar55,
             bar55_threshold_pts=bar55_threshold,
             dquote_type=dq_type,
+            day_open=day_open_r,
+            net_gex=net_gex_r,
+            triple_conflict=triple_conflict,
             wing_width=wing_width,
             otm_cushion_pts=otm_cushion_pts,
             headline=f"STAND DOWN · d-Quote Type {dq_type} (Filter: {dquote_filter})",
             detail=f"14:55 bar ({bar55:+.2f} pts) classified as {dq_type}; current filter requires {dquote_filter}.",
         )
 
-    # Alternate reference ticket (10-Wide OTM0 floor5/ceil5) whenever Primary is +5pt OTM
+    if triple_conflict and triple_conflict_mode == "SKIP":
+        gex_b = (net_gex_r or 0.0) / 1e9
+        return Last5mSignal(
+            status="NO_SIGNAL",
+            session_date=session_date,
+            spot_1449=round(spot_1449, 2) if spot_1449 is not None else None,
+            spot_1454=round(spot_1454, 2),
+            spot_1456=round(spot_1456, 2),
+            moc_pre_pts=moc_pre,
+            bar55_pts=bar55,
+            bar55_threshold_pts=bar55_threshold,
+            dquote_type=dq_type,
+            day_open=day_open_r,
+            net_gex=net_gex_r,
+            triple_conflict=True,
+            wing_width=wing_width,
+            otm_cushion_pts=otm_cushion_pts,
+            headline="STAND DOWN · Triple-Conflict Short-Gamma Reversal",
+            detail=(
+                f"14:55 REVERSAL ({bar55:+.2f} pts) opposed both the 14:49→14:54 MOC wave and the 08:30→14:54 day trend "
+                f"under Negative GEX ({gex_b:+.1f}B) — skipped by Triple-Conflict Guard."
+            ),
+        )
+
+    effective_otm = (
+        max(otm_cushion_pts, LAST5M_TRIPLE_CONFLICT_OTM_CUSHION)
+        if (triple_conflict and triple_conflict_mode == "STEP_OUT_10PT")
+        else otm_cushion_pts
+    )
+    stepped_out_10pt = bool(triple_conflict and triple_conflict_mode == "STEP_OUT_10PT" and effective_otm > otm_cushion_pts)
+
+    # Alternate reference ticket (10-Wide OTM0 floor5/ceil5) whenever Primary is OTM
     alt_otm0: Optional[Last5mAltSpread] = None
-    if otm_cushion_pts > 0.0:
+    if effective_otm > 0.0:
         alt_pick = price_last5m_credit_spread(
             z_chain_1456,
             is_bull=is_bull,
@@ -388,12 +467,13 @@ def build_last5m_signal(
         expiration=expiration,
         ticker=t_upper,
         wing_width=wing_width,
-        otm_cushion_pts=otm_cushion_pts,
+        otm_cushion_pts=effective_otm,
         min_credit_limit=min_credit_limit,
         fee_per_leg=fee_per_leg,
     )
     if picked is None:
-        cush_lbl = f"+{int(otm_cushion_pts)}pt OTM" if otm_cushion_pts > 0 else "OTM0"
+        cush_lbl = f"+{int(effective_otm)}pt OTM" if effective_otm > 0 else "OTM0"
+        tc_prefix = "Triple-Conflict " if stepped_out_10pt else ""
         return Last5mSignal(
             status="NO_SIGNAL",
             session_date=session_date,
@@ -404,30 +484,46 @@ def build_last5m_signal(
             bar55_pts=bar55,
             bar55_threshold_pts=bar55_threshold,
             dquote_type=dq_type,
+            day_open=day_open_r,
+            net_gex=net_gex_r,
+            triple_conflict=triple_conflict,
+            stepped_out_10pt=stepped_out_10pt,
             wing_width=wing_width,
-            otm_cushion_pts=otm_cushion_pts,
+            otm_cushion_pts=effective_otm,
             alt_otm0_spread=alt_otm0,
-            headline=f"NO SIGNAL · {cush_lbl} Credit Below ${min_credit_limit:.2f} Min",
+            headline=f"NO SIGNAL · {tc_prefix}{cush_lbl} Credit Below ${min_credit_limit:.2f} Min",
             detail=(
-                f"14:55 d-Quote fired ({bar55:+.2f} pts, {dq_type}), but {int(wing_width)}-Wide {cush_lbl} "
-                f"net limit credit was below the ${min_credit_limit:.2f} minimum (low-IV closing auction — skip penny picking)."
+                f"14:55 d-Quote fired ({bar55:+.2f} pts, {dq_type}"
+                + (
+                    f" · Triple-Conflict Neg GEX {(net_gex_r or 0.0)/1e9:+.1f}B → stepped out to {cush_lbl}"
+                    if stepped_out_10pt
+                    else ""
+                )
+                + f"), but {int(wing_width)}-Wide {cush_lbl} net limit credit was below the ${min_credit_limit:.2f} "
+                f"minimum (low-IV closing auction — stand down)."
             ),
         )
 
     strat_lbl = "BULL PUT SPREAD" if is_bull else "BEAR CALL SPREAD"
     wave_lbl = "BUY d-QUOTE WAVE" if is_bull else "SELL d-QUOTE WAVE"
-    cush_lbl = f"+{int(otm_cushion_pts)}pt OTM" if otm_cushion_pts > 0 else "OTM0"
+    cush_lbl = f"+{int(effective_otm)}pt OTM" if effective_otm > 0 else "OTM0"
+    tc_tag = " · +10pt TC GUARD" if stepped_out_10pt else ""
     sig = Last5mSignal(
         status="SIGNAL_FIRED",
         session_date=session_date,
         triggered_time_cst=triggered_time_cst,
         headline=(
             f"FIRE {strat_lbl} · {_fk(picked['short_strike'])}/{_fk(picked['long_strike'])}{picked['right']} "
-            f"@ ${picked['credit_limit']:.2f} ({dq_type})"
+            f"@ ${picked['credit_limit']:.2f} ({dq_type}{tc_tag})"
         ),
         detail=(
-            f"{wave_lbl} ({bar55:+.2f} pts in 14:55 bar · {dq_type}) — Sell {int(wing_width)}-Wide {cush_lbl} "
-            f"{strat_lbl} and hold 4m to 15:00 CST European cash settlement."
+            f"{wave_lbl} ({bar55:+.2f} pts in 14:55 bar · {dq_type}"
+            + (
+                f" · Triple-Conflict Neg GEX {(net_gex_r or 0.0)/1e9:+.1f}B → Auto +10pt OTM Guard"
+                if stepped_out_10pt
+                else ""
+            )
+            + f") — Sell {int(wing_width)}-Wide {cush_lbl} {strat_lbl} and hold 4m to 15:00 CST European cash settlement."
         ),
         spot_1449=round(spot_1449, 2) if spot_1449 is not None else None,
         spot_1454=round(spot_1454, 2),
@@ -436,6 +532,10 @@ def build_last5m_signal(
         bar55_pts=bar55,
         bar55_threshold_pts=bar55_threshold,
         dquote_type=dq_type,
+        day_open=day_open_r,
+        net_gex=net_gex_r,
+        triple_conflict=triple_conflict,
+        stepped_out_10pt=stepped_out_10pt,
         direction=picked["direction"],
         right=picked["right"],
         expiration=expiration,
@@ -484,8 +584,9 @@ def format_last5m_alert_event(
     cush_lbl = f"+{int(sig.otm_cushion_pts)}pt OTM" if sig.otm_cushion_pts > 0 else "OTM0"
     sk_s, lk_s = _fk(sig.short_strike), _fk(sig.long_strike)
     dq_lbl = sig.dquote_type or "d-QUOTE"
+    tc_title_tag = " · +10pt TC GUARD" if sig.stepped_out_10pt else ""
     title = (
-        f"LAST 5M d-QUOTE 14:56 CST ({sig.bar55_pts:+.1f} pts · {dq_lbl}) • "
+        f"LAST 5M d-QUOTE 14:56 CST ({sig.bar55_pts:+.1f} pts · {dq_lbl}{tc_title_tag}) • "
         f"{strat_lbl} {sk_s}/{lk_s}{sig.right} ({int(sig.wing_width)}-Wide {cush_lbl})"
     )
     details: dict[str, Any] = {
@@ -494,6 +595,8 @@ def format_last5m_alert_event(
         "triggered_cst": sig.triggered_time_cst or "14:56:00 CST",
         "direction": sig.direction,
         "dquote_type": dq_lbl,
+        "triple_conflict": sig.triple_conflict,
+        "stepped_out_10pt": sig.stepped_out_10pt,
         "primary_10w": f"{sk_s}/{lk_s}{sig.right} ({int(sig.wing_width)}-Wide {cush_lbl})",
         "bar55_pts": sig.bar55_pts,
         "moc_pre_pts": sig.moc_pre_pts,
@@ -515,9 +618,10 @@ def format_last5m_alert_event(
         ),
     }
     msg_lines = [
-        f"PRIMARY ({cush_lbl} · 92.1% WR · PF 4.37): {sig.order_ticket_text}",
-        f"14:55 NYSE d-Quote Impulse: {sig.bar55_pts:+.2f} pts ({dq_lbl}) "
-        f"({sig.spot_1454 or 0.0:.2f} → {sig.spot_1456 or 0.0:.2f}) • Breakeven {sig.breakeven or 0.0:.2f}"
+        f"PRIMARY ({cush_lbl} · 95.5% WR · PF 6.92): {sig.order_ticket_text}",
+        f"14:55 NYSE d-Quote Impulse: {sig.bar55_pts:+.2f} pts ({dq_lbl}"
+        + (" · Triple-Conflict Guard → +10pt OTM" if sig.stepped_out_10pt else "")
+        + f") ({sig.spot_1454 or 0.0:.2f} → {sig.spot_1456 or 0.0:.2f}) • Breakeven {sig.breakeven or 0.0:.2f}"
         + (f" • 3.0× Catastrophe SL @ ${sig.catastrophe_sl_debit:.2f} mark" if sig.catastrophe_sl_debit is not None else ""),
     ]
     if sig.alt_otm0_spread is not None:
@@ -545,11 +649,14 @@ def evaluate_last5m_live(
     latest_snapshot: Optional[RawMarketSnapshot] = None,
     spot_1449: Optional[float] = None,
     spot_1454: Optional[float] = None,
+    day_open: Optional[float] = None,
+    net_gex: Optional[float] = None,
+    triple_conflict_mode: Last5mTripleConflictMode = LAST5M_DEFAULT_TRIPLE_CONFLICT_MODE,
     triggered_last5m: Optional[Last5mTriggeredAlert] = None,
     webhooks_configured: bool = False,
     now_utc: Optional[datetime] = None,
 ) -> Last5mLiveResponse:
-    """Dedicated Live Last 5 Mins (14:56 CST d-Quote Follow) evaluation."""
+    """Dedicated Live Last 5 Mins (14:56 CST d-Quote Follow · Option A +10pt TC Guard) evaluation."""
     t_upper = ticker.strip().upper() or "SPX"
     ref_utc = now_utc or (
         latest_snapshot.timestamp if latest_snapshot is not None else datetime.now(timezone.utc)
@@ -571,6 +678,10 @@ def evaluate_last5m_live(
     vix1d = round(float(latest_snapshot.vix1d), 2) if latest_snapshot is not None else 0.0
     is_contango = (vix1d < vix) if (vix > 0.0 and vix1d > 0.0) else True
     is_me = is_month_end_trading_day(s_date)
+    day_open_val = round(float(day_open), 2) if (day_open is not None and day_open > 0.0) else None
+    net_gex_val: Optional[float] = round(float(net_gex), 2) if net_gex is not None else None
+    if net_gex_val is None and latest_snapshot is not None and not latest_snapshot.chain.is_empty() and spot > 0.0:
+        net_gex_val = round(float(compute_gex_metrics(latest_snapshot.chain, spot).net_gex), 2)
 
     mins_to_trig = max(0, LAST5M_TRIGGER_MINS - cur_mins) if cur_mins < LAST5M_TRIGGER_MINS else 0
     in_window = LAST5M_TRIGGER_SECS <= cur_secs < LAST5M_CUTOFF_SECS
@@ -581,6 +692,8 @@ def evaluate_last5m_live(
         sig = Last5mSignal(
             status="NO_DATA",
             session_date=s_date,
+            day_open=day_open_val,
+            net_gex=net_gex_val,
             headline="Awaiting live SPX feed",
             detail="Connect live ThetaData feed during US RTH to monitor the 14:55 CST NYSE d-Quote bar.",
         )
@@ -592,16 +705,25 @@ def evaluate_last5m_live(
             spot_1449=spot_1449,
             spot_1454=spot_1454,
             moc_pre_pts=moc_pre,
+            day_open=day_open_val,
+            net_gex=net_gex_val,
             headline=f"PRE-d-QUOTE · Monitoring 14:55 CST NYSE d-Quote Bar (T-{mins_to_trig}m)",
             detail=(
                 "Locks 14:49 MOC anchor and 14:54 close / 14:55 open anchor; triggers at 14:56:00 CST "
-                "if the 14:55 d-Quote candle moves >= ±3.0 pts."
+                "if the 14:55 d-Quote candle moves >= ±2.0 pts (auto +10pt OTM on Triple-Conflict Short-Gamma Reversal)."
             ),
         )
     elif cur_secs < LAST5M_TRIGGER_SECS:
         live_bar55 = round(spot - spot_1454, 2) if spot_1454 is not None else None
         moc_pre = round(spot_1454 - spot_1449, 2) if (spot_1449 is not None and spot_1454 is not None) else None
         dq_t = classify_dquote_type(moc_pre, live_bar55) if live_bar55 is not None else None
+        tc_live = is_triple_conflict_reversal(
+            dquote_type=dq_t,
+            bar55_pts=live_bar55,
+            spot_1454=spot_1454,
+            day_open=day_open_val,
+            net_gex=net_gex_val,
+        )
         sig = Last5mSignal(
             status="WATCHING_DQUOTE",
             session_date=s_date,
@@ -610,14 +732,19 @@ def evaluate_last5m_live(
             moc_pre_pts=moc_pre,
             bar55_pts=live_bar55,
             dquote_type=dq_t,
+            day_open=day_open_val,
+            net_gex=net_gex_val,
+            triple_conflict=tc_live,
             headline=(
-                f"14:55 d-QUOTE LIVE ({live_bar55:+.2f} pts · {dq_t}) — Triggers at 14:56:00 CST"
+                f"14:55 d-QUOTE LIVE ({live_bar55:+.2f} pts · {dq_t}"
+                + (" · +10pt TC GUARD" if (tc_live and triple_conflict_mode == "STEP_OUT_10PT") else "")
+                + ") — Triggers at 14:56:00 CST"
                 if live_bar55 is not None
                 else "WATCHING 14:55 d-QUOTE BAR — Triggers at 14:56:00 CST"
             ),
             detail=(
                 "Waiting for 14:55:59 CST candle close to lock strictly causal 14:56:00 CST entry "
-                "(10-Wide +5pt OTM Credit Spread, min $0.20 credit)."
+                "(10-Wide +5pt OTM, or +10pt OTM on Triple-Conflict Short-Gamma Reversal, min $0.20 credit)."
             ),
         )
     elif cur_secs >= LAST5M_CUTOFF_SECS:
@@ -630,8 +757,10 @@ def evaluate_last5m_live(
             spot_1454=spot_1454,
             moc_pre_pts=moc_pre,
             bar55_pts=bar55_v,
+            day_open=day_open_val,
+            net_gex=net_gex_val,
             headline="14:56–14:58 CST Window Closed — No Alert Fired Today",
-            detail="Hard 14:58:00 CST execution cutoff passed without a qualifying >= ±3.0 pt / >= $0.20 credit spread.",
+            detail="Hard 14:58:00 CST execution cutoff passed without a qualifying >= ±2.0 pt / >= $0.20 credit spread.",
         )
     else:
         if spot_1454 is None:
@@ -639,6 +768,8 @@ def evaluate_last5m_live(
                 status="NO_SIGNAL",
                 session_date=s_date,
                 spot_1449=spot_1449,
+                day_open=day_open_val,
+                net_gex=net_gex_val,
                 headline="STAND DOWN · Missing 14:54/14:55 Anchor Spot",
                 detail="Live feed connected after 14:55 CST without recorded 14:54 close / 14:55 open anchor.",
             )
@@ -653,6 +784,9 @@ def evaluate_last5m_live(
                 expiration=exp_s or s_date,
                 triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
                 spot_1449=spot_1449,
+                day_open=day_open_val,
+                net_gex=net_gex_val,
+                triple_conflict_mode=triple_conflict_mode,
                 vix=vix,
                 vix1d=vix1d,
             )
@@ -662,6 +796,9 @@ def evaluate_last5m_live(
     ref_56 = sig.spot_1456
     bar55_val = sig.bar55_pts
     moc_pre_val = sig.moc_pre_pts
+    eff_day_open = sig.day_open if sig.day_open is not None else day_open_val
+    eff_net_gex = sig.net_gex if sig.net_gex is not None else net_gex_val
+    eff_tc = bool(sig.triple_conflict)
 
     g_clock = Last30mGateItem(
         key="clock",
@@ -712,10 +849,39 @@ def evaluate_last5m_live(
         status="PASS" if sig.dquote_type is not None else "WAIT",
         value=dq_label if moc_pre_val is None else f"{dq_label} (MOC {moc_pre_val:+.1f}p)",
         detail=(
-            "ACCEL (96.6% WR, PF 15.2) = confirms 14:49→14:54 MOC · REVERSAL (86.2% WR) = opposes MOC · FRESH = quiet MOC."
+            "ACCEL (96.6% WR, PF 15.2) = confirms 14:49→14:54 MOC · REVERSAL = opposes MOC · FRESH = quiet MOC."
         ),
     )
-    gates = [g_clock, g_anchor, g_bar55, g_credit, g_type]
+    gex_b_str = f"{(eff_net_gex or 0.0)/1e9:+.1f}B" if eff_net_gex is not None else "—"
+    if cur_mins < LAST5M_BAR55_MINS and sig.status not in ("SIGNAL_FIRED", "SETTLED"):
+        tc_status = "WAIT"
+        tc_val = f"ARMED (GEX {gex_b_str})"
+        tc_detail = "Steps out to +10pt OTM if 14:55 prints a REVERSAL opposing 08:30→14:54 trend under Net GEX < 0."
+    elif eff_tc:
+        if triple_conflict_mode == "SKIP":
+            tc_status = "FAIL"
+            tc_val = f"BLOCKED ({gex_b_str})"
+            tc_detail = "Triple-Conflict Short-Gamma Reversal (opposes MOC + day trend under Neg GEX) — standing down."
+        elif triple_conflict_mode == "STEP_OUT_10PT":
+            tc_status = "PASS"
+            tc_val = f"STEP +10pt ({gex_b_str})"
+            tc_detail = "Triple-Conflict detected (REV + opposes day trend + Neg GEX) → auto stepped out to +10pt OTM."
+        else:
+            tc_status = "PASS"
+            tc_val = f"TC (OFF · {gex_b_str})"
+            tc_detail = "Triple-Conflict detected, but guard is OFF."
+    else:
+        tc_status = "PASS"
+        tc_val = f"CLEAR (+5pt · {gex_b_str})"
+        tc_detail = "No Triple-Conflict Short-Gamma Reversal — standard +5pt OTM cushion applies."
+    g_tc = Last30mGateItem(
+        key="triple_conflict",
+        label="Triple-Conflict Guard (Opt A)",
+        status=tc_status,
+        value=tc_val,
+        detail=tc_detail,
+    )
+    gates = [g_clock, g_anchor, g_bar55, g_credit, g_type, g_tc]
 
     if sig.status in ("SIGNAL_FIRED", "SETTLED"):
         readiness: Last30mReadinessState = "ACTIONABLE"
@@ -751,6 +917,10 @@ def evaluate_last5m_live(
         bar55_threshold_pts=LAST5M_BAR55_THRESHOLD,
         min_credit_limit=LAST5M_DEFAULT_MIN_CREDIT,
         dquote_type=sig.dquote_type,
+        day_open=eff_day_open,
+        net_gex=eff_net_gex,
+        triple_conflict=eff_tc,
+        triple_conflict_mode=triple_conflict_mode,
         gates=gates,
         signal=sig,
         triggered_alert=triggered_last5m if (triggered_last5m and triggered_last5m.session_date == s_date) else None,
@@ -795,6 +965,7 @@ def simulate_last5m_day(
     if bars_df.is_empty():
         raise LookupError(f"Empty bars file for {t_upper} {d_str}.")
 
+    day_open_0830 = round(float(bars_df.select(pl.col("open").first()).item()), 2)
     sim_bars: list[tuple[int, int, str, dict[str, Any]]] = []
     for r in bars_df.iter_rows(named=True):
         ep = int(r["bar_epoch"])
@@ -821,6 +992,8 @@ def simulate_last5m_day(
     moc_pre_locked: Optional[float] = None
     bar55_locked: Optional[float] = None
     dq_type_locked: Optional[Last5mDquoteType] = None
+    net_gex_1456: Optional[float] = None
+    triple_conflict_locked: bool = False
 
     pos_info: Optional[dict[str, Any]] = None
     entry_idx: Optional[int] = None
@@ -878,6 +1051,17 @@ def simulate_last5m_day(
 
             c_ep_entry = ep if ep in z_by_ep else c_ep
             exp_e, z_ch_e = z_by_ep[c_ep_entry] if c_ep_entry is not None else (d_str, {"C": {}, "P": {}})
+            if c_ep_entry is not None and not ch_sub.is_empty():
+                ch_entry_df = ch_sub.filter(pl.col("bar_epoch") == c_ep_entry)
+                if not ch_entry_df.is_empty():
+                    net_gex_1456 = round(float(compute_gex_metrics(ch_entry_df, spot_1456).net_gex), 2)
+            triple_conflict_locked = is_triple_conflict_reversal(
+                dquote_type=dq_type_locked,
+                bar55_pts=bar55_locked,
+                spot_1454=spot_1454,
+                day_open=day_open_0830,
+                net_gex=net_gex_1456,
+            )
             frame_sig = build_last5m_signal(
                 session_date=d_str,
                 ticker=t_upper,
@@ -887,12 +1071,15 @@ def simulate_last5m_day(
                 expiration=exp_e or d_str,
                 triggered_time_cst="14:56:00 CST",
                 spot_1449=spot_1449,
+                day_open=day_open_0830,
+                net_gex=net_gex_1456,
                 wing_width=req.wing_width,
                 otm_cushion_pts=req.otm_cushion_pts,
                 bar55_threshold=req.bar55_threshold_pts,
                 min_credit_limit=req.min_credit_limit,
                 dquote_filter=req.dquote_filter,
                 side_mode=req.side_mode,
+                triple_conflict_mode=req.triple_conflict_mode,
                 vix=vix_v,
                 vix1d=vix1d_v,
                 skip_month_end=req.skip_month_end,
@@ -901,21 +1088,26 @@ def simulate_last5m_day(
             )
             # Re-evaluate using exact bar55_locked (s55_close - s54_close) to match 5-yr backtest 1:1
             if abs(prev_bar55_close - spot_1456) > 0.001:
+                eff_s54 = round(spot_1456 - bar55_locked, 2)
+                eff_day_open = round(eff_s54 - (spot_1454 - day_open_0830), 2)
                 frame_sig = build_last5m_signal(
                     session_date=d_str,
                     ticker=t_upper,
-                    spot_1454=round(spot_1456 - bar55_locked, 2),
+                    spot_1454=eff_s54,
                     spot_1456=spot_1456,
                     z_chain_1456=z_ch_e,
                     expiration=exp_e or d_str,
                     triggered_time_cst="14:56:00 CST",
                     spot_1449=round(spot_1456 - bar55_locked - moc_pre_locked, 2) if moc_pre_locked is not None else None,
+                    day_open=eff_day_open,
+                    net_gex=net_gex_1456,
                     wing_width=req.wing_width,
                     otm_cushion_pts=req.otm_cushion_pts,
                     bar55_threshold=req.bar55_threshold_pts,
                     min_credit_limit=req.min_credit_limit,
                     dquote_filter=req.dquote_filter,
                     side_mode=req.side_mode,
+                    triple_conflict_mode=req.triple_conflict_mode,
                     vix=vix_v,
                     vix1d=vix1d_v,
                     skip_month_end=req.skip_month_end,
@@ -923,7 +1115,7 @@ def simulate_last5m_day(
                     fee_per_leg=req.fee_per_leg,
                 )
                 frame_sig = frame_sig.model_copy(
-                    update={"spot_1449": spot_1449, "spot_1454": spot_1454, "spot_1456": spot_1456}
+                    update={"spot_1449": spot_1449, "spot_1454": spot_1454, "spot_1456": spot_1456, "day_open": day_open_0830}
                 )
 
             if pos_info is None and frame_sig.status == "SIGNAL_FIRED":
@@ -942,6 +1134,8 @@ def simulate_last5m_day(
                     "catastrophe_sl_debit": frame_sig.catastrophe_sl_debit,
                     "order_ticket_text": frame_sig.order_ticket_text,
                     "dquote_type": dq_type_locked or "FRESH",
+                    "triple_conflict": bool(frame_sig.triple_conflict),
+                    "stepped_out_10pt": bool(frame_sig.stepped_out_10pt),
                 }
                 entry_idx = idx
                 entry_time = "14:56:00 CST"
@@ -971,6 +1165,8 @@ def simulate_last5m_day(
                     entry_spot=entry_spot,
                     bar55_pts=bar55_locked or 0.0,
                     dquote_type=pos_info["dquote_type"],
+                    triple_conflict=bool(pos_info.get("triple_conflict", False)),
+                    stepped_out_10pt=bool(pos_info.get("stepped_out_10pt", False)),
                     direction=pos_info["direction"],
                     right=pos_info["right"],
                     short_strike=pos_info["short_strike"],
@@ -1013,6 +1209,8 @@ def simulate_last5m_day(
                     entry_spot=entry_spot,
                     bar55_pts=bar55_locked or 0.0,
                     dquote_type=pos_info["dquote_type"],
+                    triple_conflict=bool(pos_info.get("triple_conflict", False)),
+                    stepped_out_10pt=bool(pos_info.get("stepped_out_10pt", False)),
                     direction=pos_info["direction"],
                     right=pos_info["right"],
                     short_strike=pos_info["short_strike"],
@@ -1075,7 +1273,30 @@ def simulate_last5m_day(
                 label=f"Credit ≥ ${req.min_credit_limit:.2f}",
                 status="PASS" if pos_info is not None else ("WAIT" if m < LAST5M_TRIGGER_MINS else "FAIL"),
                 value=f"${pos_info['credit_limit']:.2f}" if pos_info is not None else "—",
-                detail=f"{int(req.wing_width)}w +{int(req.otm_cushion_pts)}pt OTM" if req.otm_cushion_pts > 0 else f"{int(req.wing_width)}w OTM0",
+                detail=(
+                    f"{int(req.wing_width)}w +{int(pos_info['otm_cushion_pts'])}pt OTM"
+                    if (pos_info is not None and pos_info["otm_cushion_pts"] > 0)
+                    else (f"{int(req.wing_width)}w +{int(req.otm_cushion_pts)}pt OTM" if req.otm_cushion_pts > 0 else f"{int(req.wing_width)}w OTM0")
+                ),
+            ),
+            Last30mGateItem(
+                key="triple_conflict",
+                label="Triple-Conflict Guard",
+                status=(
+                    "WAIT"
+                    if m < LAST5M_TRIGGER_MINS
+                    else ("FAIL" if (triple_conflict_locked and req.triple_conflict_mode == "SKIP") else "PASS")
+                ),
+                value=(
+                    "—"
+                    if m < LAST5M_TRIGGER_MINS
+                    else (
+                        "STEP +10pt"
+                        if (triple_conflict_locked and req.triple_conflict_mode == "STEP_OUT_10PT")
+                        else ("SKIPPED" if (triple_conflict_locked and req.triple_conflict_mode == "SKIP") else "CLEAR")
+                    )
+                ),
+                detail=f"Mode: {req.triple_conflict_mode}" + (f" · NetGEX {net_gex_1456/1e9:+.1f}B" if net_gex_1456 is not None else ""),
             ),
         ]
 
@@ -1112,9 +1333,13 @@ def simulate_last5m_day(
         min_credit_limit=req.min_credit_limit,
         dquote_filter=req.dquote_filter,
         side_mode=req.side_mode,
+        triple_conflict_mode=req.triple_conflict_mode,
         skip_month_end=req.skip_month_end,
         require_contango=req.require_contango,
         is_month_end=is_me,
+        day_open=day_open_0830,
+        net_gex=net_gex_1456,
+        triple_conflict=triple_conflict_locked,
         total_frames=len(frames),
         entry_frame_index=entry_idx,
         triggered=pos_info is not None,
@@ -1156,6 +1381,7 @@ def _extract_last5m_day_record(ticker: str, ds: str, cache_dir: Path) -> Optiona
     if last_m < 897 or 889 not in by_m or 894 not in by_m or 895 not in by_m or 896 not in by_m:
         return None
 
+    day_open_0830 = round(float(bars.select(pl.col("open").first()).item()), 2)
     spot_1449 = round(float(by_m[889][1].get("open", by_m[889][1]["close"])), 2)
     spot_1454 = round(float(by_m[894][1]["close"]), 2)
     _, r55 = by_m[895]
@@ -1167,9 +1393,12 @@ def _extract_last5m_day_record(ticker: str, ds: str, cache_dir: Path) -> Optiona
     if ch.is_empty():
         return None
     exp_s, z_ch = _extract_0dte_chain_dict(ch)
+    gex_1456 = compute_gex_metrics(ch, spot_1456)
     return {
         "date": ds,
         "expiration": exp_s or ds,
+        "day_open": day_open_0830,
+        "net_gex": round(float(gex_1456.net_gex), 2),
         "spot_1449": spot_1449,
         "spot_1454": spot_1454,
         "spot_1455_close": spot_1455_close,
@@ -1186,7 +1415,7 @@ def _load_last5m_index(ticker: str, cache_dir: Path) -> list[dict[str, Any]]:
     """Build or load versioned pickle index of 14:56 d-Quote snapshots across all cached SPX dates."""
     t_upper = ticker.strip().upper() or "SPX"
     idx_dir = cache_dir / LAST5M_INDEX_DIRNAME
-    bundle = idx_dir / f"{t_upper}_last5m_v1.pkl"
+    bundle = idx_dir / f"{t_upper}_last5m_v2.pkl"
     cache_key = f"{cache_dir.resolve()}::{t_upper}"
 
     with _L5_CACHE_LOCK:
@@ -1195,7 +1424,7 @@ def _load_last5m_index(ticker: str, cache_dir: Path) -> list[dict[str, Any]]:
     if not cached and bundle.exists():
         try:
             raw = pickle.loads(bundle.read_bytes())
-            if isinstance(raw, dict) and raw.get("v") == 1 and isinstance(raw.get("days"), dict):
+            if isinstance(raw, dict) and raw.get("v") == 2 and isinstance(raw.get("days"), dict):
                 cached = raw["days"]
         except Exception:
             cached = {}
@@ -1234,7 +1463,7 @@ def _load_last5m_index(ticker: str, cache_dir: Path) -> list[dict[str, Any]]:
         try:
             idx_dir.mkdir(parents=True, exist_ok=True)
             tmp_p = idx_dir / f".{t_upper}_last5m_{threading.get_ident()}.tmp"
-            tmp_p.write_bytes(pickle.dumps({"v": 1, "days": cached}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_p.write_bytes(pickle.dumps({"v": 2, "days": cached}, protocol=pickle.HIGHEST_PROTOCOL))
             tmp_p.replace(bundle)
         except Exception:
             pass
@@ -1291,6 +1520,7 @@ def run_last5m_backtest(
             min_credit_limit=req.min_credit_limit,
             dquote_filter=req.dquote_filter,
             side_mode=req.side_mode,
+            triple_conflict_mode=req.triple_conflict_mode,
             skip_month_end=req.skip_month_end,
             require_contango=req.require_contango,
             summary=Last5mBacktestSummary(),
@@ -1343,6 +1573,26 @@ def run_last5m_backtest(
         if req.side_mode == "BEAR_CALL_ONLY" and is_bull:
             continue
 
+        day_open_v = float(d.get("day_open", 0.0))
+        net_gex_v = float(d.get("net_gex", 0.0))
+        triple_conflict = is_triple_conflict_reversal(
+            dquote_type=dq_type,
+            bar55_pts=bar55,
+            spot_1454=s54,
+            day_open=day_open_v if day_open_v > 0.0 else None,
+            net_gex=net_gex_v if "net_gex" in d else None,
+        )
+        if triple_conflict and req.triple_conflict_mode == "SKIP":
+            continue
+        eff_otm = (
+            max(req.otm_cushion_pts, LAST5M_TRIPLE_CONFLICT_OTM_CUSHION)
+            if (triple_conflict and req.triple_conflict_mode == "STEP_OUT_10PT")
+            else req.otm_cushion_pts
+        )
+        stepped_out_10pt = bool(
+            triple_conflict and req.triple_conflict_mode == "STEP_OUT_10PT" and eff_otm > req.otm_cushion_pts
+        )
+
         picked = price_last5m_credit_spread(
             d["z_chain"],
             is_bull=is_bull,
@@ -1350,7 +1600,7 @@ def run_last5m_backtest(
             expiration=d["expiration"],
             ticker=t_upper,
             wing_width=req.wing_width,
-            otm_cushion_pts=req.otm_cushion_pts,
+            otm_cushion_pts=eff_otm,
             min_credit_limit=req.min_credit_limit,
             fee_per_leg=req.fee_per_leg,
         )
@@ -1391,6 +1641,10 @@ def run_last5m_backtest(
                 direction=picked["direction"],
                 right=picked["right"],
                 dquote_type=dq_type,
+                day_open=round(day_open_v, 2),
+                net_gex=round(net_gex_v, 2),
+                triple_conflict=triple_conflict,
+                stepped_out_10pt=stepped_out_10pt,
                 spot_1449=s49,
                 spot_1454=s54,
                 spot_1456=s56,
@@ -1493,6 +1747,7 @@ def run_last5m_backtest(
         min_credit_limit=req.min_credit_limit,
         dquote_filter=req.dquote_filter,
         side_mode=req.side_mode,
+        triple_conflict_mode=req.triple_conflict_mode,
         skip_month_end=req.skip_month_end,
         require_contango=req.require_contango,
         summary=summary,
