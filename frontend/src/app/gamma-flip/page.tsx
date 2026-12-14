@@ -198,6 +198,9 @@ export default function LiveGammaFlipPage() {
       require_fresh_flip: String(config.requireFreshFlip),
       require_strong_close: String(config.requireStrongClose),
       require_wall_room: String(config.requireWallRoom),
+      skip_fomc: String(config.skipFomc),
+      require_active_open: String(config.requireActiveOpen),
+      require_pos_gex_iv_guard: String(config.requirePosGexIvGuard),
       use_saved_cap: "false",
     });
     if (config.maxEntryAsk != null) {

@@ -1300,6 +1300,9 @@ export interface GammaFlipConfig {
   require_fresh_flip: boolean;
   require_strong_close: boolean;
   require_wall_room: boolean;
+  skip_fomc?: boolean;
+  require_active_open?: boolean;
+  require_pos_gex_iv_guard?: boolean;
   auto_alert_enabled: boolean;
 }
 
@@ -1404,6 +1407,11 @@ export interface GammaFlipLiveResponse {
   close_strength: number;
   wall_room_pts: number;
   wall_room_em_ratio: number;
+  opening_range_pts?: number;
+  opening_range_em_ratio?: number;
+  atm_iv_to_vix?: number;
+  is_fomc_day?: boolean;
+  pos_gex_iv_stood_down?: boolean;
   prior_crosses_before_window: number;
   dist_to_gflip_pts: number;
   pre_armed: boolean;
@@ -1521,6 +1529,9 @@ export interface GammaFlipBacktestResponse {
   require_fresh_flip: boolean;
   require_strong_close: boolean;
   require_wall_room: boolean;
+  skip_fomc?: boolean;
+  require_active_open?: boolean;
+  require_pos_gex_iv_guard?: boolean;
   fill_delay_minutes: number;
   summary: GammaFlipBacktestSummary;
   yearly: Last30mPeriodPnl[];
@@ -1576,6 +1587,11 @@ export interface GammaFlipSimFrame {
   atr14: number;
   mom5: number;
   bar_body: number;
+  opening_range_pts?: number;
+  opening_range_em_ratio?: number;
+  atm_iv_to_vix?: number;
+  is_fomc_day?: boolean;
+  pos_gex_iv_stood_down?: boolean;
   cross_direction: GammaFlipDirection | null;
   gates: Last30mGateItem[];
   recommendation: GammaFlipCandidate | null;
@@ -1600,6 +1616,9 @@ export interface GammaFlipSimResponse {
   require_fresh_flip: boolean;
   require_strong_close: boolean;
   require_wall_room: boolean;
+  skip_fomc?: boolean;
+  require_active_open?: boolean;
+  require_pos_gex_iv_guard?: boolean;
   fill_delay_minutes: number;
   total_frames: number;
   entry_frame_index: number | null;
@@ -2112,6 +2131,8 @@ export interface CrowdedFlowBacktestResponse {
   start_date: string;
   end_date: string;
   cached_days_count: number;
+  spx_sessions_in_range?: number;
+  missing_dates_in_range?: number;
   available_start_date: string | null;
   available_end_date: string | null;
   ofi_threshold: number;

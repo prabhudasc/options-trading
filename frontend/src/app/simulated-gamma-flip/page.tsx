@@ -185,6 +185,9 @@ export default function SimulatedGammaFlipPage() {
             require_fresh_flip: config.requireFreshFlip,
             require_strong_close: config.requireStrongClose,
             require_wall_room: config.requireWallRoom,
+            skip_fomc: config.skipFomc,
+            require_active_open: config.requireActiveOpen,
+            require_pos_gex_iv_guard: config.requirePosGexIvGuard,
             fill_delay_minutes: config.fillDelayMinutes,
           }),
         });
@@ -492,11 +495,44 @@ export default function SimulatedGammaFlipPage() {
           </span>
         </div>
 
-        {/* Row 3: Sniper Pack Guard Pills */}
+        {/* Row 3: Sniper Pack v2 Guard Pills */}
         <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2">
           <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
-            Sniper Pack Guards
+            Sniper Pack v2 Guards
           </span>
+          <button
+            type="button"
+            onClick={() => updateConfig({ skipFomc: !config.skipFomc })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.skipFomc
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Skip FOMC
+          </button>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireActiveOpen: !config.requireActiveOpen })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireActiveOpen
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Active Open (≥0.50 EM)
+          </button>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requirePosGexIvGuard: !config.requirePosGexIvGuard })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requirePosGexIvGuard
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Pos-GEX IV Guard (≤1.35×)
+          </button>
           <button
             type="button"
             onClick={() => updateConfig({ requireFreshFlip: !config.requireFreshFlip })}

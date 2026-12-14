@@ -10,10 +10,13 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
+    compute_atm_iv_to_vix,
     compute_close_strength,
+    compute_opening_range_width,
     compute_wall_room,
     detect_gamma_flip_cross,
     evaluate_scalp_exit_step,
+    is_pos_gex_iv_crush_blocked,
     load_gamma_flip_config,
     pick_gamma_flip_option,
     run_gamma_flip_backtest,
@@ -37,6 +40,8 @@ def _make_chain_for_spot(
     exp: str = "2026-12-07",
     ask_45d: float = 12.0,
     spread_width: float = 0.40,
+    option_iv: float = 0.19,
+    positive_net_gex: bool = False,
     override_call_bid: float | None = None,
     override_strike: float | None = None,
 ) -> pl.DataFrame:
@@ -49,13 +54,13 @@ def _make_chain_for_spot(
     half = spread_width / 2.0
 
     for k in strikes:
-        c_oi = 25000 if k >= gamma_flip_target else 500
+        c_oi = (45000 if positive_net_gex else 25000) if k >= gamma_flip_target else 500
         # Concentrate peak Call Wall +30 pts above Gamma Flip & Put Wall -30 pts below so Wall Room >= 0.35 EM passes cleanly
         if abs(k - (gamma_flip_target + 30.0)) <= 2.6:
-            c_oi = 60000
-        p_oi = 25000 if k < gamma_flip_target else 500
+            c_oi = 90000 if positive_net_gex else 60000
+        p_oi = (12000 if positive_net_gex else 25000) if k < gamma_flip_target else 500
         if abs(k - (gamma_flip_target - 30.0)) <= 2.6:
-            p_oi = 60000
+            p_oi = 30000 if positive_net_gex else 60000
 
         c_delta = max(0.05, min(0.95, 0.50 - (k - spot) * 0.012))
         p_delta = -max(0.05, min(0.95, 0.50 + (k - spot) * 0.012))
@@ -80,7 +85,7 @@ def _make_chain_for_spot(
                 "mid": c_mid,
                 "delta": round(c_delta, 4),
                 "gamma": 0.015,
-                "iv": 0.19,
+                "iv": option_iv,
                 "open_interest": c_oi,
             }
         )
@@ -94,7 +99,7 @@ def _make_chain_for_spot(
                 "mid": p_mid,
                 "delta": round(p_delta, 4),
                 "gamma": 0.015,
-                "iv": 0.19,
+                "iv": option_iv,
                 "open_interest": p_oi,
             }
         )
@@ -107,6 +112,9 @@ def _write_synthetic_day_cache(
     date_str: str = "2026-12-07",
     vix: float = 19.5,
     ask_45d: float = 12.0,
+    option_iv: float = 0.19,
+    positive_net_gex: bool = False,
+    sleepy_open: bool = False,
     scenario: str = "TRAIL_WIN",  # "TRAIL_WIN" | "STOP_LOSS" | "TIME_STOP"
 ) -> None:
     """Create a 90-minute synthetic 1m Parquet session with a clean upward Gamma-Flip cross at 09:00 CST."""
@@ -114,7 +122,8 @@ def _write_synthetic_day_cache(
     day_dir.mkdir(parents=True, exist_ok=True)
 
     # Start 08:30 CST = 14:30 UTC (CST = UTC-6)
-    start_dt = datetime(2026, 12, 7, 14, 30, 0, tzinfo=timezone.utc)
+    y_i, m_i, d_i = (int(x) for x in date_str.split("-"))
+    start_dt = datetime(y_i, m_i, d_i, 14, 30, 0, tzinfo=timezone.utc)
     gflip = 6005.0
     bar_rows: list[dict] = []
     chain_frames: list[pl.DataFrame] = []
@@ -123,10 +132,17 @@ def _write_synthetic_day_cache(
         ep = int((start_dt + timedelta(minutes=i)).timestamp())
         override_bid: float | None = None
         if i < 25:
-            o = 5997.0 + (i % 3) * 0.4
-            c = 5997.5 + (i % 2) * 0.4
-            h = max(o, c) + 0.8
-            l = min(o, c) - 0.8
+            if not sleepy_open and i == 3:
+                # Active morning dip (~18 pts below 6002 = ~0.72 EM >= 0.50 EM) before stabilizing below Gamma Flip
+                o = 5995.0
+                c = 5996.0
+                h = 5998.0
+                l = 5984.0
+            else:
+                o = 5997.0 + (i % 3) * 0.4
+                c = 5997.5 + (i % 2) * 0.4
+                h = max(o, c) + 0.8
+                l = min(o, c) - 0.8
         elif i < 30:
             step = i - 25
             o = 5998.0 + step * 1.1
@@ -182,6 +198,8 @@ def _write_synthetic_day_cache(
             gamma_flip_target=gflip,
             exp=date_str,
             ask_45d=ask_45d,
+            option_iv=option_iv,
+            positive_net_gex=positive_net_gex,
             override_call_bid=override_bid,
             override_strike=None,
         ).with_columns(pl.lit(ep).alias("bar_epoch"))
@@ -250,6 +268,26 @@ def test_sniper_pack_entry_guards_unit() -> None:
     assert pts_ok == 25.0 and em_ok >= 0.35
     pts_col, em_col = compute_wall_room(spot=6000.0, call_wall=6005.0, put_wall=5975.0, expected_move=30.0, right="C")
     assert pts_col == 5.0 and em_col < 0.35
+
+    # Sniper Pack v2: Active Opening Range & Pos-GEX IV-Crush helpers
+    or_w = compute_opening_range_width(
+        [
+            {"mins": 510, "high": 6010.0, "low": 5992.0},
+            {"mins": 530, "high": 6006.0, "low": 5998.0},
+            {"mins": 535, "high": 6050.0, "low": 5950.0},  # >= 08:55 excluded!
+        ],
+        start_mins=535,
+    )
+    assert or_w == 18.0
+    z_iv = {
+        "C": {6000.0: (11.5, 12.0, 11.75, 0.50, 0.015, 0.30)},
+        "P": {6000.0: (11.5, 12.0, 11.75, -0.50, 0.015, 0.28)},
+    }
+    iv_ratio = compute_atm_iv_to_vix(z_iv, spot=6001.0, vix=20.0)
+    assert iv_ratio == 1.45  # 29.0 / 20.0
+    assert is_pos_gex_iv_crush_blocked(net_gex=5_000_000_000.0, atm_iv_to_vix=iv_ratio) is True
+    assert is_pos_gex_iv_crush_blocked(net_gex=-5_000_000_000.0, atm_iv_to_vix=iv_ratio) is False
+    assert is_pos_gex_iv_crush_blocked(net_gex=5_000_000_000.0, atm_iv_to_vix=1.20) is False
 
 
 def test_evaluate_scalp_exit_step_all_rules() -> None:
@@ -334,13 +372,12 @@ def test_pick_gamma_flip_option_bracket_cap_and_liquidity() -> None:
 
 def test_backtest_and_simulation_exact_scalp_parity(tmp_path: Path) -> None:
     # Test all 3 exit paths (TRAILING_STOP, STOP_LOSS, TIME_STOP) for 100% Backtest == Simulation parity!
-    for idx, (d_str, scen, exp_reason) in enumerate(
-        [
-            ("2026-12-07", "TRAIL_WIN", "TRAILING_STOP"),
-            ("2026-12-08", "STOP_LOSS", "STOP_LOSS"),
-            ("2026-12-09", "TIME_STOP", "TIME_STOP"),
-        ]
-    ):
+    # Note: 2026-12-09 is a scheduled FOMC day (tested separately below), so use non-FOMC dates here.
+    for d_str, scen in [
+        ("2026-12-07", "TRAIL_WIN"),
+        ("2026-12-08", "STOP_LOSS"),
+        ("2026-12-10", "TIME_STOP"),
+    ]:
         _write_synthetic_day_cache(tmp_path, date_str=d_str, vix=19.5, ask_45d=12.0, scenario=scen)
 
     bt = run_gamma_flip_backtest(
@@ -356,7 +393,7 @@ def test_backtest_and_simulation_exact_scalp_parity(tmp_path: Path) -> None:
     for d_str, exp_reason in [
         ("2026-12-07", "TRAILING_STOP"),
         ("2026-12-08", "STOP_LOSS"),
-        ("2026-12-09", "TIME_STOP"),
+        ("2026-12-10", "TIME_STOP"),
     ]:
         tr = by_date[d_str]
         assert tr.exit_reason == exp_reason
@@ -371,6 +408,43 @@ def test_backtest_and_simulation_exact_scalp_parity(tmp_path: Path) -> None:
         assert sim.final_natural_pnl == tr.natural_pnl
         assert sim.final_limit_pnl == tr.limit_pnl
         assert sim.exit_frame_index is not None
+
+
+def test_sniper_pack_v2_guards_block_fomc_sleepy_open_and_pos_gex_iv_crush(tmp_path: Path) -> None:
+    # 1. FOMC day (2026-12-09) blocked by skip_fomc=True
+    _write_synthetic_day_cache(tmp_path, date_str="2026-12-09", vix=19.5, ask_45d=12.0, scenario="TRAIL_WIN")
+    # 2. Sleepy open (OR < 0.50 EM) blocked by require_active_open=True
+    _write_synthetic_day_cache(tmp_path, date_str="2026-12-11", vix=19.5, ask_45d=12.0, sleepy_open=True, scenario="TRAIL_WIN")
+    # 3. Positive GEX + Overpriced 0DTE ATM IV (0.30 * 100 / 19.5 = 1.54x > 1.35x) blocked by require_pos_gex_iv_guard=True
+    _write_synthetic_day_cache(
+        tmp_path, date_str="2026-12-14", vix=19.5, ask_45d=12.0, option_iv=0.30, positive_net_gex=True, scenario="TRAIL_WIN"
+    )
+    # 4. Clean day (Pos GEX + Fair IV 0.19/19.5 = 0.97x) passes all Sniper Pack v2 guards
+    _write_synthetic_day_cache(
+        tmp_path, date_str="2026-12-15", vix=19.5, ask_45d=12.0, option_iv=0.19, positive_net_gex=True, scenario="TRAIL_WIN"
+    )
+    # 5. Short Gamma (Net GEX <= 0) + High IV (0.30/19.5 = 1.54x) MUST STILL PASS (Q2 pays off!)
+    _write_synthetic_day_cache(
+        tmp_path, date_str="2026-12-16", vix=19.5, ask_45d=12.0, option_iv=0.30, positive_net_gex=False, scenario="TRAIL_WIN"
+    )
+
+    bt_v2 = run_gamma_flip_backtest(GammaFlipBacktestRequest(), tmp_path)
+    assert sorted(t.date for t in bt_v2.trades) == ["2026-12-15", "2026-12-16"]
+
+    # Verify Simulation matches Backtest 1:1 on all 3 blocked days AND both passing days!
+    for blocked_d in ("2026-12-09", "2026-12-11", "2026-12-14"):
+        sim_blk = simulate_gamma_flip_day(GammaFlipSimRequest(date=blocked_d), live_ticks_dir=tmp_path, cache_dir=tmp_path)
+        assert sim_blk.triggered is False
+    for pass_d in ("2026-12-15", "2026-12-16"):
+        sim_ok = simulate_gamma_flip_day(GammaFlipSimRequest(date=pass_d), live_ticks_dir=tmp_path, cache_dir=tmp_path)
+        assert sim_ok.triggered is True
+
+    # Turning off all 3 Sniper Pack v2 guards allows all 5 days to fire
+    bt_v1 = run_gamma_flip_backtest(
+        GammaFlipBacktestRequest(skip_fomc=False, require_active_open=False, require_pos_gex_iv_guard=False),
+        tmp_path,
+    )
+    assert len(bt_v1.trades) == 5
 
 
 @pytest.mark.asyncio
@@ -406,12 +480,12 @@ async def test_config_persistence_and_live_scalp_entry_plus_exit_alerts(tmp_path
             window_start_cst="08:55", window_end_cst="11:00", min_vix=16.0, max_entry_ask=15.0
         )
 
-        # Warm up 20 bars below Gamma Flip 6005, then cross up cleanly at 09:01 CST (15:01 UTC)
+        # Warm up 20 bars below Gamma Flip 6005 (including active OR >= 0.50 EM), then cross up at 09:01 CST
         start_dt = datetime(2026, 12, 7, 14, 40, 0, tzinfo=timezone.utc)
         gflip = 6005.0
         for i in range(20):
             ts = start_dt + timedelta(minutes=i)
-            spot = 5998.0 + (i * 0.25 if i < 16 else (i - 15) * 1.1)
+            spot = 5985.0 if i == 2 else (5998.0 + (i * 0.25 if i < 16 else (i - 15) * 1.1))
             snap = RawMarketSnapshot(
                 timestamp=ts,
                 ticker="SPX",
@@ -423,7 +497,7 @@ async def test_config_persistence_and_live_scalp_entry_plus_exit_alerts(tmp_path
             )
             await runtime._evaluate_gamma_flip_auto_alert(snap, ts)
 
-        # Impulse bar crossing above 6005 at 09:01 CST
+        # Impulse bar crossing above 6005 during 09:01 CST (15:01 UTC)
         cross_ts = datetime(2026, 12, 7, 15, 1, 0, tzinfo=timezone.utc)
         await runtime._evaluate_gamma_flip_auto_alert(
             RawMarketSnapshot(
@@ -448,6 +522,24 @@ async def test_config_persistence_and_live_scalp_entry_plus_exit_alerts(tmp_path
                 source="THETADATA",
             ),
             cross_ts + timedelta(seconds=30),
+        )
+
+        # Completed-Bar Parity Fix: mid-minute spike at 09:01:30 MUST NOT fire before the 09:01 bar seals!
+        assert runtime._gamma_flip_fired_by_date.get("2026-12-07") is None
+
+        # Next minute opens at 09:02:00 CST (15:02:00 UTC) -> seals completed 09:01 bar -> fires entry alert cleanly!
+        seal_ts = cross_ts + timedelta(minutes=1)
+        await runtime._evaluate_gamma_flip_auto_alert(
+            RawMarketSnapshot(
+                timestamp=seal_ts,
+                ticker="SPX",
+                spot=6011.5,
+                vix=19.5,
+                vix1d=17.0,
+                chain=_make_chain_for_spot(6011.5, gamma_flip_target=gflip, ask_45d=12.0),
+                source="THETADATA",
+            ),
+            seal_ts,
         )
 
         fired = runtime._gamma_flip_fired_by_date.get("2026-12-07")

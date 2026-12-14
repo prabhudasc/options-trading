@@ -41,6 +41,9 @@ const MOCK_GF_CONFIG = {
   require_fresh_flip: true,
   require_strong_close: true,
   require_wall_room: true,
+  skip_fomc: true,
+  require_active_open: true,
+  require_pos_gex_iv_guard: true,
   auto_alert_enabled: true,
 };
 
@@ -479,7 +482,7 @@ describe("GammaFlipCoreScalpSuite", () => {
     const stored = JSON.parse(window.localStorage.getItem(GAMMA_FLIP_STORAGE_KEY) || "{}");
     expect(stored.maxEntryAsk).toBe(15);
 
-    // Toggle Sniper Pack Fresh Flip pill -> syncs require_fresh_flip=false to backend config
+    // Toggle Sniper Pack v2 pills -> syncs require_fresh_flip=false & require_pos_gex_iv_guard=false to backend config
     fireEvent.click(screen.getByRole("button", { name: /Fresh Flip \(0 Pre-08:55 Crosses\)/i }));
     await waitFor(() => {
       const postCalls = fetchMock.mock.calls.filter(
@@ -487,6 +490,15 @@ describe("GammaFlipCoreScalpSuite", () => {
       );
       const lastBody = JSON.parse(String(postCalls[postCalls.length - 1]?.[1]?.body));
       expect(lastBody.require_fresh_flip).toBe(false);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Pos-GEX IV Guard \(≤1\.35×\)/i }));
+    await waitFor(() => {
+      const postCalls = fetchMock.mock.calls.filter(
+        ([u, init]) => String(u).includes("/api/gamma-flip/config") && init?.method === "POST"
+      );
+      const lastBody = JSON.parse(String(postCalls[postCalls.length - 1]?.[1]?.body));
+      expect(lastBody.require_pos_gex_iv_guard).toBe(false);
     });
   });
 

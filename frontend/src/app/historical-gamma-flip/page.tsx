@@ -109,6 +109,9 @@ export default function HistoricalGammaFlipPage() {
             require_fresh_flip: config.requireFreshFlip,
             require_strong_close: config.requireStrongClose,
             require_wall_room: config.requireWallRoom,
+            skip_fomc: config.skipFomc,
+            require_active_open: config.requireActiveOpen,
+            require_pos_gex_iv_guard: config.requirePosGexIvGuard,
             fill_delay_minutes: config.fillDelayMinutes,
           }),
         });

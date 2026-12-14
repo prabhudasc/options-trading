@@ -384,3 +384,49 @@ def test_simulate_backtest_and_rest_endpoints_on_synthetic_cache(tmp_path: Path)
         r_bt = client.post("/api/crowded-flow/backtest", json={})
         assert r_bt.status_code == 200
         assert r_bt.json()["summary"]["total_trades"] == 1
+
+
+def test_backtest_date_range_filtering_and_cache_coverage_counts(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    _seed_synthetic_day_cache(cache_dir, "2026-10-15")
+    _seed_synthetic_day_cache(cache_dir, "2026-11-18")
+
+    # Seed one SPX 1m session WITHOUT OPRA micro cache to verify missing_dates_in_range
+    uncached_dir = cache_dir / "SPX_2026-11-10_1m"
+    uncached_dir.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame([{"bar_epoch": 1, "close": 7400.0}]).write_parquet(uncached_dir / "bars.parquet")
+    pl.DataFrame([{"bar_epoch": 1, "strike": 7400.0}]).write_parquet(uncached_dir / "chains.parquet")
+
+    # Full range: 2 OPRA cached, 3 SPX sessions total -> 1 missing
+    bt_all = run_crowded_flow_backtest(CrowdedFlowBacktestRequest(), cache_dir=cache_dir)
+    assert bt_all.cached_days_count == 2
+    assert bt_all.spx_sessions_in_range == 3
+    assert bt_all.missing_dates_in_range == 1
+    assert bt_all.summary.total_trades == 2
+    assert [m.period for m in bt_all.monthly] == ["2026-10", "2026-11"]
+
+    # Scoped to Nov 2026 only -> 1 OPRA cached, 2 SPX sessions, 1 missing
+    bt_nov = run_crowded_flow_backtest(
+        CrowdedFlowBacktestRequest(start_date="2026-11-01", end_date="2026-11-30"),
+        cache_dir=cache_dir,
+    )
+    assert bt_nov.start_date == "2026-11-01"
+    assert bt_nov.end_date == "2026-11-30"
+    assert bt_nov.summary.total_days_scanned == 1
+    assert bt_nov.spx_sessions_in_range == 2
+    assert bt_nov.missing_dates_in_range == 1
+    assert bt_nov.summary.total_trades == 1
+    assert [m.period for m in bt_nov.monthly] == ["2026-11"]
+
+    # Empty OPRA gap range (Nov 01..Nov 15) -> 0 OPRA cached, 1 SPX session missing
+    bt_gap = run_crowded_flow_backtest(
+        CrowdedFlowBacktestRequest(start_date="2026-11-01", end_date="2026-11-15"),
+        cache_dir=cache_dir,
+    )
+    assert bt_gap.start_date == "2026-11-01"
+    assert bt_gap.end_date == "2026-11-15"
+    assert bt_gap.summary.total_trades == 0
+    assert bt_gap.spx_sessions_in_range == 1
+    assert bt_gap.missing_dates_in_range == 1
+    assert bt_gap.monthly == []
+

@@ -1432,15 +1432,27 @@ def run_crowded_flow_backtest(
 ) -> CrowdedFlowBacktestResponse:
     """Fast multi-day backtest across all cached .crowded_flow_index_v1 sessions (includes Placebo FOLLOW benchmark)."""
     t_upper = req.ticker.strip().upper() or "SPX"
-    cached_desc, _ = list_crowded_flow_dates(t_upper, cache_dir)
+    cached_desc, all_spx_desc = list_crowded_flow_dates(t_upper, cache_dir)
     cached_asc = sorted(cached_desc)
+    all_spx_asc = sorted(all_spx_desc)
+    cached_set = set(cached_asc)
     if not cached_asc:
         today_s = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        eff_start = req.start_date or (all_spx_asc[0] if all_spx_asc else today_s)
+        eff_end = req.end_date or (all_spx_asc[-1] if all_spx_asc else today_s)
+        spx_in_range = [
+            d
+            for d in all_spx_asc
+            if (req.start_date is None or d >= req.start_date)
+            and (req.end_date is None or d <= req.end_date)
+        ]
         return CrowdedFlowBacktestResponse(
             ticker=t_upper,
-            start_date=req.start_date or today_s,
-            end_date=req.end_date or today_s,
+            start_date=eff_start,
+            end_date=eff_end,
             cached_days_count=0,
+            spx_sessions_in_range=len(spx_in_range),
+            missing_dates_in_range=len(spx_in_range),
             ofi_threshold=req.ofi_threshold,
             otm_distance_pts=req.otm_distance_pts,
             wing_width=req.wing_width,
@@ -1452,12 +1464,16 @@ def run_crowded_flow_backtest(
         )
 
     avail_start, avail_end = cached_asc[0], cached_asc[-1]
+    eff_start = req.start_date or avail_start
+    eff_end = req.end_date or avail_end
     target_dates = [
         d
         for d in cached_asc
         if (req.start_date is None or d >= req.start_date)
         and (req.end_date is None or d <= req.end_date)
     ]
+    spx_in_range = [d for d in all_spx_asc if eff_start <= d <= eff_end]
+    missing_in_range = sum(1 for d in spx_in_range if d not in cached_set)
     win_start = _parse_hhmm_mins(req.window_start_cst, CROWDED_FLOW_WINDOW_START_MINS)
     win_end = _parse_hhmm_mins(req.window_end_cst, CROWDED_FLOW_WINDOW_END_MINS)
 
@@ -1656,9 +1672,11 @@ def run_crowded_flow_backtest(
 
     return CrowdedFlowBacktestResponse(
         ticker=t_upper,
-        start_date=target_dates[0] if target_dates else avail_start,
-        end_date=target_dates[-1] if target_dates else avail_end,
+        start_date=req.start_date or (target_dates[0] if target_dates else avail_start),
+        end_date=req.end_date or (target_dates[-1] if target_dates else avail_end),
         cached_days_count=len(cached_asc),
+        spx_sessions_in_range=len(spx_in_range),
+        missing_dates_in_range=missing_in_range,
         available_start_date=avail_start,
         available_end_date=avail_end,
         ofi_threshold=req.ofi_threshold,

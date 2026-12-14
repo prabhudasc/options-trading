@@ -1594,7 +1594,7 @@ class EngineRuntime:
         except Exception:
             win_start_m, win_end_m = 535, 660
 
-        if cur_mins < win_start_m or cur_mins > win_end_m:
+        if cur_mins < win_start_m or cur_mins > win_end_m + 1:
             return
 
         live_res = await asyncio.to_thread(
@@ -1616,6 +1616,9 @@ class EngineRuntime:
             require_fresh_flip=cfg.require_fresh_flip,
             require_strong_close=cfg.require_strong_close,
             require_wall_room=cfg.require_wall_room,
+            skip_fomc=cfg.skip_fomc,
+            require_active_open=cfg.require_active_open,
+            require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
@@ -2161,6 +2164,9 @@ def create_app(
         require_fresh_flip: Optional[bool] = Query(default=None),
         require_strong_close: Optional[bool] = Query(default=None),
         require_wall_room: Optional[bool] = Query(default=None),
+        skip_fomc: Optional[bool] = Query(default=None),
+        require_active_open: Optional[bool] = Query(default=None),
+        require_pos_gex_iv_guard: Optional[bool] = Query(default=None),
     ) -> GammaFlipLiveResponse:
         rt: EngineRuntime = app.state.runtime
         cfg = rt._gamma_flip_config
@@ -2188,6 +2194,11 @@ def create_app(
             require_fresh_flip=cfg.require_fresh_flip if require_fresh_flip is None else require_fresh_flip,
             require_strong_close=cfg.require_strong_close if require_strong_close is None else require_strong_close,
             require_wall_room=cfg.require_wall_room if require_wall_room is None else require_wall_room,
+            skip_fomc=cfg.skip_fomc if skip_fomc is None else skip_fomc,
+            require_active_open=cfg.require_active_open if require_active_open is None else require_active_open,
+            require_pos_gex_iv_guard=(
+                cfg.require_pos_gex_iv_guard if require_pos_gex_iv_guard is None else require_pos_gex_iv_guard
+            ),
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
         triggered = rt._gamma_flip_fired_by_date.get(res.session_date)
@@ -2759,6 +2770,9 @@ def create_app(
                     require_fresh_flip=cfg.require_fresh_flip,
                     require_strong_close=cfg.require_strong_close,
                     require_wall_room=cfg.require_wall_room,
+                    skip_fomc=cfg.skip_fomc,
+                    require_active_open=cfg.require_active_open,
+                    require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
                     auto_alert_enabled=cfg.auto_alert_enabled,
                 ),
                 return_exceptions=True,

@@ -1420,6 +1420,9 @@ class GammaFlipConfig(BaseModel):
     require_fresh_flip: bool = True
     require_strong_close: bool = True
     require_wall_room: bool = True
+    skip_fomc: bool = True
+    require_active_open: bool = True
+    require_pos_gex_iv_guard: bool = True
     auto_alert_enabled: bool = True
 
 
@@ -1524,6 +1527,11 @@ class GammaFlipLiveResponse(BaseModel):
     close_strength: float = 0.0
     wall_room_pts: float = 0.0
     wall_room_em_ratio: float = 0.0
+    opening_range_pts: float = 0.0
+    opening_range_em_ratio: float = 0.0
+    atm_iv_to_vix: float = 0.0
+    is_fomc_day: bool = False
+    pos_gex_iv_stood_down: bool = False
     prior_crosses_before_window: int = 0
     dist_to_gflip_pts: float = 0.0
     pre_armed: bool = False
@@ -1554,6 +1562,9 @@ class GammaFlipBacktestRequest(BaseModel):
     require_fresh_flip: bool = True
     require_strong_close: bool = True
     require_wall_room: bool = True
+    skip_fomc: bool = True
+    require_active_open: bool = True
+    require_pos_gex_iv_guard: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1661,6 +1672,9 @@ class GammaFlipBacktestResponse(BaseModel):
     require_fresh_flip: bool = True
     require_strong_close: bool = True
     require_wall_room: bool = True
+    skip_fomc: bool = True
+    require_active_open: bool = True
+    require_pos_gex_iv_guard: bool = True
     fill_delay_minutes: int
     summary: GammaFlipBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1686,6 +1700,9 @@ class GammaFlipSimRequest(BaseModel):
     require_fresh_flip: bool = True
     require_strong_close: bool = True
     require_wall_room: bool = True
+    skip_fomc: bool = True
+    require_active_open: bool = True
+    require_pos_gex_iv_guard: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1736,6 +1753,11 @@ class GammaFlipSimFrame(BaseModel):
     atr14: float
     mom5: float
     bar_body: float
+    opening_range_pts: float = 0.0
+    opening_range_em_ratio: float = 0.0
+    atm_iv_to_vix: float = 0.0
+    is_fomc_day: bool = False
+    pos_gex_iv_stood_down: bool = False
     cross_direction: Optional[GammaFlipDirection] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[GammaFlipCandidate] = None
@@ -1760,6 +1782,9 @@ class GammaFlipSimResponse(BaseModel):
     require_fresh_flip: bool = True
     require_strong_close: bool = True
     require_wall_room: bool = True
+    skip_fomc: bool = True
+    require_active_open: bool = True
+    require_pos_gex_iv_guard: bool = True
     fill_delay_minutes: int
     total_frames: int
     entry_frame_index: Optional[int] = None
@@ -2329,6 +2354,8 @@ class CrowdedFlowBacktestResponse(BaseModel):
     start_date: str
     end_date: str
     cached_days_count: int = 0
+    spx_sessions_in_range: int = 0
+    missing_dates_in_range: int = 0
     available_start_date: Optional[str] = None
     available_end_date: Optional[str] = None
     ofi_threshold: float

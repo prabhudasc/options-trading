@@ -23,6 +23,9 @@ export interface GammaFlipUiConfig {
   requireFreshFlip: boolean;
   requireStrongClose: boolean;
   requireWallRoom: boolean;
+  skipFomc: boolean;
+  requireActiveOpen: boolean;
+  requirePosGexIvGuard: boolean;
   autoAlertEnabled: boolean;
   fillDelayMinutes: number;
 }
@@ -40,11 +43,14 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   requireFreshFlip: true,
   requireStrongClose: true,
   requireWallRoom: true,
+  skipFomc: true,
+  requireActiveOpen: true,
+  requirePosGexIvGuard: true,
   autoAlertEnabled: true,
   fillDelayMinutes: 0,
 };
 
-export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v2";
+export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v3";
 
 export const GAMMA_FLIP_WINDOWS = [
   {
@@ -104,6 +110,9 @@ function toApiConfig(cfg: GammaFlipUiConfig): ApiGammaFlipConfig {
     require_fresh_flip: cfg.requireFreshFlip,
     require_strong_close: cfg.requireStrongClose,
     require_wall_room: cfg.requireWallRoom,
+    skip_fomc: cfg.skipFomc,
+    require_active_open: cfg.requireActiveOpen,
+    require_pos_gex_iv_guard: cfg.requirePosGexIvGuard,
     auto_alert_enabled: cfg.autoAlertEnabled,
   };
 }
@@ -126,6 +135,11 @@ function fromApiConfig(api: ApiGammaFlipConfig, prevFillDelay = 0): GammaFlipUiC
       typeof api.require_strong_close === "boolean" ? api.require_strong_close : true,
     requireWallRoom:
       typeof api.require_wall_room === "boolean" ? api.require_wall_room : true,
+    skipFomc: typeof api.skip_fomc === "boolean" ? api.skip_fomc : true,
+    requireActiveOpen:
+      typeof api.require_active_open === "boolean" ? api.require_active_open : true,
+    requirePosGexIvGuard:
+      typeof api.require_pos_gex_iv_guard === "boolean" ? api.require_pos_gex_iv_guard : true,
     autoAlertEnabled:
       typeof api.auto_alert_enabled === "boolean" ? api.auto_alert_enabled : true,
     fillDelayMinutes: prevFillDelay,
@@ -187,6 +201,18 @@ function readStoredConfig(): GammaFlipUiConfig {
         typeof parsed.requireWallRoom === "boolean"
           ? parsed.requireWallRoom
           : DEFAULT_GAMMA_FLIP_CONFIG.requireWallRoom,
+      skipFomc:
+        typeof parsed.skipFomc === "boolean"
+          ? parsed.skipFomc
+          : DEFAULT_GAMMA_FLIP_CONFIG.skipFomc,
+      requireActiveOpen:
+        typeof parsed.requireActiveOpen === "boolean"
+          ? parsed.requireActiveOpen
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireActiveOpen,
+      requirePosGexIvGuard:
+        typeof parsed.requirePosGexIvGuard === "boolean"
+          ? parsed.requirePosGexIvGuard
+          : DEFAULT_GAMMA_FLIP_CONFIG.requirePosGexIvGuard,
       autoAlertEnabled:
         typeof parsed.autoAlertEnabled === "boolean"
           ? parsed.autoAlertEnabled
@@ -477,11 +503,44 @@ export function GammaFlipControlsBar({
         )}
       </div>
 
-      {/* Row 3: Sniper Pack Toggleable Pitfall-Avoidance Guard Pills (Default ALL ON) */}
+      {/* Row 3: Sniper Pack v2 Toggleable Pitfall-Avoidance Guard Pills (Default ALL ON) */}
       <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2">
         <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
-          Sniper Pack Guards
+          Sniper Pack v2 Guards
         </span>
+        <button
+          type="button"
+          onClick={() => onChange({ skipFomc: !config.skipFomc })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipFomc
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip FOMC
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ requireActiveOpen: !config.requireActiveOpen })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireActiveOpen
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Active Open (≥0.50 EM)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ requirePosGexIvGuard: !config.requirePosGexIvGuard })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requirePosGexIvGuard
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Pos-GEX IV Guard (≤1.35×)
+        </button>
         <button
           type="button"
           onClick={() => onChange({ requireFreshFlip: !config.requireFreshFlip })}
