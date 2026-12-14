@@ -17,6 +17,7 @@ import {
 import {
   NAV_SECTIONS,
   isNavHrefActive,
+  isSectionActiveNowCst,
   type NavBadgeKey,
   type NavItem,
   type NavItemTone,
@@ -154,21 +155,30 @@ export function SidebarNav({
     total: 0,
   });
   const [inPredictedCloseWindow, setInPredictedCloseWindow] = useState(false);
+  const [cstClock, setCstClock] = useState<{ mins: number; isWeekday: boolean }>({
+    mins: -1,
+    isWeekday: false,
+  });
 
   useEffect(() => {
     const checkWindow = () => {
       try {
         const parts = new Intl.DateTimeFormat("en-US", {
           timeZone: "America/Chicago",
+          weekday: "short",
           hour: "2-digit",
           minute: "2-digit",
           hour12: false,
         }).formatToParts(new Date());
+        const wd = parts.find((p) => p.type === "weekday")?.value ?? "";
+        const isWeekday = wd !== "Sat" && wd !== "Sun";
         const h = Number(parts.find((p) => p.type === "hour")?.value ?? 0);
         const m = Number(parts.find((p) => p.type === "minute")?.value ?? 0);
         const mins = h * 60 + m;
-        setInPredictedCloseWindow(mins >= 14 * 60 + 45 && mins < 15 * 60);
+        setCstClock({ mins, isWeekday });
+        setInPredictedCloseWindow(isWeekday && mins >= 14 * 60 + 45 && mins < 15 * 60);
       } catch {
+        setCstClock({ mins: -1, isWeekday: false });
         setInPredictedCloseWindow(false);
       }
     };
@@ -432,10 +442,19 @@ export function SidebarNav({
             const hasActive = section.items.some((item) => isNavHrefActive(pathname, item.href));
             const isCollapsible = Boolean(section.collapsible) && !isCompact;
             const isOpen = isCollapsible ? Boolean(openGroups[section.id]) : true;
+            const isLiveWindowNow = isSectionActiveNowCst(section, cstClock.mins, cstClock.isWeekday);
             const SectionIcon = section.icon;
 
             return (
               <div key={section.id} data-nav-section={section.id}>
+                {!isCompact && section.phaseHeader && (
+                  <div
+                    data-nav-phase={section.sessionPhase ?? "TOOLS"}
+                    className="mt-2.5 mb-1 px-2.5 text-[10px] font-bold uppercase tracking-widest text-slate-500/90"
+                  >
+                    {section.phaseHeader}
+                  </div>
+                )}
                 {isCollapsible ? (
                   <div>
                     <button
@@ -445,7 +464,9 @@ export function SidebarNav({
                       className={`group flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left transition-colors ${
                         hasActive
                           ? "text-sky-200 bg-sky-500/8 hover:bg-sky-500/12"
-                          : "text-slate-300 hover:bg-slate-800/60 hover:text-white"
+                          : isLiveWindowNow
+                            ? "text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/15"
+                            : "text-slate-300 hover:bg-slate-800/60 hover:text-white"
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -454,7 +475,9 @@ export function SidebarNav({
                             className={`h-4 w-4 shrink-0 ${
                               hasActive
                                 ? "text-sky-400"
-                                : "text-slate-400 group-hover:text-slate-200"
+                                : isLiveWindowNow
+                                  ? "text-emerald-400"
+                                  : "text-slate-400 group-hover:text-slate-200"
                             }`}
                           />
                         )}
@@ -463,6 +486,25 @@ export function SidebarNav({
                         </span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
+                        {section.timeTag && (
+                          <span
+                            data-nav-time-tag={section.id}
+                            aria-hidden="true"
+                            className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono-num text-[9px] font-semibold border ${
+                              isLiveWindowNow
+                                ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-300"
+                                : "border-slate-700/80 bg-slate-900/70 text-slate-400"
+                            }`}
+                          >
+                            {isLiveWindowNow && (
+                              <span
+                                data-nav-live-dot={section.id}
+                                className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse"
+                              />
+                            )}
+                            {section.timeTag}
+                          </span>
+                        )}
                         {!isOpen && renderCollapsedGroupIndicator(section, hasActive)}
                         {isOpen ? (
                           <ChevronDown className="h-3.5 w-3.5 text-slate-400" />

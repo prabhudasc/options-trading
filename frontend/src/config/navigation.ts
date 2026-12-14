@@ -32,6 +32,7 @@ export type NavBadgeKey =
   | "consolidatedAlerts"
   | "predictedCloseLive";
 export type NavItemTone = "live" | "simulated" | "historical" | "default";
+export type NavSessionPhase = "MORNING" | "MIDDAY" | "CLOSING_BELL";
 
 export interface NavItem {
   id: string;
@@ -54,12 +55,37 @@ export interface NavSection {
   collapsible?: boolean;
   defaultOpen?: boolean;
   dividerAfter?: boolean;
+  /** Session phase divider rendered right above the first strategy group in that phase. */
+  sessionPhase?: NavSessionPhase;
+  phaseHeader?: string;
+  /** Compact CST start-time badge displayed on the group header (e.g. "08:55", "14:51"). */
+  timeTag?: string;
+  /** Minute-of-day CST intervals [startMin, endMin) when this desk is actively live. */
+  activeWindowsCst?: [number, number][];
   items: NavItem[];
 }
 
 /**
+ * Return true when the current Chicago (CST/CDT) weekday minute-of-day falls inside
+ * any active live trigger window configured on the given navigation section.
+ */
+export function isSectionActiveNowCst(
+  section: NavSection,
+  cstMinutes: number,
+  isWeekday: boolean
+): boolean {
+  if (!isWeekday || !section.activeWindowsCst || section.activeWindowsCst.length === 0) {
+    return false;
+  }
+  return section.activeWindowsCst.some(
+    ([startMin, endMin]) => cstMinutes >= startMin && cstMinutes < endMin
+  );
+}
+
+/**
  * Central left-navigation registry.
- * Organized into demarcated, collapsible strategy groups so the left rail stays scannable.
+ * Strategy groups are ordered chronologically as the 0DTE trading day progresses
+ * from 08:30 AM CST to 03:00 PM CST (Morning -> Midday -> Closing Bell).
  */
 export const NAV_SECTIONS: NavSection[] = [
   {
@@ -98,7 +124,7 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: BellRing,
         tone: "live",
         badgeKey: "consolidatedAlerts",
-        description: "Unified real-time feed of gate-passed alerts across all 9 live strategy desks",
+        description: "Unified real-time feed of gate-passed alerts across all 10 live strategy desks",
       },
       {
         id: "predicted-close",
@@ -113,6 +139,51 @@ export const NAV_SECTIONS: NavSection[] = [
       },
     ],
   },
+  // ---------------- MORNING (08:30 – 11:30 CST) ----------------
+  {
+    id: "gamma-flip-group",
+    title: "Gamma-Flip Cross",
+    icon: ArrowLeftRight,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    sessionPhase: "MORNING",
+    phaseHeader: "Morning · 08:30–11:30 CST",
+    timeTag: "08:55",
+    activeWindowsCst: [[8 * 60 + 55, 11 * 60]],
+    items: [
+      {
+        id: "gamma-flip",
+        label: "Live",
+        fullLabel: "Live Gamma-Flip Cross",
+        shortLabel: "Live GF",
+        href: "/gamma-flip",
+        icon: ArrowLeftRight,
+        tone: "live",
+        description: "Live 45Δ Dealer Gamma-Flip Core Scalp (-35% SL, Trail +40%/20%, +150% TP, 45m Time Stop)",
+      },
+      {
+        id: "simulated-gamma-flip",
+        label: "Simulated",
+        fullLabel: "Simulated Gamma-Flip Cross",
+        shortLabel: "Sim GF",
+        href: "/simulated-gamma-flip",
+        icon: FastForward,
+        tone: "simulated",
+        description: "Minute-by-minute replay of Gamma-Flip Core Scalp fill, live trail arming & SL/Trail/TP/45m exit",
+      },
+      {
+        id: "historical-gamma-flip",
+        label: "Historical",
+        fullLabel: "Historical Gamma-Flip Cross",
+        shortLabel: "Hist GF",
+        href: "/historical-gamma-flip",
+        icon: LineChart,
+        tone: "historical",
+        description: "5-year (2022–2026) causal backtest for Dealer Gamma-Flip Core Scalp (-35% SL / Trail +40% / +150% TP / 45m)",
+      },
+    ],
+  },
   {
     id: "live-alerts-group",
     title: "Live Alerts",
@@ -120,6 +191,9 @@ export const NAV_SECTIONS: NavSection[] = [
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "MORNING",
+    timeTag: "09:05",
+    activeWindowsCst: [[9 * 60 + 5, 11 * 60]],
     items: [
       {
         id: "live-alerts",
@@ -160,6 +234,12 @@ export const NAV_SECTIONS: NavSection[] = [
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "MORNING",
+    timeTag: "09:45",
+    activeWindowsCst: [
+      [9 * 60 + 45, 9 * 60 + 50],
+      [12 * 60 + 45, 12 * 60 + 50],
+    ],
     items: [
       {
         id: "iron-condor",
@@ -194,122 +274,93 @@ export const NAV_SECTIONS: NavSection[] = [
     ],
   },
   {
-    id: "last-30-mins-group",
-    title: "Last 30 Mins",
-    icon: Timer,
+    id: "long-strangles-group",
+    title: "Long Strangles(Month-End)",
+    icon: ArrowLeftRight,
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
-    items: [
-      {
-        id: "last-30-mins",
-        label: "Live",
-        fullLabel: "Live Last 30 Mins",
-        shortLabel: "Live 30m",
-        href: "/last-30-mins",
-        icon: Timer,
-        tone: "live",
-        description: "Strict 10-Wide 25–35Δ Strategy H readiness tracker (14:30–14:32 CST, cutoff 14:35)",
-      },
-      {
-        id: "simulated-last-30-mins",
-        label: "Simulated",
-        fullLabel: "Simulated Last 30 Mins",
-        shortLabel: "Sim 30m",
-        href: "/simulated-last-30-mins",
-        icon: FastForward,
-        tone: "simulated",
-        description: "Minute-by-minute replay of Live Last 30 Mins readiness, credit spread fill & MTM P&L",
-      },
-      {
-        id: "historical-last-30-mins",
-        label: "Historical",
-        fullLabel: "Historical Last 30 Mins",
-        shortLabel: "Hist 30m",
-        href: "/historical-last-30-mins",
-        icon: LineChart,
-        tone: "historical",
-        description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
-      },
+    sessionPhase: "MORNING",
+    timeTag: "10:30",
+    activeWindowsCst: [
+      [10 * 60 + 30, 10 * 60 + 35],
+      [14 * 60 + 45, 14 * 60 + 49],
     ],
-  },
-  {
-    id: "last-10-mins-group",
-    title: "Last 10 Mins",
-    icon: Flame,
-    collapsible: true,
-    defaultOpen: false,
-    dividerAfter: true,
     items: [
       {
-        id: "last-10-mins",
+        id: "long-strangles",
         label: "Live",
-        fullLabel: "Live Last 10 Mins",
-        shortLabel: "Live 10m",
-        href: "/last-10-mins",
-        icon: Flame,
+        fullLabel: "Live Long Strangles (Month-End)",
+        shortLabel: "Live Strangle",
+        href: "/long-strangles",
+        icon: ArrowLeftRight,
         tone: "live",
-        description: "Live 14:51 CST Post-MOC Imbalance Follow desk (Option A: Skip Month-End + VIX Contango)",
+        description: "Month-End 25Δ Long Strangle desk — Primary 10:30 CST (+200% TP) & Non-QE Bonus 14:45 CST (15m close)",
       },
       {
-        id: "simulated-last-10-mins",
+        id: "simulated-long-strangles",
         label: "Simulated",
-        fullLabel: "Simulated Last 10 Mins",
-        shortLabel: "Sim 10m",
-        href: "/simulated-last-10-mins",
+        fullLabel: "Simulated Long Strangles (Month-End)",
+        shortLabel: "Sim Strangle",
+        href: "/simulated-long-strangles",
         icon: FastForward,
         tone: "simulated",
-        description: "Minute-by-minute 14:40–15:00 CST replay of Post-MOC shock, credit spread fill & MTM P&L",
+        description: "Minute-by-minute 10:15–15:00 CST replay of Month-End 25Δ Long Strangles (Primary + Bonus tranches)",
       },
       {
-        id: "historical-last-10-mins",
+        id: "historical-long-strangles",
         label: "History",
-        fullLabel: "Historical Last 10 Mins",
-        shortLabel: "Hist 10m",
-        href: "/historical-last-10-mins",
-        icon: LineChart,
+        fullLabel: "Historical Long Strangles (Month-End)",
+        shortLabel: "Hist Strangle",
+        href: "/historical-long-strangles",
+        icon: History,
         tone: "historical",
-        description: "5-year (2022–2026) historical backtest for 14:51 CST Post-MOC Imbalance Follow credit spreads",
+        description: "5-Year Month-End Long Strangle backtest (Primary 10:30 vs Non-QE Bonus 14:45, Natural & Mid fills)",
       },
     ],
   },
+  // ---------------- MIDDAY (11:30 – 14:30 CST) ----------------
   {
-    id: "last-5-mins-group",
-    title: "Last 5 Mins",
-    icon: Clock,
+    id: "crowded-flow-group",
+    title: "Crowded-Flow Fade",
+    icon: Waves,
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "MIDDAY",
+    phaseHeader: "Midday · 11:30–14:30 CST",
+    timeTag: "11:30",
+    activeWindowsCst: [[11 * 60 + 30, 14 * 60 + 15]],
     items: [
       {
-        id: "last-5-mins",
+        id: "crowded-flow",
         label: "Live",
-        fullLabel: "Live Last 5 Mins",
-        shortLabel: "Live 5m",
-        href: "/last-5-mins",
-        icon: Clock,
+        fullLabel: "Live Crowded-Flow Fade",
+        shortLabel: "Live CF",
+        href: "/crowded-flow",
+        icon: Waves,
         tone: "live",
-        description: "Live 14:56 CST d-Quote Follow desk (10-Wide +5pt OTM Credit Spread, 92.1% WR, PF 4.37)",
+        description: "Live 11:30–14:15 CST OPRA Single-Leg Sweep Exhaustion Fade (15pt OTM 10-Wide Credit Spread, 91.7% WR)",
       },
       {
-        id: "simulated-last-5-mins",
+        id: "simulated-crowded-flow",
         label: "Simulated",
-        fullLabel: "Simulated Last 5 Mins",
-        shortLabel: "Sim 5m",
-        href: "/simulated-last-5-mins",
+        fullLabel: "Simulated Crowded-Flow Fade",
+        shortLabel: "Sim CF",
+        href: "/simulated-crowded-flow",
         icon: FastForward,
         tone: "simulated",
-        description: "Minute-by-minute 14:45–15:00 CST replay of 14:55 d-Quote bar, credit spread fill & MTM P&L",
+        description: "Minute-by-minute OPRA single-leg OFI & Kyle's Lambda replay for Crowded-Flow Fade 10-Wide Credit Spread",
       },
       {
-        id: "historical-last-5-mins",
+        id: "historical-crowded-flow",
         label: "Historical",
-        fullLabel: "Historical Last 5 Mins",
-        shortLabel: "Hist 5m",
-        href: "/historical-last-5-mins",
+        fullLabel: "Historical Crowded-Flow Fade",
+        shortLabel: "Hist CF",
+        href: "/historical-crowded-flow",
         icon: LineChart,
         tone: "historical",
-        description: "5-year (2022–2026) historical backtest for 14:56 CST d-Quote Follow credit spreads",
+        description: "Multi-regime OPRA trade_quote backtest + FADE vs FOLLOW placebo proof for Crowded-Flow Fade",
       },
     ],
   },
@@ -320,6 +371,9 @@ export const NAV_SECTIONS: NavSection[] = [
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "MIDDAY",
+    timeTag: "12:00",
+    activeWindowsCst: [[12 * 60, 12 * 60 + 15]],
     items: [
       {
         id: "midday-butterfly",
@@ -360,6 +414,9 @@ export const NAV_SECTIONS: NavSection[] = [
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "MIDDAY",
+    timeTag: "12:30",
+    activeWindowsCst: [[12 * 60 + 30, 14 * 60 + 30]],
     items: [
       {
         id: "wall-break",
@@ -393,86 +450,138 @@ export const NAV_SECTIONS: NavSection[] = [
       },
     ],
   },
+  // ---------------- CLOSING BELL (14:30 – 15:00 CST) ----------------
   {
-    id: "gamma-flip-group",
-    title: "Gamma-Flip Cross",
-    icon: ArrowLeftRight,
+    id: "last-30-mins-group",
+    title: "Last 30 Mins",
+    icon: Timer,
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "CLOSING_BELL",
+    phaseHeader: "Closing Bell · 14:30–15:00 CST",
+    timeTag: "14:30",
+    activeWindowsCst: [[14 * 60 + 30, 14 * 60 + 35]],
     items: [
       {
-        id: "gamma-flip",
+        id: "last-30-mins",
         label: "Live",
-        fullLabel: "Live Gamma-Flip Cross",
-        shortLabel: "Live GF",
-        href: "/gamma-flip",
-        icon: ArrowLeftRight,
+        fullLabel: "Live Last 30 Mins",
+        shortLabel: "Live 30m",
+        href: "/last-30-mins",
+        icon: Timer,
         tone: "live",
-        description: "Live 45Δ Dealer Gamma-Flip Core Scalp (-35% SL, Trail +40%/20%, +150% TP, 45m Time Stop)",
+        description: "Strict 10-Wide 25–35Δ Strategy H readiness tracker (14:30–14:32 CST, cutoff 14:35)",
       },
       {
-        id: "simulated-gamma-flip",
+        id: "simulated-last-30-mins",
         label: "Simulated",
-        fullLabel: "Simulated Gamma-Flip Cross",
-        shortLabel: "Sim GF",
-        href: "/simulated-gamma-flip",
+        fullLabel: "Simulated Last 30 Mins",
+        shortLabel: "Sim 30m",
+        href: "/simulated-last-30-mins",
         icon: FastForward,
         tone: "simulated",
-        description: "Minute-by-minute replay of Gamma-Flip Core Scalp fill, live trail arming & SL/Trail/TP/45m exit",
+        description: "Minute-by-minute replay of Live Last 30 Mins readiness, credit spread fill & MTM P&L",
       },
       {
-        id: "historical-gamma-flip",
+        id: "historical-last-30-mins",
         label: "Historical",
-        fullLabel: "Historical Gamma-Flip Cross",
-        shortLabel: "Hist GF",
-        href: "/historical-gamma-flip",
+        fullLabel: "Historical Last 30 Mins",
+        shortLabel: "Hist 30m",
+        href: "/historical-last-30-mins",
         icon: LineChart,
         tone: "historical",
-        description: "5-year (2022–2026) causal backtest for Dealer Gamma-Flip Core Scalp (-35% SL / Trail +40% / +150% TP / 45m)",
+        description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
       },
     ],
   },
   {
-    id: "crowded-flow-group",
-    title: "Crowded-Flow Fade",
-    icon: Waves,
+    id: "last-10-mins-group",
+    title: "Last 10 Mins",
+    icon: Flame,
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    sessionPhase: "CLOSING_BELL",
+    timeTag: "14:51",
+    activeWindowsCst: [[14 * 60 + 51, 14 * 60 + 53]],
     items: [
       {
-        id: "crowded-flow",
+        id: "last-10-mins",
         label: "Live",
-        fullLabel: "Live Crowded-Flow Fade",
-        shortLabel: "Live CF",
-        href: "/crowded-flow",
-        icon: Waves,
+        fullLabel: "Live Last 10 Mins",
+        shortLabel: "Live 10m",
+        href: "/last-10-mins",
+        icon: Flame,
         tone: "live",
-        description: "Live 11:30–14:15 CST OPRA Single-Leg Sweep Exhaustion Fade (15pt OTM 10-Wide Credit Spread, 91.7% WR)",
+        description: "Live 14:51 CST Post-MOC Imbalance Follow desk (Option A: Skip Month-End + VIX Contango)",
       },
       {
-        id: "simulated-crowded-flow",
+        id: "simulated-last-10-mins",
         label: "Simulated",
-        fullLabel: "Simulated Crowded-Flow Fade",
-        shortLabel: "Sim CF",
-        href: "/simulated-crowded-flow",
+        fullLabel: "Simulated Last 10 Mins",
+        shortLabel: "Sim 10m",
+        href: "/simulated-last-10-mins",
         icon: FastForward,
         tone: "simulated",
-        description: "Minute-by-minute OPRA single-leg OFI & Kyle's Lambda replay for Crowded-Flow Fade 10-Wide Credit Spread",
+        description: "Minute-by-minute 14:40–15:00 CST replay of Post-MOC shock, credit spread fill & MTM P&L",
       },
       {
-        id: "historical-crowded-flow",
-        label: "Historical",
-        fullLabel: "Historical Crowded-Flow Fade",
-        shortLabel: "Hist CF",
-        href: "/historical-crowded-flow",
+        id: "historical-last-10-mins",
+        label: "History",
+        fullLabel: "Historical Last 10 Mins",
+        shortLabel: "Hist 10m",
+        href: "/historical-last-10-mins",
         icon: LineChart,
         tone: "historical",
-        description: "Multi-regime OPRA trade_quote backtest + FADE vs FOLLOW placebo proof for Crowded-Flow Fade",
+        description: "5-year (2022–2026) historical backtest for 14:51 CST Post-MOC Imbalance Follow credit spreads",
       },
     ],
   },
+  {
+    id: "last-5-mins-group",
+    title: "Last 5 Mins",
+    icon: Clock,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    sessionPhase: "CLOSING_BELL",
+    timeTag: "14:56",
+    activeWindowsCst: [[14 * 60 + 56, 14 * 60 + 58]],
+    items: [
+      {
+        id: "last-5-mins",
+        label: "Live",
+        fullLabel: "Live Last 5 Mins",
+        shortLabel: "Live 5m",
+        href: "/last-5-mins",
+        icon: Clock,
+        tone: "live",
+        description: "Live 14:56 CST d-Quote Follow desk (10-Wide +5pt OTM Credit Spread, Option A ±2.0p, 95.5% WR, PF 6.92)",
+      },
+      {
+        id: "simulated-last-5-mins",
+        label: "Simulated",
+        fullLabel: "Simulated Last 5 Mins",
+        shortLabel: "Sim 5m",
+        href: "/simulated-last-5-mins",
+        icon: FastForward,
+        tone: "simulated",
+        description: "Minute-by-minute 14:45–15:00 CST replay of 14:55 d-Quote bar, credit spread fill & MTM P&L",
+      },
+      {
+        id: "historical-last-5-mins",
+        label: "Historical",
+        fullLabel: "Historical Last 5 Mins",
+        shortLabel: "Hist 5m",
+        href: "/historical-last-5-mins",
+        icon: LineChart,
+        tone: "historical",
+        description: "5-year (2022–2026) historical backtest for 14:56 CST d-Quote Follow credit spreads",
+      },
+    ],
+  },
+  // ---------------- UTILITIES & SYSTEM ----------------
   {
     id: "replay-backtest-group",
     title: "Replay & Backtest",
@@ -480,6 +589,7 @@ export const NAV_SECTIONS: NavSection[] = [
     collapsible: true,
     defaultOpen: false,
     dividerAfter: true,
+    phaseHeader: "Tools & Risk",
     items: [
       {
         id: "simulation",

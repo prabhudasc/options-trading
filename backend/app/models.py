@@ -17,6 +17,7 @@ StrategyType = Literal[
     "LONG_PUT",
     "IRON_CONDOR",
     "IRON_BUTTERFLY",
+    "LONG_STRANGLE",
 ]
 AlertStrategyMode = Literal["IRON_CONDOR", "LONG_OTM"]
 LiveStrategyMode = Literal["BOTH", "IRON_CONDOR", "LONG_OTM"]
@@ -1787,6 +1788,7 @@ ConsolidatedStrategyId = Literal[
     "POST_MOC",
     "CROWDED_FLOW",
     "LAST_5_MINS",
+    "LONG_STRANGLE_ME",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -3108,3 +3110,275 @@ class IronCondorBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[IronCondorTradeRecord] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Long Strangles (Month-End) Live, Simulated & Historical Models
+# ---------------------------------------------------------------------------
+
+LongStrangleTranche = Literal["PRIMARY_1030", "BONUS_1445"]
+LongStrangleTrancheMode = Literal["BOTH", "PRIMARY_1030", "BONUS_1445"]
+LongStrangleStructureMode = Literal["STRANGLE_25D", "STRANGLE_15D", "STRADDLE"]
+LongStranglePrimaryExitMode = Literal["TP_200", "HTC", "TP_100", "TR_50_25"]
+LongStrangleBonusExitMode = Literal["HTC", "TR_50_25", "TP_100"]
+
+
+class LongStrangleSignal(BaseModel):
+    tranche: LongStrangleTranche
+    tranche_label: str
+    structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
+    expiration: str
+    entry_time_cst: str
+    spot_at_entry: float
+    call_strike: float
+    put_strike: float
+    call_delta: float
+    put_delta: float
+    call_ask: float
+    call_mid: float
+    call_bid: float
+    put_ask: float
+    put_mid: float
+    put_bid: float
+    debit_natural: float          # pts (call_ask + put_ask)
+    debit_mid: float              # pts (call_mid + put_mid)
+    debit_natural_contract: float # dollars
+    debit_mid_contract: float     # dollars
+    spread_pct: float
+    tp_target_pts: Optional[float] = None       # 3.0x debit_natural for TP_200 (or 2.0x for TP_100)
+    tp_target_contract: Optional[float] = None
+    exit_rule_label: str
+    is_quarter_end: bool = False
+    vix: float = 0.0
+    implied_move_pct: float = 0.0
+    order_ticket: str
+    xsp_reference: str
+    # Live / settled tracking
+    status: Literal["OPEN", "TP_HIT", "CASH_SETTLED"] = "OPEN"
+    current_value_nat: Optional[float] = None
+    current_value_mid: Optional[float] = None
+    live_pnl_nat: Optional[float] = None
+    live_pnl_mid: Optional[float] = None
+    live_roi_nat_pct: Optional[float] = None
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    settle_spot: Optional[float] = None
+    settled_pnl_nat: Optional[float] = None
+    settled_pnl_mid: Optional[float] = None
+
+
+class LongStrangleTriggeredAlert(BaseModel):
+    date: str
+    tranche: LongStrangleTranche
+    fired_at_cst: str
+    fired_at_iso: str
+    signal: LongStrangleSignal
+
+
+class LongStrangleTrancheReadiness(BaseModel):
+    tranche: LongStrangleTranche
+    label: str
+    entry_window_cst: str
+    state: Last30mReadinessState
+    state_reason: str
+    eligible_today: bool
+    is_fired: bool = False
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    preview_signal: Optional[LongStrangleSignal] = None
+    triggered_alert: Optional[LongStrangleTriggeredAlert] = None
+
+
+class LongStrangleLiveResponse(BaseModel):
+    ticker: str
+    timestamp_cst: str
+    session_date: str
+    data_source: Last30mDataSource
+    is_month_end: bool
+    is_quarter_end: bool
+    next_month_end_date: str
+    next_month_end_is_quarter_end: bool
+    days_until_next_month_end: int
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    state: Last30mReadinessState
+    state_reason: str
+    primary_1030: LongStrangleTrancheReadiness
+    bonus_1445: LongStrangleTrancheReadiness
+    triggered_alerts: list[LongStrangleTriggeredAlert] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)
+
+
+class LongStrangleSimRequest(BaseModel):
+    ticker: str = "SPX"
+    date: str
+    tranche_mode: LongStrangleTrancheMode = "BOTH"
+    structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
+    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200"
+    bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
+    bonus_skip_quarter_end: bool = True
+    bonus_skip_fomc: bool = True
+    bonus_max_spread_pct: float = 10.0
+    allow_non_month_end: bool = False
+    fee_per_leg: float = 1.30
+
+
+class LongStrangleSimPositionState(BaseModel):
+    tranche: LongStrangleTranche
+    tranche_label: str
+    status: Literal["WAITING", "SKIPPED", "OPEN", "TP_HIT", "TRAIL_STOP", "CASH_SETTLED"]
+    skip_reason: Optional[str] = None
+    entry_time_cst: Optional[str] = None
+    call_strike: Optional[float] = None
+    put_strike: Optional[float] = None
+    debit_natural: Optional[float] = None
+    debit_mid: Optional[float] = None
+    tp_target_pts: Optional[float] = None
+    current_value_nat: Optional[float] = None
+    current_value_mid: Optional[float] = None
+    mtm_pnl_nat: Optional[float] = None
+    mtm_pnl_mid: Optional[float] = None
+    mtm_roi_nat_pct: Optional[float] = None
+    mfe_pct: Optional[float] = None
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    order_ticket: Optional[str] = None
+
+
+class LongStrangleSimFrame(BaseModel):
+    time_cst: str
+    epoch: int
+    spot: float
+    vix: float
+    primary_pos: LongStrangleSimPositionState
+    bonus_pos: LongStrangleSimPositionState
+    combined_pnl_nat: float = 0.0
+    combined_pnl_mid: float = 0.0
+
+
+class LongStrangleSimResponse(BaseModel):
+    ticker: str
+    date: str
+    is_month_end: bool
+    is_quarter_end: bool
+    day_open: float
+    settle_spot: float
+    day_range_pct: float
+    tranche_mode: LongStrangleTrancheMode
+    structure_mode: LongStrangleStructureMode
+    primary_exit_mode: LongStranglePrimaryExitMode
+    bonus_exit_mode: LongStrangleBonusExitMode
+    bonus_skip_quarter_end: bool
+    bonus_skip_fomc: bool = True
+    bonus_max_spread_pct: float = 10.0
+    frames: list[LongStrangleSimFrame] = Field(default_factory=list)
+    final_primary: LongStrangleSimPositionState
+    final_bonus: LongStrangleSimPositionState
+    combined_final_pnl_nat: float = 0.0
+    combined_final_pnl_mid: float = 0.0
+
+
+class LongStrangleBacktestRequest(BaseModel):
+    ticker: str = "SPX"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    tranche_mode: LongStrangleTrancheMode = "BOTH"
+    structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
+    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200"
+    bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
+    bonus_skip_quarter_end: bool = True
+    bonus_skip_fomc: bool = True
+    bonus_max_spread_pct: float = 10.0
+    fee_per_leg: float = 1.30
+
+
+class LongStrangleTradeRecord(BaseModel):
+    date: str
+    tranche: LongStrangleTranche
+    tranche_label: str
+    structure_mode: LongStrangleStructureMode
+    is_quarter_end: bool
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_at_entry: float
+    settle_spot: float
+    realized_move_pct: float
+    implied_move_pct: float
+    vix: float
+    call_strike: float
+    put_strike: float
+    debit_natural: float          # dollars
+    debit_mid: float              # dollars
+    exit_value_natural: float     # dollars
+    exit_value_mid: float         # dollars
+    natural_pnl: float            # dollars (after fees)
+    mid_pnl: float                # dollars (after fees)
+    roi_natural_pct: float
+    mfe_pct: float
+    cumulative_natural_pnl: float
+    is_win: bool
+
+
+class LongStrangleTrancheStats(BaseModel):
+    trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_debit_natural: float = 0.0
+    total_natural_pnl: float = 0.0
+    total_mid_pnl: float = 0.0
+    roi_natural_pct: float = 0.0
+    profit_factor_natural: float = 0.0
+    profit_factor_mid: float = 0.0
+    max_drawdown_natural: float = 0.0
+    t_stat_natural: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+
+
+class LongStrangleBacktestSummary(BaseModel):
+    total_month_end_days: int = 0
+    quarter_end_days: int = 0
+    non_quarter_end_days: int = 0
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    avg_debit_natural: float = 0.0
+    avg_debit_mid: float = 0.0
+    total_natural_pnl: float = 0.0
+    total_mid_pnl: float = 0.0
+    roi_natural_pct: float = 0.0
+    profit_factor_natural: float = 0.0
+    profit_factor_mid: float = 0.0
+    max_drawdown_natural: float = 0.0
+    t_stat_natural: float = 0.0
+    t_stat_mid: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    max_consecutive_losses: int = 0
+    primary_1030: LongStrangleTrancheStats = Field(default_factory=LongStrangleTrancheStats)
+    bonus_1445: LongStrangleTrancheStats = Field(default_factory=LongStrangleTrancheStats)
+    quarter_end_stats: LongStrangleTrancheStats = Field(default_factory=LongStrangleTrancheStats)
+    non_quarter_end_stats: LongStrangleTrancheStats = Field(default_factory=LongStrangleTrancheStats)
+
+
+class LongStrangleBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    tranche_mode: LongStrangleTrancheMode
+    structure_mode: LongStrangleStructureMode
+    primary_exit_mode: LongStranglePrimaryExitMode
+    bonus_exit_mode: LongStrangleBonusExitMode
+    bonus_skip_quarter_end: bool
+    bonus_skip_fomc: bool = True
+    bonus_max_spread_pct: float = 10.0
+    summary: LongStrangleBacktestSummary
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[LongStrangleTradeRecord] = Field(default_factory=list)

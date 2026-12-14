@@ -1,0 +1,445 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  ArrowLeftRight,
+  CalendarRange,
+  CheckCircle2,
+  ClipboardCopy,
+  Clock,
+  FastForward,
+  History,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  XCircle,
+} from "lucide-react";
+import { SessionTimeBar } from "@/components/SessionTimeBar";
+import type {
+  Last30mReadinessState,
+  LongStrangleLiveResponse,
+  LongStrangleSignal,
+  LongStrangleTrancheReadiness,
+} from "@/types/market";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+function fmtDollar(v: number | null | undefined, showSign = false): string {
+  if (v === null || v === undefined || Number.isNaN(v)) return "--";
+  const sign = showSign ? (v >= 0 ? "+" : "-") : v < 0 ? "-" : "";
+  return `${sign}$${Math.abs(v).toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  })}`;
+}
+
+function stateBadgeCls(state: Last30mReadinessState): string {
+  switch (state) {
+    case "ACTIONABLE":
+      return "border-emerald-500/50 bg-emerald-500/15 text-emerald-300";
+    case "READY_BEFORE_WINDOW":
+      return "border-amber-500/50 bg-amber-500/20 text-amber-200";
+    case "STAND_DOWN":
+      return "border-slate-600/60 bg-slate-800/70 text-slate-300";
+    case "POST_WINDOW":
+    default:
+      return "border-slate-700 bg-slate-900/70 text-slate-400";
+  }
+}
+
+function SignalTicketCard({
+  signal,
+  badge,
+  copiedKey,
+  onCopy,
+}: {
+  signal: LongStrangleSignal;
+  badge: string;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string) => void;
+}) {
+  const key = `${signal.tranche}-${signal.expiration}`;
+  const pnl = signal.settled_pnl_nat ?? signal.live_pnl_nat;
+  return (
+    <div className="mt-3 rounded-lg border border-violet-500/30 bg-slate-950/80 p-3.5 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-violet-200">
+          <Sparkles className="h-3 w-3" />
+          {badge}
+        </span>
+        <span className="text-xs font-mono text-slate-400">
+          Entry {signal.entry_time_cst} · Spot {signal.spot_at_entry.toFixed(2)}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+        <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
+          <div className="text-[10px] uppercase text-slate-400">25Δ Strikes</div>
+          <div className="mt-0.5 font-mono font-semibold text-slate-100">
+            {signal.put_strike}P / {signal.call_strike}C
+          </div>
+          <div className="text-[10px] text-slate-400">
+            Δ {signal.put_delta.toFixed(2)} / +{signal.call_delta.toFixed(2)}
+          </div>
+        </div>
+        <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
+          <div className="text-[10px] uppercase text-slate-400">Entry Debit</div>
+          <div className="mt-0.5 font-mono font-semibold text-amber-300">
+            ${signal.debit_natural.toFixed(2)} Ask
+          </div>
+          <div className="text-[10px] text-slate-400">
+            ${signal.debit_mid.toFixed(2)} Mid ({fmtDollar(signal.debit_natural_contract)}/ct)
+          </div>
+        </div>
+        <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
+          <div className="text-[10px] uppercase text-slate-400">Exit Target</div>
+          <div className="mt-0.5 font-mono font-semibold text-emerald-300">
+            {signal.tp_target_pts !== null
+              ? `$${signal.tp_target_pts.toFixed(2)} (+200%)`
+              : "15:00 CST Close"}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            {signal.tp_target_contract !== null
+              ? `Resting Sell ${fmtDollar(signal.tp_target_contract)}`
+              : "15m European Cash Settle"}
+          </div>
+        </div>
+        <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
+          <div className="text-[10px] uppercase text-slate-400">Live MTM / Status</div>
+          <div
+            className={`mt-0.5 font-mono font-semibold ${
+              pnl === null || pnl === undefined
+                ? "text-slate-300"
+                : pnl >= 0
+                  ? "text-emerald-300"
+                  : "text-rose-300"
+            }`}
+          >
+            {pnl !== null && pnl !== undefined ? fmtDollar(pnl, true) : signal.status}
+          </div>
+          <div className="text-[10px] text-slate-400">
+            {signal.exit_reason ? `${signal.exit_reason} (${signal.exit_time_cst ?? ""})` : signal.xsp_reference}
+          </div>
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 rounded border border-slate-800 bg-slate-900/90 px-2.5 py-2">
+        <code className="text-[11px] text-slate-200 break-all">{signal.order_ticket}</code>
+        <button
+          type="button"
+          onClick={() => onCopy(key, signal.order_ticket)}
+          className="shrink-0 inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+        >
+          <ClipboardCopy className="h-3 w-3" />
+          {copiedKey === key ? "Copied" : "Copy"}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TrancheCard({
+  tranche,
+  accent,
+  statsBanner,
+  copiedKey,
+  onCopy,
+}: {
+  tranche: LongStrangleTrancheReadiness;
+  accent: "violet" | "emerald";
+  statsBanner: string;
+  copiedKey: string | null;
+  onCopy: (key: string, text: string) => void;
+}) {
+  const borderCls =
+    accent === "violet"
+      ? "border-violet-500/35 bg-slate-900/75"
+      : "border-emerald-500/35 bg-slate-900/75";
+  const activeSignal = tranche.triggered_alert?.signal ?? tranche.preview_signal;
+  return (
+    <div className={`rounded-xl border p-4 ${borderCls}`}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold text-slate-100">{tranche.label}</h2>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Window: <span className="font-mono text-slate-200">{tranche.entry_window_cst}</span> · {statsBanner}
+          </p>
+        </div>
+        <span
+          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${stateBadgeCls(
+            tranche.state
+          )}`}
+        >
+          {tranche.is_fired ? "FIRED" : tranche.state.replace("_", " ")}
+        </span>
+      </div>
+
+      <p className="mt-2 text-xs text-slate-300">{tranche.state_reason}</p>
+
+      <div className="mt-3 space-y-1.5">
+        {tranche.gates.map((g) => (
+          <div
+            key={g.key}
+            className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 text-xs"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {g.status === "PASS" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : (
+                <XCircle className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+              )}
+              <span className="font-medium text-slate-200 truncate">{g.label}</span>
+            </div>
+            <span className="text-[11px] font-mono text-slate-400 text-right">{g.detail}</span>
+          </div>
+        ))}
+      </div>
+
+      {activeSignal && (
+        <SignalTicketCard
+          signal={activeSignal}
+          badge={tranche.is_fired ? "LIVE FIRED TICKET" : "LIVE PREVIEW (NOT FIRED YET)"}
+          copiedKey={copiedKey}
+          onCopy={onCopy}
+        />
+      )}
+    </div>
+  );
+}
+
+export default function LiveLongStranglesPage() {
+  const [data, setData] = useState<LongStrangleLiveResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const fetchLive = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/long-strangles/live?ticker=SPX`, {
+        cache: "no-store",
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as LongStrangleLiveResponse;
+      setData(json);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to load Long Strangles live status");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchLive();
+    const timer = setInterval(fetchLive, 5000);
+    return () => clearInterval(timer);
+  }, [fetchLive]);
+
+  const handleCopy = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedKey(key);
+    setTimeout(() => setCopiedKey(null), 1800);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-4 sm:p-6 space-y-5">
+      <SessionTimeBar
+        currentTimestamp={new Date().toISOString()}
+        currentTimeCst={data?.timestamp_cst ?? ""}
+        alerts={[]}
+      />
+
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <ArrowLeftRight className="h-5 w-5 text-violet-400" />
+            <h1 className="text-xl font-bold tracking-tight text-slate-100">
+              Long Strangles (Month-End) — Live Desk
+            </h1>
+            {data && (
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${stateBadgeCls(
+                  data.state
+                )}`}
+              >
+                {data.state.replace("_", " ")}
+              </span>
+            )}
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            2-Tranche 0DTE SPX Month-End Rebalance Long Gamma · Zero overlap with Iron Condor (G3+) &amp; Last 10 Mins · Live-only Gmail &amp; Consolidated Alerts
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            href="/simulated-long-strangles"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20"
+          >
+            <FastForward className="h-3.5 w-3.5" />
+            Simulated Replay
+          </Link>
+          <Link
+            href="/historical-long-strangles"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+          >
+            <History className="h-3.5 w-3.5" />
+            5Y History
+          </Link>
+          <button
+            type="button"
+            onClick={fetchLive}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {/* Month-End Calendar Banner */}
+      {data && (
+        <div
+          className={`rounded-xl border p-4 flex flex-wrap items-center justify-between gap-3 ${
+            data.is_month_end
+              ? "border-emerald-500/45 bg-emerald-950/30"
+              : "border-slate-800 bg-slate-900/70"
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <CalendarRange
+              className={`h-5 w-5 mt-0.5 ${data.is_month_end ? "text-emerald-400" : "text-violet-400"}`}
+            />
+            <div>
+              <div className="text-sm font-semibold text-slate-100">
+                {data.is_month_end
+                  ? `MONTH-END REBALANCE DAY ACTIVE (${data.session_date}) — ${
+                      data.is_quarter_end
+                        ? "Quarter-End: Primary 10:30 Tranche Only"
+                        : "Non-Quarter-End: BOTH 10:30 Primary & 14:45 Bonus Armed"
+                    }`
+                  : `Next Month-End Rebalance: ${data.next_month_end_date} (${data.days_until_next_month_end} calendar days away)`}
+              </div>
+              <div className="mt-0.5 text-xs text-slate-400">
+                {data.is_month_end
+                  ? data.state_reason
+                  : `Upcoming profile: ${
+                      data.next_month_end_is_quarter_end
+                        ? "Quarter-End (Mar/Jun/Sep/Dec) → Primary 10:30 CST 25Δ Strangle only"
+                        : "Non-Quarter-End → BOTH Primary 10:30 CST (+200% TP) & Ultra-Low-Cost Bonus 14:45 CST (15m Close)"
+                    }`}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-4 text-xs font-mono">
+            <div>
+              <span className="text-slate-500">SPX</span>{" "}
+              <span className="text-slate-100 font-semibold">
+                {data.spot > 0 ? data.spot.toFixed(2) : "--"}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500">VIX</span>{" "}
+              <span className="text-slate-200">{data.vix > 0 ? data.vix.toFixed(2) : "--"}</span>
+            </div>
+            <div>
+              <span className="text-slate-500">Feed</span>{" "}
+              <span className="text-slate-300">{data.data_source}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 5Y Live Parity Lock Summary Strip */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="rounded-xl border border-violet-500/30 bg-slate-900/75 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-violet-300">
+            <span>Primary Retail Pick (10:30 CST)</span>
+            <ShieldCheck className="h-4 w-4" />
+          </div>
+          <div className="mt-1 text-base font-bold text-slate-100">
+            25Δ Long Strangle · +200% TP / Close
+          </div>
+          <div className="mt-1 text-xs text-slate-400">
+            All Month-Ends (N=55) · ~$956 debit · <span className="text-emerald-300 font-semibold">54.5% WR · +65.7% ROI · PF 2.72 · t=+3.00</span> · $2,996 Max DD
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-emerald-500/30 bg-slate-900/75 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-emerald-300">
+            <span>Ultra-Low-Cost Bonus (14:45 CST)</span>
+            <Clock className="h-4 w-4" />
+          </div>
+          <div className="mt-1 text-base font-bold text-slate-100">
+            25Δ Long Strangle · Hold 15m to Close
+          </div>
+          <div className="mt-1 text-xs text-slate-400">
+            Non-QE · No FOMC · Spread ≤10% (N=31) · ~$375 debit · <span className="text-emerald-300 font-semibold">71.0% WR · +139.2% ROI · PF 6.29 · t=+3.63</span> · $1,188 Max DD
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-sky-500/30 bg-slate-900/75 p-3.5">
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-sky-300">
+            <span>Combined 2-Tranche 5Y Portfolio</span>
+            <Sparkles className="h-4 w-4" />
+          </div>
+          <div className="mt-1 text-base font-bold text-emerald-300">
+            +$50,704 Natural · 5/5 Green Years
+          </div>
+          <div className="mt-1 text-xs text-slate-400">
+            86 trades · <span className="text-slate-200 font-semibold">60.5% WR · +79.0% ROI · PF 3.19 · t=+4.13</span> · $3,281 Max DD
+          </div>
+        </div>
+      </div>
+
+      {loading && (
+        <div className="flex items-center justify-center py-12 text-slate-400 text-sm gap-2">
+          <Loader2 className="h-4 w-4 animate-spin" /> Loading live Month-End readiness...
+        </div>
+      )}
+
+      {error && (
+        <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-xs text-rose-200">
+          Failed to sync live readiness: {error}
+        </div>
+      )}
+
+      {/* Dual-Tranche Live Readiness Cards */}
+      {data && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <TrancheCard
+            tranche={data.primary_1030}
+            accent="violet"
+            statsBanner="25Δ · +200% TP or Close · 54.5% WR · PF 2.72"
+            copiedKey={copiedKey}
+            onCopy={handleCopy}
+          />
+          <TrancheCard
+            tranche={data.bonus_1445}
+            accent="emerald"
+            statsBanner="Non-QE · No FOMC · Spread ≤10% · 15m Close · 71.0% WR · PF 6.29"
+            copiedKey={copiedKey}
+            onCopy={handleCopy}
+          />
+        </div>
+      )}
+
+      {/* Desk Playbook Notes */}
+      {data && data.notes.length > 0 && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2">
+            Execution &amp; Parity Rules (1:1 Live · Simulated · Historical)
+          </h3>
+          <ul className="space-y-1.5 text-xs text-slate-400 list-disc pl-4">
+            {data.notes.map((n, i) => (
+              <li key={i}>{n}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}

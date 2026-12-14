@@ -265,7 +265,7 @@ def test_evaluate_last5m_live_phases_and_consolidated_desk() -> None:
         last5m_live=res_fire,
         last5m_fired=tr,
     )
-    assert len(cons.desks) == 9
+    assert len(cons.desks) == 10
     desk8 = [d for d in cons.desks if d.strategy_id == "LAST_5_MINS"]
     assert len(desk8) == 1 and desk8[0].status == "FIRED"
     assert any(a.strategy_id == "LAST_5_MINS" for a in cons.alerts)

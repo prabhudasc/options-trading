@@ -7,7 +7,8 @@ export type StrategyType =
   | "LONG_CALL"
   | "LONG_PUT"
   | "IRON_CONDOR"
-  | "IRON_BUTTERFLY";
+  | "IRON_BUTTERFLY"
+  | "LONG_STRANGLE";
 export type AlertStrategyMode = "IRON_CONDOR" | "LONG_OTM";
 export type LiveStrategyMode = "BOTH" | "IRON_CONDOR" | "LONG_OTM";
 export type TicketStatus = "ACTIONABLE" | "BLOCKED" | "MONITORING";
@@ -1626,7 +1627,8 @@ export type ConsolidatedStrategyId =
   | "LAST_30_MINS"
   | "POST_MOC"
   | "CROWDED_FLOW"
-  | "LAST_5_MINS";
+  | "LAST_5_MINS"
+  | "LONG_STRANGLE_ME";
 
 export type ConsolidatedDeskState =
   | "FIRED"
@@ -2729,4 +2731,246 @@ export interface IronCondorBacktestResponse {
   monthly: Last30mPeriodPnl[];
   equity_curve: Last30mEquityPoint[];
   trades: IronCondorTradeRecord[];
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Long Strangles (Month-End) Live, Simulated & Historical Types
+// ---------------------------------------------------------------------------
+
+export type LongStrangleTranche = "PRIMARY_1030" | "BONUS_1445";
+export type LongStrangleTrancheMode = "BOTH" | "PRIMARY_1030" | "BONUS_1445";
+export type LongStrangleStructureMode = "STRANGLE_25D" | "STRANGLE_15D" | "STRADDLE";
+export type LongStranglePrimaryExitMode = "TP_200" | "HTC" | "TP_100" | "TR_50_25";
+export type LongStrangleBonusExitMode = "HTC" | "TR_50_25" | "TP_100";
+
+export interface LongStrangleSignal {
+  tranche: LongStrangleTranche;
+  tranche_label: string;
+  structure_mode: LongStrangleStructureMode;
+  expiration: string;
+  entry_time_cst: string;
+  spot_at_entry: number;
+  call_strike: number;
+  put_strike: number;
+  call_delta: number;
+  put_delta: number;
+  call_ask: number;
+  call_mid: number;
+  call_bid: number;
+  put_ask: number;
+  put_mid: number;
+  put_bid: number;
+  debit_natural: number;
+  debit_mid: number;
+  debit_natural_contract: number;
+  debit_mid_contract: number;
+  spread_pct: number;
+  tp_target_pts: number | null;
+  tp_target_contract: number | null;
+  exit_rule_label: string;
+  is_quarter_end: boolean;
+  vix: number;
+  implied_move_pct: number;
+  order_ticket: string;
+  xsp_reference: string;
+  status: "OPEN" | "TP_HIT" | "CASH_SETTLED";
+  current_value_nat: number | null;
+  current_value_mid: number | null;
+  live_pnl_nat: number | null;
+  live_pnl_mid: number | null;
+  live_roi_nat_pct: number | null;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  settle_spot: number | null;
+  settled_pnl_nat: number | null;
+  settled_pnl_mid: number | null;
+}
+
+export interface LongStrangleTriggeredAlert {
+  date: string;
+  tranche: LongStrangleTranche;
+  fired_at_cst: string;
+  fired_at_iso: string;
+  signal: LongStrangleSignal;
+}
+
+export interface LongStrangleTrancheReadiness {
+  tranche: LongStrangleTranche;
+  label: string;
+  entry_window_cst: string;
+  state: Last30mReadinessState;
+  state_reason: string;
+  eligible_today: boolean;
+  is_fired: boolean;
+  gates: Last30mGateItem[];
+  preview_signal: LongStrangleSignal | null;
+  triggered_alert: LongStrangleTriggeredAlert | null;
+}
+
+export interface LongStrangleLiveResponse {
+  ticker: string;
+  timestamp_cst: string;
+  session_date: string;
+  data_source: Last30mDataSource;
+  is_month_end: boolean;
+  is_quarter_end: boolean;
+  next_month_end_date: string;
+  next_month_end_is_quarter_end: boolean;
+  days_until_next_month_end: number;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  state: Last30mReadinessState;
+  state_reason: string;
+  primary_1030: LongStrangleTrancheReadiness;
+  bonus_1445: LongStrangleTrancheReadiness;
+  triggered_alerts: LongStrangleTriggeredAlert[];
+  notes: string[];
+}
+
+export interface LongStrangleSimPositionState {
+  tranche: LongStrangleTranche;
+  tranche_label: string;
+  status: "WAITING" | "SKIPPED" | "OPEN" | "TP_HIT" | "TRAIL_STOP" | "CASH_SETTLED";
+  skip_reason: string | null;
+  entry_time_cst: string | null;
+  call_strike: number | null;
+  put_strike: number | null;
+  debit_natural: number | null;
+  debit_mid: number | null;
+  tp_target_pts: number | null;
+  current_value_nat: number | null;
+  current_value_mid: number | null;
+  mtm_pnl_nat: number | null;
+  mtm_pnl_mid: number | null;
+  mtm_roi_nat_pct: number | null;
+  mfe_pct: number | null;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  order_ticket: string | null;
+}
+
+export interface LongStrangleSimFrame {
+  time_cst: string;
+  epoch: number;
+  spot: number;
+  vix: number;
+  primary_pos: LongStrangleSimPositionState;
+  bonus_pos: LongStrangleSimPositionState;
+  combined_pnl_nat: number;
+  combined_pnl_mid: number;
+}
+
+export interface LongStrangleSimResponse {
+  ticker: string;
+  date: string;
+  is_month_end: boolean;
+  is_quarter_end: boolean;
+  day_open: number;
+  settle_spot: number;
+  day_range_pct: number;
+  tranche_mode: LongStrangleTrancheMode;
+  structure_mode: LongStrangleStructureMode;
+  primary_exit_mode: LongStranglePrimaryExitMode;
+  bonus_exit_mode: LongStrangleBonusExitMode;
+  bonus_skip_quarter_end: boolean;
+  bonus_skip_fomc: boolean;
+  bonus_max_spread_pct: number;
+  frames: LongStrangleSimFrame[];
+  final_primary: LongStrangleSimPositionState;
+  final_bonus: LongStrangleSimPositionState;
+  combined_final_pnl_nat: number;
+  combined_final_pnl_mid: number;
+}
+
+export interface LongStrangleTradeRecord {
+  date: string;
+  tranche: LongStrangleTranche;
+  tranche_label: string;
+  structure_mode: LongStrangleStructureMode;
+  is_quarter_end: boolean;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_at_entry: number;
+  settle_spot: number;
+  realized_move_pct: number;
+  implied_move_pct: number;
+  vix: number;
+  call_strike: number;
+  put_strike: number;
+  debit_natural: number;
+  debit_mid: number;
+  exit_value_natural: number;
+  exit_value_mid: number;
+  natural_pnl: number;
+  mid_pnl: number;
+  roi_natural_pct: number;
+  mfe_pct: number;
+  cumulative_natural_pnl: number;
+  is_win: boolean;
+}
+
+export interface LongStrangleTrancheStats {
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_debit_natural: number;
+  total_natural_pnl: number;
+  total_mid_pnl: number;
+  roi_natural_pct: number;
+  profit_factor_natural: number;
+  profit_factor_mid: number;
+  max_drawdown_natural: number;
+  t_stat_natural: number;
+  green_years: number;
+  total_years: number;
+}
+
+export interface LongStrangleBacktestSummary {
+  total_month_end_days: number;
+  quarter_end_days: number;
+  non_quarter_end_days: number;
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  avg_debit_natural: number;
+  avg_debit_mid: number;
+  total_natural_pnl: number;
+  total_mid_pnl: number;
+  roi_natural_pct: number;
+  profit_factor_natural: number;
+  profit_factor_mid: number;
+  max_drawdown_natural: number;
+  t_stat_natural: number;
+  t_stat_mid: number;
+  green_years: number;
+  total_years: number;
+  max_consecutive_losses: number;
+  primary_1030: LongStrangleTrancheStats;
+  bonus_1445: LongStrangleTrancheStats;
+  quarter_end_stats: LongStrangleTrancheStats;
+  non_quarter_end_stats: LongStrangleTrancheStats;
+}
+
+export interface LongStrangleBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  tranche_mode: LongStrangleTrancheMode;
+  structure_mode: LongStrangleStructureMode;
+  primary_exit_mode: LongStranglePrimaryExitMode;
+  bonus_exit_mode: LongStrangleBonusExitMode;
+  bonus_skip_quarter_end: boolean;
+  bonus_skip_fomc: boolean;
+  bonus_max_spread_pct: number;
+  summary: LongStrangleBacktestSummary;
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: LongStrangleTradeRecord[];
 }

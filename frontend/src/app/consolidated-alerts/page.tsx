@@ -169,6 +169,12 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-orange-400",
     Icon: Clock,
   },
+  LONG_STRANGLE_ME: {
+    shortLabel: "Strangle ME",
+    badgeCls: "border-violet-500/40 bg-violet-500/15 text-violet-300",
+    accentBorder: "border-l-violet-400",
+    Icon: Zap,
+  },
 };
 
 function deskStatePillClass(state: ConsolidatedDeskState): string {

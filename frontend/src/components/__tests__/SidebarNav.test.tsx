@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SidebarNav, SIDEBAR_GROUPS_STORAGE_KEY } from "@/components/SidebarNav";
-import { ALL_NAV_ITEMS, NAV_SECTIONS } from "@/config/navigation";
+import { ALL_NAV_ITEMS, NAV_SECTIONS, isSectionActiveNowCst } from "@/config/navigation";
 
 let mockPathname = "/";
 
@@ -32,22 +32,33 @@ afterEach(() => {
 });
 
 describe("SidebarNav & NAV_SECTIONS", () => {
-  it("orders demarcated groups cleanly, places GEX & Volatility after Live Terminal, and renames Simulation to Simulated Live Terminal", () => {
+  it("orders demarcated strategy groups chronologically from 08:30 AM to 3:00 PM CST and preserves Terminal & Tools sections", () => {
     expect(NAV_SECTIONS.map((s) => s.id)).toEqual([
       "terminal",
+      "gamma-flip-group",
       "live-alerts-group",
       "iron-condor-group",
+      "long-strangles-group",
+      "crowded-flow-group",
+      "midday-butterfly-group",
+      "wall-break-group",
       "last-30-mins-group",
       "last-10-mins-group",
       "last-5-mins-group",
-      "midday-butterfly-group",
-      "wall-break-group",
-      "gamma-flip-group",
-      "crowded-flow-group",
       "replay-backtest-group",
       "execution-risk-group",
       "system",
     ]);
+
+    // Verify chronological CST time tags and active-window helper
+    const gf = NAV_SECTIONS.find((s) => s.id === "gamma-flip-group")!;
+    const l5 = NAV_SECTIONS.find((s) => s.id === "last-5-mins-group")!;
+    expect(gf.timeTag).toBe("08:55");
+    expect(l5.timeTag).toBe("14:56");
+    expect(isSectionActiveNowCst(gf, 9 * 60 + 10, true)).toBe(true);
+    expect(isSectionActiveNowCst(gf, 9 * 60 + 10, false)).toBe(false); // weekend
+    expect(isSectionActiveNowCst(l5, 14 * 60 + 57, true)).toBe(true);
+    expect(isSectionActiveNowCst(l5, 10 * 60, true)).toBe(false);
 
     // Top Terminal section: Live Terminal -> GEX & Volatility -> Consolidated Live Alerts -> Predicted Close Price -> divider
     const terminal = NAV_SECTIONS[0];
@@ -63,6 +74,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     for (const id of [
       "live-alerts-group",
       "iron-condor-group",
+      "long-strangles-group",
       "last-30-mins-group",
       "last-10-mins-group",
       "last-5-mins-group",
@@ -98,6 +110,13 @@ describe("SidebarNav & NAV_SECTIONS", () => {
     expect(screen.getByRole("link", { name: "GEX & Volatility" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Consolidated Live Alerts" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "SPX Close & Post-MOC" })).toBeInTheDocument();
+
+    // Session phase headers and CST time tags render in chronological order
+    expect(screen.getByText(/Morning · 08:30–11:30 CST/i)).toBeInTheDocument();
+    expect(screen.getByText(/Midday · 11:30–14:30 CST/i)).toBeInTheDocument();
+    expect(screen.getByText(/Closing Bell · 14:30–15:00 CST/i)).toBeInTheDocument();
+    expect(container.querySelector('[data-nav-time-tag="gamma-flip-group"]')).toHaveTextContent("08:55");
+    expect(container.querySelector('[data-nav-time-tag="last-5-mins-group"]')).toHaveTextContent("14:56");
 
     // Demarcation lines exist after each demarcated section
     expect(container.querySelector('[data-nav-divider-after="terminal"]')).toBeInTheDocument();

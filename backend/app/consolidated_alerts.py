@@ -34,6 +34,8 @@ from app.models import (
     Last30mTriggeredAlert,
     LiveAlertRecord,
     LiveSessionStatus,
+    LongStrangleLiveResponse,
+    LongStrangleTriggeredAlert,
     MiddayButterflyLiveResponse,
     MiddayButterflyTriggeredAlert,
     PostMocSignal,
@@ -704,6 +706,74 @@ def normalize_last5m_alert(tr: Last5mTriggeredAlert) -> ConsolidatedAlertItem:
     )
 
 
+def normalize_long_strangle_alert(tr: LongStrangleTriggeredAlert, ticker: str = "SPX") -> ConsolidatedAlertItem:
+    sig = tr.signal
+    is_closed = sig.status in ("TP_HIT", "CASH_SETTLED")
+    status: ConsolidatedAlertStatus = "SETTLED" if sig.status == "CASH_SETTLED" else ("CLOSED" if is_closed else "ACTIVE")
+    if sig.status == "TP_HIT":
+        status_detail = f"TP +200% HIT ({sig.exit_time_cst or ''})".strip()
+    elif sig.status == "CASH_SETTLED":
+        status_detail = f"Cash Settled @ {sig.settle_spot:.2f}" if sig.settle_spot is not None else "Cash Settled"
+    else:
+        status_detail = f"OPEN · {sig.tranche_label}"
+
+    legs = [
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type="CALL",
+            strike=sig.call_strike,
+            role=f"Long 25Δ Call (Ask ${sig.call_ask:.2f})",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type="PUT",
+            strike=sig.put_strike,
+            role=f"Long -25Δ Put (Ask ${sig.put_ask:.2f})",
+        ),
+    ]
+    tags = [
+        sig.tranche_label,
+        "Quarter-End" if sig.is_quarter_end else "Non-QE Month-End",
+        f"25Δ ({sig.call_delta:+.2f} / {sig.put_delta:+.2f})",
+        sig.xsp_reference,
+    ]
+    if sig.tp_target_pts is not None:
+        tags.append(f"TP Limit Sell @ ${sig.tp_target_pts:.2f}")
+
+    pnl_val = sig.settled_pnl_nat if sig.settled_pnl_nat is not None else sig.live_pnl_nat
+    return ConsolidatedAlertItem(
+        uid=f"long_strangle:{tr.date}:{sig.tranche.lower()}",
+        strategy_id="LONG_STRANGLE_ME",
+        strategy_label="Long Strangles (Month-End)",
+        strategy_href="/long-strangles",
+        session_date=tr.date,
+        triggered_at=tr.fired_at_iso,
+        triggered_time_cst=_format_cst_time(tr.fired_at_iso, tr.fired_at_cst),
+        ticker=ticker.strip().upper(),
+        direction="NEUTRAL",
+        structure_label=f"25Δ Long Strangle ({sig.tranche_label})",
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=sig.spot_at_entry,
+        headline=f"{ticker.upper()} Month-End Strangle · BUY {_fk(sig.call_strike)}C + {_fk(sig.put_strike)}P @ ${sig.debit_natural:.2f}",
+        order_ticket_text=sig.order_ticket,
+        order_side="DEBIT",
+        robinhood_strategy_name="Long Strangle",
+        entry_price_label=f"${sig.debit_natural:.2f} Ask Debit (Mid ${sig.debit_mid:.2f})",
+        max_risk_label=f"${sig.debit_natural_contract:,.0f} / ct (Defined Debit)",
+        exit_rule_label=sig.exit_rule_label,
+        exit_price_label=(
+            f"${sig.current_value_nat:.2f} ({sig.exit_reason})"
+            if is_closed and sig.current_value_nat is not None
+            else None
+        ),
+        live_pnl=pnl_val,
+        live_pnl_pct=sig.live_roi_nat_pct,
+        legs=legs,
+        context_tags=tags,
+    )
+
+
 # ---------------------------------------------------------------------------
 # SQLite Restart Rehydration Fallback (for the 7 scheduled desks)
 # ---------------------------------------------------------------------------
@@ -1096,6 +1166,8 @@ def build_consolidated_live_alerts(
     crowded_flow_fired: Optional[CrowdedFlowTriggeredAlert] = None,
     last5m_live: Optional[Last5mLiveResponse] = None,
     last5m_fired: Optional[Last5mTriggeredAlert] = None,
+    long_strangle_live: Optional[LongStrangleLiveResponse] = None,
+    long_strangle_fired: list[LongStrangleTriggeredAlert] = (),  # type: ignore[assignment]
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -1133,6 +1205,10 @@ def build_consolidated_live_alerts(
     if last5m_fired is not None and last5m_fired.session_date == session_date:
         item = normalize_last5m_alert(last5m_fired)
         items_by_uid[item.uid] = item
+    for ls_tr in long_strangle_fired or []:
+        if ls_tr.date == session_date:
+            item = normalize_long_strangle_alert(ls_tr)
+            items_by_uid[item.uid] = item
 
     # 3. SQLite restart fallback for any of the 4 desks fired earlier today before a backend restart
     gf_exit_ev: Optional[AlertEvent] = None
@@ -1173,6 +1249,7 @@ def build_consolidated_live_alerts(
         "POST_MOC": 0,
         "CROWDED_FLOW": 0,
         "LAST_5_MINS": 0,
+        "LONG_STRANGLE_ME": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -1568,6 +1645,64 @@ def build_consolidated_live_alerts(
             active_count=l5_active_cnt,
         )
     )
+
+    # Desk 10: Long Strangles (Month-End) (10:30 & 14:45 CST)
+    ls_fired_cnt = counts_by_strat["LONG_STRANGLE_ME"]
+    ls_active_cnt = active_by_strat["LONG_STRANGLE_ME"]
+    if ls_fired_cnt > 0:
+        ls_state: ConsolidatedDeskState = "FIRED"
+        ls_text = f"ACTIVE ({ls_active_cnt})" if ls_active_cnt > 0 else f"SETTLED ({ls_fired_cnt})"
+        ls_detail = f"{ls_fired_cnt} Month-End Long Strangle tranche(s) fired"
+    elif long_strangle_live is not None:
+        if long_strangle_live.state == "STAND_DOWN":
+            ls_state = "STAND_DOWN"
+            ls_text = f"NEXT {long_strangle_live.next_month_end_date[5:]}"
+        elif long_strangle_live.state == "READY_BEFORE_WINDOW":
+            ls_state = "PRE_ARMED"
+            ls_text = "MONTH-END"
+        elif long_strangle_live.state == "ACTIONABLE":
+            ls_state = "ACTIONABLE"
+            ls_text = "ACTIONABLE"
+        elif long_strangle_live.state == "POST_WINDOW":
+            ls_state = "CLOSED"
+            ls_text = "CLOSED"
+        else:
+            ls_state = "WAIT"
+            ls_text = "WAIT"
+        ls_detail = long_strangle_live.state_reason
+    else:
+        ls_state = "OFFLINE"
+        ls_text = "OFFLINE"
+        ls_detail = "Awaiting SPX snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="LONG_STRANGLE_ME",
+            label="Long Strangles (ME)",
+            window_label="10:30 & 14:45 CST",
+            href="/long-strangles",
+            status=ls_state,
+            status_text=ls_text,
+            detail=ls_detail,
+            fired_count=ls_fired_cnt,
+            active_count=ls_active_cnt,
+        )
+    )
+
+    # Order all 10 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # (1:1 parity with left-navigation trading-day order)
+    _desk_chrono_order = {
+        "GAMMA_FLIP": 0,        # 08:55–11:00 CST
+        "LIVE_ALERTS": 1,       # 09:05–11:00 CST
+        "IRON_CONDOR": 2,       # 09:45 & 12:45 CST
+        "LONG_STRANGLE_ME": 3,  # 10:30 & 14:45 CST
+        "CROWDED_FLOW": 4,      # 11:30–14:15 CST
+        "MIDDAY_BUTTERFLY": 5,  # 12:00–12:15 CST
+        "WALL_BREAK": 6,        # 12:30–14:30 CST
+        "LAST_30_MINS": 7,      # 14:30–14:32 CST
+        "POST_MOC": 8,          # 14:51–14:53 CST
+        "LAST_5_MINS": 9,       # 14:56–14:58 CST
+    }
+    desks.sort(key=lambda d: _desk_chrono_order.get(d.strategy_id, 99))
 
     active_total = sum(1 for a in all_alerts if a.status in ("OPEN", "ACTIVE"))
     closed_total = len(all_alerts) - active_total

@@ -42,6 +42,23 @@ from app.last5m import (
     settle_last5m_signal,
     simulate_last5m_day,
 )
+from app.long_strangle import (
+    BONUS_DEFAULT_MAX_SPREAD_PCT,
+    BONUS_ENTRY_MINS,
+    BONUS_WINDOW_END_MINS,
+    PRIMARY_ENTRY_MINS,
+    PRIMARY_WINDOW_END_MINS,
+    build_long_strangle_signal,
+    evaluate_long_strangle_live,
+    format_long_strangle_alert_event,
+    is_fomc_month_end_date,
+    is_month_end_trading_date,
+    is_quarter_end_date,
+    list_long_strangle_dates,
+    run_long_strangle_backtest,
+    simulate_long_strangle_day,
+    update_long_strangle_live_mtm,
+)
 from app.last30m import (
     LAST30M_HARD_CUTOFF_SECS,
     LAST30M_PRIME_END_SECS,
@@ -159,6 +176,12 @@ from app.models import (
     Last5mSimRequest,
     Last5mSimResponse,
     Last5mTriggeredAlert,
+    LongStrangleBacktestRequest,
+    LongStrangleBacktestResponse,
+    LongStrangleLiveResponse,
+    LongStrangleSimRequest,
+    LongStrangleSimResponse,
+    LongStrangleTriggeredAlert,
     Last10mBacktestRequest,
     Last10mBacktestResponse,
     Last10mLiveResponse,
@@ -340,6 +363,8 @@ class EngineRuntime:
         self._last5m_1454_spot: dict[tuple[str, str], float] = {}
         self._last5m_fired_by_date: dict[str, Last5mTriggeredAlert] = {}
         self._last5m_fired_dates_from_db: set[str] = set()
+        self._long_strangle_fired_by_key: dict[tuple[str, str], LongStrangleTriggeredAlert] = {}
+        self._long_strangle_fired_keys_from_db: set[tuple[str, str]] = set()
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -375,6 +400,10 @@ class EngineRuntime:
                 self._crowded_flow_fired_dates_from_db.add(s_date)
             elif tag == "LAST_5_MINS" and s_date:
                 self._last5m_fired_dates_from_db.add(s_date)
+            elif tag == "LONG_STRANGLE_ME" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._long_strangle_fired_keys_from_db.add((s_date, tr_k))
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -617,6 +646,7 @@ class EngineRuntime:
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
             await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
             await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
+            await self._evaluate_long_strangle_auto_alert(snapshot, snap_utc)
 
     async def _resolve_session_day_open(
         self,
@@ -1054,6 +1084,114 @@ class EngineRuntime:
             }
         )
         logger.info("Fired 14:56 CST Last 5 Mins d-Quote alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
+
+    async def _evaluate_long_strangle_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+        *,
+        wall_now_utc: Optional[datetime] = None,
+    ) -> None:
+        """Auto-fire Month-End Long Strangle live alerts (Primary 10:30 all ME; Bonus 14:45 Non-QE ME)."""
+        t_upper = snapshot.ticker.strip().upper()
+        if (
+            t_upper != "SPX"
+            or snapshot.source != "THETADATA"
+            or snapshot.chain.is_empty()
+            or snapshot.spot <= 0.0
+        ):
+            return
+
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date_str = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        now_cst_lbl = dt_cst.strftime("%H:%M:%S CST")
+
+        # Update live MTM / TP_HIT / CASH_SETTLED for any already-open tranche today
+        for tr_name in ("PRIMARY_1030", "BONUS_1445"):
+            ex_tr = self._long_strangle_fired_by_key.get((cst_date_str, tr_name))
+            if ex_tr is not None and ex_tr.signal.status == "OPEN":
+                prev_status = ex_tr.signal.status
+                ex_tr.signal = update_long_strangle_live_mtm(
+                    ex_tr.signal, snapshot, now_cst_lbl, cur_mins
+                )
+                if ex_tr.signal.status != prev_status:
+                    await self.live_alerts.ws_hub.broadcast_json(
+                        {
+                            "type": "desk_alert_settled",
+                            "strategy_id": "LONG_STRANGLE_ME",
+                            "session_date": cst_date_str,
+                            "tranche": tr_name,
+                            "status": ex_tr.signal.status,
+                            "settled_pnl_nat": ex_tr.signal.settled_pnl_nat,
+                        }
+                    )
+
+        if not is_month_end_trading_date(cst_date_str):
+            return
+
+        now_utc = wall_now_utc if wall_now_utc is not None else datetime.now(timezone.utc)
+        wall_cst = now_utc.astimezone(CENTRAL_TZ)
+        if wall_cst.date() != dt_cst.date():
+            return
+
+        is_qe = is_quarter_end_date(cst_date_str)
+        is_fomc_today = is_fomc_month_end_date(cst_date_str)
+        tranches_to_check: list[tuple[str, int, int]] = [
+            ("PRIMARY_1030", PRIMARY_ENTRY_MINS, PRIMARY_WINDOW_END_MINS),
+        ]
+        if not is_qe and not is_fomc_today:
+            tranches_to_check.append(("BONUS_1445", BONUS_ENTRY_MINS, BONUS_WINDOW_END_MINS))
+
+        for tr_name, win_start, win_end in tranches_to_check:
+            key = (cst_date_str, tr_name)
+            if key in self._long_strangle_fired_by_key or key in self._long_strangle_fired_keys_from_db:
+                continue
+            if not (win_start <= cur_mins <= win_end):
+                continue
+            wall_mins = wall_cst.hour * 60 + wall_cst.minute
+            if wall_mins > win_end + 1:
+                continue
+
+            sig = build_long_strangle_signal(
+                snapshot=snapshot,
+                session_date=cst_date_str,
+                entry_time_cst=now_cst_lbl,
+                tranche=tr_name,  # type: ignore[arg-type]
+            )
+            if sig is None:
+                continue
+            if tr_name == "BONUS_1445" and sig.spread_pct > BONUS_DEFAULT_MAX_SPREAD_PCT:
+                logger.info(
+                    "Blocked Bonus 14:45 Long Strangle on %s due to wide spread (%.2f%% > %.1f%%)",
+                    cst_date_str,
+                    sig.spread_pct,
+                    BONUS_DEFAULT_MAX_SPREAD_PCT,
+                )
+                continue
+
+            triggered = LongStrangleTriggeredAlert(
+                date=cst_date_str,
+                tranche=tr_name,  # type: ignore[arg-type]
+                fired_at_cst=now_cst_lbl,
+                fired_at_iso=snap_utc.isoformat(),
+                signal=sig,
+            )
+            event = format_long_strangle_alert_event(triggered, ticker=t_upper)
+            await self.alerts.emit(event)
+            self._long_strangle_fired_by_key[key] = triggered
+            self._long_strangle_fired_keys_from_db.add(key)
+            await self.live_alerts.ws_hub.broadcast_json(
+                {
+                    "type": "desk_alert_fired",
+                    "strategy_id": "LONG_STRANGLE_ME",
+                    "session_date": cst_date_str,
+                    "ticker": t_upper,
+                    "tranche": tr_name,
+                    "triggered_time_cst": now_cst_lbl,
+                }
+            )
+            logger.info("Fired Month-End Long Strangle (%s) for %s at %s", tr_name, cst_date_str, now_cst_lbl)
 
     async def _evaluate_crowded_flow_auto_alert(
         self,
@@ -2389,6 +2527,69 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/long-strangles/live", response_model=LongStrangleLiveResponse)
+    async def get_long_strangles_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> LongStrangleLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        now_utc = datetime.now(timezone.utc)
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        data_src = "LIVE_FEED" if snap is not None else "EMPTY"
+        return evaluate_long_strangle_live(
+            ticker=t_upper,
+            snapshot=snap,
+            data_source=data_src,  # type: ignore[arg-type]
+            now_utc=now_utc,
+            fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
+            fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
+        )
+
+    @app.get("/api/long-strangles/dates")
+    async def get_long_strangles_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        all_dates, me_dates = await asyncio.to_thread(
+            list_long_strangle_dates,
+            rt.settings.resolved_cache_dir,
+            t_upper,
+        )
+        me_desc = list(reversed(me_dates))
+        all_desc = list(reversed(all_dates))
+        return {
+            "ticker": t_upper,
+            "month_end_dates": me_desc,
+            "available_dates": all_desc,
+            "latest_month_end_date": me_desc[0] if me_desc else (all_desc[0] if all_desc else None),
+        }
+
+    @app.post("/api/long-strangles/simulate", response_model=LongStrangleSimResponse)
+    async def post_long_strangles_simulate(req: LongStrangleSimRequest) -> LongStrangleSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                simulate_long_strangle_day,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/long-strangles/backtest", response_model=LongStrangleBacktestResponse)
+    async def post_long_strangles_backtest(req: LongStrangleBacktestRequest) -> LongStrangleBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_long_strangle_backtest,
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/iron-condor/readiness", response_model=IronCondorLiveReadiness)
     async def get_iron_condor_readiness(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
@@ -2478,6 +2679,20 @@ def create_app(
         pm_live: Optional[PostMocSignal] = None
         cf_live: Optional[CrowdedFlowLiveResponse] = None
         l5_live: Optional[Last5mLiveResponse] = None
+        ls_fired_today = [
+            tr
+            for (d_k, _), tr in rt._long_strangle_fired_by_key.items()
+            if d_k == today_cst
+        ]
+        ls_data_src = "LIVE_FEED" if snap is not None else "EMPTY"
+        ls_live = evaluate_long_strangle_live(
+            ticker="SPX",
+            snapshot=snap,
+            data_source=ls_data_src,  # type: ignore[arg-type]
+            now_utc=now_utc,
+            fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
+            fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
+        )
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -2617,6 +2832,8 @@ def create_app(
             crowded_flow_fired=rt._crowded_flow_fired_by_date.get(today_cst),
             last5m_live=l5_live,
             last5m_fired=rt._last5m_fired_by_date.get(today_cst),
+            long_strangle_live=ls_live,
+            long_strangle_fired=ls_fired_today,
             recent_db_alerts=recent_db_alerts,
         )
 
