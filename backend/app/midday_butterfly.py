@@ -40,6 +40,7 @@ from app.models import (
     RawMarketSnapshot,
 )
 from app.quant_engine import compute_gex_metrics
+from app.strategy import is_month_end_trading_date
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
@@ -47,6 +48,8 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 BUTTERFLY_STRICT_WING_WIDTH = 20.0
 BUTTERFLY_STRICT_ENTRY_TIME_CST = "12:00"
 BUTTERFLY_MIN_POS_GEX = 1_000_000_000.0           # +$1.0B minimum dealer gamma pin buffer (avoids $0–$1B knife-edge flips)
+BUTTERFLY_EXTENDED_HOD_MIN_POS = 0.85             # Top 15% of 08:30–entry morning high-low range
+BUTTERFLY_EXTENDED_HOD_MIN_RANGE_PCT = 0.70       # Morning high-low expansion > 0.70% of session open
 BUTTERFLY_WINDOW_START_SECS = 12 * 3600           # 12:00:00 CST inclusive
 BUTTERFLY_HARD_CUTOFF_SECS = 12 * 3600 + 15 * 60  # 12:15:00 CST exclusive -> 12:00:00–12:14:59 CST
 BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash settlement
@@ -55,6 +58,78 @@ BUTTERFLY_ALLOWED_MIN_MINS = 11 * 60 + 45         # 11:45 CST (705)
 BUTTERFLY_ALLOWED_MAX_MINS = 12 * 60 + 45         # 12:45 CST (765)
 
 ButterflyWindowPhase = Literal["PRE_WINDOW", "ENTRY_WINDOW", "PAST_CUTOFF"]
+
+
+def is_wednesday_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso (YYYY-MM-DD) falls on a Wednesday."""
+    try:
+        return date.fromisoformat(trade_date_iso.strip()[:10]).weekday() == 2
+    except ValueError:
+        return False
+
+
+def compute_morning_range_metrics(
+    *,
+    morning_open: float,
+    morning_high: float,
+    morning_low: float,
+    spot: float,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute causal (morning_range_pct, pos_in_morning_range) from session open/high/low and current spot."""
+    if morning_open <= 0.0 or morning_high <= 0.0 or morning_low <= 0.0 or spot <= 0.0:
+        return None, None
+    hi = max(morning_high, spot)
+    lo = min(morning_low, spot)
+    rng = max(0.0, hi - lo)
+    rng_pct = round(100.0 * rng / morning_open, 3)
+    pos = round(max(0.0, min(1.0, (spot - lo) / rng)), 3) if rng > 1e-6 else 0.5
+    return rng_pct, pos
+
+
+def _read_live_ticks_morning_range(
+    ticker: str,
+    session_date: str,
+    live_ticks_dir: Path,
+    *,
+    max_epoch: Optional[int] = None,
+    current_spot: float = 0.0,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute causal morning range metrics from recorded live ticks JSONL up to max_epoch."""
+    t_file = live_ticks_dir / f"{ticker.upper()}_{session_date}_ticks.jsonl"
+    if not t_file.exists():
+        return None, None
+    first_spot = 0.0
+    morn_hi = 0.0
+    morn_lo = 1e18
+    try:
+        with t_file.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                ep = int(obj["epoch"])
+                if max_epoch is not None and ep > max_epoch:
+                    continue
+                sp = float(obj["spot"])
+                if sp <= 0.0:
+                    continue
+                if first_spot <= 0.0:
+                    first_spot = sp
+                if sp > morn_hi:
+                    morn_hi = sp
+                if sp < morn_lo:
+                    morn_lo = sp
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+        return None, None
+    if first_spot <= 0.0 or morn_hi <= 0.0 or morn_lo >= 1e17:
+        return None, None
+    ref_spot = current_spot if current_spot > 0.0 else first_spot
+    return compute_morning_range_metrics(
+        morning_open=first_spot,
+        morning_high=morn_hi,
+        morning_low=morn_lo,
+        spot=ref_spot,
+    )
 
 
 def get_butterfly_window_phase(dt_cst: datetime) -> ButterflyWindowPhase:
@@ -72,21 +147,107 @@ def evaluate_midday_butterfly_gates(
     net_gex: float,
     vix: float,
     vix1d: float,
+    session_date: Optional[str] = None,
+    morning_range_pct: Optional[float] = None,
+    pos_in_morning_range: Optional[float] = None,
     require_pos_gex: bool = True,
     require_contango: bool = True,
+    skip_wednesday: bool = True,
+    skip_month_end: bool = True,
+    skip_extended_hod_rally: bool = True,
 ) -> dict[str, bool]:
     """Single-source-of-truth Midday Butterfly structural gate evaluator shared by Live, Historical, and Simulated."""
     is_pos_gex = net_gex >= BUTTERFLY_MIN_POS_GEX
     is_contango = vix1d < vix
+    is_wed = is_wednesday_date(session_date) if session_date else False
+    is_me = is_month_end_trading_date(session_date) if session_date else False
+    is_ext_hod = (
+        morning_range_pct is not None
+        and pos_in_morning_range is not None
+        and pos_in_morning_range > BUTTERFLY_EXTENDED_HOD_MIN_POS
+        and morning_range_pct > BUTTERFLY_EXTENDED_HOD_MIN_RANGE_PCT
+    )
     gex_ok = is_pos_gex or (not require_pos_gex)
     contango_ok = is_contango or (not require_contango)
+    wed_ok = (not is_wed) or (not skip_wednesday)
+    me_ok = (not is_me) or (not skip_month_end)
+    hod_ok = (not is_ext_hod) or (not skip_extended_hod_rally)
     return {
         "is_pos_gex": is_pos_gex,
         "is_contango": is_contango,
+        "is_wednesday": is_wed,
+        "is_month_end": is_me,
+        "is_extended_hod_rally": is_ext_hod,
         "gex_ok": gex_ok,
         "contango_ok": contango_ok,
-        "structural_ok": gex_ok and contango_ok,
+        "wed_ok": wed_ok,
+        "me_ok": me_ok,
+        "calendar_ok": wed_ok and me_ok,
+        "hod_ok": hod_ok,
+        "structural_ok": gex_ok and contango_ok and wed_ok and me_ok and hod_ok,
     }
+
+
+def _build_pack_b_gate_items(
+    *,
+    gates_eval: dict[str, bool],
+    morning_range_pct: Optional[float],
+    pos_in_morning_range: Optional[float],
+    skip_wednesday: bool,
+    skip_month_end: bool,
+    skip_extended_hod_rally: bool,
+) -> tuple[Last30mGateItem, Last30mGateItem]:
+    """Build shared Calendar Guard (Skip Wed + Skip Month-End) and Extended HOD Rally Guard gate items."""
+    is_wed = gates_eval["is_wednesday"]
+    is_me = gates_eval["is_month_end"]
+    cal_ok = gates_eval["calendar_ok"]
+    blocked_tags: list[str] = []
+    if is_wed and skip_wednesday:
+        blocked_tags.append("Wednesday")
+    if is_me and skip_month_end:
+        blocked_tags.append("Month-End")
+
+    g_cal = Last30mGateItem(
+        key="calendar",
+        label="Calendar Guard (Skip Wed & Month-End)",
+        status="PASS" if cal_ok else "FAIL",
+        value="CLEAR" if cal_ok else f"BLOCKED ({' + '.join(blocked_tags)})",
+        detail=(
+            "Non-Wednesday, non-Month-End session — avoids 12:00–13:00 CST Treasury auction / Fed minutes and month-end rebalancing drift."
+            if cal_ok
+            else f"Standing down on {' + '.join(blocked_tags)}: elevated afternoon macro/rebalance expansion historically degrades ATM butterfly pins."
+        ),
+    )
+
+    hod_ok = gates_eval["hod_ok"]
+    is_ext_hod = gates_eval["is_extended_hod_rally"]
+    if morning_range_pct is not None and pos_in_morning_range is not None:
+        hod_val = f"Pos {pos_in_morning_range * 100:.0f}% · Rng {morning_range_pct:.2f}%"
+    else:
+        hod_val = "Pending morning OHLC"
+
+    if not skip_extended_hod_rally:
+        hod_detail = "Extended HOD Rally guard disabled in research mode."
+    elif is_ext_hod:
+        hod_detail = (
+            f"EXTENDED HOD RALLY: Spot at {pos_in_morning_range * 100:.0f}% of morning range (>85%) "
+            f"after a {morning_range_pct:.2f}% morning expansion (>0.70%) — stands down to avoid midday bull-trap reversals / squeezes."
+            if (morning_range_pct is not None and pos_in_morning_range is not None)
+            else "Blocked by Extended HOD Rally guard."
+        )
+    else:
+        hod_detail = (
+            "Morning structure is contained (not pinned >85% at HOD after a >0.70% expansion) — safe for midday ATM pin."
+        )
+
+    g_hod = Last30mGateItem(
+        key="extended_hod",
+        label="Extended HOD Rally Guard (≤85% or ≤0.70%)",
+        status="PASS" if hod_ok else "FAIL",
+        value=hod_val,
+        detail=hod_detail,
+    )
+    return g_cal, g_hod
 
 
 # Compact in-memory cache of per-day 11:45..12:45 CST snapshots: (ticker, date_str, mtime) -> dict
@@ -217,6 +378,10 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         raise ValueError(f"Midday Butterfly alerts require strictly 20-Wide spreads (got {rec.wing_width}).")
     if live_res.net_gex < BUTTERFLY_MIN_POS_GEX or not live_res.is_contango:
         raise ValueError("Midday Butterfly alerts strictly require POS_GEX (>= +$1.0B) and Contango (VIX1D < VIX).")
+    if live_res.is_wednesday or live_res.is_month_end:
+        raise ValueError("Midday Butterfly alerts strictly skip Wednesdays and Month-End trading days.")
+    if live_res.is_extended_hod_rally:
+        raise ValueError("Midday Butterfly alerts stand down during Extended Morning HOD Rallies (PosR > 85% & MornRng > 0.70%).")
 
     ts_utc = datetime.fromisoformat(live_res.timestamp.replace("Z", "+00:00"))
     if ts_utc.tzinfo is None:
@@ -326,6 +491,9 @@ def _load_fallback_midday_snapshot(
             if best_row is not None:
                 _, m_ep, rows = best_row
                 spot, vix, vix1d = tick_by_min[m_ep]
+                morn_rng_pct, pos_in_rng = _read_live_ticks_morning_range(
+                    t_upper, d_str, live_ticks_dir, max_epoch=m_ep + 59, current_spot=spot
+                )
                 chain_df = pl.DataFrame(rows)
                 gex = compute_gex_metrics(chain_df, spot, profile_window=1)
                 exp, z_chain = _extract_0dte_chain_dict(chain_df)
@@ -343,6 +511,8 @@ def _load_fallback_midday_snapshot(
                     "expected_move": gex.expected_move,
                     "expiration": exp,
                     "z_chain": z_chain,
+                    "morn_rng_pct": morn_rng_pct,
+                    "pos_in_rng": pos_in_rng,
                 }
 
     # 2. Fallback to latest ThetaData 1m cache day
@@ -374,6 +544,8 @@ def _load_fallback_midday_snapshot(
                 "expected_move": snap["em"],
                 "expiration": day_data["min_exp"],
                 "z_chain": snap["z_chain"],
+                "morn_rng_pct": snap.get("morn_rng_pct"),
+                "pos_in_rng": snap.get("pos_in_rng"),
             }
 
     return None
@@ -389,6 +561,11 @@ def evaluate_midday_butterfly_live(
     entry_time_cst: str = BUTTERFLY_STRICT_ENTRY_TIME_CST,
     require_pos_gex: bool = True,
     require_contango: bool = True,
+    skip_wednesday: bool = True,
+    skip_month_end: bool = True,
+    skip_extended_hod_rally: bool = True,
+    morning_range_pct: Optional[float] = None,
+    pos_in_morning_range: Optional[float] = None,
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> MiddayButterflyLiveResponse:
@@ -403,6 +580,8 @@ def evaluate_midday_butterfly_live(
     net_gex = call_wall = put_wall = gamma_flip = expected_move = 0.0
     expiration = ""
     z_chain: dict[str, dict[float, tuple[float, float, float, float]]] = {"C": {}, "P": {}}
+    eff_morn_rng_pct: Optional[float] = morning_range_pct
+    eff_pos_in_rng: Optional[float] = pos_in_morning_range
 
     if latest_snapshot is not None and not latest_snapshot.chain.is_empty() and latest_snapshot.spot > 0:
         source = "LIVE_FEED"
@@ -422,6 +601,18 @@ def evaluate_midday_butterfly_live(
         gamma_flip = gex.gamma_flip
         expected_move = gex.expected_move
         expiration, z_chain = _extract_0dte_chain_dict(latest_snapshot.chain)
+        if eff_morn_rng_pct is None or eff_pos_in_rng is None:
+            r_pct, r_pos = _read_live_ticks_morning_range(
+                t_upper,
+                session_date,
+                live_ticks_dir,
+                max_epoch=int(ts_utc.timestamp()),
+                current_spot=spot,
+            )
+            if eff_morn_rng_pct is None:
+                eff_morn_rng_pct = r_pct
+            if eff_pos_in_rng is None:
+                eff_pos_in_rng = r_pos
     else:
         fb = _load_fallback_midday_snapshot(t_upper, live_ticks_dir, cache_dir, entry_mins=entry_mins)
         if fb is not None:
@@ -438,6 +629,10 @@ def evaluate_midday_butterfly_live(
             expected_move = fb["expected_move"]
             expiration = fb["expiration"]
             z_chain = fb["z_chain"]
+            if eff_morn_rng_pct is None:
+                eff_morn_rng_pct = fb.get("morn_rng_pct")
+            if eff_pos_in_rng is None:
+                eff_pos_in_rng = fb.get("pos_in_rng")
 
     if source == "EMPTY":
         return MiddayButterflyLiveResponse(
@@ -476,8 +671,14 @@ def evaluate_midday_butterfly_live(
         net_gex=net_gex,
         vix=vix,
         vix1d=vix1d,
+        session_date=session_date,
+        morning_range_pct=eff_morn_rng_pct,
+        pos_in_morning_range=eff_pos_in_rng,
         require_pos_gex=require_pos_gex,
         require_contango=require_contango,
+        skip_wednesday=skip_wednesday,
+        skip_month_end=skip_month_end,
+        skip_extended_hod_rally=skip_extended_hod_rally,
     )
     is_pos_gex = gates_eval["is_pos_gex"]
     is_contango = gates_eval["is_contango"]
@@ -585,23 +786,32 @@ def evaluate_midday_butterfly_live(
         ),
     )
 
-    gates = [g_clock, g_gex, g_vol, g_fly]
+    g_cal, g_hod = _build_pack_b_gate_items(
+        gates_eval=gates_eval,
+        morning_range_pct=eff_morn_rng_pct,
+        pos_in_morning_range=eff_pos_in_rng,
+        skip_wednesday=skip_wednesday,
+        skip_month_end=skip_month_end,
+        skip_extended_hod_rally=skip_extended_hod_rally,
+    )
+
+    gates = [g_clock, g_gex, g_vol, g_cal, g_hod, g_fly]
     setup_valid = gates_eval["structural_ok"] and fly_ok
 
     readiness: Last30mReadinessState
     if not setup_valid:
         readiness = "STAND_DOWN"
-        reasons = [g.label for g in (g_gex, g_vol, g_fly) if g.status == "FAIL"]
+        reasons = [g.label for g in (g_gex, g_vol, g_cal, g_hod, g_fly) if g.status == "FAIL"]
         headline = "STAND DOWN — No Qualified Butterfly"
         subheadline = f"Blocked by: {', '.join(reasons)}."
     elif in_entry_window:
         readiness = "ACTIONABLE"
         headline = f"ACTIONABLE — Sell {int(wing_width)}-Wide ATM Iron Butterfly"
-        subheadline = "POS_GEX + Contango aligned inside 12:00–12:15 CST window (hard cutoff 12:15:00 CST). Hold to 15:00 CST cash settlement."
+        subheadline = "POS_GEX + Contango + Pack B guards aligned inside 12:00–12:15 CST window (hard cutoff 12:15:00 CST). Hold to 15:00 CST cash settlement."
     elif cur_secs < entry_start_secs:
         readiness = "READY_BEFORE_WINDOW"
         headline = f"ARMED FOR 12:00–12:15 CST — {int(wing_width)}-Wide ATM Butterfly"
-        subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX & VIX1D for 12:00–12:15 CST entry (cutoff 12:15:00 CST)."
+        subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX, VIX1D & morning range into 12:00–12:15 CST (cutoff 12:15:00 CST)."
     else:
         readiness = "POST_WINDOW"
         headline = "POST-CUTOFF (12:15 CST) — Alerts Locked"
@@ -628,6 +838,11 @@ def evaluate_midday_butterfly_live(
         vix1d=round(vix1d, 2),
         is_pos_gex=is_pos_gex,
         is_contango=is_contango,
+        is_wednesday=gates_eval["is_wednesday"],
+        is_month_end=gates_eval["is_month_end"],
+        morning_range_pct=eff_morn_rng_pct,
+        pos_in_morning_range=eff_pos_in_rng,
+        is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
         gates=gates,
         recommendation=primary_cand,
         alt_width_recommendation=alt_cand,
@@ -716,9 +931,18 @@ def _load_cached_day_midday(
     has_close_aligned = any((ep + 60) in all_chain_by_ep for ep in midday_eps[:20])
 
     # Keep full 1-minute resolution across allowed 11:45..12:45 CST window so 12:00–12:15 Live Parity & Research Mode match 1:1
+    morn_open = float(raw_bars[0]["open"]) if raw_bars else 0.0
+    running_hi = 0.0
+    running_lo = 1e18
     snaps: list[dict[str, Any]] = []
     for r in raw_bars:
         ep = int(r["bar_epoch"])
+        bar_hi = float(r["high"])
+        bar_lo = float(r["low"])
+        if bar_hi > running_hi:
+            running_hi = bar_hi
+        if 0.0 < bar_lo < running_lo:
+            running_lo = bar_lo
         if ep < ep_lo or ep > ep_hi:
             continue
         if has_close_aligned:
@@ -735,6 +959,12 @@ def _load_cached_day_midday(
         if not (BUTTERFLY_ALLOWED_MIN_MINS <= mins <= BUTTERFLY_ALLOWED_MAX_MINS) or c_ep not in all_chain_by_ep or c_ep not in zero_dte_by_ep:
             continue
         spot = float(r["close"])
+        morn_rng_pct, pos_in_rng = compute_morning_range_metrics(
+            morning_open=morn_open,
+            morning_high=running_hi,
+            morning_low=running_lo,
+            spot=spot,
+        )
         net_gex, cw, pw, gf, em = _compute_gex_fast(all_chain_by_ep[c_ep], spot)
         snaps.append(
             {
@@ -749,6 +979,8 @@ def _load_cached_day_midday(
                 "pw": pw,
                 "gf": gf,
                 "em": em,
+                "morn_rng_pct": morn_rng_pct,
+                "pos_in_rng": pos_in_rng,
                 "z_chain": zero_dte_by_ep[c_ep],
             }
         )
@@ -811,6 +1043,9 @@ def run_midday_butterfly_backtest(
             entry_time_cst=req.entry_time_cst,
             require_pos_gex=req.require_pos_gex,
             require_contango=req.require_contango,
+            skip_wednesday=req.skip_wednesday,
+            skip_month_end=req.skip_month_end,
+            skip_extended_hod_rally=req.skip_extended_hod_rally,
             summary=empty_summary,
         )
 
@@ -824,7 +1059,7 @@ def run_midday_butterfly_backtest(
 
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
     index_dir = cache_dir / ".midday_butterfly_index_v1"
-    bundle_path = index_dir / f"_bundle_{t_upper}_v1.pkl"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v2.pkl"
 
     # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1-2s after restart)
     bundle_dirty = False
@@ -845,7 +1080,7 @@ def run_midday_butterfly_backtest(
     if missing_dates and bundle_path.exists():
         try:
             b_data = pickle.loads(bundle_path.read_bytes())
-            if isinstance(b_data, dict) and b_data.get("v") == 1:
+            if isinstance(b_data, dict) and b_data.get("v") == 2:
                 b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
                 hydrated: dict[tuple[str, str, float], dict[str, Any]] = {}
                 for ds in missing_dates:
@@ -881,7 +1116,7 @@ def run_midday_butterfly_backtest(
             if bundle_path.exists():
                 try:
                     prev = pickle.loads(bundle_path.read_bytes())
-                    if isinstance(prev, dict) and prev.get("v") == 1 and isinstance(prev.get("days"), dict):
+                    if isinstance(prev, dict) and prev.get("v") == 2 and isinstance(prev.get("days"), dict):
                         existing_days.update(prev["days"])
                 except Exception:
                     pass
@@ -892,7 +1127,7 @@ def run_midday_butterfly_backtest(
                     existing_days[ds] = (bp_ns, cp_ns, d_obj)
             index_dir.mkdir(parents=True, exist_ok=True)
             tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 1, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.write_bytes(pickle.dumps({"v": 2, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
             tmp_b.replace(bundle_path)
         except Exception:
             pass
@@ -933,8 +1168,14 @@ def run_midday_butterfly_backtest(
                 net_gex=s["net_gex"],
                 vix=s["vix"],
                 vix1d=s["vix1d"],
+                session_date=dt_str,
+                morning_range_pct=s.get("morn_rng_pct"),
+                pos_in_morning_range=s.get("pos_in_rng"),
                 require_pos_gex=req.require_pos_gex,
                 require_contango=req.require_contango,
+                skip_wednesday=req.skip_wednesday,
+                skip_month_end=req.skip_month_end,
+                skip_extended_hod_rally=req.skip_extended_hod_rally,
             )
             if not ge["structural_ok"]:
                 continue
@@ -1100,6 +1341,9 @@ def run_midday_butterfly_backtest(
         entry_time_cst=req.entry_time_cst,
         require_pos_gex=req.require_pos_gex,
         require_contango=req.require_contango,
+        skip_wednesday=req.skip_wednesday,
+        skip_month_end=req.skip_month_end,
+        skip_extended_hod_rally=req.skip_extended_hod_rally,
         summary=summary,
         quarterly=quarterly,
         monthly=monthly,
@@ -1258,9 +1502,18 @@ def simulate_midday_butterfly_day(
                         >= max(3, len(probe_bars) // 2)
                     )
                     last_c_ep = -1
+                    morn_open = float(raw_bars[0]["open"]) if raw_bars else 0.0
+                    running_hi = 0.0
+                    running_lo = 1e18
 
                     for r in raw_bars:
                         ep = int(r["bar_epoch"])
+                        bar_hi = float(r["high"])
+                        bar_lo = float(r["low"])
+                        if bar_hi > running_hi:
+                            running_hi = bar_hi
+                        if 0.0 < bar_lo < running_lo:
+                            running_lo = bar_lo
                         if has_close_aligned:
                             slice_ep = ep + 60
                             if slice_ep > max_c_ep:
@@ -1281,6 +1534,12 @@ def simulate_midday_butterfly_day(
                         if mins < start_mins or c_ep not in all_by_ep or c_ep not in z0_by_ep:
                             continue
                         spot = float(r["close"])
+                        morn_rng_pct, pos_in_rng = compute_morning_range_metrics(
+                            morning_open=morn_open,
+                            morning_high=running_hi,
+                            morning_low=running_lo,
+                            spot=spot,
+                        )
                         net_gex, cw, pw, gf, em = _compute_gex_fast(all_by_ep[c_ep], spot)
                         minute_records.append(
                             {
@@ -1295,6 +1554,8 @@ def simulate_midday_butterfly_day(
                                 "pw": pw,
                                 "gf": gf,
                                 "em": em,
+                                "morn_rng_pct": morn_rng_pct,
+                                "pos_in_rng": pos_in_rng,
                                 "z_chain": z0_by_ep[c_ep],
                             }
                         )
@@ -1334,15 +1595,33 @@ def simulate_midday_butterfly_day(
                     except (KeyError, ValueError, TypeError, json.JSONDecodeError):
                         continue
             raw_mins.sort(key=lambda x: x[0])
+            rec_morn_open = 0.0
+            rec_hi = 0.0
+            rec_lo = 1e18
+            for ep_k in sorted(tick_by_min.keys()):
+                sp_k = tick_by_min[ep_k][0]
+                if sp_k > 0.0:
+                    rec_morn_open = sp_k
+                    break
             for m_ep, rows in raw_mins:
                 if m_ep in seen_ep:
                     continue
                 seen_ep.add(m_ep)
+                spot, vix_v, vix1d_v = tick_by_min[m_ep]
+                if spot > rec_hi:
+                    rec_hi = spot
+                if 0.0 < spot < rec_lo:
+                    rec_lo = spot
                 dt_cst = datetime.fromtimestamp(m_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
                 mins = dt_cst.hour * 60 + dt_cst.minute
                 if mins < start_mins:
                     continue
-                spot, vix_v, vix1d_v = tick_by_min[m_ep]
+                morn_rng_pct, pos_in_rng = compute_morning_range_metrics(
+                    morning_open=rec_morn_open,
+                    morning_high=rec_hi,
+                    morning_low=rec_lo,
+                    spot=spot,
+                )
                 cdf = pl.DataFrame(rows)
                 gex = compute_gex_metrics(cdf, spot, profile_window=1)
                 exp_s, z_ch = _extract_0dte_chain_dict(cdf)
@@ -1361,6 +1640,8 @@ def simulate_midday_butterfly_day(
                         "pw": gex.put_wall,
                         "gf": gex.gamma_flip,
                         "em": gex.expected_move,
+                        "morn_rng_pct": morn_rng_pct,
+                        "pos_in_rng": pos_in_rng,
                         "z_chain": z_ch,
                     }
                 )
@@ -1400,8 +1681,14 @@ def simulate_midday_butterfly_day(
             net_gex=net_gex,
             vix=vix_v,
             vix1d=vix1d_v,
+            session_date=target_date,
+            morning_range_pct=rec.get("morn_rng_pct"),
+            pos_in_morning_range=rec.get("pos_in_rng"),
             require_pos_gex=req.require_pos_gex,
             require_contango=req.require_contango,
+            skip_wednesday=req.skip_wednesday,
+            skip_month_end=req.skip_month_end,
+            skip_extended_hod_rally=req.skip_extended_hod_rally,
         )
         is_pos = gates_eval["is_pos_gex"]
         is_cont = gates_eval["is_contango"]
@@ -1504,7 +1791,15 @@ def simulate_midday_butterfly_day(
                 else f"Could not price symmetrical {int(req.wing_width)}-wide 0DTE ATM Iron Butterfly."
             ),
         )
-        gates = [g_clock, g_gex, g_vol, g_fly]
+        g_cal, g_hod = _build_pack_b_gate_items(
+            gates_eval=gates_eval,
+            morning_range_pct=rec.get("morn_rng_pct"),
+            pos_in_morning_range=rec.get("pos_in_rng"),
+            skip_wednesday=req.skip_wednesday,
+            skip_month_end=req.skip_month_end,
+            skip_extended_hod_rally=req.skip_extended_hod_rally,
+        )
+        gates = [g_clock, g_gex, g_vol, g_cal, g_hod, g_fly]
         setup_valid = gates_eval["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
@@ -1535,7 +1830,7 @@ def simulate_midday_butterfly_day(
                 subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Profit zone {active_ticket.lower_breakeven:.1f}–{active_ticket.upper_breakeven:.1f}."
         elif not setup_valid:
             readiness = "STAND_DOWN"
-            reasons = [g.label for g in (g_gex, g_vol, g_fly) if g.status == "FAIL"]
+            reasons = [g.label for g in (g_gex, g_vol, g_cal, g_hod, g_fly) if g.status == "FAIL"]
             headline = "STAND DOWN — No Qualified Butterfly"
             subheadline = f"Blocked by: {', '.join(reasons)}."
         elif cur_mins < entry_mins:
@@ -1613,6 +1908,11 @@ def simulate_midday_butterfly_day(
                 vix1d=vix1d_v,
                 is_pos_gex=is_pos,
                 is_contango=is_cont,
+                is_wednesday=gates_eval["is_wednesday"],
+                is_month_end=gates_eval["is_month_end"],
+                morning_range_pct=rec.get("morn_rng_pct"),
+                pos_in_morning_range=rec.get("pos_in_rng"),
+                is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
                 gates=gates,
                 recommendation=shown_cand,
                 alt_width_recommendation=shown_alt,
@@ -1630,6 +1930,9 @@ def simulate_midday_butterfly_day(
         start_time_cst=req.start_time_cst,
         require_pos_gex=req.require_pos_gex,
         require_contango=req.require_contango,
+        skip_wednesday=req.skip_wednesday,
+        skip_month_end=req.skip_month_end,
+        skip_extended_hod_rally=req.skip_extended_hod_rally,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,
         triggered=active_ticket is not None,

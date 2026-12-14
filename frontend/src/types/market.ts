@@ -826,6 +826,11 @@ export interface MiddayButterflyLiveResponse {
   vix1d: number;
   is_pos_gex: boolean;
   is_contango: boolean;
+  is_wednesday?: boolean;
+  is_month_end?: boolean;
+  morning_range_pct?: number | null;
+  pos_in_morning_range?: number | null;
+  is_extended_hod_rally?: boolean;
   gates: Last30mGateItem[];
   recommendation: MiddayButterflyCandidate | null;
   alt_width_recommendation: MiddayButterflyCandidate | null;
@@ -890,6 +895,9 @@ export interface MiddayButterflyBacktestResponse {
   entry_time_cst: string;
   require_pos_gex: boolean;
   require_contango: boolean;
+  skip_wednesday?: boolean;
+  skip_month_end?: boolean;
+  skip_extended_hod_rally?: boolean;
   summary: MiddayButterflyBacktestSummary;
   quarterly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -933,6 +941,11 @@ export interface MiddayButterflySimFrame {
   vix1d: number;
   is_pos_gex: boolean;
   is_contango: boolean;
+  is_wednesday?: boolean;
+  is_month_end?: boolean;
+  morning_range_pct?: number | null;
+  pos_in_morning_range?: number | null;
+  is_extended_hod_rally?: boolean;
   gates: Last30mGateItem[];
   recommendation: MiddayButterflyCandidate | null;
   alt_width_recommendation: MiddayButterflyCandidate | null;
@@ -949,6 +962,9 @@ export interface MiddayButterflySimResponse {
   start_time_cst: string;
   require_pos_gex: boolean;
   require_contango: boolean;
+  skip_wednesday?: boolean;
+  skip_month_end?: boolean;
+  skip_extended_hod_rally?: boolean;
   total_frames: number;
   entry_frame_index: number | null;
   triggered: boolean;

@@ -851,6 +851,11 @@ class MiddayButterflyLiveResponse(BaseModel):
     vix1d: float
     is_pos_gex: bool
     is_contango: bool
+    is_wednesday: bool = False
+    is_month_end: bool = False
+    morning_range_pct: Optional[float] = None
+    pos_in_morning_range: Optional[float] = None
+    is_extended_hod_rally: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -866,6 +871,9 @@ class MiddayButterflyBacktestRequest(BaseModel):
     entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
     require_pos_gex: bool = True
     require_contango: bool = True
+    skip_wednesday: bool = True
+    skip_month_end: bool = True
+    skip_extended_hod_rally: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -926,6 +934,9 @@ class MiddayButterflyBacktestResponse(BaseModel):
     entry_time_cst: str
     require_pos_gex: bool
     require_contango: bool
+    skip_wednesday: bool = True
+    skip_month_end: bool = True
+    skip_extended_hod_rally: bool = True
     summary: MiddayButterflyBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -941,6 +952,9 @@ class MiddayButterflySimRequest(BaseModel):
     start_time_cst: str = Field(default="11:30", pattern=r"^\d{2}:\d{2}$")
     require_pos_gex: bool = True
     require_contango: bool = True
+    skip_wednesday: bool = True
+    skip_month_end: bool = True
+    skip_extended_hod_rally: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -980,6 +994,11 @@ class MiddayButterflySimFrame(BaseModel):
     vix1d: float
     is_pos_gex: bool
     is_contango: bool
+    is_wednesday: bool = False
+    is_month_end: bool = False
+    morning_range_pct: Optional[float] = None
+    pos_in_morning_range: Optional[float] = None
+    is_extended_hod_rally: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -996,6 +1015,9 @@ class MiddayButterflySimResponse(BaseModel):
     start_time_cst: str
     require_pos_gex: bool
     require_contango: bool
+    skip_wednesday: bool = True
+    skip_month_end: bool = True
+    skip_extended_hod_rally: bool = True
     total_frames: int
     entry_frame_index: Optional[int] = None
     triggered: bool = False

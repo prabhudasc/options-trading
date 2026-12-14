@@ -85,6 +85,7 @@ from app.midday_butterfly import (
     BUTTERFLY_STRICT_WING_WIDTH,
     BUTTERFLY_WINDOW_START_SECS,
     compute_butterfly_settled_pnl,
+    compute_morning_range_metrics,
     evaluate_midday_butterfly_live,
     format_midday_butterfly_alert_event,
     list_butterfly_simulation_dates,
@@ -647,6 +648,52 @@ class EngineRuntime:
             await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
             await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
             await self._evaluate_long_strangle_auto_alert(snapshot, snap_utc)
+
+    async def _resolve_session_morning_range(
+        self,
+        ticker: str,
+        snap_utc: datetime,
+        current_spot: float,
+    ) -> tuple[Optional[float], Optional[float]]:
+        """Resolve causal intraday morning range metrics (morning_range_pct, pos_in_morning_range) up to snap_utc."""
+        t_upper = ticker.strip().upper()
+        if current_spot <= 0.0:
+            return None, None
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date = dt_cst.date()
+        live_feed = self.ingestion.live_feed
+        if live_feed is not None:
+            try:
+                bars = await live_feed.get_intraday_ohlc_today(t_upper, cst_date)
+                if bars:
+                    morn_open = 0.0
+                    morn_hi = 0.0
+                    morn_lo = 1e18
+                    snap_ep = int(snap_utc.timestamp())
+                    for bar_ts, o_px, h_px, l_px, _c_px in bars:
+                        b_utc = (
+                            bar_ts.replace(tzinfo=timezone.utc)
+                            if bar_ts.tzinfo is None
+                            else bar_ts.astimezone(timezone.utc)
+                        )
+                        if int(b_utc.timestamp()) > snap_ep:
+                            continue
+                        if morn_open <= 0.0 and o_px > 0.0:
+                            morn_open = float(o_px)
+                        if h_px > morn_hi:
+                            morn_hi = float(h_px)
+                        if 0.0 < l_px < morn_lo:
+                            morn_lo = float(l_px)
+                    if morn_open > 0.0 and morn_hi > 0.0 and morn_lo < 1e17:
+                        return compute_morning_range_metrics(
+                            morning_open=morn_open,
+                            morning_high=morn_hi,
+                            morning_low=morn_lo,
+                            spot=float(current_spot),
+                        )
+            except Exception as exc:
+                logger.info("Intraday morning range lookup fallback for %s: %s", t_upper, exc)
+        return None, None
 
     async def _resolve_session_day_open(
         self,
@@ -1368,6 +1415,7 @@ class EngineRuntime:
                 )
                 return
 
+        morn_rng_pct, pos_in_rng = await self._resolve_session_morning_range(t_upper, snap_utc, snapshot.spot)
         live_res = await asyncio.to_thread(
             evaluate_midday_butterfly_live,
             ticker=t_upper,
@@ -1378,6 +1426,11 @@ class EngineRuntime:
             entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
             require_pos_gex=True,
             require_contango=True,
+            skip_wednesday=True,
+            skip_month_end=True,
+            skip_extended_hod_rally=True,
+            morning_range_pct=morn_rng_pct,
+            pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
         )
         rec = live_res.recommendation
@@ -1386,6 +1439,9 @@ class EngineRuntime:
             or rec is None
             or live_res.net_gex < BUTTERFLY_MIN_POS_GEX
             or not live_res.is_contango
+            or live_res.is_wednesday
+            or live_res.is_month_end
+            or live_res.is_extended_hod_rally
             or abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6
         ):
             return
@@ -1973,6 +2029,15 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
+        morn_rng_pct: Optional[float] = None
+        pos_in_rng: Optional[float] = None
+        if snap is not None and snap.spot > 0.0:
+            snap_utc = (
+                snap.timestamp.replace(tzinfo=timezone.utc)
+                if snap.timestamp.tzinfo is None
+                else snap.timestamp.astimezone(timezone.utc)
+            )
+            morn_rng_pct, pos_in_rng = await rt._resolve_session_morning_range(t_upper, snap_utc, snap.spot)
         res = await asyncio.to_thread(
             evaluate_midday_butterfly_live,
             ticker=t_upper,
@@ -1983,6 +2048,11 @@ def create_app(
             entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
             require_pos_gex=True,
             require_contango=True,
+            skip_wednesday=True,
+            skip_month_end=True,
+            skip_extended_hod_rally=True,
+            morning_range_pct=morn_rng_pct,
+            pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
         )
         triggered = rt._butterfly_fired_by_date.get(res.session_date)
@@ -2036,6 +2106,9 @@ def create_app(
                 "entry_time_cst": BUTTERFLY_STRICT_ENTRY_TIME_CST,
                 "require_pos_gex": True,
                 "require_contango": True,
+                "skip_wednesday": True,
+                "skip_month_end": True,
+                "skip_extended_hod_rally": True,
             }
         )
         try:
@@ -2711,6 +2784,7 @@ def create_app(
                 else snap.timestamp.astimezone(timezone.utc)
             )
             day_open_override = await rt._resolve_session_day_open("SPX", snap_utc, snap.spot)
+            bfly_morn_rng_pct, bfly_pos_in_rng = await rt._resolve_session_morning_range("SPX", snap_utc, snap.spot)
 
             cfg = rt._gamma_flip_config
             results = await asyncio.gather(
@@ -2742,6 +2816,11 @@ def create_app(
                     entry_time_cst=BUTTERFLY_STRICT_ENTRY_TIME_CST,
                     require_pos_gex=True,
                     require_contango=True,
+                    skip_wednesday=True,
+                    skip_month_end=True,
+                    skip_extended_hod_rally=True,
+                    morning_range_pct=bfly_morn_rng_pct,
+                    pos_in_morning_range=bfly_pos_in_rng,
                     include_alt_width=False,
                 ),
                 asyncio.to_thread(

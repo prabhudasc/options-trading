@@ -157,6 +157,9 @@ export default function SimulatedMiddayButterflyPage() {
         start_time_cst: overrides?.startTime ?? startTime,
         require_pos_gex: true,
         require_contango: true,
+        skip_wednesday: true,
+        skip_month_end: true,
+        skip_extended_hod_rally: true,
       };
 
       try {
@@ -360,7 +363,7 @@ export default function SimulatedMiddayButterflyPage() {
             </span>
             <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
               <span className="text-slate-400">Gates:</span>{" "}
-              <strong className="text-emerald-300">POS_GEX + Contango</strong>
+              <strong className="text-emerald-300">POS_GEX + Contango + Pack B (No Wed / ME / Ext-HOD)</strong>
             </span>
             <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
               <span className="text-slate-400">Entry:</span>{" "}

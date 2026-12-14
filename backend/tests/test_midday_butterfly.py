@@ -523,10 +523,10 @@ async def test_midday_butterfly_strict_1215_cutoff_research_bounds_and_3way_pari
     try:
         assert live_snap_1210 is not None
         for ts_blocked in [
-            datetime(2026, 12, 16, 17, 59, 59, tzinfo=timezone.utc),  # 11:59:59 CST
-            datetime(2026, 12, 16, 18, 15, 0, tzinfo=timezone.utc),   # 12:15:00 CST (exact hard cutoff)
-            datetime(2026, 12, 16, 18, 15, 1, tzinfo=timezone.utc),   # 12:15:01 CST
-            datetime(2026, 12, 16, 18, 16, 0, tzinfo=timezone.utc),   # 12:16:00 CST
+            datetime(2026, 12, 17, 17, 59, 59, tzinfo=timezone.utc),  # 11:59:59 CST (Thu)
+            datetime(2026, 12, 17, 18, 15, 0, tzinfo=timezone.utc),   # 12:15:00 CST (exact hard cutoff)
+            datetime(2026, 12, 17, 18, 15, 1, tzinfo=timezone.utc),   # 12:15:01 CST
+            datetime(2026, 12, 17, 18, 16, 0, tzinfo=timezone.utc),   # 12:16:00 CST
         ]:
             s_blk = replace(live_snap_1210, timestamp=ts_blocked)
             await rt._evaluate_midday_butterfly_auto_alert(s_blk, ts_blocked)
@@ -542,22 +542,22 @@ async def test_midday_butterfly_strict_1215_cutoff_research_bounds_and_3way_pari
                 with pytest.raises(ValueError, match="Blocked Midday Butterfly alert"):
                     format_midday_butterfly_alert_event(ev)
 
-        assert "2026-12-16" not in rt._butterfly_fired_by_date
+        assert "2026-12-17" not in rt._butterfly_fired_by_date
 
         # Delayed-feed wall-clock guard: 12:14:55 snapshot arriving at 12:15:00 CST -> blocked!
-        ts_121455 = datetime(2026, 12, 16, 18, 14, 55, tzinfo=timezone.utc)
-        wall_121500 = datetime(2026, 12, 16, 18, 15, 0, tzinfo=timezone.utc)
+        ts_121455 = datetime(2026, 12, 17, 18, 14, 55, tzinfo=timezone.utc)
+        wall_121500 = datetime(2026, 12, 17, 18, 15, 0, tzinfo=timezone.utc)
         await rt._evaluate_midday_butterfly_auto_alert(
             replace(live_snap_1210, timestamp=ts_121455), ts_121455, wall_now_utc=wall_121500
         )
-        assert "2026-12-16" not in rt._butterfly_fired_by_date
+        assert "2026-12-17" not in rt._butterfly_fired_by_date
 
         # Valid 12:14:59 CST tick with 12:14:59 wall clock -> fires strictly 20-Wide once!
-        ts_121459 = datetime(2026, 12, 16, 18, 14, 59, tzinfo=timezone.utc)
+        ts_121459 = datetime(2026, 12, 17, 18, 14, 59, tzinfo=timezone.utc)
         await rt._evaluate_midday_butterfly_auto_alert(
             replace(live_snap_1210, timestamp=ts_121459), ts_121459, wall_now_utc=ts_121459
         )
-        fired = rt._butterfly_fired_by_date.get("2026-12-16")
+        fired = rt._butterfly_fired_by_date.get("2026-12-17")
         assert fired is not None
         assert fired.primary_20w.wing_width == 20.0
         assert fired.alt_15w is None
@@ -624,3 +624,118 @@ def test_midday_butterfly_thin_pos_gex_below_1b_stands_down(tmp_path: Path) -> N
     assert "THIN GEX" in gex_gate.value
     with pytest.raises(ValueError, match="\\+\\$1\\.0B"):
         format_midday_butterfly_alert_event(res_thin)
+
+
+def test_midday_butterfly_pack_b_guards_block_wednesday_month_end_and_extended_hod(tmp_path: Path) -> None:
+    """Pack B guards (Skip Wed, Skip Month-End, Skip Extended HOD Rally) enforce 1:1 parity across Live, Sim, and Historical."""
+    import pytest
+    from app.midday_butterfly import evaluate_midday_butterfly_gates
+
+    # 1. Pure gate verification
+    g_wed = evaluate_midday_butterfly_gates(net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-16")
+    assert g_wed["is_wednesday"] is True and g_wed["structural_ok"] is False
+
+    g_me = evaluate_midday_butterfly_gates(net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-11-30")
+    assert g_me["is_month_end"] is True and g_me["structural_ok"] is False
+
+    g_hod = evaluate_midday_butterfly_gates(
+        net_gex=5e9,
+        vix=17.0,
+        vix1d=12.0,
+        session_date="2026-12-07",
+        morning_range_pct=0.82,
+        pos_in_morning_range=0.90,
+    )
+    assert g_hod["is_extended_hod_rally"] is True and g_hod["structural_ok"] is False
+
+    # Quiet morning at HOD (range <= 0.70%) MUST still pass!
+    g_quiet_hod = evaluate_midday_butterfly_gates(
+        net_gex=5e9,
+        vix=17.0,
+        vix1d=12.0,
+        session_date="2026-12-07",
+        morning_range_pct=0.55,
+        pos_in_morning_range=0.92,
+    )
+    assert g_quiet_hod["is_extended_hod_rally"] is False and g_quiet_hod["structural_ok"] is True
+
+    # 2. Live evaluation blocks Wednesday (2026-12-16), Month-End (2026-11-30), and Extended HOD Rally
+    for d_str, m_rng, m_pos, err_pat in [
+        ("2026-12-16", 0.40, 0.50, "Wednesdays"),
+        ("2026-11-30", 0.40, 0.50, "Month-End"),
+        ("2026-12-07", 0.90, 0.91, "Extended Morning HOD"),
+    ]:
+        y, mo, da = map(int, d_str.split("-"))
+        ts = datetime(y, mo, da, 18, 2, 0, tzinfo=timezone.utc)
+        snap = RawMarketSnapshot(
+            ticker="SPX",
+            timestamp=ts,
+            spot=6000.0,
+            vix=17.0,
+            vix1d=12.0,
+            chain=_build_butterfly_chain(6000.0, pos_gex=True, exp=d_str),
+        )
+        res = evaluate_midday_butterfly_live(
+            ticker="SPX",
+            latest_snapshot=snap,
+            live_ticks_dir=tmp_path / "ticks",
+            cache_dir=tmp_path / "cache",
+            morning_range_pct=m_rng,
+            pos_in_morning_range=m_pos,
+        )
+        assert res.readiness == "STAND_DOWN"
+        with pytest.raises(ValueError, match=err_pat):
+            format_midday_butterfly_alert_event(res)
+
+    # 3. Backtest + Simulated 1:1 parity on an Extended HOD Rally Monday (rallies +50 pts / +0.84% into 12:00 HOD)
+    cache_dir = tmp_path / "hod_cache"
+    d_str = "2026-12-07"
+    day_dir = cache_dir / f"SPX_{d_str}_1m"
+    day_dir.mkdir(parents=True, exist_ok=True)
+    base_ep = int(datetime(2026, 12, 7, 14, 30, 0, tzinfo=timezone.utc).timestamp())  # 08:30 CST
+    bars = []
+    chains = []
+    for idx in range(391):  # 08:30..15:00 CST
+        ep = base_ep + idx * 60
+        # Steady +50pt rally from 5950 at 08:30 to 6000 at 12:00 (idx 210) -> range ~0.84%, pos ~1.00
+        px = 5950.0 + min(idx, 210) * (50.0 / 210.0)
+        bars.append(
+            {
+                "bar_epoch": ep,
+                "open": px,
+                "high": px + 0.5,
+                "low": px - 0.5,
+                "close": px,
+                "vix": 16.5,
+                "vix1d": 12.5,
+            }
+        )
+        if 195 <= idx <= 275:
+            chains.append(_build_butterfly_chain(round(px, 2), pos_gex=True, exp=d_str).with_columns(pl.lit(ep).alias("bar_epoch")))
+    pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+    pl.concat(chains).write_parquet(day_dir / "chains.parquet")
+
+    bt_blocked = run_midday_butterfly_backtest(
+        MiddayButterflyBacktestRequest(ticker="SPX", wing_width=20.0, entry_time_cst="12:00"),
+        cache_dir=cache_dir,
+    )
+    assert bt_blocked.summary.total_trades == 0
+
+    sim_blocked = simulate_midday_butterfly_day(
+        MiddayButterflySimRequest(ticker="SPX", date=d_str, start_time_cst="11:30"),
+        live_ticks_dir=tmp_path / "ticks",
+        cache_dir=cache_dir,
+    )
+    assert sim_blocked.triggered is False
+    hod_gate = next(g for g in sim_blocked.frames[30].gates if g.key == "extended_hod")
+    assert hod_gate.status == "FAIL"
+
+    # Disabling Pack B HOD guard in Research Mode allows the trade
+    bt_research = run_midday_butterfly_backtest(
+        MiddayButterflyBacktestRequest(
+            ticker="SPX", wing_width=20.0, entry_time_cst="12:00", skip_extended_hod_rally=False
+        ),
+        cache_dir=cache_dir,
+    )
+    assert bt_research.summary.total_trades == 1
+

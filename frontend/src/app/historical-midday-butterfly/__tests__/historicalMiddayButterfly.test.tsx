@@ -150,6 +150,9 @@ describe("HistoricalMiddayButterflyPage", () => {
     expect(firstBody.entry_time_cst).toBe("12:00");
     expect(firstBody.require_pos_gex).toBe(true);
     expect(firstBody.require_contango).toBe(true);
+    expect(firstBody.skip_wednesday).toBe(true);
+    expect(firstBody.skip_month_end).toBe(true);
+    expect(firstBody.skip_extended_hod_rally).toBe(true);
 
     expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
     expect(screen.queryByLabelText("Butterfly entry time CST")).not.toBeInTheDocument();

@@ -75,6 +75,9 @@ export default function HistoricalMiddayButterflyPage() {
             entry_time_cst: activeConfig.entryTime,
             require_pos_gex: activeConfig.requirePosGex,
             require_contango: activeConfig.requireContango,
+            skip_wednesday: activeConfig.skipWednesday,
+            skip_month_end: activeConfig.skipMonthEnd,
+            skip_extended_hod_rally: activeConfig.skipExtendedHodRally,
           }),
         });
         if (!res.ok) {
@@ -203,7 +206,7 @@ export default function HistoricalMiddayButterflyPage() {
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Gates:</span>{" "}
-                <strong className="text-emerald-300">POS_GEX (≥ +$1.0B) + Contango</strong>
+                <strong className="text-emerald-300">POS_GEX (≥ +$1.0B) + Contango + Pack B (No Wed / Month-End / Ext-HOD)</strong>
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Entry:</span>{" "}

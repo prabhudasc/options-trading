@@ -7,6 +7,9 @@ export interface MiddayButterflyConfig {
   entryTime: string;
   requirePosGex: boolean;
   requireContango: boolean;
+  skipWednesday: boolean;
+  skipMonthEnd: boolean;
+  skipExtendedHodRally: boolean;
 }
 
 export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
@@ -14,9 +17,12 @@ export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
   entryTime: "12:00",
   requirePosGex: true,
   requireContango: true,
+  skipWednesday: true,
+  skipMonthEnd: true,
+  skipExtendedHodRally: true,
 };
 
-export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v1";
+export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v2";
 
 // Strict entry bounds: avoid entering before 11:45 AM or after 12:45 PM CST
 export const BUTTERFLY_ENTRY_TIMES = ["11:45", "12:00", "12:15", "12:30", "12:45"];
@@ -50,6 +56,18 @@ function readStoredConfig(): MiddayButterflyConfig {
         typeof parsed.requireContango === "boolean"
           ? parsed.requireContango
           : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.requireContango,
+      skipWednesday:
+        typeof parsed.skipWednesday === "boolean"
+          ? parsed.skipWednesday
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipWednesday,
+      skipMonthEnd:
+        typeof parsed.skipMonthEnd === "boolean"
+          ? parsed.skipMonthEnd
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipMonthEnd,
+      skipExtendedHodRally:
+        typeof parsed.skipExtendedHodRally === "boolean"
+          ? parsed.skipExtendedHodRally
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipExtendedHodRally,
     };
   } catch {
     return DEFAULT_MIDDAY_BUTTERFLY_CONFIG;
@@ -160,6 +178,39 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
           }`}
         >
           Contango (VIX1D &lt; VIX)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipWednesday: !config.skipWednesday })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipWednesday
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Wednesday
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipMonthEnd: !config.skipMonthEnd })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipMonthEnd
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Month-End
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipExtendedHodRally: !config.skipExtendedHodRally })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipExtendedHodRally
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Ext. HOD (&gt;85% &amp; &gt;0.70%)
         </button>
       </div>
     </section>
