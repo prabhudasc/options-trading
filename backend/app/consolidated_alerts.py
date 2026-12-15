@@ -708,12 +708,16 @@ def normalize_last5m_alert(tr: Last5mTriggeredAlert) -> ConsolidatedAlertItem:
 
 def normalize_long_strangle_alert(tr: LongStrangleTriggeredAlert, ticker: str = "SPX") -> ConsolidatedAlertItem:
     sig = tr.signal
-    is_closed = sig.status in ("TP_HIT", "CASH_SETTLED")
+    is_closed = sig.status in ("TP_HIT", "BE_LOCK", "CASH_SETTLED")
     status: ConsolidatedAlertStatus = "SETTLED" if sig.status == "CASH_SETTLED" else ("CLOSED" if is_closed else "ACTIVE")
     if sig.status == "TP_HIT":
         status_detail = f"TP +200% HIT ({sig.exit_time_cst or ''})".strip()
+    elif sig.status == "BE_LOCK":
+        status_detail = f"BE Lock +10% HIT ({sig.exit_time_cst or ''})".strip()
     elif sig.status == "CASH_SETTLED":
         status_detail = f"Cash Settled @ {sig.settle_spot:.2f}" if sig.settle_spot is not None else "Cash Settled"
+    elif sig.be_armed and sig.be_floor_pts is not None:
+        status_detail = f"OPEN · BE ARMED (Floor ${sig.be_floor_pts:.2f})"
     else:
         status_detail = f"OPEN · {sig.tranche_label}"
 

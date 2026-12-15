@@ -6,16 +6,17 @@ Empirical 5-year (2022-2026, 1,188 full SPX sessions, 55 Month-End trading days)
   that 0DTE option market makers systematically underprice.
 - Zero overlap with Iron Condor (G3+) and Last 10 Mins (Option A+), both of which skip Month-End.
 
-Live Parity Lock (2 Tranches, Natural Ask->Bid Fills + $2.60/$5.20 fees):
-  1. Primary Retail Pick (10:30 CST · All Month-End days, N=55):
-     25-Delta Long Strangle (~$956 avg debit) with single resting +200% Take-Profit limit order
-     (3.0x entry debit) or Hold to 15:00 CST Cash Settlement.
-     5Y Natural: 54.5% WR · +$34,543 (+65.7% ROI) · PF 2.72 · Max DD $2,996 · t = +3.00.
-  2. Ultra-Low-Cost Bonus Pick (14:45 CST · Non-Quarter-End Month-Ends, N=38):
-     25-Delta Long Strangle (~$383 avg debit), Hold 15m to 15:00 CST Cash Settlement.
-     Skips Quarter-Ends (Mar/Jun/Sep/Dec) where JPM Collar roll resolves earlier.
-     5Y Natural: 60.5% WR · +$15,276 (+108.3% ROI) · PF 4.51 · t = +3.22.
-  Combined 2-Tranche Portfolio: 93 trades · 57.0% WR · +$49,819 Natural (+74.7% ROI) · PF 3.04 · t = +4.01 · 5/5 Green Years.
+Plan 2B Live Parity Lock (Natural Ask->Bid Fills + $2.60/$5.20 fees):
+  1. Primary Retail Pick (10:30 CST · Month-Ends, Skip FOMC, Skip Dealer POS-GEX Wall Pin):
+     25-Delta Long Strangle with resting +200% TP (3.0x debit) + Breakeven Ratchet
+     (+75% MFE arms protective floor at +10% above entry debit) or Hold to 15:00 CST Close.
+     5Y Natural (N=37): 62.2% WR · +$32,460 (+87.2% ROI) · PF 4.44 · Max DD $2,375 · t = +3.32.
+  2. Ultra-Low-Cost Bonus Pick (14:45 CST · Non-QE, No FOMC, Spread <=10%, IV/VIX <=1.80,
+     Skip Neg-GEX Up-Month MTD > +1.5%):
+     25-Delta Long Strangle, Hold 15m to 15:00 CST Cash Settlement.
+     5Y Natural (N=24): 83.3% WR · +$16,670 (+201.0% ROI) · PF 26.87 · Max DD $285 · t = +4.91.
+  Combined 2-Tranche Portfolio: 61 trades (43W/18L) · 70.5% WR · +$49,130 (+107.9% ROI) · PF 5.88 ·
+  Max DD $2,660 · t = +4.76 · OOS (25-26) PF 10.55 · 5/5 Green Years.
 
 Strictly Polars + Python stdlib (zero pandas).
 """
@@ -30,7 +31,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import polars as pl
@@ -63,6 +64,7 @@ from app.models import (
     RawMarketSnapshot,
 )
 from app.predicted_close import _fk
+from app.quant_engine import compute_gex_metrics
 from app.strategy import is_fomc_decision_date, is_month_end_trading_date
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
@@ -79,7 +81,18 @@ SIM_START_MINS = 10 * 60 + 15            # 10:15 CST (replay starts 15m before P
 MARKET_CLOSE_MINS = 15 * 60 + 0          # 15:00 CST
 
 QUARTER_END_MONTHS = frozenset({3, 6, 9, 12})
+
+# Plan 2B Live Parity Lock Defaults
+PRIMARY_DEFAULT_SKIP_FOMC = True
+PRIMARY_DEFAULT_SKIP_POS_GEX_PIN = True
+PRIMARY_DEFAULT_POS_GEX_MIN_B = 1.0          # +$1.0B 0DTE Net GEX inside [PW, CW]
+PRIMARY_BE_ARM_MULT = 1.75                   # +75% MFE arms Breakeven Ratchet
+PRIMARY_BE_FLOOR_MULT = 1.10                 # +10% protective floor above entry debit
+
 BONUS_DEFAULT_MAX_SPREAD_PCT = 10.0
+BONUS_DEFAULT_MAX_IV_VIX_RATIO = 1.80        # Cap ATM 0DTE IV / VIX <= 1.80x
+BONUS_DEFAULT_SKIP_NEG_GEX_UP_MONTH = True
+BONUS_DEFAULT_UP_MONTH_MTD_PCT = 1.5         # Skip 0DTE Net GEX < 0 when prior-day MTD > +1.5%
 
 # Complete 5-year US FOMC decision dates (2022-2026) — supplements strategy.is_fomc_decision_date
 _FOMC_DATES_5Y = frozenset({
@@ -95,7 +108,7 @@ _FOMC_DATES_5Y = frozenset({
     "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
 })
 
-LONG_STRANGLE_INDEX_DIRNAME = ".long_strangle_index_v2"
+LONG_STRANGLE_INDEX_DIRNAME = ".long_strangle_index_v3"
 _LS_CACHE_LOCK = threading.Lock()
 _LS_DAY_INDEX_MEM: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
 
@@ -204,7 +217,144 @@ def _pick_legs_from_rows(
     return c_best, p_best
 
 
+def _compute_0dte_gex_snapshot(
+    chain_0dte: pl.DataFrame,
+    spot: float,
+) -> tuple[Optional[float], Optional[float], Optional[float], Optional[bool]]:
+    """Safely compute 0DTE Dealer Net GEX ($B), Call Wall, Put Wall, and Spot-In-Walls flag."""
+    if (
+        chain_0dte is None
+        or chain_0dte.is_empty()
+        or spot <= 0.0
+        or "gamma" not in chain_0dte.columns
+        or "open_interest" not in chain_0dte.columns
+    ):
+        return None, None, None, None
+    gex = compute_gex_metrics(chain_0dte, spot)
+    net_gex_b = round(float(gex.net_gex) / 1e9, 3)
+    cw = round(float(gex.call_wall), 2)
+    pw = round(float(gex.put_wall), 2)
+    return net_gex_b, cw, pw, bool(pw <= spot <= cw)
+
+
+def _compute_atm_iv_and_ratio(
+    calls: list[dict[str, Any]],
+    puts: list[dict[str, Any]],
+    spot: float,
+    vix: float,
+) -> tuple[Optional[float], Optional[float]]:
+    """Compute ATM 0DTE IV (%) and ATM IV / VIX ratio from straddle quotes."""
+    atm_pair = _pick_legs_from_rows(calls, puts, spot, "STRADDLE")
+    if atm_pair is None:
+        return None, None
+    c_iv_raw = float(atm_pair[0].get("iv") or 0.0)
+    p_iv_raw = float(atm_pair[1].get("iv") or 0.0)
+    if c_iv_raw <= 0.0 or p_iv_raw <= 0.0:
+        return None, None
+    avg_raw = 0.5 * (c_iv_raw + p_iv_raw)
+    atm_iv_pct = round(avg_raw if avg_raw > 3.0 else avg_raw * 100.0, 2)
+    iv_to_vix = round(atm_iv_pct / vix, 3) if vix > 0.0 else None
+    return atm_iv_pct, iv_to_vix
+
+
+def _read_day_open_close(cache_dir: Path, ticker: str, ds: str) -> Optional[tuple[float, float]]:
+    bf = cache_dir / f"{ticker}_{ds}_1m" / "bars.parquet"
+    if not bf.exists():
+        return None
+    try:
+        df = pl.read_parquet(bf, columns=["bar_epoch", "open", "close"]).sort("bar_epoch")
+        if df.is_empty():
+            return None
+        return float(df["open"][0]), float(df["close"][-1])
+    except Exception:
+        return None
+
+
+def compute_prior_day_mtd_return_pct(
+    cache_dir: Path,
+    ticker: str,
+    trade_date_iso: str,
+    all_dates_asc: Optional[list[str]] = None,
+) -> Optional[float]:
+    """Strictly causal Prior-Day Month-to-Date SPX return (%) computed before market open on trade_date_iso."""
+    t_upper = ticker.strip().upper() or "SPX"
+    ds = trade_date_iso.strip()[:10]
+    if all_dates_asc is None:
+        all_dates_asc, _ = list_long_strangle_dates(cache_dir, t_upper)
+    if not all_dates_asc:
+        return None
+
+    prior_days = [d for d in all_dates_asc if d < ds]
+    if not prior_days:
+        return None
+    prev_day = prior_days[-1]
+    prev_oc = _read_day_open_close(cache_dir, t_upper, prev_day)
+    if prev_oc is None or prev_oc[1] <= 0.0:
+        return None
+    prev_close = prev_oc[1]
+
+    ym = ds[:7]
+    month_prior = [d for d in prior_days if d.startswith(ym)]
+    prev_month_days = [d for d in prior_days if d < f"{ym}-01"]
+    base_px: Optional[float] = None
+    if prev_month_days:
+        pm_oc = _read_day_open_close(cache_dir, t_upper, prev_month_days[-1])
+        if pm_oc is not None and pm_oc[1] > 0.0:
+            base_px = pm_oc[1]
+    if base_px is None and month_prior:
+        first_oc = _read_day_open_close(cache_dir, t_upper, month_prior[0])
+        if first_oc is not None and first_oc[0] > 0.0:
+            base_px = first_oc[0]
+    if base_px is None or base_px <= 0.0:
+        return None
+    return round(100.0 * (prev_close - base_px) / base_px, 2)
+
+
+def is_primary_pos_gex_pin_blocked(
+    net_gex_0dte_b: Optional[float],
+    spot_in_walls: Optional[bool],
+    *,
+    skip_pos_gex_pin: bool = PRIMARY_DEFAULT_SKIP_POS_GEX_PIN,
+    min_b: float = PRIMARY_DEFAULT_POS_GEX_MIN_B,
+) -> bool:
+    """Block Primary 10:30 when dealers are meaningfully Long Gamma (>+$1.0B) AND spot is trapped inside [PW, CW]."""
+    return bool(
+        skip_pos_gex_pin
+        and net_gex_0dte_b is not None
+        and spot_in_walls is True
+        and net_gex_0dte_b > min_b
+    )
+
+
+def is_bonus_iv_vix_blocked(
+    iv_to_vix: Optional[float],
+    *,
+    max_ratio: float = BONUS_DEFAULT_MAX_IV_VIX_RATIO,
+) -> bool:
+    """Block Bonus 14:45 when 0DTE ATM IV is severely overpriced vs VIX (> 1.80x)."""
+    return bool(max_ratio > 0.0 and iv_to_vix is not None and iv_to_vix > max_ratio)
+
+
+def is_bonus_neg_gex_up_month_blocked(
+    net_gex_0dte_b: Optional[float],
+    mtd_ret_pct: Optional[float],
+    *,
+    skip_neg_gex_up_month: bool = BONUS_DEFAULT_SKIP_NEG_GEX_UP_MONTH,
+    min_mtd_pct: float = BONUS_DEFAULT_UP_MONTH_MTD_PCT,
+) -> bool:
+    """Block Bonus 14:45 on Up-Months (prior-day MTD > +1.5%) with Negative 0DTE Dealer GEX (< 0)."""
+    return bool(
+        skip_neg_gex_up_month
+        and net_gex_0dte_b is not None
+        and mtd_ret_pct is not None
+        and net_gex_0dte_b < 0.0
+        and mtd_ret_pct > min_mtd_pct
+    )
+
+
 def _exit_rule_label(exit_mode: str) -> str:
+    if exit_mode == "TP_200_BE":
+        return "Resting +200% TP (3.0x) + Breakeven Ratchet (+75% Arm → +10% Floor) or Hold to Close"
     if exit_mode == "TP_200":
         return "Resting +200% TP (3.0x Debit) or Hold to 15:00 CST Close"
     if exit_mode == "TP_100":
@@ -215,7 +365,7 @@ def _exit_rule_label(exit_mode: str) -> str:
 
 
 def _tp_mult_for_mode(exit_mode: str) -> Optional[float]:
-    if exit_mode == "TP_200":
+    if exit_mode in ("TP_200_BE", "TP_200"):
         return 3.0
     if exit_mode == "TP_100":
         return 2.0
@@ -236,7 +386,15 @@ def _build_order_ticket(
 ) -> tuple[str, str]:
     struct_lbl = "LONG STRADDLE" if structure_mode == "STRADDLE" else f"LONG STRANGLE ({structure_mode.split('_')[1]})"
     tp_m = _tp_mult_for_mode(exit_mode)
-    tp_str = f" · Resting Limit Sell @ ${debit_nat * tp_m:.2f} (+{int((tp_m - 1) * 100)}%)" if tp_m else " · Hold to 15:00 CST Cash Settle"
+    if exit_mode == "TP_200_BE":
+        tp_str = (
+            f" · Resting Limit Sell @ ${debit_nat * 3.0:.2f} (+200%)"
+            f" · BE Ratchet: Arm @ ${debit_nat * PRIMARY_BE_ARM_MULT:.2f} (+75%) → Floor ${debit_nat * PRIMARY_BE_FLOOR_MULT:.2f} (+10%)"
+        )
+    elif tp_m:
+        tp_str = f" · Resting Limit Sell @ ${debit_nat * tp_m:.2f} (+{int((tp_m - 1) * 100)}%)"
+    else:
+        tp_str = " · Hold to 15:00 CST Cash Settle"
     ticket = (
         f"{struct_lbl} [{tranche_label}] 1x {ticker} {expiration} · "
         f"BUY {_fk(ck)}C + BUY {_fk(pk)}P @ ${debit_nat:.2f} Ask (${debit_mid:.2f} Mid) Debit{tp_str}"
@@ -268,6 +426,24 @@ def _evaluate_exit_series(
     def _run_one(entry_c: float, series: list[tuple[str, float]]) -> tuple[float, float, str, str]:
         htc_pnl = round((settle_intr - entry_c) * 100.0 - open_fee, 2)
         if exit_mode == "HTC":
+            return settle_intr, htc_pnl, "15:00", "CASH_SETTLED"
+        if exit_mode == "TP_200_BE":
+            tgt = entry_c * 3.0
+            be_arm = entry_c * PRIMARY_BE_ARM_MULT
+            be_floor = entry_c * PRIMARY_BE_FLOOR_MULT
+            peak = entry_c
+            be_armed = False
+            for t_str, v in series:
+                if v > peak:
+                    peak = v
+                if v >= tgt:
+                    pnl = round((v - entry_c) * 100.0 - rt_fee, 2)
+                    return v, pnl, t_str, "TP_+200%"
+                if peak >= be_arm:
+                    be_armed = True
+                if be_armed and v <= be_floor:
+                    pnl = round((v - entry_c) * 100.0 - rt_fee, 2)
+                    return v, pnl, t_str, "BE_LOCK_+10%"
             return settle_intr, htc_pnl, "15:00", "CASH_SETTLED"
         tp_m = _tp_mult_for_mode(exit_mode)
         if tp_m is not None:
@@ -311,7 +487,12 @@ def _evaluate_exit_series(
 # ---------------------------------------------------------------------------
 
 
-def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Optional[dict[str, Any]]:
+def _index_single_month_end_day(
+    cache_dir: Path,
+    ticker: str,
+    d_str: str,
+    all_dates_asc: Optional[list[str]] = None,
+) -> Optional[dict[str, Any]]:
     cdir = cache_dir / f"{ticker}_{d_str}_1m"
     bf = cdir / "bars.parquet"
     cf = cdir / "chains.parquet"
@@ -373,6 +554,10 @@ def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Opt
         calls = [r for r in snap if r["right"] == "C"]
         puts = [r for r in snap if r["right"] == "P"]
 
+        snap_0dte_df = snap_df.filter(pl.col("bar_epoch") == entry_ep)
+        net_gex_0_b, cw_0, pw_0, spot_in_walls = _compute_0dte_gex_snapshot(snap_0dte_df, spot)
+        atm_iv_pct, iv_to_vix = _compute_atm_iv_and_ratio(calls, puts, spot, vix)
+
         atm_pair = _pick_legs_from_rows(calls, puts, spot, "STRADDLE")
         implied_move_pct = (
             round(100.0 * (float(atm_pair[0]["mid"]) + float(atm_pair[1]["mid"])) / spot, 3)
@@ -398,6 +583,12 @@ def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Opt
                 "spot": spot,
                 "vix": vix,
                 "implied_move_pct": implied_move_pct,
+                "net_gex_0dte_b": net_gex_0_b,
+                "call_wall": cw_0,
+                "put_wall": pw_0,
+                "spot_in_walls": spot_in_walls,
+                "atm_iv_pct": atm_iv_pct,
+                "iv_to_vix": iv_to_vix,
                 "ck": ck,
                 "pk": pk,
                 "c_bid": float(c_row["bid"]),
@@ -457,6 +648,12 @@ def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Opt
             "spot": info["spot"],
             "vix": info["vix"],
             "implied_move_pct": info["implied_move_pct"],
+            "net_gex_0dte_b": info["net_gex_0dte_b"],
+            "call_wall": info["call_wall"],
+            "put_wall": info["put_wall"],
+            "spot_in_walls": info["spot_in_walls"],
+            "atm_iv_pct": info["atm_iv_pct"],
+            "iv_to_vix": info["iv_to_vix"],
             "ck": ck,
             "pk": pk,
             "debit_nat": round(info["debit_nat"], 4),
@@ -467,10 +664,12 @@ def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Opt
             "path_mid": path_mid,
         }
 
+    mtd_ret_pct = compute_prior_day_mtd_return_pct(cache_dir, ticker, d_str, all_dates_asc=all_dates_asc)
     return {
         "date": d_str,
         "is_quarter_end": is_quarter_end_date(d_str),
         "is_fomc": is_fomc_month_end_date(d_str),
+        "mtd_ret_pct": mtd_ret_pct,
         "day_open": day_open,
         "settle_spot": settle_spot,
         "entries": entries_out,
@@ -479,12 +678,12 @@ def _index_single_month_end_day(cache_dir: Path, ticker: str, d_str: str) -> Opt
 
 def _load_long_strangle_index(ticker: str, cache_dir: Path) -> list[dict[str, Any]]:
     t_upper = ticker.strip().upper()
-    _, me_dates = list_long_strangle_dates(cache_dir, t_upper)
+    all_dates, me_dates = list_long_strangle_dates(cache_dir, t_upper)
     if not me_dates:
         return []
 
     idx_dir = cache_dir / LONG_STRANGLE_INDEX_DIRNAME
-    idx_file = idx_dir / f"{t_upper}_long_strangle_v2.pkl"
+    idx_file = idx_dir / f"{t_upper}_long_strangle_v3.pkl"
 
     with _LS_CACHE_LOCK:
         mem = _LS_DAY_INDEX_MEM.get(t_upper)
@@ -515,7 +714,7 @@ def _load_long_strangle_index(ticker: str, cache_dir: Path) -> list[dict[str, An
 
         def _worker(item: tuple[str, int]) -> tuple[str, int, Optional[dict[str, Any]]]:
             ds_w, mt_w = item
-            return ds_w, mt_w, _index_single_month_end_day(cache_dir, t_upper, ds_w)
+            return ds_w, mt_w, _index_single_month_end_day(cache_dir, t_upper, ds_w, all_dates_asc=all_dates)
 
         with ThreadPoolExecutor(max_workers=6) as ex:
             for ds_w, mt_w, rec in ex.map(_worker, to_build):
@@ -641,17 +840,42 @@ def run_long_strangle_backtest(
         day_had_trade = False
 
         for tr, tr_lbl, ex_mode in tranches_to_run:
+            is_fomc_day = bool(d.get("is_fomc", is_fomc_month_end_date(ds)))
+            mtd_ret = d.get("mtd_ret_pct")
+            if tr == "PRIMARY_1030":
+                if req.primary_skip_fomc and is_fomc_day:
+                    continue
             if tr == "BONUS_1445":
                 if req.bonus_skip_quarter_end and is_qe:
                     continue
-                if req.bonus_skip_fomc and bool(d.get("is_fomc", is_fomc_month_end_date(ds))):
+                if req.bonus_skip_fomc and is_fomc_day:
                     continue
             entry = d["entries"].get(f"{tr}:{req.structure_mode}")
             if not entry:
                 continue
-            if tr == "BONUS_1445" and req.bonus_max_spread_pct > 0.0:
-                sp_pct = float(entry.get("spread_pct", 0.0))
-                if sp_pct > req.bonus_max_spread_pct:
+            net_gex_b = entry.get("net_gex_0dte_b")
+            spot_in_w = entry.get("spot_in_walls")
+            iv_to_vix = entry.get("iv_to_vix")
+            if tr == "PRIMARY_1030" and is_primary_pos_gex_pin_blocked(
+                net_gex_b,
+                spot_in_w,
+                skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
+                min_b=req.primary_pos_gex_min_b,
+            ):
+                continue
+            if tr == "BONUS_1445":
+                if req.bonus_max_spread_pct > 0.0:
+                    sp_pct = float(entry.get("spread_pct", 0.0))
+                    if sp_pct > req.bonus_max_spread_pct:
+                        continue
+                if is_bonus_iv_vix_blocked(iv_to_vix, max_ratio=req.bonus_max_iv_vix_ratio):
+                    continue
+                if is_bonus_neg_gex_up_month_blocked(
+                    net_gex_b,
+                    mtd_ret,
+                    skip_neg_gex_up_month=req.bonus_skip_neg_gex_up_month,
+                    min_mtd_pct=req.bonus_up_month_mtd_pct,
+                ):
                     continue
 
             debit_nat_pts = float(entry["debit_nat"])
@@ -723,6 +947,10 @@ def run_long_strangle_backtest(
                     mfe_pct=float(res["mfe_pct"]),
                     cumulative_natural_pnl=cum_nat,
                     is_win=is_win,
+                    net_gex_0dte_b=net_gex_b,
+                    spot_in_walls=spot_in_w,
+                    iv_to_vix=iv_to_vix,
+                    mtd_ret_pct=mtd_ret,
                 )
             )
 
@@ -813,10 +1041,16 @@ def run_long_strangle_backtest(
         tranche_mode=req.tranche_mode,
         structure_mode=req.structure_mode,
         primary_exit_mode=req.primary_exit_mode,
+        primary_skip_fomc=req.primary_skip_fomc,
+        primary_skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
+        primary_pos_gex_min_b=req.primary_pos_gex_min_b,
         bonus_exit_mode=req.bonus_exit_mode,
         bonus_skip_quarter_end=req.bonus_skip_quarter_end,
         bonus_skip_fomc=req.bonus_skip_fomc,
         bonus_max_spread_pct=req.bonus_max_spread_pct,
+        bonus_max_iv_vix_ratio=req.bonus_max_iv_vix_ratio,
+        bonus_skip_neg_gex_up_month=req.bonus_skip_neg_gex_up_month,
+        bonus_up_month_mtd_pct=req.bonus_up_month_mtd_pct,
         summary=summary,
         yearly=yearly,
         monthly=monthly,
@@ -873,6 +1107,9 @@ def simulate_long_strangle_day(
                 break
 
     can_trade_day = is_me or req.allow_non_month_end
+    is_fomc_day = is_fomc_month_end_date(ds)
+    is_half_day = bar_rows[-1][0] < 14 * 60 + 55
+    mtd_ret_pct = compute_prior_day_mtd_return_pct(cache_dir, t_upper, ds)
 
     # Pick strikes at entry epochs
     picked: dict[LongStrangleTranche, dict[str, Any]] = {}
@@ -889,10 +1126,16 @@ def simulate_long_strangle_day(
         if not can_trade_day:
             skip_reasons[tr] = "Not a Month-End trading day (enable Research Override to test)"
             continue
+        if is_half_day:
+            skip_reasons[tr] = "Skipped: Market half-day / early close session (closes before 15:00 CST)"
+            continue
+        if tr == "PRIMARY_1030" and req.primary_skip_fomc and is_fomc_day:
+            skip_reasons[tr] = "Skipped: FOMC Decision Day overlap (elevated pre-Fed IV crush risk)"
+            continue
         if tr == "BONUS_1445" and req.bonus_skip_quarter_end and is_qe:
             skip_reasons[tr] = "Skipped: Quarter-End Month-End (JPM Collar resolves earlier; 10:30 Primary only)"
             continue
-        if tr == "BONUS_1445" and req.bonus_skip_fomc and is_fomc_month_end_date(ds):
+        if tr == "BONUS_1445" and req.bonus_skip_fomc and is_fomc_day:
             skip_reasons[tr] = "Skipped: FOMC Decision Day overlap (elevated post-Fed IV at 14:45)"
             continue
         if tr not in entry_eps:
@@ -901,9 +1144,43 @@ def simulate_long_strangle_day(
 
         _, ep, t_lbl, brow = entry_eps[tr]
         spot = round(float(brow["close"]), 2)
-        snap = chains_df.filter(pl.col("bar_epoch") == ep).to_dicts()
+        vix = round(float(brow["vix"]), 2)
+        snap_df_ep = chains_df.filter(pl.col("bar_epoch") == ep)
+        snap = snap_df_ep.to_dicts()
         calls = [r for r in snap if r["right"] == "C"]
         puts = [r for r in snap if r["right"] == "P"]
+        net_gex_b, cw_0, pw_0, spot_in_w = _compute_0dte_gex_snapshot(snap_df_ep, spot)
+        _, iv_to_vix = _compute_atm_iv_and_ratio(calls, puts, spot, vix)
+
+        if tr == "PRIMARY_1030" and is_primary_pos_gex_pin_blocked(
+            net_gex_b,
+            spot_in_w,
+            skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
+            min_b=req.primary_pos_gex_min_b,
+        ):
+            skip_reasons[tr] = (
+                f"Skipped: Dealer Positive-Gamma Wall Pin (0DTE Net GEX +{net_gex_b:.2f}B > +${req.primary_pos_gex_min_b:.1f}B "
+                f"& Spot {spot:.0f} trapped in [{pw_0:.0f}–{cw_0:.0f}])"
+            )
+            continue
+
+        if tr == "BONUS_1445" and is_bonus_iv_vix_blocked(iv_to_vix, max_ratio=req.bonus_max_iv_vix_ratio):
+            skip_reasons[tr] = (
+                f"Skipped: Overpriced 0DTE IV Guard (ATM IV / VIX {iv_to_vix:.2f}x > {req.bonus_max_iv_vix_ratio:.2f}x)"
+            )
+            continue
+
+        if tr == "BONUS_1445" and is_bonus_neg_gex_up_month_blocked(
+            net_gex_b,
+            mtd_ret_pct,
+            skip_neg_gex_up_month=req.bonus_skip_neg_gex_up_month,
+            min_mtd_pct=req.bonus_up_month_mtd_pct,
+        ):
+            skip_reasons[tr] = (
+                f"Skipped: Up-Month Neg-GEX d-Quote Guard (0DTE Net GEX {net_gex_b:+.2f}B < 0 & MTD {mtd_ret_pct:+.2f}% > +{req.bonus_up_month_mtd_pct:.1f}%)"
+            )
+            continue
+
         pair = _pick_legs_from_rows(calls, puts, spot, req.structure_mode)
         if pair is None:
             skip_reasons[tr] = f"No valid {req.structure_mode} strikes available at {t_lbl}"
@@ -923,6 +1200,7 @@ def simulate_long_strangle_day(
             )
             continue
         tp_m = _tp_mult_for_mode(ex_mode)
+        be_floor_pts = round(d_nat * PRIMARY_BE_FLOOR_MULT, 2) if ex_mode == "TP_200_BE" else None
         ticket, _ = _build_order_ticket(
             ticker=t_upper,
             expiration=ds,
@@ -942,6 +1220,7 @@ def simulate_long_strangle_day(
             "debit_nat": d_nat,
             "debit_mid": d_mid,
             "tp_target": round(d_nat * tp_m, 2) if tp_m else None,
+            "be_floor_pts": be_floor_pts,
             "exit_mode": ex_mode,
             "ticket": ticket,
             "last_cb": float(c_row["bid"]),
@@ -951,7 +1230,10 @@ def simulate_long_strangle_day(
             "closed": False,
             "status": "WAITING",
             "peak_nat": d_nat,
+            "peak_mid": d_mid,
             "armed": False,
+            "be_armed": False,
+            "be_armed_mid": False,
             "mfe_pct": 0.0,
             "exit_time_cst": None,
             "exit_reason": None,
@@ -1016,8 +1298,8 @@ def simulate_long_strangle_day(
                 mtm_nat = round((cur_nat - d_nat) * 100.0 - open_fee, 2)
                 mtm_mid = round((cur_mid - d_mid) * 100.0 - open_fee, 2)
             else:
-                cur_nat = round(st["last_cb"] + st["last_pb"], 2)
-                cur_mid = round(st["last_cm"] + st["last_pm"], 2)
+                cur_nat = round(st["last_cb"] + st["last_pb"], 4)
+                cur_mid = round(st["last_cm"] + st["last_pm"], 4)
                 if cur_nat > st["peak_nat"]:
                     st["peak_nat"] = cur_nat
                 st["mfe_pct"] = round(max(st["mfe_pct"], 100.0 * (cur_nat - d_nat) / d_nat), 1)
@@ -1028,10 +1310,22 @@ def simulate_long_strangle_day(
                     st["status"] = "TP_HIT"
                     st["exit_time_cst"] = t_lbl
                     st["exit_reason"] = f"TP_+{int((tp_m - 1) * 100)}%"
-                    st["final_val_nat"] = cur_nat
-                    st["final_val_mid"] = cur_mid
+                    st["final_val_nat"] = round(cur_nat, 2)
+                    st["final_val_mid"] = round(cur_mid, 2)
                     st["final_pnl_nat"] = round((cur_nat - d_nat) * 100.0 - rt_fee, 2)
                     st["final_pnl_mid"] = round((cur_mid - d_mid) * 100.0 - rt_fee, 2)
+                elif ex_mode == "TP_200_BE":
+                    if st["peak_nat"] >= d_nat * PRIMARY_BE_ARM_MULT:
+                        st["be_armed"] = True
+                    if st["be_armed"] and cur_nat <= d_nat * PRIMARY_BE_FLOOR_MULT:
+                        st["closed"] = True
+                        st["status"] = "BE_LOCK"
+                        st["exit_time_cst"] = t_lbl
+                        st["exit_reason"] = "BE_LOCK_+10%"
+                        st["final_val_nat"] = round(cur_nat, 2)
+                        st["final_val_mid"] = round(cur_mid, 2)
+                        st["final_pnl_nat"] = round((cur_nat - d_nat) * 100.0 - rt_fee, 2)
+                        st["final_pnl_mid"] = round((cur_mid - d_mid) * 100.0 - rt_fee, 2)
                 elif ex_mode == "TR_50_25":
                     if cur_nat >= d_nat * 1.50:
                         st["armed"] = True
@@ -1040,18 +1334,18 @@ def simulate_long_strangle_day(
                         st["status"] = "TRAIL_STOP"
                         st["exit_time_cst"] = t_lbl
                         st["exit_reason"] = "TRAIL_STOP"
-                        st["final_val_nat"] = cur_nat
-                        st["final_val_mid"] = cur_mid
+                        st["final_val_nat"] = round(cur_nat, 2)
+                        st["final_val_mid"] = round(cur_mid, 2)
                         st["final_pnl_nat"] = round((cur_nat - d_nat) * 100.0 - rt_fee, 2)
                         st["final_pnl_mid"] = round((cur_mid - d_mid) * 100.0 - rt_fee, 2)
                 if not st["closed"] and (is_last or mins >= MARKET_CLOSE_MINS):
-                    intr = round(max(0.0, settle_spot - ck) + max(0.0, pk - settle_spot), 2)
+                    intr = round(max(0.0, settle_spot - ck) + max(0.0, pk - settle_spot), 4)
                     st["closed"] = True
                     st["status"] = "CASH_SETTLED"
                     st["exit_time_cst"] = "15:00"
                     st["exit_reason"] = "CASH_SETTLED"
-                    st["final_val_nat"] = intr
-                    st["final_val_mid"] = intr
+                    st["final_val_nat"] = round(intr, 2)
+                    st["final_val_mid"] = round(intr, 2)
                     st["final_pnl_nat"] = round((intr - d_nat) * 100.0 - open_fee, 2)
                     st["final_pnl_mid"] = round((intr - d_mid) * 100.0 - open_fee, 2)
 
@@ -1063,6 +1357,8 @@ def simulate_long_strangle_day(
                 else:
                     mtm_nat = round((cur_nat - d_nat) * 100.0 - open_fee, 2)
                     mtm_mid = round((cur_mid - d_mid) * 100.0 - open_fee, 2)
+                    cur_nat = round(cur_nat, 2)
+                    cur_mid = round(cur_mid, 2)
         else:
             cur_nat = st["final_val_nat"]
             cur_mid = st["final_val_mid"]
@@ -1082,6 +1378,8 @@ def simulate_long_strangle_day(
             debit_natural=round(st["debit_nat"], 2),
             debit_mid=round(st["debit_mid"], 2),
             tp_target_pts=st["tp_target"],
+            be_armed=bool(st["be_armed"]),
+            be_floor_pts=st["be_floor_pts"],
             current_value_nat=cur_nat,
             current_value_mid=cur_mid,
             mtm_pnl_nat=mtm_nat,
@@ -1129,10 +1427,16 @@ def simulate_long_strangle_day(
         tranche_mode=req.tranche_mode,
         structure_mode=req.structure_mode,
         primary_exit_mode=req.primary_exit_mode,
+        primary_skip_fomc=req.primary_skip_fomc,
+        primary_skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
+        primary_pos_gex_min_b=req.primary_pos_gex_min_b,
         bonus_exit_mode=req.bonus_exit_mode,
         bonus_skip_quarter_end=req.bonus_skip_quarter_end,
         bonus_skip_fomc=req.bonus_skip_fomc,
         bonus_max_spread_pct=req.bonus_max_spread_pct,
+        bonus_max_iv_vix_ratio=req.bonus_max_iv_vix_ratio,
+        bonus_skip_neg_gex_up_month=req.bonus_skip_neg_gex_up_month,
+        bonus_up_month_mtd_pct=req.bonus_up_month_mtd_pct,
         frames=frames,
         final_primary=last_f.primary_pos,
         final_bonus=last_f.bonus_pos,
@@ -1146,14 +1450,21 @@ def simulate_long_strangle_day(
 # ---------------------------------------------------------------------------
 
 
-def _extract_0dte_rows_from_snapshot(snapshot: RawMarketSnapshot, session_date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _extract_0dte_chain_df(snapshot: RawMarketSnapshot, session_date: str) -> pl.DataFrame:
     df = snapshot.chain
     if df is None or df.is_empty():
-        return [], []
+        return pl.DataFrame()
     if "expiration" in df.columns:
         df_0 = df.filter(pl.col("expiration") == session_date)
         if not df_0.is_empty():
-            df = df_0
+            return df_0
+    return df
+
+
+def _extract_0dte_rows_from_snapshot(snapshot: RawMarketSnapshot, session_date: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    df = _extract_0dte_chain_df(snapshot, session_date)
+    if df.is_empty():
+        return [], []
     calls: list[dict[str, Any]] = []
     puts: list[dict[str, Any]] = []
     for row in df.to_dicts():
@@ -1168,6 +1479,7 @@ def _extract_0dte_rows_from_snapshot(snapshot: RawMarketSnapshot, session_date: 
             "ask": ask,
             "mid": mid,
             "delta": float(row.get("delta", 0.0) or 0.0),
+            "iv": float(row.get("iv", 0.0) or 0.0),
         }
         if rt == "C":
             calls.append(rec)
@@ -1184,9 +1496,11 @@ def build_long_strangle_signal(
     tranche: LongStrangleTranche,
     structure_mode: LongStrangleStructureMode = "STRANGLE_25D",
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
+    mtd_ret_pct: Optional[float] = None,
 ) -> Optional[LongStrangleSignal]:
     calls, puts = _extract_0dte_rows_from_snapshot(snapshot, session_date)
     spot = round(float(snapshot.spot), 2)
+    vix = round(float(snapshot.vix), 2)
     pair = _pick_legs_from_rows(calls, puts, spot, structure_mode)
     if pair is None:
         return None
@@ -1202,10 +1516,16 @@ def build_long_strangle_signal(
     spread_pct = round(100.0 * (debit_nat - (c_bid + p_bid)) / debit_nat, 2) if debit_nat > 0 else 0.0
     is_primary = tranche == "PRIMARY_1030"
     tranche_label = "Primary 10:30 CST" if is_primary else "Bonus 14:45 CST"
-    exit_mode = "TP_200" if is_primary else "HTC"
+    exit_mode = "TP_200_BE" if is_primary else "HTC"
     tp_m = _tp_mult_for_mode(exit_mode)
     tp_pts = round(debit_nat * tp_m, 2) if tp_m else None
     tp_ct = round(tp_pts * 100.0, 2) if tp_pts is not None else None
+    be_arm_pts = round(debit_nat * PRIMARY_BE_ARM_MULT, 2) if exit_mode == "TP_200_BE" else None
+    be_floor_pts = round(debit_nat * PRIMARY_BE_FLOOR_MULT, 2) if exit_mode == "TP_200_BE" else None
+
+    chain_0dte = _extract_0dte_chain_df(snapshot, session_date)
+    net_gex_0dte_b, _, _, spot_in_walls = _compute_0dte_gex_snapshot(chain_0dte, spot)
+    atm_iv_pct, iv_to_vix = _compute_atm_iv_and_ratio(calls, puts, spot, vix)
 
     atm_pair = _pick_legs_from_rows(calls, puts, spot, "STRADDLE")
     imp_pct = (
@@ -1251,10 +1571,17 @@ def build_long_strangle_signal(
         spread_pct=spread_pct,
         tp_target_pts=tp_pts,
         tp_target_contract=tp_ct,
+        be_arm_pts=be_arm_pts,
+        be_floor_pts=be_floor_pts,
         exit_rule_label=_exit_rule_label(exit_mode),
         is_quarter_end=is_quarter_end_date(session_date),
-        vix=round(float(snapshot.vix), 2),
+        vix=vix,
         implied_move_pct=imp_pct,
+        net_gex_0dte_b=net_gex_0dte_b,
+        spot_in_walls=spot_in_walls,
+        atm_iv_pct=atm_iv_pct,
+        iv_to_vix=iv_to_vix,
+        mtd_ret_pct=mtd_ret_pct,
         order_ticket=ticket,
         xsp_reference=xsp_ref,
         status="OPEN",
@@ -1268,7 +1595,7 @@ def update_long_strangle_live_mtm(
     cur_mins: int,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> LongStrangleSignal:
-    """Update live MTM value, detect +200% TP hit, or settle at 15:00 CST."""
+    """Update live MTM value, detect +200% TP hit, +75%->+10% Breakeven Ratchet, or settle at 15:00 CST."""
     if signal.status != "OPEN":
         return signal
 
@@ -1309,8 +1636,13 @@ def update_long_strangle_live_mtm(
     pnl_nat = round((val_nat - signal.debit_natural) * 100.0 - open_fee, 2)
     pnl_mid = round((val_mid - signal.debit_mid) * 100.0 - open_fee, 2)
     roi = round(100.0 * pnl_nat / signal.debit_natural_contract, 1) if signal.debit_natural_contract > 0 else 0.0
+    cur_mfe = (
+        round(max(signal.mfe_pct, 100.0 * (val_nat - signal.debit_natural) / signal.debit_natural), 1)
+        if signal.debit_natural > 0
+        else signal.mfe_pct
+    )
 
-    # Check resting +200% TP target on Primary
+    # 1. Check resting +200% TP target first
     if signal.tp_target_pts is not None and val_nat >= signal.tp_target_pts:
         tp_pnl_nat = round((val_nat - signal.debit_natural) * 100.0 - rt_fee, 2)
         tp_pnl_mid = round((val_mid - signal.debit_mid) * 100.0 - rt_fee, 2)
@@ -1318,6 +1650,7 @@ def update_long_strangle_live_mtm(
         return signal.model_copy(
             update={
                 "status": "TP_HIT",
+                "mfe_pct": cur_mfe,
                 "current_value_nat": val_nat,
                 "current_value_mid": val_mid,
                 "live_pnl_nat": tp_pnl_nat,
@@ -1330,8 +1663,44 @@ def update_long_strangle_live_mtm(
             }
         )
 
+    # 2. Check Primary Breakeven Ratchet (+75% MFE arms protective +10% floor)
+    be_armed = signal.be_armed
+    be_armed_time = signal.be_armed_time_cst
+    if signal.be_arm_pts is not None and signal.be_floor_pts is not None:
+        if not be_armed and val_nat >= signal.debit_natural * PRIMARY_BE_ARM_MULT:
+            be_armed = True
+            be_armed_time = now_cst_time_str
+        if be_armed and val_nat <= signal.debit_natural * PRIMARY_BE_FLOOR_MULT:
+            be_pnl_nat = round((val_nat - signal.debit_natural) * 100.0 - rt_fee, 2)
+            be_pnl_mid = round((val_mid - signal.debit_mid) * 100.0 - rt_fee, 2)
+            be_roi = (
+                round(100.0 * be_pnl_nat / signal.debit_natural_contract, 1)
+                if signal.debit_natural_contract > 0
+                else 0.0
+            )
+            return signal.model_copy(
+                update={
+                    "status": "BE_LOCK",
+                    "be_armed": True,
+                    "be_armed_time_cst": be_armed_time,
+                    "mfe_pct": cur_mfe,
+                    "current_value_nat": val_nat,
+                    "current_value_mid": val_mid,
+                    "live_pnl_nat": be_pnl_nat,
+                    "live_pnl_mid": be_pnl_mid,
+                    "live_roi_nat_pct": be_roi,
+                    "exit_time_cst": now_cst_time_str,
+                    "exit_reason": "BE_LOCK_+10%",
+                    "settled_pnl_nat": be_pnl_nat,
+                    "settled_pnl_mid": be_pnl_mid,
+                }
+            )
+
     return signal.model_copy(
         update={
+            "be_armed": be_armed,
+            "be_armed_time_cst": be_armed_time,
+            "mfe_pct": cur_mfe,
             "current_value_nat": val_nat,
             "current_value_mid": val_mid,
             "live_pnl_nat": pnl_nat,
@@ -1348,11 +1717,15 @@ def format_long_strangle_alert_event(
     sig = triggered.signal
     t_upper = ticker.strip().upper() or "SPX"
     tag = "PRIMARY 10:30" if sig.tranche == "PRIMARY_1030" else "BONUS 14:45"
-    tp_txt = (
-        f" · Resting Limit Sell @ ${sig.tp_target_pts:.2f} (+200%)"
-        if sig.tp_target_pts
-        else " · Hold 15m to 15:00 CST Close"
-    )
+    if sig.tp_target_pts and sig.be_arm_pts and sig.be_floor_pts:
+        tp_txt = (
+            f" · Resting Limit Sell @ ${sig.tp_target_pts:.2f} (+200%)"
+            f" · BE Ratchet: Arm @ ${sig.be_arm_pts:.2f} (+75%) → Floor ${sig.be_floor_pts:.2f} (+10%)"
+        )
+    elif sig.tp_target_pts:
+        tp_txt = f" · Resting Limit Sell @ ${sig.tp_target_pts:.2f} (+200%)"
+    else:
+        tp_txt = " · Hold 15m to 15:00 CST Close"
     msg = (
         f"[LONG STRANGLE · MONTH-END · {tag}] {t_upper} {sig.expiration} · "
         f"BUY {_fk(sig.call_strike)}C + BUY {_fk(sig.put_strike)}P (25Δ) @ "
@@ -1370,6 +1743,7 @@ def format_long_strangle_alert_event(
         message=msg,
         details={
             "source_tag": "LONG_STRANGLE_ME",
+            "alert_kind": "ENTRY",
             "session_date": triggered.date,
             "tranche": sig.tranche,
             "tranche_label": sig.tranche_label,
@@ -1379,9 +1753,87 @@ def format_long_strangle_alert_event(
             "debit_natural": sig.debit_natural,
             "debit_mid": sig.debit_mid,
             "tp_target_pts": sig.tp_target_pts,
+            "be_arm_pts": sig.be_arm_pts,
+            "be_floor_pts": sig.be_floor_pts,
             "exit_rule": sig.exit_rule_label,
             "is_quarter_end": sig.is_quarter_end,
             "spot_price": sig.spot_at_entry,
+            "net_gex_0dte_b": sig.net_gex_0dte_b,
+            "iv_to_vix": sig.iv_to_vix,
+            "mtd_ret_pct": sig.mtd_ret_pct,
+        },
+    )
+
+
+def format_long_strangle_ratchet_event(
+    triggered: LongStrangleTriggeredAlert,
+    event_kind: Literal["BE_ARMED", "BE_LOCK", "TP_HIT"],
+    now_iso: str,
+    now_cst_lbl: str,
+    ticker: str = "SPX",
+) -> AlertEvent:
+    """Format live Gmail/Webhook AlertEvent for Primary Breakeven Ratchet arming or exit."""
+    sig = triggered.signal
+    t_upper = ticker.strip().upper() or "SPX"
+    tag = "PRIMARY 10:30" if sig.tranche == "PRIMARY_1030" else "BONUS 14:45"
+    cur_v = sig.current_value_nat if sig.current_value_nat is not None else sig.debit_natural
+    pnl_v = sig.settled_pnl_nat if sig.settled_pnl_nat is not None else (sig.live_pnl_nat or 0.0)
+    floor_pts = sig.be_floor_pts or round(sig.debit_natural * PRIMARY_BE_FLOOR_MULT, 2)
+
+    if event_kind == "BE_ARMED":
+        title = (
+            f"LONG STRANGLE ({tag}) • BE RATCHET ARMED (+75% MFE) → Set Floor @ ${floor_pts:.2f} (+10%)"
+        )
+        msg = (
+            f"[ACTION REQUIRED · BE RATCHET ARMED] {t_upper} {sig.expiration} "
+            f"{_fk(sig.put_strike)}P / {_fk(sig.call_strike)}C reached +{sig.mfe_pct:.0f}% MFE "
+            f"(Current Bid ${cur_v:.2f} vs Entry ${sig.debit_natural:.2f} · Live P&L ${pnl_v:+,.0f}).\n"
+            f"ACTION: Keep resting +200% TP Limit Sell @ ${sig.tp_target_pts:.2f}, and set your protective "
+            f"Breakeven Floor at ${floor_pts:.2f} (+10% above entry) to prevent round-trip whiplash."
+        )
+    elif event_kind == "BE_LOCK":
+        title = (
+            f"LONG STRANGLE ({tag}) • BE LOCK EXIT (+10% Floor Hit) @ ${cur_v:.2f} (${pnl_v:+,.0f})"
+        )
+        msg = (
+            f"[EXIT · BE LOCK +10% TRIGGERED] {t_upper} {sig.expiration} "
+            f"{_fk(sig.put_strike)}P / {_fk(sig.call_strike)}C pulled back from +{sig.mfe_pct:.0f}% MFE "
+            f"to protective floor ${cur_v:.2f} (<= ${floor_pts:.2f}).\n"
+            f"ACTION: Close both legs at market/limit — Est. Realized P&L ${pnl_v:+,.0f} (Natural Bid)."
+        )
+    else:
+        title = (
+            f"LONG STRANGLE ({tag}) • +200% TP HIT @ ${cur_v:.2f} (${pnl_v:+,.0f})"
+        )
+        msg = (
+            f"[EXIT · +200% TAKE-PROFIT HIT] {t_upper} {sig.expiration} "
+            f"{_fk(sig.put_strike)}P / {_fk(sig.call_strike)}C hit target ${cur_v:.2f} "
+            f"(Entry ${sig.debit_natural:.2f}). Est. Realized P&L ${pnl_v:+,.0f} (Natural Bid)."
+        )
+
+    return AlertEvent(
+        timestamp=now_iso,
+        ticker=t_upper,
+        event_type="EXIT_TAKE_PROFIT",
+        strategy="LONG_STRANGLE",
+        title=title,
+        message=msg,
+        details={
+            "source_tag": "LONG_STRANGLE_ME",
+            "alert_kind": event_kind,
+            "session_date": triggered.date,
+            "tranche": sig.tranche,
+            "tranche_label": sig.tranche_label,
+            "time_cst": now_cst_lbl,
+            "call_strike": sig.call_strike,
+            "put_strike": sig.put_strike,
+            "entry_debit": sig.debit_natural,
+            "current_bid": cur_v,
+            "be_floor_pts": floor_pts,
+            "tp_target_pts": sig.tp_target_pts,
+            "mfe_pct": sig.mfe_pct,
+            "pnl_natural": pnl_v,
+            "status": sig.status,
         },
     )
 
@@ -1394,6 +1846,7 @@ def evaluate_long_strangle_live(
     now_utc: datetime,
     fired_primary: Optional[LongStrangleTriggeredAlert] = None,
     fired_bonus: Optional[LongStrangleTriggeredAlert] = None,
+    mtd_ret_pct: Optional[float] = None,
 ) -> LongStrangleLiveResponse:
     dt_cst = now_utc.astimezone(CENTRAL_TZ)
     session_date = dt_cst.strftime("%Y-%m-%d")
@@ -1402,21 +1855,56 @@ def evaluate_long_strangle_live(
 
     is_me = is_month_end_trading_date(session_date)
     is_qe = is_quarter_end_date(session_date)
+    is_fomc_today = is_fomc_month_end_date(session_date)
     next_me, next_me_qe, days_until = next_month_end_info(session_date)
 
     spot = round(float(snapshot.spot), 2) if snapshot is not None else 0.0
     vix = round(float(snapshot.vix), 2) if snapshot is not None else 0.0
     vix1d = round(float(snapshot.vix1d), 2) if snapshot is not None else 0.0
 
-    # --- Primary 10:30 CST Readiness ---
+    net_gex_0dte_b: Optional[float] = None
+    call_wall: Optional[float] = None
+    put_wall: Optional[float] = None
+    spot_in_walls: Optional[bool] = None
+    atm_iv_pct: Optional[float] = None
+    iv_to_vix: Optional[float] = None
+    if snapshot is not None and not snapshot.chain.is_empty() and spot > 0.0:
+        chain_0dte = _extract_0dte_chain_df(snapshot, session_date)
+        net_gex_0dte_b, call_wall, put_wall, spot_in_walls = _compute_0dte_gex_snapshot(chain_0dte, spot)
+        c_rows, p_rows = _extract_0dte_rows_from_snapshot(snapshot, session_date)
+        atm_iv_pct, iv_to_vix = _compute_atm_iv_and_ratio(c_rows, p_rows, spot, vix)
+
+    # --- Primary 10:30 CST Readiness (Plan 2B: Month-End, No-FOMC, No POS-GEX Wall Pin, +200% TP + BE Ratchet) ---
+    p_eligible = is_me and not is_fomc_today
+    p_pin_blocked = (
+        False
+        if fired_primary is not None
+        else is_primary_pos_gex_pin_blocked(net_gex_0dte_b, spot_in_walls)
+    )
     p_preview: Optional[LongStrangleSignal] = None
-    if snapshot is not None and is_me and fired_primary is None:
+    if snapshot is not None and p_eligible and fired_primary is None:
         p_preview = build_long_strangle_signal(
             snapshot=snapshot,
             session_date=session_date,
             entry_time_cst=dt_cst.strftime("%H:%M CST"),
             tranche="PRIMARY_1030",
+            mtd_ret_pct=mtd_ret_pct,
         )
+
+    p_gex_val = (
+        f"{net_gex_0dte_b:+.2f}B"
+        if net_gex_0dte_b is not None
+        else "--"
+    )
+    p_gex_detail = (
+        f"BLOCKED — 0DTE GEX {net_gex_0dte_b:+.2f}B > +$1.0B & Spot inside [{put_wall:.0f}–{call_wall:.0f}]"
+        if p_pin_blocked and net_gex_0dte_b is not None and put_wall is not None and call_wall is not None
+        else (
+            f"Clear — 0DTE GEX {net_gex_0dte_b:+.2f}B ({'In Walls' if spot_in_walls else 'Outside Walls'})"
+            if net_gex_0dte_b is not None
+            else "Awaiting 0DTE GEX snapshot"
+        )
+    )
 
     p_gates = [
         Last30mGateItem(
@@ -1427,6 +1915,20 @@ def evaluate_long_strangle_live(
             detail="Month-End Rebalance active today" if is_me else f"Not Month-End ({days_until}d until {next_me})",
         ),
         Last30mGateItem(
+            key="no_fomc",
+            label="No FOMC Decision Day Overlap",
+            status="PASS" if not is_fomc_today else "FAIL",
+            value="Clear" if not is_fomc_today else "FOMC",
+            detail="Clear of FOMC decision day" if not is_fomc_today else "FOMC overlap — skipped (pre-Fed IV crush guard)",
+        ),
+        Last30mGateItem(
+            key="pos_gex_pin",
+            label="Dealer Positive-Gamma Pin Guard",
+            status="PASS" if (fired_primary is not None or not p_pin_blocked) else "FAIL",
+            value=p_gex_val,
+            detail=p_gex_detail,
+        ),
+        Last30mGateItem(
             key="entry_window",
             label="10:30–10:34 CST Entry Window",
             status="PASS" if ((PRIMARY_ENTRY_MINS <= cur_mins <= PRIMARY_WINDOW_END_MINS) or fired_primary is not None) else "WAIT",
@@ -1435,7 +1937,7 @@ def evaluate_long_strangle_live(
         ),
         Last30mGateItem(
             key="chain_25d",
-            label="0DTE 25Δ Strangle Quotes",
+            label="0DTE 25Δ Strangle Quotes (+200% TP + BE Ratchet)",
             status="PASS" if ((fired_primary is not None) or (p_preview is not None)) else "WAIT",
             value=(
                 f"${fired_primary.signal.debit_natural:.2f}"
@@ -1444,6 +1946,11 @@ def evaluate_long_strangle_live(
             ),
             detail=(
                 f"{_fk(fired_primary.signal.call_strike)}C / {_fk(fired_primary.signal.put_strike)}P @ ${fired_primary.signal.debit_natural:.2f}"
+                + (
+                    f" · BE ARMED (Floor ${fired_primary.signal.be_floor_pts:.2f})"
+                    if fired_primary.signal.be_armed and fired_primary.signal.be_floor_pts
+                    else ""
+                )
                 if fired_primary
                 else (
                     f"Preview {_fk(p_preview.call_strike)}C / {_fk(p_preview.put_strike)}P @ ${p_preview.debit_natural:.2f} Ask"
@@ -1456,39 +1963,53 @@ def evaluate_long_strangle_live(
 
     if fired_primary is not None:
         p_state: Last30mReadinessState = "ACTIONABLE"
-        p_reason = f"Primary 10:30 fired at {fired_primary.fired_at_cst} ({fired_primary.signal.status})"
+        be_note = (
+            f" · BE ARMED @ ${fired_primary.signal.be_floor_pts:.2f}"
+            if fired_primary.signal.status == "OPEN" and fired_primary.signal.be_armed and fired_primary.signal.be_floor_pts
+            else ""
+        )
+        p_reason = f"Primary 10:30 fired at {fired_primary.fired_at_cst} ({fired_primary.signal.status}{be_note})"
     elif not is_me:
         p_state = "STAND_DOWN"
         p_reason = f"Stand down — not a Month-End day (next: {next_me})"
+    elif is_fomc_today:
+        p_state = "STAND_DOWN"
+        p_reason = "FOMC Decision Day overlap — Primary 10:30 stands down (pre-Fed IV guard)"
     elif cur_mins < PRIMARY_ENTRY_MINS:
         p_state = "READY_BEFORE_WINDOW"
         p_reason = (
-            "Pre-armed for 10:30 CST Primary 25Δ Long Strangle"
+            "Pre-armed for 10:30 CST Primary 25Δ Long Strangle (Plan 2B)"
             if cur_mins >= PRIMARY_PRE_ARM_MINS
             else "Month-End active — waiting for 10:30 CST Primary entry"
         )
     elif cur_mins <= PRIMARY_WINDOW_END_MINS:
-        p_state = "ACTIONABLE" if p_preview is not None else "NO_DATA"
-        p_reason = "Primary 10:30 entry window LIVE — 25Δ Strangle ready" if p_preview else "Waiting for 25Δ quotes"
+        if p_pin_blocked:
+            p_state = "STAND_DOWN"
+            p_reason = f"Blocked by Dealer Positive-Gamma Pin Guard ({p_gex_detail})"
+        elif p_preview is None:
+            p_state = "NO_DATA"
+            p_reason = "Waiting for 25Δ quotes"
+        else:
+            p_state = "ACTIONABLE"
+            p_reason = "Primary 10:30 entry window LIVE — Plan 2B gates clear"
     else:
         p_state = "POST_WINDOW"
         p_reason = "10:30–10:34 CST Primary entry window closed for today"
 
     primary_readiness = LongStrangleTrancheReadiness(
         tranche="PRIMARY_1030",
-        label="Primary Retail Pick (10:30 CST · All Month-Ends)",
+        label="Primary Retail Pick (10:30 CST · Plan 2B: No-FOMC · No POS-GEX Pin)",
         entry_window_cst="10:30–10:34 CST",
         state=p_state,
         state_reason=p_reason,
-        eligible_today=is_me,
+        eligible_today=p_eligible,
         is_fired=fired_primary is not None,
         gates=p_gates,
         preview_signal=p_preview,
         triggered_alert=fired_primary,
     )
 
-    # --- Bonus 14:45 CST Readiness (Non-Quarter-End, Non-FOMC, Spread <= 10%) ---
-    is_fomc_today = is_fomc_month_end_date(session_date)
+    # --- Bonus 14:45 CST Readiness (Plan 2B: Non-QE, No-FOMC, Spread <= 10%, IV/VIX <= 1.80, No Neg-GEX Up-Month) ---
     b_eligible = is_me and not is_qe and not is_fomc_today
     b_preview: Optional[LongStrangleSignal] = None
     if snapshot is not None and b_eligible and fired_bonus is None:
@@ -1497,11 +2018,22 @@ def evaluate_long_strangle_live(
             session_date=session_date,
             entry_time_cst=dt_cst.strftime("%H:%M CST"),
             tranche="BONUS_1445",
+            mtd_ret_pct=mtd_ret_pct,
         )
     b_spread_ok = (
         True
         if fired_bonus is not None
         else (b_preview is not None and b_preview.spread_pct <= BONUS_DEFAULT_MAX_SPREAD_PCT)
+    )
+    b_iv_blocked = (
+        False
+        if fired_bonus is not None
+        else is_bonus_iv_vix_blocked(iv_to_vix)
+    )
+    b_neg_gex_up_blocked = (
+        False
+        if fired_bonus is not None
+        else is_bonus_neg_gex_up_month_blocked(net_gex_0dte_b, mtd_ret_pct)
     )
 
     b_gates = [
@@ -1517,7 +2049,7 @@ def evaluate_long_strangle_live(
             label="Non-Quarter-End Month (Excl. Mar/Jun/Sep/Dec)",
             status="PASS" if not is_qe else "FAIL",
             value="Non-QE" if not is_qe else "Quarter-End",
-            detail="Non-Quarter-End — 14:45 MOC edge active (+139.2% 5Y ROI)" if not is_qe else "Quarter-End — skipped (JPM Collar resolves earlier)",
+            detail="Non-Quarter-End — 14:45 MOC edge active (+201.0% 5Y ROI)" if not is_qe else "Quarter-End — skipped (JPM Collar resolves earlier)",
         ),
         Last30mGateItem(
             key="no_fomc",
@@ -1525,6 +2057,40 @@ def evaluate_long_strangle_live(
             status="PASS" if not is_fomc_today else "FAIL",
             value="Clear" if not is_fomc_today else "FOMC",
             detail="Clear of FOMC decision day" if not is_fomc_today else "FOMC overlap — skipped (0/2 historical WR, elevated post-Fed IV)",
+        ),
+        Last30mGateItem(
+            key="iv_vix_cap",
+            label="Overpriced 0DTE IV Guard (ATM IV / VIX ≤ 1.80×)",
+            status="PASS" if (fired_bonus is not None or not b_iv_blocked) else "FAIL",
+            value=f"{iv_to_vix:.2f}×" if iv_to_vix is not None else "--",
+            detail=(
+                f"BLOCKED — ATM IV {atm_iv_pct:.1f}% / VIX {vix:.1f} = {iv_to_vix:.2f}× > 1.80×"
+                if b_iv_blocked and atm_iv_pct is not None and iv_to_vix is not None
+                else (
+                    f"Fair IV — ATM IV {atm_iv_pct:.1f}% / VIX {vix:.1f} = {iv_to_vix:.2f}× ≤ 1.80×"
+                    if atm_iv_pct is not None and iv_to_vix is not None
+                    else "Awaiting ATM IV quote"
+                )
+            ),
+        ),
+        Last30mGateItem(
+            key="neg_gex_up_month",
+            label="Up-Month Neg-GEX d-Quote Guard (Skip GEX < 0 & MTD > +1.5%)",
+            status="PASS" if (fired_bonus is not None or not b_neg_gex_up_blocked) else "FAIL",
+            value=(
+                f"GEX {net_gex_0dte_b:+.1f}B · MTD {mtd_ret_pct:+.1f}%"
+                if net_gex_0dte_b is not None and mtd_ret_pct is not None
+                else (f"GEX {net_gex_0dte_b:+.1f}B" if net_gex_0dte_b is not None else "--")
+            ),
+            detail=(
+                f"BLOCKED — Neg 0DTE GEX ({net_gex_0dte_b:+.2f}B) on Up-Month (MTD {mtd_ret_pct:+.2f}% > +1.5%)"
+                if b_neg_gex_up_blocked and net_gex_0dte_b is not None and mtd_ret_pct is not None
+                else (
+                    f"Clear — 0DTE GEX {net_gex_0dte_b:+.2f}B · Prior-Day MTD {mtd_ret_pct:+.2f}%"
+                    if net_gex_0dte_b is not None and mtd_ret_pct is not None
+                    else "Clear (awaiting MTD/GEX telemetry)"
+                )
+            ),
         ),
         Last30mGateItem(
             key="entry_window",
@@ -1573,12 +2139,21 @@ def evaluate_long_strangle_live(
     elif cur_mins < BONUS_ENTRY_MINS:
         b_state = "READY_BEFORE_WINDOW"
         b_reason = (
-            "Pre-armed for 14:45 CST Ultra-Low-Cost Bonus 25Δ Strangle"
+            "Pre-armed for 14:45 CST Ultra-Low-Cost Bonus 25Δ Strangle (Plan 2B)"
             if cur_mins >= BONUS_PRE_ARM_MINS
             else "Non-QE Month-End active — waiting for 14:45 CST Bonus entry"
         )
     elif cur_mins <= BONUS_WINDOW_END_MINS:
-        if b_preview is None:
+        if b_iv_blocked:
+            b_state = "STAND_DOWN"
+            b_reason = f"Blocked by Overpriced 0DTE IV Guard (ATM IV / VIX {iv_to_vix:.2f}× > 1.80×)"
+        elif b_neg_gex_up_blocked:
+            b_state = "STAND_DOWN"
+            b_reason = (
+                f"Blocked by Up-Month Neg-GEX d-Quote Guard "
+                f"(0DTE GEX {net_gex_0dte_b:+.2f}B < 0 & MTD {mtd_ret_pct:+.2f}% > +1.5%)"
+            )
+        elif b_preview is None:
             b_state = "NO_DATA"
             b_reason = "Waiting for 25Δ quotes"
         elif not b_spread_ok:
@@ -1586,14 +2161,14 @@ def evaluate_long_strangle_live(
             b_reason = f"Blocked by Liquidity Guard — bid-ask spread {b_preview.spread_pct:.1f}% > 10%"
         else:
             b_state = "ACTIONABLE"
-            b_reason = "Bonus 14:45 entry window LIVE — 25Δ Strangle ready"
+            b_reason = "Bonus 14:45 entry window LIVE — Plan 2B gates clear"
     else:
         b_state = "POST_WINDOW"
         b_reason = "14:45–14:48 CST Bonus entry window closed for today"
 
     bonus_readiness = LongStrangleTrancheReadiness(
         tranche="BONUS_1445",
-        label="Ultra-Low-Cost Bonus (14:45 CST · Non-Quarter-Ends)",
+        label="Ultra-Low-Cost Bonus (14:45 CST · Plan 2B: Non-QE · IV≤1.8× · No Neg-GEX Up-Mo)",
         entry_window_cst="14:45–14:48 CST",
         state=b_state,
         state_reason=b_reason,
@@ -1629,10 +2204,10 @@ def evaluate_long_strangle_live(
         top_reason = f"Next Month-End: {next_me} ({days_until}d away) · {qe_tag}"
 
     notes = [
-        "5Y Natural Parity (Combined 2-Tranche): 86 trades · 60.5% WR · +$50,704 (+79.0% ROI) · PF 3.19 · Max DD $3,281 · t = +4.13 · 5/5 Green Years.",
-        "Zero overlap with Iron Condor (G3+) and Last 10 Mins (Option A+), both of which automatically skip Month-End.",
-        "Primary 10:30 exit: place a single resting +200% Take-Profit limit sell (3.0x entry debit) right after fill; otherwise hold to 15:00 CST cash settlement.",
-        "Bonus 14:45 guardrails: Non-Quarter-End months only + Skip FOMC decision days + Liquidity Guard (bid-ask spread <= 10%) — hold 15m to 15:00 CST cash settlement (71.0% WR · PF 6.29 · t = +3.63).",
+        "Plan 2B 5Y Natural Parity (Combined 2-Tranche): 61 trades (43W/18L) · 70.5% WR · +$49,130 (+107.9% ROI) · PF 5.88 · Max DD $2,660 · t = +4.76 · OOS (25-26) PF 10.55 · 5/5 Green Years.",
+        "Primary 10:30 Plan 2B guards: Skip FOMC days + Skip Dealer Positive-Gamma Wall Pin (0DTE Net GEX > +$1.0B & Spot inside [Put Wall, Call Wall]) — cuts 10 Pin losses & lifts PF 2.72 -> 4.44.",
+        "Primary 10:30 exit: resting +200% TP (3.0x debit) + Breakeven Ratchet (+75% MFE arms live Gmail/Webhook alert to set protective +10% floor; auto-alerts on BE Lock or TP hit).",
+        "Bonus 14:45 Plan 2B guards: Non-Quarter-End + No FOMC + Spread <=10% + ATM IV/VIX <=1.80x + Skip Neg-GEX Up-Month (0DTE GEX < 0 & MTD > +1.5%) — 83.3% WR · +201.0% ROI · PF 26.87 · Max DD $285.",
     ]
 
     return LongStrangleLiveResponse(
@@ -1648,6 +2223,11 @@ def evaluate_long_strangle_live(
         spot=spot,
         vix=vix,
         vix1d=vix1d,
+        net_gex_0dte_b=net_gex_0dte_b,
+        call_wall=call_wall,
+        put_wall=put_wall,
+        spot_in_walls=spot_in_walls,
+        mtd_ret_pct=mtd_ret_pct,
         state=top_state,
         state_reason=top_reason,
         primary_1030=primary_readiness,

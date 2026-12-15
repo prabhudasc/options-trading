@@ -3203,7 +3203,7 @@ class IronCondorBacktestResponse(BaseModel):
 LongStrangleTranche = Literal["PRIMARY_1030", "BONUS_1445"]
 LongStrangleTrancheMode = Literal["BOTH", "PRIMARY_1030", "BONUS_1445"]
 LongStrangleStructureMode = Literal["STRANGLE_25D", "STRANGLE_15D", "STRADDLE"]
-LongStranglePrimaryExitMode = Literal["TP_200", "HTC", "TP_100", "TR_50_25"]
+LongStranglePrimaryExitMode = Literal["TP_200_BE", "TP_200", "HTC", "TP_100", "TR_50_25"]
 LongStrangleBonusExitMode = Literal["HTC", "TR_50_25", "TP_100"]
 
 
@@ -3229,16 +3229,26 @@ class LongStrangleSignal(BaseModel):
     debit_natural_contract: float # dollars
     debit_mid_contract: float     # dollars
     spread_pct: float
-    tp_target_pts: Optional[float] = None       # 3.0x debit_natural for TP_200 (or 2.0x for TP_100)
+    tp_target_pts: Optional[float] = None       # 3.0x debit_natural for TP_200/TP_200_BE (or 2.0x for TP_100)
     tp_target_contract: Optional[float] = None
+    be_arm_pts: Optional[float] = None          # 1.75x debit_natural (+75% MFE arms BE ratchet)
+    be_floor_pts: Optional[float] = None        # 1.10x debit_natural (+10% protective floor)
+    be_armed: bool = False
+    be_armed_time_cst: Optional[str] = None
+    mfe_pct: float = 0.0
     exit_rule_label: str
     is_quarter_end: bool = False
     vix: float = 0.0
     implied_move_pct: float = 0.0
+    net_gex_0dte_b: Optional[float] = None
+    spot_in_walls: Optional[bool] = None
+    atm_iv_pct: Optional[float] = None
+    iv_to_vix: Optional[float] = None
+    mtd_ret_pct: Optional[float] = None
     order_ticket: str
     xsp_reference: str
     # Live / settled tracking
-    status: Literal["OPEN", "TP_HIT", "CASH_SETTLED"] = "OPEN"
+    status: Literal["OPEN", "TP_HIT", "BE_LOCK", "CASH_SETTLED"] = "OPEN"
     current_value_nat: Optional[float] = None
     current_value_mid: Optional[float] = None
     live_pnl_nat: Optional[float] = None
@@ -3285,6 +3295,11 @@ class LongStrangleLiveResponse(BaseModel):
     spot: float = 0.0
     vix: float = 0.0
     vix1d: float = 0.0
+    net_gex_0dte_b: Optional[float] = None
+    call_wall: Optional[float] = None
+    put_wall: Optional[float] = None
+    spot_in_walls: Optional[bool] = None
+    mtd_ret_pct: Optional[float] = None
     state: Last30mReadinessState
     state_reason: str
     primary_1030: LongStrangleTrancheReadiness
@@ -3298,11 +3313,17 @@ class LongStrangleSimRequest(BaseModel):
     date: str
     tranche_mode: LongStrangleTrancheMode = "BOTH"
     structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
-    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200"
+    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200_BE"
+    primary_skip_fomc: bool = True
+    primary_skip_pos_gex_pin: bool = True
+    primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
     bonus_skip_quarter_end: bool = True
     bonus_skip_fomc: bool = True
     bonus_max_spread_pct: float = 10.0
+    bonus_max_iv_vix_ratio: float = 1.80
+    bonus_skip_neg_gex_up_month: bool = True
+    bonus_up_month_mtd_pct: float = 1.5
     allow_non_month_end: bool = False
     fee_per_leg: float = 1.30
 
@@ -3310,7 +3331,7 @@ class LongStrangleSimRequest(BaseModel):
 class LongStrangleSimPositionState(BaseModel):
     tranche: LongStrangleTranche
     tranche_label: str
-    status: Literal["WAITING", "SKIPPED", "OPEN", "TP_HIT", "TRAIL_STOP", "CASH_SETTLED"]
+    status: Literal["WAITING", "SKIPPED", "OPEN", "TP_HIT", "BE_LOCK", "TRAIL_STOP", "CASH_SETTLED"]
     skip_reason: Optional[str] = None
     entry_time_cst: Optional[str] = None
     call_strike: Optional[float] = None
@@ -3318,6 +3339,8 @@ class LongStrangleSimPositionState(BaseModel):
     debit_natural: Optional[float] = None
     debit_mid: Optional[float] = None
     tp_target_pts: Optional[float] = None
+    be_armed: bool = False
+    be_floor_pts: Optional[float] = None
     current_value_nat: Optional[float] = None
     current_value_mid: Optional[float] = None
     mtm_pnl_nat: Optional[float] = None
@@ -3351,10 +3374,16 @@ class LongStrangleSimResponse(BaseModel):
     tranche_mode: LongStrangleTrancheMode
     structure_mode: LongStrangleStructureMode
     primary_exit_mode: LongStranglePrimaryExitMode
+    primary_skip_fomc: bool = True
+    primary_skip_pos_gex_pin: bool = True
+    primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode
     bonus_skip_quarter_end: bool
     bonus_skip_fomc: bool = True
     bonus_max_spread_pct: float = 10.0
+    bonus_max_iv_vix_ratio: float = 1.80
+    bonus_skip_neg_gex_up_month: bool = True
+    bonus_up_month_mtd_pct: float = 1.5
     frames: list[LongStrangleSimFrame] = Field(default_factory=list)
     final_primary: LongStrangleSimPositionState
     final_bonus: LongStrangleSimPositionState
@@ -3368,11 +3397,17 @@ class LongStrangleBacktestRequest(BaseModel):
     end_date: Optional[str] = None
     tranche_mode: LongStrangleTrancheMode = "BOTH"
     structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
-    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200"
+    primary_exit_mode: LongStranglePrimaryExitMode = "TP_200_BE"
+    primary_skip_fomc: bool = True
+    primary_skip_pos_gex_pin: bool = True
+    primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
     bonus_skip_quarter_end: bool = True
     bonus_skip_fomc: bool = True
     bonus_max_spread_pct: float = 10.0
+    bonus_max_iv_vix_ratio: float = 1.80
+    bonus_skip_neg_gex_up_month: bool = True
+    bonus_up_month_mtd_pct: float = 1.5
     fee_per_leg: float = 1.30
 
 
@@ -3402,6 +3437,10 @@ class LongStrangleTradeRecord(BaseModel):
     mfe_pct: float
     cumulative_natural_pnl: float
     is_win: bool
+    net_gex_0dte_b: Optional[float] = None
+    spot_in_walls: Optional[bool] = None
+    iv_to_vix: Optional[float] = None
+    mtd_ret_pct: Optional[float] = None
 
 
 class LongStrangleTrancheStats(BaseModel):
@@ -3457,10 +3496,16 @@ class LongStrangleBacktestResponse(BaseModel):
     tranche_mode: LongStrangleTrancheMode
     structure_mode: LongStrangleStructureMode
     primary_exit_mode: LongStranglePrimaryExitMode
+    primary_skip_fomc: bool = True
+    primary_skip_pos_gex_pin: bool = True
+    primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode
     bonus_skip_quarter_end: bool
     bonus_skip_fomc: bool = True
     bonus_max_spread_pct: float = 10.0
+    bonus_max_iv_vix_ratio: float = 1.80
+    bonus_skip_neg_gex_up_month: bool = True
+    bonus_up_month_mtd_pct: float = 1.5
     summary: LongStrangleBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)

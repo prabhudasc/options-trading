@@ -29,11 +29,13 @@ describe("Long Strangles (Month-End) Pages", () => {
         spot: 7350.0,
         vix: 18.2,
         vix1d: 16.0,
+        net_gex_0dte_b: -4.25,
+        mtd_ret_pct: -1.2,
         state: "ACTIONABLE",
         state_reason: "Month-End Rebalance Day",
         primary_1030: {
           tranche: "PRIMARY_1030",
-          label: "Primary Retail Pick (10:30 CST · All Month-Ends)",
+          label: "Primary Retail Pick (10:30 CST · Plan 2B: No-FOMC · No POS-GEX Pin)",
           entry_window_cst: "10:30–10:34 CST",
           state: "ACTIONABLE",
           state_reason: "Primary 10:30 entry window LIVE",
@@ -45,7 +47,7 @@ describe("Long Strangles (Month-End) Pages", () => {
         },
         bonus_1445: {
           tranche: "BONUS_1445",
-          label: "Ultra-Low-Cost Bonus (14:45 CST · Non-Quarter-Ends)",
+          label: "Ultra-Low-Cost Bonus (14:45 CST · Plan 2B: Non-QE · IV≤1.8× · No Neg-GEX Up-Mo)",
           entry_window_cst: "14:45–14:48 CST",
           state: "READY_BEFORE_WINDOW",
           state_reason: "Waiting for 14:45 CST",
@@ -56,20 +58,22 @@ describe("Long Strangles (Month-End) Pages", () => {
           triggered_alert: null,
         },
         triggered_alerts: [],
-        notes: ["5Y Natural Parity"],
+        notes: ["Plan 2B 5Y Natural Parity"],
       }),
     } as Response);
 
     render(<LiveLongStranglesPage />);
     await waitFor(() => {
       expect(screen.getByText(/Long Strangles \(Month-End\) — Live Desk/i)).toBeInTheDocument();
-      expect(screen.getByText(/Primary Retail Pick \(10:30 CST · All Month-Ends\)/i)).toBeInTheDocument();
-      expect(screen.getByText(/Ultra-Low-Cost Bonus \(14:45 CST · Non-Quarter-Ends\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/Primary Retail Pick \(10:30 CST · Plan 2B: No-FOMC/i)).toBeInTheDocument();
+      expect(screen.getByText(/Ultra-Low-Cost Bonus \(14:45 CST · Plan 2B: Non-QE/i)).toBeInTheDocument();
+      expect(screen.getByText(/-4.25B/)).toBeInTheDocument();
+      expect(screen.getByText(/-1.20%/)).toBeInTheDocument();
     });
   });
 
-  it("renders Historical Long Strangles backtest and filters blotter by WIN/LOSS", async () => {
-    vi.spyOn(global, "fetch").mockResolvedValue({
+  it("renders Historical Long Strangles backtest with Plan 2B payload and filters blotter by WIN/LOSS", async () => {
+    const fetchSpy = vi.spyOn(global, "fetch").mockResolvedValue({
       ok: true,
       json: async () => ({
         ticker: "SPX",
@@ -79,11 +83,17 @@ describe("Long Strangles (Month-End) Pages", () => {
         available_end_date: "2026-11-30",
         tranche_mode: "BOTH",
         structure_mode: "STRANGLE_25D",
-        primary_exit_mode: "TP_200",
+        primary_exit_mode: "TP_200_BE",
+        primary_skip_fomc: true,
+        primary_skip_pos_gex_pin: true,
+        primary_pos_gex_min_b: 1.0,
         bonus_exit_mode: "HTC",
         bonus_skip_quarter_end: true,
         bonus_skip_fomc: true,
         bonus_max_spread_pct: 10.0,
+        bonus_max_iv_vix_ratio: 1.8,
+        bonus_skip_neg_gex_up_month: true,
+        bonus_up_month_mtd_pct: 1.5,
         summary: {
           total_month_end_days: 55,
           quarter_end_days: 17,
@@ -169,5 +179,15 @@ describe("Long Strangles (Month-End) Pages", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "LOSS" }));
     expect(screen.getByText(/Settled Month-End Trade Blotter \(1 of 2\)/i)).toBeInTheDocument();
+
+    // Verify Plan 2B Live Parity Lock payload sent to backend
+    const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body ?? "{}"));
+    expect(body).toMatchObject({
+      primary_exit_mode: "TP_200_BE",
+      primary_skip_fomc: true,
+      primary_skip_pos_gex_pin: true,
+      bonus_max_iv_vix_ratio: 1.8,
+      bonus_skip_neg_gex_up_month: true,
+    });
   });
 });

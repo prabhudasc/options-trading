@@ -37,11 +37,15 @@ export default function HistoricalLongStranglesPage() {
 
   const [trancheMode, setTrancheMode] = useState<LongStrangleTrancheMode>("BOTH");
   const [structureMode, setStructureMode] = useState<LongStrangleStructureMode>("STRANGLE_25D");
-  const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200");
+  const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200_BE");
+  const [primarySkipFomc, setPrimarySkipFomc] = useState(true);
+  const [primarySkipPosGexPin, setPrimarySkipPosGexPin] = useState(true);
   const [bonusExit, setBonusExit] = useState<LongStrangleBonusExitMode>("HTC");
   const [bonusSkipQE, setBonusSkipQE] = useState(true);
   const [bonusSkipFomc, setBonusSkipFomc] = useState(true);
   const [bonusMaxSpread, setBonusMaxSpread] = useState(10);
+  const [bonusMaxIvVix, setBonusMaxIvVix] = useState(1.8);
+  const [bonusSkipNegGexUpMo, setBonusSkipNegGexUpMo] = useState(true);
 
   const [blotterOutcome, setBlotterOutcome] = useState<"ALL" | "WIN" | "LOSS">("ALL");
   const [blotterTranche, setBlotterTranche] = useState<"ALL" | "PRIMARY_1030" | "BONUS_1445">("ALL");
@@ -63,11 +67,17 @@ export default function HistoricalLongStranglesPage() {
           end_date: endDate || undefined,
           tranche_mode: researchMode ? trancheMode : "BOTH",
           structure_mode: researchMode ? structureMode : "STRANGLE_25D",
-          primary_exit_mode: researchMode ? primaryExit : "TP_200",
+          primary_exit_mode: researchMode ? primaryExit : "TP_200_BE",
+          primary_skip_fomc: researchMode ? primarySkipFomc : true,
+          primary_skip_pos_gex_pin: researchMode ? primarySkipPosGexPin : true,
+          primary_pos_gex_min_b: 1.0,
           bonus_exit_mode: researchMode ? bonusExit : "HTC",
           bonus_skip_quarter_end: researchMode ? bonusSkipQE : true,
           bonus_skip_fomc: researchMode ? bonusSkipFomc : true,
           bonus_max_spread_pct: researchMode ? bonusMaxSpread : 10.0,
+          bonus_max_iv_vix_ratio: researchMode ? bonusMaxIvVix : 1.8,
+          bonus_skip_neg_gex_up_month: researchMode ? bonusSkipNegGexUpMo : true,
+          bonus_up_month_mtd_pct: 1.5,
         }),
       });
       if (!res.ok) {
@@ -81,7 +91,22 @@ export default function HistoricalLongStranglesPage() {
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, researchMode, trancheMode, structureMode, primaryExit, bonusExit, bonusSkipQE, bonusSkipFomc, bonusMaxSpread]);
+  }, [
+    startDate,
+    endDate,
+    researchMode,
+    trancheMode,
+    structureMode,
+    primaryExit,
+    primarySkipFomc,
+    primarySkipPosGexPin,
+    bonusExit,
+    bonusSkipQE,
+    bonusSkipFomc,
+    bonusMaxSpread,
+    bonusMaxIvVix,
+    bonusSkipNegGexUpMo,
+  ]);
 
   useEffect(() => {
     runBacktest();
@@ -199,12 +224,12 @@ export default function HistoricalLongStranglesPage() {
             }`}
           >
             {researchMode ? <SlidersHorizontal className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (10:30 +200% TP · 14:45 Non-QE/No-FOMC/≤10% Sprd)"}
+            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (Plan 2B: GEX/Vol Guards + BE Ratchet)"}
           </button>
         </div>
 
         {researchMode && (
-          <div className="grid grid-cols-2 sm:grid-cols-7 gap-2 pt-2 border-t border-slate-800 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2 pt-2 border-t border-slate-800 text-xs">
             <select
               value={trancheMode}
               onChange={(e) => setTrancheMode(e.target.value as LongStrangleTrancheMode)}
@@ -228,7 +253,8 @@ export default function HistoricalLongStranglesPage() {
               onChange={(e) => setPrimaryExit(e.target.value as LongStranglePrimaryExitMode)}
               className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
             >
-              <option value="TP_200">10:30: +200% TP</option>
+              <option value="TP_200_BE">10:30: +200% TP + BE</option>
+              <option value="TP_200">10:30: +200% TP Only</option>
               <option value="HTC">10:30: Hold Close</option>
               <option value="TP_100">10:30: +100% TP</option>
               <option value="TR_50_25">10:30: Trail 50/25</option>
@@ -242,22 +268,6 @@ export default function HistoricalLongStranglesPage() {
               <option value="TR_50_25">14:45: Trail 50/25</option>
               <option value="TP_100">14:45: +100% TP</option>
             </select>
-            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
-              <input
-                type="checkbox"
-                checked={bonusSkipQE}
-                onChange={(e) => setBonusSkipQE(e.target.checked)}
-              />
-              Bonus Non-QE
-            </label>
-            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
-              <input
-                type="checkbox"
-                checked={bonusSkipFomc}
-                onChange={(e) => setBonusSkipFomc(e.target.checked)}
-              />
-              Bonus No-FOMC
-            </label>
             <select
               value={bonusMaxSpread}
               onChange={(e) => setBonusMaxSpread(Number(e.target.value))}
@@ -267,6 +277,55 @@ export default function HistoricalLongStranglesPage() {
               <option value={12}>14:45 Sprd ≤12%</option>
               <option value={0}>14:45 Sprd OFF</option>
             </select>
+            <select
+              value={bonusMaxIvVix}
+              onChange={(e) => setBonusMaxIvVix(Number(e.target.value))}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            >
+              <option value={1.8}>14:45 IV/VIX ≤1.8×</option>
+              <option value={1.6}>14:45 IV/VIX ≤1.6×</option>
+              <option value={0}>14:45 IV/VIX OFF</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipFomc}
+                onChange={(e) => setPrimarySkipFomc(e.target.checked)}
+              />
+              10:30 No-FOMC
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipPosGexPin}
+                onChange={(e) => setPrimarySkipPosGexPin(e.target.checked)}
+              />
+              10:30 No +GEX Pin
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipQE}
+                onChange={(e) => setBonusSkipQE(e.target.checked)}
+              />
+              14:45 Non-QE
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipFomc}
+                onChange={(e) => setBonusSkipFomc(e.target.checked)}
+              />
+              14:45 No-FOMC
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipNegGexUpMo}
+                onChange={(e) => setBonusSkipNegGexUpMo(e.target.checked)}
+              />
+              14:45 No -GEX Up-Mo
+            </label>
           </div>
         )}
       </div>
@@ -343,7 +402,7 @@ export default function HistoricalLongStranglesPage() {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-violet-200 flex items-center gap-1.5">
                   <ArrowLeftRight className="h-4 w-4" />
-                  Primary Retail Pick — 10:30 CST (All Month-Ends)
+                  Primary Retail Pick — 10:30 CST (Plan 2B: No-FOMC · No +GEX Pin · BE Ratchet)
                 </h2>
                 <span className="text-xs font-mono text-emerald-300 font-semibold">
                   {fmtDollar(s.primary_1030.total_natural_pnl, true)}
@@ -373,7 +432,7 @@ export default function HistoricalLongStranglesPage() {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-emerald-200 flex items-center gap-1.5">
                   <ArrowLeftRight className="h-4 w-4" />
-                  Ultra-Low-Cost Bonus — 14:45 CST (Non-QE · No FOMC · Spread ≤10%)
+                  Ultra-Low-Cost Bonus — 14:45 CST (Plan 2B: Non-QE · IV/VIX ≤1.8× · No -GEX Up-Mo)
                 </h2>
                 <span className="text-xs font-mono text-emerald-300 font-semibold">
                   {fmtDollar(s.bonus_1445.total_natural_pnl, true)}
@@ -527,6 +586,7 @@ export default function HistoricalLongStranglesPage() {
                     <th className="py-2 text-left">Tranche</th>
                     <th className="py-2 text-left">Type</th>
                     <th className="py-2 text-left">Strikes</th>
+                    <th className="py-2 text-right">0DTE GEX</th>
                     <th className="py-2 text-right">Debit (Ask)</th>
                     <th className="py-2 text-right">Exit Val</th>
                     <th className="py-2 text-left pl-3">Exit Reason</th>
@@ -558,6 +618,19 @@ export default function HistoricalLongStranglesPage() {
                       </td>
                       <td className="py-1.5 text-slate-200">
                         {t.put_strike}P / {t.call_strike}C
+                      </td>
+                      <td
+                        className={`py-1.5 text-right ${
+                          t.net_gex_0dte_b === null || t.net_gex_0dte_b === undefined
+                            ? "text-slate-500"
+                            : t.net_gex_0dte_b > 0
+                              ? "text-emerald-300"
+                              : "text-rose-300"
+                        }`}
+                      >
+                        {t.net_gex_0dte_b !== null && t.net_gex_0dte_b !== undefined
+                          ? `${t.net_gex_0dte_b >= 0 ? "+" : ""}${t.net_gex_0dte_b.toFixed(1)}B`
+                          : "--"}
                       </td>
                       <td className="py-1.5 text-right text-amber-300">{fmtDollar(t.debit_natural)}</td>
                       <td className="py-1.5 text-right text-slate-200">{fmtDollar(t.exit_value_natural)}</td>

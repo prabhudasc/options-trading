@@ -2799,7 +2799,7 @@ export interface IronCondorBacktestResponse {
 export type LongStrangleTranche = "PRIMARY_1030" | "BONUS_1445";
 export type LongStrangleTrancheMode = "BOTH" | "PRIMARY_1030" | "BONUS_1445";
 export type LongStrangleStructureMode = "STRANGLE_25D" | "STRANGLE_15D" | "STRADDLE";
-export type LongStranglePrimaryExitMode = "TP_200" | "HTC" | "TP_100" | "TR_50_25";
+export type LongStranglePrimaryExitMode = "TP_200_BE" | "TP_200" | "HTC" | "TP_100" | "TR_50_25";
 export type LongStrangleBonusExitMode = "HTC" | "TR_50_25" | "TP_100";
 
 export interface LongStrangleSignal {
@@ -2826,13 +2826,23 @@ export interface LongStrangleSignal {
   spread_pct: number;
   tp_target_pts: number | null;
   tp_target_contract: number | null;
+  be_arm_pts?: number | null;
+  be_floor_pts?: number | null;
+  be_armed?: boolean;
+  be_armed_time_cst?: string | null;
+  mfe_pct?: number;
   exit_rule_label: string;
   is_quarter_end: boolean;
   vix: number;
   implied_move_pct: number;
+  net_gex_0dte_b?: number | null;
+  spot_in_walls?: boolean | null;
+  atm_iv_pct?: number | null;
+  iv_to_vix?: number | null;
+  mtd_ret_pct?: number | null;
   order_ticket: string;
   xsp_reference: string;
-  status: "OPEN" | "TP_HIT" | "CASH_SETTLED";
+  status: "OPEN" | "TP_HIT" | "BE_LOCK" | "CASH_SETTLED";
   current_value_nat: number | null;
   current_value_mid: number | null;
   live_pnl_nat: number | null;
@@ -2879,6 +2889,11 @@ export interface LongStrangleLiveResponse {
   spot: number;
   vix: number;
   vix1d: number;
+  net_gex_0dte_b?: number | null;
+  call_wall?: number | null;
+  put_wall?: number | null;
+  spot_in_walls?: boolean | null;
+  mtd_ret_pct?: number | null;
   state: Last30mReadinessState;
   state_reason: string;
   primary_1030: LongStrangleTrancheReadiness;
@@ -2890,7 +2905,7 @@ export interface LongStrangleLiveResponse {
 export interface LongStrangleSimPositionState {
   tranche: LongStrangleTranche;
   tranche_label: string;
-  status: "WAITING" | "SKIPPED" | "OPEN" | "TP_HIT" | "TRAIL_STOP" | "CASH_SETTLED";
+  status: "WAITING" | "SKIPPED" | "OPEN" | "TP_HIT" | "BE_LOCK" | "TRAIL_STOP" | "CASH_SETTLED";
   skip_reason: string | null;
   entry_time_cst: string | null;
   call_strike: number | null;
@@ -2898,6 +2913,8 @@ export interface LongStrangleSimPositionState {
   debit_natural: number | null;
   debit_mid: number | null;
   tp_target_pts: number | null;
+  be_armed?: boolean;
+  be_floor_pts?: number | null;
   current_value_nat: number | null;
   current_value_mid: number | null;
   mtm_pnl_nat: number | null;
@@ -2931,10 +2948,16 @@ export interface LongStrangleSimResponse {
   tranche_mode: LongStrangleTrancheMode;
   structure_mode: LongStrangleStructureMode;
   primary_exit_mode: LongStranglePrimaryExitMode;
+  primary_skip_fomc?: boolean;
+  primary_skip_pos_gex_pin?: boolean;
+  primary_pos_gex_min_b?: number;
   bonus_exit_mode: LongStrangleBonusExitMode;
   bonus_skip_quarter_end: boolean;
   bonus_skip_fomc: boolean;
   bonus_max_spread_pct: number;
+  bonus_max_iv_vix_ratio?: number;
+  bonus_skip_neg_gex_up_month?: boolean;
+  bonus_up_month_mtd_pct?: number;
   frames: LongStrangleSimFrame[];
   final_primary: LongStrangleSimPositionState;
   final_bonus: LongStrangleSimPositionState;
@@ -2968,6 +2991,10 @@ export interface LongStrangleTradeRecord {
   mfe_pct: number;
   cumulative_natural_pnl: number;
   is_win: boolean;
+  net_gex_0dte_b?: number | null;
+  spot_in_walls?: boolean | null;
+  iv_to_vix?: number | null;
+  mtd_ret_pct?: number | null;
 }
 
 export interface LongStrangleTrancheStats {
@@ -3023,10 +3050,16 @@ export interface LongStrangleBacktestResponse {
   tranche_mode: LongStrangleTrancheMode;
   structure_mode: LongStrangleStructureMode;
   primary_exit_mode: LongStranglePrimaryExitMode;
+  primary_skip_fomc?: boolean;
+  primary_skip_pos_gex_pin?: boolean;
+  primary_pos_gex_min_b?: number;
   bonus_exit_mode: LongStrangleBonusExitMode;
   bonus_skip_quarter_end: boolean;
   bonus_skip_fomc: boolean;
   bonus_max_spread_pct: number;
+  bonus_max_iv_vix_ratio?: number;
+  bonus_skip_neg_gex_up_month?: boolean;
+  bonus_up_month_mtd_pct?: number;
   summary: LongStrangleBacktestSummary;
   yearly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];

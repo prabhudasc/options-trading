@@ -37,6 +37,7 @@ function fmtDollar(v: number | null | undefined, showSign = false): string {
 function posBadgeCls(status: LongStrangleSimPositionState["status"]): string {
   switch (status) {
     case "TP_HIT":
+    case "BE_LOCK":
       return "border-emerald-500/50 bg-emerald-500/20 text-emerald-300";
     case "OPEN":
       return "border-sky-500/45 bg-sky-500/15 text-sky-300";
@@ -56,9 +57,16 @@ function SimPositionCard({ pos }: { pos: LongStrangleSimPositionState }) {
     <div className="rounded-xl border border-slate-800 bg-slate-900/75 p-4 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="text-sm font-semibold text-slate-100">{pos.tranche_label}</div>
-        <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${posBadgeCls(pos.status)}`}>
-          {pos.status.replace("_", " ")}
-        </span>
+        <div className="flex items-center gap-1.5">
+          {pos.status === "OPEN" && pos.be_armed && pos.be_floor_pts !== null && pos.be_floor_pts !== undefined && (
+            <span className="rounded-full border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+              BE ARMED (${pos.be_floor_pts.toFixed(2)})
+            </span>
+          )}
+          <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${posBadgeCls(pos.status)}`}>
+            {pos.status.replace("_", " ")}
+          </span>
+        </div>
       </div>
 
       {pos.status === "SKIPPED" ? (
@@ -124,11 +132,15 @@ export default function SimulatedLongStranglesPage() {
 
   const [trancheMode, setTrancheMode] = useState<LongStrangleTrancheMode>("BOTH");
   const [structureMode, setStructureMode] = useState<LongStrangleStructureMode>("STRANGLE_25D");
-  const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200");
+  const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200_BE");
+  const [primarySkipFomc, setPrimarySkipFomc] = useState(true);
+  const [primarySkipPosGexPin, setPrimarySkipPosGexPin] = useState(true);
   const [bonusExit, setBonusExit] = useState<LongStrangleBonusExitMode>("HTC");
   const [bonusSkipQE, setBonusSkipQE] = useState(true);
   const [bonusSkipFomc, setBonusSkipFomc] = useState(true);
   const [bonusMaxSpread, setBonusMaxSpread] = useState(10);
+  const [bonusMaxIvVix, setBonusMaxIvVix] = useState(1.8);
+  const [bonusSkipNegGexUpMo, setBonusSkipNegGexUpMo] = useState(true);
   const [allowNonME, setAllowNonME] = useState(false);
 
   const [sim, setSim] = useState<LongStrangleSimResponse | null>(null);
@@ -175,11 +187,17 @@ export default function SimulatedLongStranglesPage() {
             date: dateStr,
             tranche_mode: researchMode ? trancheMode : "BOTH",
             structure_mode: researchMode ? structureMode : "STRANGLE_25D",
-            primary_exit_mode: researchMode ? primaryExit : "TP_200",
+            primary_exit_mode: researchMode ? primaryExit : "TP_200_BE",
+            primary_skip_fomc: researchMode ? primarySkipFomc : true,
+            primary_skip_pos_gex_pin: researchMode ? primarySkipPosGexPin : true,
+            primary_pos_gex_min_b: 1.0,
             bonus_exit_mode: researchMode ? bonusExit : "HTC",
             bonus_skip_quarter_end: researchMode ? bonusSkipQE : true,
             bonus_skip_fomc: researchMode ? bonusSkipFomc : true,
             bonus_max_spread_pct: researchMode ? bonusMaxSpread : 10.0,
+            bonus_max_iv_vix_ratio: researchMode ? bonusMaxIvVix : 1.8,
+            bonus_skip_neg_gex_up_month: researchMode ? bonusSkipNegGexUpMo : true,
+            bonus_up_month_mtd_pct: 1.5,
             allow_non_month_end: researchMode ? allowNonME : false,
           }),
         });
@@ -196,7 +214,21 @@ export default function SimulatedLongStranglesPage() {
         setLoading(false);
       }
     },
-    [researchMode, trancheMode, structureMode, primaryExit, bonusExit, bonusSkipQE, bonusSkipFomc, bonusMaxSpread, allowNonME]
+    [
+      researchMode,
+      trancheMode,
+      structureMode,
+      primaryExit,
+      primarySkipFomc,
+      primarySkipPosGexPin,
+      bonusExit,
+      bonusSkipQE,
+      bonusSkipFomc,
+      bonusMaxSpread,
+      bonusMaxIvVix,
+      bonusSkipNegGexUpMo,
+      allowNonME,
+    ]
   );
 
   useEffect(() => {
@@ -256,7 +288,7 @@ export default function SimulatedLongStranglesPage() {
             </h1>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            1-minute 10:15–15:00 CST replay of Primary (10:30, +200% TP) &amp; Bonus (14:45 Non-QE) · Pure replay (zero emails)
+            1-minute 10:15–15:00 CST replay of Plan 2B Primary (10:30, +200% TP + BE Ratchet) &amp; Bonus (14:45 Non-QE · IV≤1.8× · No Neg-GEX Up-Mo) · Pure replay (zero emails)
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -321,7 +353,7 @@ export default function SimulatedLongStranglesPage() {
             }`}
           >
             {researchMode ? <SlidersHorizontal className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (25Δ · +200% TP · Bonus No-FOMC/≤10% Sprd)"}
+            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (Plan 2B: GEX/Vol Guards + BE Ratchet)"}
           </button>
         </div>
 
@@ -350,7 +382,8 @@ export default function SimulatedLongStranglesPage() {
               onChange={(e) => setPrimaryExit(e.target.value as LongStranglePrimaryExitMode)}
               className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
             >
-              <option value="TP_200">10:30: +200% TP</option>
+              <option value="TP_200_BE">10:30: +200% TP + BE</option>
+              <option value="TP_200">10:30: +200% TP Only</option>
               <option value="HTC">10:30: Hold Close</option>
               <option value="TP_100">10:30: +100% TP</option>
               <option value="TR_50_25">10:30: Trail 50/25</option>
@@ -364,22 +397,6 @@ export default function SimulatedLongStranglesPage() {
               <option value="TR_50_25">14:45: Trail 50/25</option>
               <option value="TP_100">14:45: +100% TP</option>
             </select>
-            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
-              <input
-                type="checkbox"
-                checked={bonusSkipQE}
-                onChange={(e) => setBonusSkipQE(e.target.checked)}
-              />
-              Skip QE (14:45)
-            </label>
-            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
-              <input
-                type="checkbox"
-                checked={bonusSkipFomc}
-                onChange={(e) => setBonusSkipFomc(e.target.checked)}
-              />
-              Skip FOMC (14:45)
-            </label>
             <select
               value={bonusMaxSpread}
               onChange={(e) => setBonusMaxSpread(Number(e.target.value))}
@@ -389,6 +406,55 @@ export default function SimulatedLongStranglesPage() {
               <option value={12}>14:45 Sprd ≤12%</option>
               <option value={0}>14:45 Sprd OFF</option>
             </select>
+            <select
+              value={bonusMaxIvVix}
+              onChange={(e) => setBonusMaxIvVix(Number(e.target.value))}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            >
+              <option value={1.8}>14:45 IV/VIX ≤1.8×</option>
+              <option value={1.6}>14:45 IV/VIX ≤1.6×</option>
+              <option value={0}>14:45 IV/VIX OFF</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipFomc}
+                onChange={(e) => setPrimarySkipFomc(e.target.checked)}
+              />
+              10:30 No-FOMC
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipPosGexPin}
+                onChange={(e) => setPrimarySkipPosGexPin(e.target.checked)}
+              />
+              10:30 No +GEX Pin
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipQE}
+                onChange={(e) => setBonusSkipQE(e.target.checked)}
+              />
+              14:45 Non-QE
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipFomc}
+                onChange={(e) => setBonusSkipFomc(e.target.checked)}
+              />
+              14:45 No-FOMC
+            </label>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={bonusSkipNegGexUpMo}
+                onChange={(e) => setBonusSkipNegGexUpMo(e.target.checked)}
+              />
+              14:45 No -GEX Up-Mo
+            </label>
             <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
               <input
                 type="checkbox"

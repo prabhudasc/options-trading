@@ -49,10 +49,15 @@ from app.long_strangle import (
     PRIMARY_ENTRY_MINS,
     PRIMARY_WINDOW_END_MINS,
     build_long_strangle_signal,
+    compute_prior_day_mtd_return_pct,
     evaluate_long_strangle_live,
     format_long_strangle_alert_event,
+    format_long_strangle_ratchet_event,
+    is_bonus_iv_vix_blocked,
+    is_bonus_neg_gex_up_month_blocked,
     is_fomc_month_end_date,
     is_month_end_trading_date,
+    is_primary_pos_gex_pin_blocked,
     is_quarter_end_date,
     list_long_strangle_dates,
     run_long_strangle_backtest,
@@ -373,6 +378,7 @@ class EngineRuntime:
         self._last5m_fired_dates_from_db: set[str] = set()
         self._long_strangle_fired_by_key: dict[tuple[str, str], LongStrangleTriggeredAlert] = {}
         self._long_strangle_fired_keys_from_db: set[tuple[str, str]] = set()
+        self._long_strangle_mtd_cache: dict[tuple[str, str], Optional[float]] = {}
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -1261,6 +1267,33 @@ class EngineRuntime:
         )
         logger.info("Fired 14:56 CST Last 5 Mins d-Quote alert for %s at %s: %s", cst_date_str, triggered_cst, event.title)
 
+    async def _resolve_long_strangle_mtd_pct(
+        self,
+        ticker: str,
+        session_date_iso: str,
+    ) -> Optional[float]:
+        """Resolve strictly causal prior-day Month-to-Date SPX return (%) once per Month-End session."""
+        t_upper = ticker.strip().upper() or "SPX"
+        key = (t_upper, session_date_iso)
+        if key in self._long_strangle_mtd_cache:
+            return self._long_strangle_mtd_cache[key]
+
+        val = await asyncio.to_thread(
+            compute_prior_day_mtd_return_pct,
+            self.settings.resolved_cache_dir,
+            t_upper,
+            session_date_iso,
+        )
+        if val is None and self.ingestion.live_feed is not None and is_month_end_trading_date(session_date_iso):
+            try:
+                sess_d = datetime.strptime(session_date_iso, "%Y-%m-%d").date()
+                val = await self.ingestion.live_feed.get_prior_day_mtd_return_pct(t_upper, sess_d)
+            except Exception as exc:
+                logger.info("Live MTD return lookup failed for %s (%s): %s", t_upper, session_date_iso, exc)
+        if val is not None or not is_month_end_trading_date(session_date_iso):
+            self._long_strangle_mtd_cache[key] = val
+        return val
+
     async def _evaluate_long_strangle_auto_alert(
         self,
         snapshot: RawMarketSnapshot,
@@ -1268,7 +1301,7 @@ class EngineRuntime:
         *,
         wall_now_utc: Optional[datetime] = None,
     ) -> None:
-        """Auto-fire Month-End Long Strangle live alerts (Primary 10:30 all ME; Bonus 14:45 Non-QE ME)."""
+        """Auto-fire Month-End Long Strangle live alerts (Plan 2B: Primary 10:30 + Bonus 14:45 + BE Ratchet)."""
         t_upper = snapshot.ticker.strip().upper()
         if (
             t_upper != "SPX"
@@ -1283,15 +1316,42 @@ class EngineRuntime:
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         now_cst_lbl = dt_cst.strftime("%H:%M:%S CST")
 
-        # Update live MTM / TP_HIT / CASH_SETTLED for any already-open tranche today
+        # Update live MTM / BE_ARMED / BE_LOCK / TP_HIT / CASH_SETTLED for any already-open tranche today
         for tr_name in ("PRIMARY_1030", "BONUS_1445"):
             ex_tr = self._long_strangle_fired_by_key.get((cst_date_str, tr_name))
             if ex_tr is not None and ex_tr.signal.status == "OPEN":
                 prev_status = ex_tr.signal.status
+                prev_be_armed = ex_tr.signal.be_armed
                 ex_tr.signal = update_long_strangle_live_mtm(
                     ex_tr.signal, snapshot, now_cst_lbl, cur_mins
                 )
+                # Alert on Breakeven Ratchet ARM (+75% MFE reached)
+                if not prev_be_armed and ex_tr.signal.be_armed and ex_tr.signal.status == "OPEN":
+                    arm_ev = format_long_strangle_ratchet_event(
+                        ex_tr, "BE_ARMED", snap_utc.isoformat(), now_cst_lbl, ticker=t_upper
+                    )
+                    await self.alerts.emit(arm_ev)
+                    await self.live_alerts.ws_hub.broadcast_json(
+                        {
+                            "type": "desk_alert_updated",
+                            "strategy_id": "LONG_STRANGLE_ME",
+                            "session_date": cst_date_str,
+                            "tranche": tr_name,
+                            "status": ex_tr.signal.status,
+                            "be_armed": True,
+                            "be_floor_pts": ex_tr.signal.be_floor_pts,
+                        }
+                    )
                 if ex_tr.signal.status != prev_status:
+                    if ex_tr.signal.status in ("BE_LOCK", "TP_HIT"):
+                        exit_ev = format_long_strangle_ratchet_event(
+                            ex_tr,
+                            ex_tr.signal.status,  # type: ignore[arg-type]
+                            snap_utc.isoformat(),
+                            now_cst_lbl,
+                            ticker=t_upper,
+                        )
+                        await self.alerts.emit(exit_ev)
                     await self.live_alerts.ws_hub.broadcast_json(
                         {
                             "type": "desk_alert_settled",
@@ -1313,10 +1373,15 @@ class EngineRuntime:
 
         is_qe = is_quarter_end_date(cst_date_str)
         is_fomc_today = is_fomc_month_end_date(cst_date_str)
+        if is_fomc_today:
+            return
+
+        mtd_ret_pct = await self._resolve_long_strangle_mtd_pct(t_upper, cst_date_str)
+
         tranches_to_check: list[tuple[str, int, int]] = [
             ("PRIMARY_1030", PRIMARY_ENTRY_MINS, PRIMARY_WINDOW_END_MINS),
         ]
-        if not is_qe and not is_fomc_today:
+        if not is_qe:
             tranches_to_check.append(("BONUS_1445", BONUS_ENTRY_MINS, BONUS_WINDOW_END_MINS))
 
         for tr_name, win_start, win_end in tranches_to_check:
@@ -1334,17 +1399,43 @@ class EngineRuntime:
                 session_date=cst_date_str,
                 entry_time_cst=now_cst_lbl,
                 tranche=tr_name,  # type: ignore[arg-type]
+                mtd_ret_pct=mtd_ret_pct,
             )
             if sig is None:
                 continue
-            if tr_name == "BONUS_1445" and sig.spread_pct > BONUS_DEFAULT_MAX_SPREAD_PCT:
+            if tr_name == "PRIMARY_1030" and is_primary_pos_gex_pin_blocked(
+                sig.net_gex_0dte_b, sig.spot_in_walls
+            ):
                 logger.info(
-                    "Blocked Bonus 14:45 Long Strangle on %s due to wide spread (%.2f%% > %.1f%%)",
+                    "Blocked Primary 10:30 Long Strangle on %s due to Dealer Positive-Gamma Wall Pin (GEX %+.2fB)",
                     cst_date_str,
-                    sig.spread_pct,
-                    BONUS_DEFAULT_MAX_SPREAD_PCT,
+                    sig.net_gex_0dte_b or 0.0,
                 )
                 continue
+            if tr_name == "BONUS_1445":
+                if sig.spread_pct > BONUS_DEFAULT_MAX_SPREAD_PCT:
+                    logger.info(
+                        "Blocked Bonus 14:45 Long Strangle on %s due to wide spread (%.2f%% > %.1f%%)",
+                        cst_date_str,
+                        sig.spread_pct,
+                        BONUS_DEFAULT_MAX_SPREAD_PCT,
+                    )
+                    continue
+                if is_bonus_iv_vix_blocked(sig.iv_to_vix):
+                    logger.info(
+                        "Blocked Bonus 14:45 Long Strangle on %s due to overpriced 0DTE IV (IV/VIX %.2fx > 1.80x)",
+                        cst_date_str,
+                        sig.iv_to_vix or 0.0,
+                    )
+                    continue
+                if is_bonus_neg_gex_up_month_blocked(sig.net_gex_0dte_b, mtd_ret_pct):
+                    logger.info(
+                        "Blocked Bonus 14:45 Long Strangle on %s due to Neg-GEX Up-Month d-Quote guard (GEX %+.2fB, MTD %+.2f%%)",
+                        cst_date_str,
+                        sig.net_gex_0dte_b or 0.0,
+                        mtd_ret_pct or 0.0,
+                    )
+                    continue
 
             triggered = LongStrangleTriggeredAlert(
                 date=cst_date_str,
@@ -2781,6 +2872,7 @@ def create_app(
         now_utc = datetime.now(timezone.utc)
         today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         data_src = "LIVE_FEED" if snap is not None else "EMPTY"
+        mtd_ret_pct = await rt._resolve_long_strangle_mtd_pct(t_upper, today_cst)
         return evaluate_long_strangle_live(
             ticker=t_upper,
             snapshot=snap,
@@ -2788,6 +2880,7 @@ def create_app(
             now_utc=now_utc,
             fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
+            mtd_ret_pct=mtd_ret_pct,
         )
 
     @app.get("/api/long-strangles/dates")
@@ -2929,6 +3022,7 @@ def create_app(
             if d_k == today_cst
         ]
         ls_data_src = "LIVE_FEED" if snap is not None else "EMPTY"
+        ls_mtd_ret_pct = await rt._resolve_long_strangle_mtd_pct("SPX", today_cst)
         ls_live = evaluate_long_strangle_live(
             ticker="SPX",
             snapshot=snap,
@@ -2936,6 +3030,7 @@ def create_app(
             now_utc=now_utc,
             fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
+            mtd_ret_pct=ls_mtd_ret_pct,
         )
         if snap is not None:
             snap_utc = (

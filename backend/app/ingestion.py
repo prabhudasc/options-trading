@@ -1000,6 +1000,98 @@ class ThetaDataFeed:
     ) -> list[tuple[datetime, float, float, float, float]]:
         return await asyncio.to_thread(self.fetch_intraday_ohlc_today, ticker, trade_date)
 
+    def fetch_prior_day_mtd_return_pct(
+        self,
+        ticker: str,
+        session_date: date,
+    ) -> Optional[float]:
+        """Best-effort fetch of strictly causal prior-day Month-to-Date return (%) from ThetaData."""
+        t_upper = ticker.strip().upper() or "SPX"
+        if t_upper not in {"SPX", "NDX", "RUT", "XSP", "DJX", "OEX", "VIX"}:
+            return None
+        month_start = session_date.replace(day=1)
+        prev_day = session_date - timedelta(days=1)
+        if prev_day < month_start:
+            return None
+        query_start = month_start - timedelta(days=7)
+        client = None
+        try:
+            client = self._ensure_client()
+            raw_df = client.index_history_ohlc(
+                symbol=t_upper,
+                start_date=query_start,
+                end_date=prev_day,
+                interval="1h",
+                start_time="15:00:00",
+                end_time="16:00:00",
+            )
+        except Exception as exc:
+            if client is not None and is_thetadata_session_error(exc):
+                self._reset_client(client)
+            logger.info("ThetaData MTD OHLC unavailable for %s (%s): %s", t_upper, session_date, exc)
+            return None
+
+        if raw_df is None or raw_df.is_empty():
+            return None
+
+        try:
+            ts_col = "timestamp" if "timestamp" in raw_df.columns else None
+            if ts_col is None or "close" not in raw_df.columns:
+                return None
+            dtype = raw_df.schema[ts_col]
+            if dtype == pl.Utf8:
+                cleaned = raw_df.with_columns(
+                    pl.col(ts_col)
+                    .str.replace(r"Z$", "")
+                    .str.replace(r"[+-]\d{2}:\d{2}$", "")
+                    .str.to_datetime(strict=False)
+                    .alias("_dt")
+                )
+            elif isinstance(dtype, pl.Datetime):
+                cleaned = raw_df.with_columns(
+                    pl.col(ts_col).dt.replace_time_zone(None).alias("_dt")
+                    if dtype.time_zone is not None
+                    else pl.col(ts_col).alias("_dt")
+                )
+            else:
+                return None
+
+            cleaned = cleaned.filter(pl.col("_dt").is_not_null()).sort("_dt")
+            if cleaned.is_empty():
+                return None
+
+            prev_month_close: Optional[float] = None
+            first_month_open: Optional[float] = None
+            prev_day_close: Optional[float] = None
+            for row in cleaned.to_dicts():
+                dt_val = row.get("_dt")
+                c_val = float(row.get("close") or 0.0)
+                o_val = float(row.get("open") or c_val)
+                if not isinstance(dt_val, datetime) or c_val <= 0.0:
+                    continue
+                d_val = dt_val.date()
+                if d_val < month_start:
+                    prev_month_close = c_val
+                elif d_val < session_date:
+                    if first_month_open is None and o_val > 0.0:
+                        first_month_open = o_val
+                    prev_day_close = c_val
+
+            base_px = prev_month_close if prev_month_close and prev_month_close > 0.0 else first_month_open
+            if base_px is None or base_px <= 0.0 or prev_day_close is None or prev_day_close <= 0.0:
+                return None
+            return round(100.0 * (prev_day_close - base_px) / base_px, 2)
+        except Exception as exc:
+            logger.info("Failed parsing ThetaData MTD return for %s: %s", t_upper, exc)
+            return None
+
+    async def get_prior_day_mtd_return_pct(
+        self,
+        ticker: str,
+        session_date: date,
+    ) -> Optional[float]:
+        return await asyncio.to_thread(self.fetch_prior_day_mtd_return_pct, ticker, session_date)
+
     async def next_snapshots(self, tickers: list[str]) -> list[RawMarketSnapshot]:
         return await asyncio.to_thread(self._fetch_sync, tickers)
 

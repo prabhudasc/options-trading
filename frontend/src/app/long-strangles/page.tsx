@@ -65,10 +65,17 @@ function SignalTicketCard({
   return (
     <div className="mt-3 rounded-lg border border-violet-500/30 bg-slate-950/80 p-3.5 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-violet-200">
-          <Sparkles className="h-3 w-3" />
-          {badge}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-violet-200">
+            <Sparkles className="h-3 w-3" />
+            {badge}
+          </span>
+          {signal.be_armed && signal.be_floor_pts !== null && signal.be_floor_pts !== undefined && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/50 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+              BE ARMED · Floor ${signal.be_floor_pts.toFixed(2)} (+10%)
+            </span>
+          )}
+        </div>
         <span className="text-xs font-mono text-slate-400">
           Entry {signal.entry_time_cst} · Spot {signal.spot_at_entry.toFixed(2)}
         </span>
@@ -101,9 +108,11 @@ function SignalTicketCard({
               : "15:00 CST Close"}
           </div>
           <div className="text-[10px] text-slate-400">
-            {signal.tp_target_contract !== null
-              ? `Resting Sell ${fmtDollar(signal.tp_target_contract)}`
-              : "15m European Cash Settle"}
+            {signal.be_arm_pts !== null && signal.be_arm_pts !== undefined && signal.be_floor_pts !== null && signal.be_floor_pts !== undefined
+              ? `BE Ratchet: Arm $${signal.be_arm_pts.toFixed(2)} (+75%) → Floor $${signal.be_floor_pts.toFixed(2)}`
+              : signal.tp_target_contract !== null
+                ? `Resting Sell ${fmtDollar(signal.tp_target_contract)}`
+                : "15m European Cash Settle"}
           </div>
         </div>
         <div className="rounded border border-slate-800 bg-slate-900/70 p-2">
@@ -345,6 +354,24 @@ export default function LiveLongStranglesPage() {
               <span className="text-slate-500">VIX</span>{" "}
               <span className="text-slate-200">{data.vix > 0 ? data.vix.toFixed(2) : "--"}</span>
             </div>
+            {data.net_gex_0dte_b !== null && data.net_gex_0dte_b !== undefined && (
+              <div>
+                <span className="text-slate-500">0DTE GEX</span>{" "}
+                <span className={data.net_gex_0dte_b > 0 ? "text-emerald-300" : "text-rose-300"}>
+                  {data.net_gex_0dte_b >= 0 ? "+" : ""}
+                  {data.net_gex_0dte_b.toFixed(2)}B
+                </span>
+              </div>
+            )}
+            {data.mtd_ret_pct !== null && data.mtd_ret_pct !== undefined && (
+              <div>
+                <span className="text-slate-500">MTD</span>{" "}
+                <span className={data.mtd_ret_pct >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                  {data.mtd_ret_pct >= 0 ? "+" : ""}
+                  {data.mtd_ret_pct.toFixed(2)}%
+                </span>
+              </div>
+            )}
             <div>
               <span className="text-slate-500">Feed</span>{" "}
               <span className="text-slate-300">{data.data_source}</span>
@@ -353,44 +380,44 @@ export default function LiveLongStranglesPage() {
         </div>
       )}
 
-      {/* 5Y Live Parity Lock Summary Strip */}
+      {/* 5Y Plan 2B Live Parity Lock Summary Strip */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="rounded-xl border border-violet-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-violet-300">
-            <span>Primary Retail Pick (10:30 CST)</span>
+            <span>Primary Retail Pick (10:30 CST · Plan 2B)</span>
             <ShieldCheck className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-slate-100">
-            25Δ Long Strangle · +200% TP / Close
+            25Δ Strangle · +200% TP + BE Ratchet (+75%→+10%)
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            All Month-Ends (N=55) · ~$956 debit · <span className="text-emerald-300 font-semibold">54.5% WR · +65.7% ROI · PF 2.72 · t=+3.00</span> · $2,996 Max DD
+            No-FOMC · No POS-GEX Pin (N=37) · <span className="text-emerald-300 font-semibold">62.2% WR · +87.2% ROI · PF 4.44 · t=+3.32</span> · $2,375 Max DD
           </div>
         </div>
 
         <div className="rounded-xl border border-emerald-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-emerald-300">
-            <span>Ultra-Low-Cost Bonus (14:45 CST)</span>
+            <span>Ultra-Low-Cost Bonus (14:45 CST · Plan 2B)</span>
             <Clock className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-slate-100">
             25Δ Long Strangle · Hold 15m to Close
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            Non-QE · No FOMC · Spread ≤10% (N=31) · ~$375 debit · <span className="text-emerald-300 font-semibold">71.0% WR · +139.2% ROI · PF 6.29 · t=+3.63</span> · $1,188 Max DD
+            Non-QE · No FOMC · IV/VIX ≤1.8× · No Neg-GEX Up-Mo (N=24) · <span className="text-emerald-300 font-semibold">83.3% WR · +201.0% ROI · PF 26.87 · t=+4.91</span> · $285 Max DD
           </div>
         </div>
 
         <div className="rounded-xl border border-sky-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-sky-300">
-            <span>Combined 2-Tranche 5Y Portfolio</span>
+            <span>Combined 2-Tranche 5Y Portfolio (Plan 2B)</span>
             <Sparkles className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-emerald-300">
-            +$50,704 Natural · 5/5 Green Years
+            +$49,130 Natural · 5/5 Green Years · OOS PF 10.55
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            86 trades · <span className="text-slate-200 font-semibold">60.5% WR · +79.0% ROI · PF 3.19 · t=+4.13</span> · $3,281 Max DD
+            61 trades (43W/18L) · <span className="text-slate-200 font-semibold">70.5% WR · +107.9% ROI · PF 5.88 · t=+4.76</span> · $2,660 Max DD
           </div>
         </div>
       </div>
@@ -413,14 +440,14 @@ export default function LiveLongStranglesPage() {
           <TrancheCard
             tranche={data.primary_1030}
             accent="violet"
-            statsBanner="25Δ · +200% TP or Close · 54.5% WR · PF 2.72"
+            statsBanner="Plan 2B: No-FOMC · No POS-GEX Pin · +200% TP + BE Ratchet (+75%→+10%) · 62.2% WR · PF 4.44"
             copiedKey={copiedKey}
             onCopy={handleCopy}
           />
           <TrancheCard
             tranche={data.bonus_1445}
             accent="emerald"
-            statsBanner="Non-QE · No FOMC · Spread ≤10% · 15m Close · 71.0% WR · PF 6.29"
+            statsBanner="Plan 2B: Non-QE · No FOMC · Sprd ≤10% · IV/VIX ≤1.8× · No Neg-GEX Up-Mo · 83.3% WR · PF 26.87"
             copiedKey={copiedKey}
             onCopy={handleCopy}
           />
