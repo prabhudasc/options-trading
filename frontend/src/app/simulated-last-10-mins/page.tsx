@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
@@ -168,8 +168,18 @@ function SimulatedLast10MinsInner() {
   const initialDateParam = searchParams.get("date") || "";
 
   const [availableDates, setAvailableDates] = useState<string[]>([]);
+  const [datesLoaded, setDatesLoaded] = useState(false);
   const [selectedDate, setSelectedDate] = useState<string>(initialDateParam);
   const [researchMode, setResearchMode] = useState(false);
+
+  const todayCst = useMemo(
+    () => new Intl.DateTimeFormat("en-CA", { timeZone: "America/Chicago" }).format(new Date()),
+    []
+  );
+  const maxDate = useMemo(() => {
+    if (availableDates.length > 0 && availableDates[0] > todayCst) return availableDates[0];
+    return todayCst;
+  }, [availableDates, todayCst]);
 
   const [wingWidth, setWingWidth] = useState<number>(10);
   const [shockThresh, setShockThresh] = useState<number>(3.5);
@@ -182,6 +192,7 @@ function SimulatedLast10MinsInner() {
 
   const [sim, setSim] = useState<Last10mSimResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [fetchingTheta, setFetchingTheta] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [frameIdx, setFrameIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -199,49 +210,145 @@ function SimulatedLast10MinsInner() {
         }
       } catch {
         // ignore
+      } finally {
+        setDatesLoaded(true);
       }
     })();
   }, [initialDateParam]);
 
-  const runSim = useCallback(async () => {
-    if (!selectedDate) return;
-    setLoading(true);
-    setError(null);
-    setPlaying(false);
-    try {
-      const res = await fetch(`${API_BASE}/api/last10m/simulate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ticker: "SPX",
-          date: selectedDate,
-          wing_width: researchMode ? wingWidth : 10,
-          shock_threshold_pts: researchMode ? shockThresh : 3.5,
-          otm_cushion_pts: researchMode ? otmCushion : 0,
-          skip_month_end: researchMode ? skipMonthEnd : true,
-          require_contango: researchMode ? requireContango : true,
-          require_counter_day_trend: researchMode ? requireCounterDay : true,
-          min_moc_bar_pts: researchMode ? minMocBar : 1.5,
-          side_mode: researchMode ? sideMode : "BOTH",
-        }),
-      });
-      if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+  const isUncachedDate = Boolean(selectedDate) && datesLoaded && !availableDates.includes(selectedDate);
+
+  const simKey = useMemo(
+    () =>
+      JSON.stringify([
+        selectedDate,
+        researchMode,
+        wingWidth,
+        shockThresh,
+        otmCushion,
+        skipMonthEnd,
+        requireContango,
+        requireCounterDay,
+        minMocBar,
+        sideMode,
+      ]),
+    [
+      selectedDate,
+      researchMode,
+      wingWidth,
+      shockThresh,
+      otmCushion,
+      skipMonthEnd,
+      requireContango,
+      requireCounterDay,
+      minMocBar,
+      sideMode,
+    ]
+  );
+  const loadedKeyRef = useRef<string | null>(null);
+
+  const runSim = useCallback(
+    async (opts?: { fetchIfMissing?: boolean; autoPlay?: boolean }) => {
+      if (!selectedDate) return;
+      const shouldFetch = Boolean(opts?.fetchIfMissing);
+      setLoading(true);
+      setFetchingTheta(shouldFetch);
+      setError(null);
+      setPlaying(false);
+      try {
+        const res = await fetch(`${API_BASE}/api/last10m/simulate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ticker: "SPX",
+            date: selectedDate,
+            wing_width: researchMode ? wingWidth : 10,
+            shock_threshold_pts: researchMode ? shockThresh : 3.5,
+            otm_cushion_pts: researchMode ? otmCushion : 0,
+            skip_month_end: researchMode ? skipMonthEnd : true,
+            require_contango: researchMode ? requireContango : true,
+            require_counter_day_trend: researchMode ? requireCounterDay : true,
+            min_moc_bar_pts: researchMode ? minMocBar : 1.5,
+            side_mode: researchMode ? sideMode : "BOTH",
+            fetch_if_missing: shouldFetch,
+          }),
+        });
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = (await res.json()) as { detail?: string };
+            if (errJson?.detail) detail = errJson.detail;
+          } catch {
+            const txt = await res.text();
+            if (txt) detail = `HTTP ${res.status}: ${txt}`;
+          }
+          throw new Error(detail);
+        }
+        const json = (await res.json()) as Last10mSimResponse;
+        loadedKeyRef.current = simKey;
+        setSim(json);
+        setAvailableDates((prev) =>
+          prev.includes(selectedDate) ? prev : [...prev, selectedDate].sort().reverse()
+        );
+        if (opts?.autoPlay) {
+          setFrameIdx(0);
+          setPlaying(json.total_frames > 1);
+        } else {
+          setFrameIdx(
+            json.entry_frame_index != null
+              ? json.entry_frame_index
+              : Math.max(0, json.total_frames - 1)
+          );
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to load Last 10 Mins replay");
+      } finally {
+        setLoading(false);
+        setFetchingTheta(false);
       }
-      const json = (await res.json()) as Last10mSimResponse;
-      setSim(json);
-      setFrameIdx(json.entry_frame_index != null ? json.entry_frame_index : Math.max(0, json.total_frames - 1));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Last 10 Mins replay");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedDate, researchMode, wingWidth, shockThresh, otmCushion, skipMonthEnd, requireContango, requireCounterDay, minMocBar, sideMode]);
+    },
+    [
+      selectedDate,
+      researchMode,
+      wingWidth,
+      shockThresh,
+      otmCushion,
+      skipMonthEnd,
+      requireContango,
+      requireCounterDay,
+      minMocBar,
+      sideMode,
+      simKey,
+    ]
+  );
 
   useEffect(() => {
-    void runSim();
-  }, [runSim]);
+    if (!selectedDate || !datesLoaded) return;
+    if (!availableDates.includes(selectedDate)) {
+      loadedKeyRef.current = null;
+      setSim(null);
+      setError(null);
+      setPlaying(false);
+      setFrameIdx(0);
+      return;
+    }
+    if (loadedKeyRef.current === simKey) return;
+    void runSim({ fetchIfMissing: false, autoPlay: false });
+  }, [selectedDate, datesLoaded, availableDates, simKey, runSim]);
+
+  const handlePlayClick = useCallback(() => {
+    if (loading || !selectedDate) return;
+    if (isUncachedDate || !sim || sim.date !== selectedDate) {
+      void runSim({ fetchIfMissing: true, autoPlay: true });
+      return;
+    }
+    if (frameIdx >= sim.total_frames - 1) {
+      setFrameIdx(0);
+      setPlaying(true);
+      return;
+    }
+    setPlaying((p) => !p);
+  }, [loading, selectedDate, isUncachedDate, sim, frameIdx, runSim]);
 
   useEffect(() => {
     if (!playing || !sim) return;
@@ -297,8 +404,8 @@ function SimulatedLast10MinsInner() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <TradingDatePicker
-              value={selectedDate || availableDates[0] || "2026-12-08"}
-              maxDate={availableDates[0] || "2026-12-31"}
+              value={selectedDate || availableDates[0] || todayCst}
+              maxDate={maxDate}
               onChange={(d) => setSelectedDate(d)}
             />
             <button
@@ -336,11 +443,18 @@ function SimulatedLast10MinsInner() {
             </button>
             <button
               type="button"
-              onClick={() => setPlaying((p) => !p)}
-              className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200"
+              disabled={loading || !selectedDate}
+              onClick={handlePlayClick}
+              className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 disabled:opacity-60"
             >
-              {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-              {playing ? "Pause" : "Play"}
+              {fetchingTheta ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : playing ? (
+                <Pause className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {fetchingTheta ? "Fetching…" : playing ? "Pause" : "Play"}
             </button>
             <button
               type="button"
@@ -459,9 +573,20 @@ function SimulatedLast10MinsInner() {
         <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</div>
       )}
 
+      {!loading && !error && isUncachedDate && !sim && (
+        <div className="rounded-lg border border-sky-500/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-200">
+          No local cache for <span className="font-mono-num font-bold text-white">{selectedDate}</span> — click{" "}
+          <strong className="text-white">Play</strong> to fetch 1-minute SPX &amp; 0DTE option chains from ThetaData,
+          save to local cache, and start replay from 14:40 CST.
+        </div>
+      )}
+
       {loading && (
         <div className="flex items-center justify-center gap-2 rounded-lg border border-slate-800 bg-[#0b111b] p-8 text-xs text-slate-400">
-          <Loader2 className="h-4 w-4 animate-spin text-sky-400" /> Loading 14:40–15:00 CST replay…
+          <Loader2 className="h-4 w-4 animate-spin text-sky-400" />{" "}
+          {fetchingTheta
+            ? `Fetching 1-minute SPX & 0DTE option chains from ThetaData for ${selectedDate}…`
+            : "Loading 14:40–15:00 CST replay…"}
         </div>
       )}
 

@@ -2939,6 +2939,15 @@ class SimulationManager:
         self._sessions: dict[int, SimulationSession] = {}
         self._live_alert_sessions: dict[str, LiveAlertReplaySession] = {}
 
+    async def ensure_day_cached(
+        self,
+        ticker: str,
+        date_str: str,
+        interval: ReplayInterval = "1m",
+    ) -> HistoricalDayDataset:
+        """Load a trading day from local cache or fetch and persist it from ThetaData."""
+        return await self._loader.load_day(ticker, date_str, interval)
+
     async def start_run(
         self,
         ticker: str,

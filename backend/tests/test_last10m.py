@@ -163,3 +163,69 @@ def test_last10m_simulate_backtest_and_rest_endpoints(tmp_path: Path) -> None:
         r_bt = client.post("/api/last10m/backtest", json={})
         assert r_bt.status_code == 200
         assert r_bt.json()["summary"]["total_trades"] == 2
+
+
+def test_last10m_simulate_fetch_if_missing_on_play(tmp_path: Path, monkeypatch) -> None:
+    from app.simulation import SimulationDataError, SimulationManager
+
+    cache_dir = tmp_path / "cache"
+    _seed_synthetic_day(cache_dir, "2026-12-08", vix=17.5, vix1d=14.0, day_open=7275.0)
+
+    settings = Settings(
+        mock_mode=True,
+        database_path=str(tmp_path / "l10_fetch.db"),
+        thetadata_cache_dir=str(cache_dir),
+        live_ticks_dir=str(tmp_path / "ticks"),
+    )
+    app = create_app(settings)
+
+    calls: list[tuple[str, str, str]] = []
+
+    async def fake_ensure_day_cached(
+        self: SimulationManager,
+        ticker: str,
+        date_str: str,
+        interval: str = "1m",
+    ):
+        calls.append((ticker, date_str, interval))
+        if date_str == "2026-12-12":
+            raise SimulationDataError("2026-12-12 is a weekend — choose a trading weekday.", status_code=400)
+        _seed_synthetic_day(cache_dir, date_str, vix=17.5, vix1d=14.0, day_open=7275.0)
+        return None
+
+    monkeypatch.setattr(SimulationManager, "ensure_day_cached", fake_ensure_day_cached)
+
+    with TestClient(app) as client:
+        # 1) Default fetch_if_missing=False returns 404 without calling ThetaData
+        r_miss = client.post("/api/last10m/simulate", json={"date": "2026-12-11"})
+        assert r_miss.status_code == 404
+        assert calls == []
+
+        # 2) fetch_if_missing=True triggers ensure_day_cached, persists Parquet, and returns 200 replay
+        r_fetch = client.post(
+            "/api/last10m/simulate",
+            json={"date": "2026-12-11", "fetch_if_missing": True},
+        )
+        assert r_fetch.status_code == 200
+        body = r_fetch.json()
+        assert body["date"] == "2026-12-11"
+        assert body["triggered"] is True
+        assert "2026-12-11" in body["available_dates"]
+        assert calls == [("SPX", "2026-12-11", "1m")]
+
+        # 3) Subsequent request uses local cache directly without calling ensure_day_cached again
+        r_cached = client.post(
+            "/api/last10m/simulate",
+            json={"date": "2026-12-11", "fetch_if_missing": True},
+        )
+        assert r_cached.status_code == 200
+        assert calls == [("SPX", "2026-12-11", "1m")]
+
+        # 4) SimulationDataError (e.g. weekend / upstream error) propagates clean HTTP status & detail
+        r_err = client.post(
+            "/api/last10m/simulate",
+            json={"date": "2026-12-12", "fetch_if_missing": True},
+        )
+        assert r_err.status_code == 400
+        assert "weekend" in r_err.json()["detail"].lower()
+

@@ -2668,7 +2668,23 @@ def create_app(
                 live_ticks_dir=rt.settings.resolved_live_ticks_dir,
             )
         except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            if not req.fetch_if_missing:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            try:
+                await rt.simulation.ensure_day_cached(req.ticker, req.date, "1m")
+            except SimulationDataError as fetch_exc:
+                raise HTTPException(status_code=fetch_exc.status_code, detail=fetch_exc.message) from fetch_exc
+            try:
+                return await asyncio.to_thread(
+                    simulate_last10m_day,
+                    req,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                )
+            except LookupError as retry_exc:
+                raise HTTPException(status_code=404, detail=str(retry_exc)) from retry_exc
+            except ValueError as retry_val:
+                raise HTTPException(status_code=400, detail=str(retry_val)) from retry_val
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

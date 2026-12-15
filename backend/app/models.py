@@ -2491,6 +2491,7 @@ class Last10mSimRequest(BaseModel):
     min_moc_bar_pts: float = Field(default=1.5, ge=0.0, le=10.0)
     side_mode: Last10mSideMode = "BOTH"
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    fetch_if_missing: bool = False
 
 
 class Last10mSimPositionState(BaseModel):
