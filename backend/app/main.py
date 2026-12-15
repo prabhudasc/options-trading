@@ -61,6 +61,12 @@ from app.long_strangle import (
 )
 from app.last30m import (
     LAST30M_HARD_CUTOFF_SECS,
+    LAST30M_MAX_BC_MIDDAY_FADE_PCT,
+    LAST30M_MAX_BC_VIX_RATIO,
+    LAST30M_MAX_RUSH_15M_PTS,
+    LAST30M_MAX_VIX_SURGE_30M,
+    LAST30M_MIDDAY_ANCHOR_MIN_MINS,
+    LAST30M_MIDDAY_ANCHOR_MINS,
     LAST30M_PRIME_END_SECS,
     LAST30M_PRIME_START_SECS,
     LAST30M_SETTLE_SECS,
@@ -68,6 +74,7 @@ from app.last30m import (
     LAST30M_STRICT_DELTA_MIN,
     LAST30M_STRICT_ENTRY_TIME_CST,
     LAST30M_STRICT_WING_WIDTH,
+    _compute_min_limit_credit,
     _extract_0dte_chain_dict,
     compute_last30m_settled_pnl,
     evaluate_last30m_live,
@@ -747,6 +754,96 @@ class EngineRuntime:
 
         return round(float(fallback_spot), 2)
 
+    async def _resolve_last30m_pre_entry_context(
+        self,
+        ticker: str,
+        snap_utc: datetime,
+        current_spot: float,
+        current_vix: float,
+    ) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        """Resolve causal pre-entry (mom_15m, vix_chg_30m, spot_1130) up to snap_utc."""
+        t_upper = ticker.strip().upper()
+        if current_spot <= 0.0:
+            return None, None, None
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cst_date = dt_cst.date()
+        snap_ep = int(snap_utc.timestamp())
+        past_midday = (dt_cst.hour * 60 + dt_cst.minute) >= LAST30M_MIDDAY_ANCHOR_MINS
+        cut_15 = snap_ep - 15 * 60
+        min_15 = cut_15 - 10 * 60
+        cut_30 = snap_ep - 30 * 60
+        min_30 = cut_30 - 15 * 60
+
+        mom_15: Optional[float] = None
+        vix_30: Optional[float] = None
+        spot_1130: Optional[float] = None
+        live_feed = self.ingestion.live_feed
+        if live_feed is not None:
+            try:
+                spx_bars = await live_feed.get_intraday_ohlc_today(t_upper, cst_date)
+                ref_spot: Optional[float] = None
+                for bar_ts, _o, _h, _l, c_px in spx_bars:
+                    b_utc = (
+                        bar_ts.replace(tzinfo=timezone.utc)
+                        if bar_ts.tzinfo is None
+                        else bar_ts.astimezone(timezone.utc)
+                    )
+                    bar_close_ep = int(b_utc.timestamp()) + 60
+                    if bar_close_ep > snap_ep or c_px <= 0.0:
+                        continue
+                    if min_15 <= bar_close_ep <= cut_15:
+                        ref_spot = float(c_px)
+                    if past_midday:
+                        close_cst = datetime.fromtimestamp(bar_close_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                        close_bm = close_cst.hour * 60 + close_cst.minute
+                        if LAST30M_MIDDAY_ANCHOR_MIN_MINS <= close_bm <= LAST30M_MIDDAY_ANCHOR_MINS:
+                            spot_1130 = round(float(c_px), 2)
+                if ref_spot is not None:
+                    mom_15 = round(float(current_spot) - ref_spot, 2)
+            except Exception as exc:
+                logger.info("Intraday 15m/11:30 spot lookback fallback for %s: %s", t_upper, exc)
+
+            if current_vix > 0.0:
+                try:
+                    vix_bars = await live_feed.get_intraday_ohlc_today("VIX", cst_date)
+                    ref_vix: Optional[float] = None
+                    for bar_ts, _o, _h, _l, c_px in vix_bars:
+                        b_utc = (
+                            bar_ts.replace(tzinfo=timezone.utc)
+                            if bar_ts.tzinfo is None
+                            else bar_ts.astimezone(timezone.utc)
+                        )
+                        bar_close_ep = int(b_utc.timestamp()) + 60
+                        if min_30 <= bar_close_ep <= cut_30 and c_px > 0.0:
+                            ref_vix = float(c_px)
+                    if ref_vix is not None:
+                        vix_30 = round(float(current_vix) - ref_vix, 2)
+                except Exception as exc:
+                    logger.info("Intraday 30m VIX lookback fallback for %s: %s", t_upper, exc)
+
+        if (mom_15 is None or (past_midday and spot_1130 is None)) and not self.settings.mock_mode:
+            candles = self.candle_store.get_candles(t_upper, interval="1m")
+            ref_spot = None
+            ref_1130: Optional[float] = None
+            for c in candles:
+                bar_close_ep = int(c.time) + 60
+                if bar_close_ep > snap_ep or c.close <= 0.0:
+                    continue
+                if min_15 <= bar_close_ep <= cut_15:
+                    ref_spot = float(c.close)
+                if past_midday:
+                    close_cst = datetime.fromtimestamp(bar_close_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                    if close_cst.date() == cst_date:
+                        close_bm = close_cst.hour * 60 + close_cst.minute
+                        if LAST30M_MIDDAY_ANCHOR_MIN_MINS <= close_bm <= LAST30M_MIDDAY_ANCHOR_MINS:
+                            ref_1130 = round(float(c.close), 2)
+            if mom_15 is None and ref_spot is not None:
+                mom_15 = round(float(current_spot) - ref_spot, 2)
+            if spot_1130 is None and ref_1130 is not None:
+                spot_1130 = ref_1130
+
+        return mom_15, vix_30, spot_1130
+
     async def _evaluate_last30m_auto_alert(
         self,
         snapshot: RawMarketSnapshot,
@@ -754,7 +851,7 @@ class EngineRuntime:
         *,
         wall_now_utc: Optional[datetime] = None,
     ) -> None:
-        """Auto-fire 1x/day strict 10-Wide Strategy H alert (25–35Δ, prime 14:30–14:32, hard cutoff 14:35:00 CST, hold to 15:00 CST)."""
+        """Auto-fire 1x/day strict 10-Wide Strategy H alert (25–35Δ, prime 14:30–14:32, hard cutoff 14:33:00 CST, hold to 15:00 CST)."""
         t_upper = snapshot.ticker.strip().upper()
         if (
             t_upper != "SPX"
@@ -780,11 +877,11 @@ class EngineRuntime:
         if cst_date_str in self._last30m_fired_dates_from_db:
             return
 
-        # Strict second-level window matching Historical 1:1: 14:30:00–14:32:59 CST (hard cutoff <= 14:35:00 CST)
+        # Strict second-level window matching Historical 1:1: 14:30:00–14:32:59 CST (hard cutoff 14:33:00 CST)
         if cur_secs < LAST30M_PRIME_START_SECS or cur_secs >= LAST30M_PRIME_END_SECS:
             return
 
-        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock passes 14:32:59 / 14:35:00
+        # Delayed-feed wall-clock guard: block late-arriving snapshots once live CST clock reaches 14:33:00 hard cutoff
         now_utc = (
             wall_now_utc
             if wall_now_utc is not None
@@ -795,13 +892,16 @@ class EngineRuntime:
             now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
             if now_cst.date() == dt_cst.date() and now_secs >= LAST30M_PRIME_END_SECS:
                 logger.info(
-                    "Blocked delayed Last 30 Mins snapshot (%s CST): live wall clock is %s CST (past 14:30–14:32 CST / 14:35 hard cutoff).",
+                    "Blocked delayed Last 30 Mins snapshot (%s CST): live wall clock is %s CST (at/past 14:33:00 CST hard cutoff).",
                     dt_cst.strftime("%H:%M:%S"),
                     now_cst.strftime("%H:%M:%S"),
                 )
                 return
 
         day_open = await self._resolve_session_day_open(t_upper, snap_utc, snapshot.spot)
+        mom_15m, vix_chg_30m, spot_1130 = await self._resolve_last30m_pre_entry_context(
+            t_upper, snap_utc, snapshot.spot, snapshot.vix
+        )
         live_res = await asyncio.to_thread(
             evaluate_last30m_live,
             ticker=t_upper,
@@ -818,14 +918,43 @@ class EngineRuntime:
             require_wall_intact=True,
             require_contango=False,
             anchor_to_wall=False,
+            skip_month_end=True,
+            require_rush_guard=True,
+            require_min_credit=True,
+            require_vix_surge_guard=True,
+            require_bc_midday_trend=True,
+            require_bc_vol_guard=True,
+            mom_15m_override=mom_15m,
+            vix_chg_30m_override=vix_chg_30m,
+            spot_1130_override=spot_1130,
             include_alt_width=False,
         )
         rec = live_res.recommendation
+        min_cr_req = _compute_min_limit_credit(LAST30M_STRICT_WING_WIDTH, rec.right if rec is not None else "C")
+        bc_midday_blocked = (
+            rec is not None
+            and rec.right == "C"
+            and live_res.bc_midday_ret_pct is not None
+            and live_res.bc_midday_ret_pct <= LAST30M_MAX_BC_MIDDAY_FADE_PCT
+        )
+        bc_vol_blocked = (
+            rec is not None
+            and rec.right == "C"
+            and live_res.vix > 0.0
+            and live_res.vix1d > 0.0
+            and (live_res.vix1d / live_res.vix) >= LAST30M_MAX_BC_VIX_RATIO
+        )
         if (
             live_res.readiness != "ACTIONABLE"
             or rec is None
             or live_res.net_gex == 0.0
             or not live_res.active_wall_intact
+            or live_res.is_month_end
+            or (live_res.rush_15m_pts is not None and live_res.rush_15m_pts > LAST30M_MAX_RUSH_15M_PTS)
+            or (live_res.vix_chg_30m is not None and live_res.vix_chg_30m > LAST30M_MAX_VIX_SURGE_30M)
+            or bc_midday_blocked
+            or bc_vol_blocked
+            or rec.credit_limit < min_cr_req
             or abs(rec.wing_width - LAST30M_STRICT_WING_WIDTH) > 1e-6
             or not (LAST30M_STRICT_DELTA_MIN <= abs(rec.short_delta) <= LAST30M_STRICT_DELTA_MAX)
         ):
@@ -1938,11 +2067,14 @@ def create_app(
     async def get_last30m_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
     ) -> Last30mLiveResponse:
-        """Strictly evaluate locked Strategy H Live Last 30 Mins criteria (10-Wide, 25–35Δ, 14:30–14:32 prime, 14:35:00 CST hard cutoff)."""
+        """Strictly evaluate locked Strategy H Live Last 30 Mins criteria (10-Wide, 25–35Δ, 14:30–14:32 prime, 14:33:00 CST hard cutoff)."""
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
         day_open_override: Optional[float] = None
+        mom_15m_override: Optional[float] = None
+        vix_chg_30m_override: Optional[float] = None
+        spot_1130_override: Optional[float] = None
         if snap is not None:
             snap_utc = (
                 snap.timestamp.replace(tzinfo=timezone.utc)
@@ -1950,6 +2082,9 @@ def create_app(
                 else snap.timestamp.astimezone(timezone.utc)
             )
             day_open_override = await rt._resolve_session_day_open(t_upper, snap_utc, snap.spot)
+            mom_15m_override, vix_chg_30m_override, spot_1130_override = await rt._resolve_last30m_pre_entry_context(
+                t_upper, snap_utc, snap.spot, snap.vix
+            )
 
         res = await asyncio.to_thread(
             evaluate_last30m_live,
@@ -1967,6 +2102,15 @@ def create_app(
             require_wall_intact=True,
             require_contango=False,
             anchor_to_wall=False,
+            skip_month_end=True,
+            require_rush_guard=True,
+            require_min_credit=True,
+            require_vix_surge_guard=True,
+            require_bc_midday_trend=True,
+            require_bc_vol_guard=True,
+            mom_15m_override=mom_15m_override,
+            vix_chg_30m_override=vix_chg_30m_override,
+            spot_1130_override=spot_1130_override,
             include_alt_width=False,
         )
         triggered = rt._last30m_fired_by_date.get(res.session_date)
@@ -2784,6 +2928,9 @@ def create_app(
                 else snap.timestamp.astimezone(timezone.utc)
             )
             day_open_override = await rt._resolve_session_day_open("SPX", snap_utc, snap.spot)
+            l30_mom_15m, l30_vix_chg_30m, l30_spot_1130 = await rt._resolve_last30m_pre_entry_context(
+                "SPX", snap_utc, snap.spot, snap.vix
+            )
             bfly_morn_rng_pct, bfly_pos_in_rng = await rt._resolve_session_morning_range("SPX", snap_utc, snap.spot)
 
             cfg = rt._gamma_flip_config
@@ -2804,6 +2951,15 @@ def create_app(
                     require_wall_intact=True,
                     require_contango=False,
                     anchor_to_wall=False,
+                    skip_month_end=True,
+                    require_rush_guard=True,
+                    require_min_credit=True,
+                    require_vix_surge_guard=True,
+                    require_bc_midday_trend=True,
+                    require_bc_vol_guard=True,
+                    mom_15m_override=l30_mom_15m,
+                    vix_chg_30m_override=l30_vix_chg_30m,
+                    spot_1130_override=l30_spot_1130,
                     include_alt_width=False,
                 ),
                 asyncio.to_thread(

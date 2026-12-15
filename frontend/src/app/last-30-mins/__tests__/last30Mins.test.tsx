@@ -59,7 +59,7 @@ const MOCK_LIVE_RESPONSE = {
       label: "Entry Window",
       status: "PASS",
       value: "14:31 CST",
-      detail: "Inside 14:30–14:35 CST execution window.",
+      detail: "Inside 14:30–14:32 CST execution window.",
     },
     {
       key: "wall_intact",
@@ -186,7 +186,7 @@ describe("LiveLast30MinsPage", () => {
     expect(within(criteriaBanner).getByText(/Strict Alert Criteria Locked/i)).toBeInTheDocument();
     expect(within(criteriaBanner).getByText(/25–35Δ Strategy H/i)).toBeInTheDocument();
     expect(within(criteriaBanner).getByText(/10-Wide Only/i)).toBeInTheDocument();
-    expect(within(criteriaBanner).getByText(/Hard Cutoff 14:35:00 CST/i)).toBeInTheDocument();
+    expect(within(criteriaBanner).getByText(/Hard Cutoff 14:33:00 CST/i)).toBeInTheDocument();
     expect(within(criteriaBanner).getByText(/Hold to 15:00 CST Cash Settle/i)).toBeInTheDocument();
 
     // Exact 10-Wide ticket + Today's Triggered Alert card render
@@ -206,22 +206,22 @@ describe("LiveLast30MinsPage", () => {
     ).toBe(true);
     expect(fetchMock.mock.calls.some(([u]) => String(u).includes("/api/last30m/backtest"))).toBe(false);
 
-    // Chime fired once for valid pre-14:35:00 CST live backend alert
+    // Chime fired once for valid pre-14:33:00 CST live backend alert
     expect(audioCtxSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("renders Post-Cutoff 14:35:00 CST lockout banner and never plays alert chime without a pre-14:35 triggered_alert", async () => {
+  it("renders Post-Cutoff 14:33:00 CST lockout banner and never plays alert chime without a pre-14:33 triggered_alert", async () => {
     const audioCtxSpy = vi.fn();
     vi.stubGlobal("AudioContext", audioCtxSpy);
 
     const postCutoffPayload = {
       ...MOCK_LIVE_RESPONSE,
-      timestamp: "2026-12-04T20:35:00Z",
-      time_cst: "14:35:00 CST",
+      timestamp: "2026-12-04T20:33:00Z",
+      time_cst: "14:33:00 CST",
       readiness: "POST_WINDOW",
-      headline: "POST-CUTOFF (14:35 CST) — Alerts Locked",
+      headline: "POST-CUTOFF (14:33 CST) — Alerts Locked",
       subheadline:
-        "Snapshot at 14:35:00 CST is at or past the 14:35:00 CST hard cutoff — no alerts will trigger.",
+        "Snapshot at 14:33:00 CST is at or past the 14:33:00 CST hard cutoff — no alerts will trigger.",
       triggered_alert: null,
     };
 
@@ -234,10 +234,10 @@ describe("LiveLast30MinsPage", () => {
     render(<LiveLast30MinsPage />);
 
     await waitFor(() => {
-      expect(screen.getByText(/POST-CUTOFF \(14:35 CST\) — Alerts Locked/i)).toBeInTheDocument();
+      expect(screen.getByText(/POST-CUTOFF \(14:33 CST\) — Alerts Locked/i)).toBeInTheDocument();
     });
 
-    expect(screen.getByText(/Post-Cutoff \(14:35:00 CST Locked\):/i)).toBeInTheDocument();
+    expect(screen.getByText(/Post-Cutoff \(14:33:00 CST Locked\):/i)).toBeInTheDocument();
     expect(audioCtxSpy).not.toHaveBeenCalled();
   });
 });

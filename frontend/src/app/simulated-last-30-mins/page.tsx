@@ -148,10 +148,16 @@ export default function SimulatedLast30MinsPage() {
   const [entryTime, setEntryTime] = useState<string>("14:30");
   const [startTime, setStartTime] = useState<string>("14:00");
 
-  // Strategy H filter pills (exact Live Last 30 Mins defaults)
+  // Strategy H + Pack H-Clean A filter pills (exact Live Last 30 Mins defaults)
   const [requireGex, setRequireGex] = useState<boolean>(true);
   const [requireDayDir, setRequireDayDir] = useState<boolean>(true);
   const [requireWallIntact, setRequireWallIntact] = useState<boolean>(true);
+  const [skipMonthEnd, setSkipMonthEnd] = useState<boolean>(true);
+  const [requireRushGuard, setRequireRushGuard] = useState<boolean>(true);
+  const [requireMinCredit, setRequireMinCredit] = useState<boolean>(true);
+  const [requireVixSurgeGuard, setRequireVixSurgeGuard] = useState<boolean>(true);
+  const [requireBcMiddayTrend, setRequireBcMiddayTrend] = useState<boolean>(true);
+  const [requireBcVolGuard, setRequireBcVolGuard] = useState<boolean>(true);
   const [requireContango, setRequireContango] = useState<boolean>(false);
   const [anchorToWall, setAnchorToWall] = useState<boolean>(false);
 
@@ -220,6 +226,12 @@ export default function SimulatedLast30MinsPage() {
             require_wall_intact: requireWallIntact,
             require_contango: requireContango,
             anchor_to_wall: anchorToWall,
+            skip_month_end: skipMonthEnd,
+            require_rush_guard: requireRushGuard,
+            require_min_credit: requireMinCredit,
+            require_vix_surge_guard: requireVixSurgeGuard,
+            require_bc_midday_trend: requireBcMiddayTrend,
+            require_bc_vol_guard: requireBcVolGuard,
           }),
         });
         if (!res.ok) {
@@ -252,6 +264,12 @@ export default function SimulatedLast30MinsPage() {
       requireGex,
       requireDayDir,
       requireWallIntact,
+      skipMonthEnd,
+      requireRushGuard,
+      requireMinCredit,
+      requireVixSurgeGuard,
+      requireBcMiddayTrend,
+      requireBcVolGuard,
       requireContango,
       anchorToWall,
     ]
@@ -551,6 +569,72 @@ export default function SimulatedLast30MinsPage() {
               }`}
             >
               Wall Intact
+            </button>
+            <button
+              type="button"
+              onClick={() => setSkipMonthEnd((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                skipMonthEnd
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Skip Month-End
+            </button>
+            <button
+              type="button"
+              onClick={() => setRequireRushGuard((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireRushGuard
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              15m Rush ≤ +10p
+            </button>
+            <button
+              type="button"
+              onClick={() => setRequireMinCredit((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireMinCredit
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Min Cr ≥ 10% BC / 11% BP
+            </button>
+            <button
+              type="button"
+              onClick={() => setRequireVixSurgeGuard((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireVixSurgeGuard
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              30m VIX ≤ +0.30
+            </button>
+            <button
+              type="button"
+              onClick={() => setRequireBcMiddayTrend((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireBcMiddayTrend
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              BC Midday &gt; -0.10%
+            </button>
+            <button
+              type="button"
+              onClick={() => setRequireBcVolGuard((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireBcVolGuard
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              BC VIX1D/VIX &lt; 1.05
             </button>
             <button
               type="button"

@@ -157,7 +157,17 @@ describe("HistoricalLast30MinsPage", () => {
     // Seed stale non-Live localStorage overrides to prove Historical ignores them on load
     window.localStorage.setItem(
       LAST30M_CONFIG_STORAGE_KEY,
-      JSON.stringify({ wingWidth: 5, entryTime: "14:25", requireWallIntact: false })
+      JSON.stringify({
+        wingWidth: 5,
+        entryTime: "14:25",
+        requireWallIntact: false,
+        skipMonthEnd: false,
+        requireRushGuard: false,
+        requireMinCredit: false,
+        requireVixSurgeGuard: false,
+        requireBcMiddayTrend: false,
+        requireBcVolGuard: false,
+      })
     );
 
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -186,9 +196,16 @@ describe("HistoricalLast30MinsPage", () => {
     expect(firstBody.require_wall_intact).toBe(true);
     expect(firstBody.require_contango).toBe(false);
     expect(firstBody.anchor_to_wall).toBe(false);
+    expect(firstBody.skip_month_end).toBe(true);
+    expect(firstBody.require_rush_guard).toBe(true);
+    expect(firstBody.require_min_credit).toBe(true);
+    expect(firstBody.require_vix_surge_guard).toBe(true);
+    expect(firstBody.require_bc_midday_trend).toBe(true);
+    expect(firstBody.require_bc_vol_guard).toBe(true);
 
     // Locked Live Rules Parity banner renders and hides custom controls by default
     expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
+    expect(screen.getByText(/Pack H Guards:/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "5-Wide (~$1.10–$1.30)" })).not.toBeInTheDocument();
 
     expect(screen.getAllByText("+$12,332").length).toBeGreaterThanOrEqual(1);
@@ -212,14 +229,18 @@ describe("HistoricalLast30MinsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: /Unlock Research Mode/i }));
     expect(screen.getByText(/Research Mode \(Custom What-If\)/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "5-Wide (~$1.10–$1.30)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Skip Month-End" }));
+    fireEvent.click(screen.getByRole("button", { name: "BC Midday > -0.10%" }));
     await waitFor(() => {
       const lastBody = JSON.parse(
         String(fetchMock.mock.calls[fetchMock.mock.calls.length - 1][1]?.body || "{}")
       );
       expect(lastBody.wing_width).toBe(5);
+      expect(lastBody.skip_month_end).toBe(false);
+      expect(lastBody.require_bc_midday_trend).toBe(false);
     });
 
-    // Click Lock to Live Rules -> snaps back to locked 10-Wide Live Parity
+    // Click Lock to Live Rules -> snaps back to locked 10-Wide Live Parity + Pack H-Clean A
     fireEvent.click(screen.getByRole("button", { name: /Lock to Live Rules/i }));
     expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
     await waitFor(() => {
@@ -228,6 +249,12 @@ describe("HistoricalLast30MinsPage", () => {
       );
       expect(resetBody.wing_width).toBe(10);
       expect(resetBody.entry_time_cst).toBe("14:30");
+      expect(resetBody.skip_month_end).toBe(true);
+      expect(resetBody.require_rush_guard).toBe(true);
+      expect(resetBody.require_min_credit).toBe(true);
+      expect(resetBody.require_vix_surge_guard).toBe(true);
+      expect(resetBody.require_bc_midday_trend).toBe(true);
+      expect(resetBody.require_bc_vol_guard).toBe(true);
     });
   });
 });

@@ -132,7 +132,7 @@ export default function LiveLast30MinsPage() {
     }
   }, [marketState?.timestamp, marketState?.ticker, fetchLive]);
 
-  // Play browser chime strictly once per session ONLY when the authoritative backend 10-Wide Strategy H alert fired prior to 14:35:00 CST
+  // Play browser chime strictly once per session ONLY when the authoritative backend 10-Wide Strategy H alert fired prior to 14:33:00 CST
   useEffect(() => {
     if (!soundEnabled || !liveData) return;
     if (liveData.source !== "LIVE_FEED") return;
@@ -200,7 +200,7 @@ export default function LiveLast30MinsPage() {
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Strictly locked 10-Wide • 25–35Δ Strategy H (GEX + Day-Direction aligned, Active Wall intact) • Prime 14:30–14:32 CST (hard cutoff 14:35:00 CST) • Hold to 15:00 CST cash settlement.
+            Strictly locked 10-Wide • 25–35Δ Strategy H + Pack H-Clean A (GEX + Day-Dir + Wall Intact + No Month-End + 15m Rush ≤ +10p + Credit ≥ $1.00 BC / $1.10 BP + 30m ΔVIX ≤ +0.30 + BC Midday &gt; -0.10% + BC VIX1D/VIX &lt; 1.05) • Prime 14:30–14:32 CST (hard cutoff 14:33:00 CST) • Hold to 15:00 CST cash settlement.
           </p>
         </div>
 
@@ -211,12 +211,12 @@ export default function LiveLast30MinsPage() {
                 ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
                 : "border-slate-700 bg-[#0b111b] text-slate-300"
             }`}
-            title="Backend fires 1x/day strictly in 14:30:00–14:32:59 CST (hard cutoff 14:35:00 CST) matching Historical Last 30 Mins 1:1"
+            title="Backend fires 1x/day strictly in 14:30:00–14:32:59 CST (hard cutoff 14:33:00 CST) matching Historical Last 30 Mins 1:1"
           >
             <BellRing className="h-3.5 w-3.5" />
             {liveData?.webhooks_configured
-              ? "Auto Alert 14:30–14:32 (Cutoff 14:35) • Gmail / Webhook + Log"
-              : "Auto Alert 14:30–14:32 (Cutoff 14:35) • Log + Chime"}
+              ? "Auto Alert 14:30–14:32 (Cutoff 14:33) • Gmail / Webhook + Log"
+              : "Auto Alert 14:30–14:32 (Cutoff 14:33) • Log + Chime"}
           </span>
           <button
             type="button"
@@ -275,7 +275,11 @@ export default function LiveLast30MinsPage() {
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
             <span className="text-slate-400">Entry:</span>{" "}
             <strong className="text-amber-300">14:30–14:32 CST</strong>{" "}
-            <span className="text-rose-300">(Hard Cutoff 14:35:00 CST)</span>
+            <span className="text-rose-300">(Hard Cutoff 14:33:00 CST)</span>
+          </span>
+          <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+            <span className="text-slate-400">Pack H Guards:</span>{" "}
+            <strong className="text-emerald-300">No Month-End • 15m Rush ≤ +10p • Cr ≥ $1.00 BC / $1.10 BP • 30m ΔVIX ≤ +0.30 • BC Midday &gt; -0.10% • BC VIX1D/VIX &lt; 1.05</strong>
           </span>
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
             <span className="text-slate-400">Exit:</span>{" "}
@@ -557,7 +561,7 @@ export default function LiveLast30MinsPage() {
               <div className="flex items-start gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
                 <span>
-                  <strong>Preview Only (Stand Down):</strong> One or more Strategy H gates failed. Strikes below are shown for reference only — no alert will trigger unless all gates align before the 14:35:00 CST hard cutoff.
+                  <strong>Preview Only (Stand Down):</strong> One or more Strategy H gates failed. Strikes below are shown for reference only — no alert will trigger unless all gates align before the 14:33:00 CST hard cutoff.
                 </span>
               </div>
             )}
@@ -566,7 +570,7 @@ export default function LiveLast30MinsPage() {
               <div className="flex items-start gap-2 rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
                 <Lock className="h-4 w-4 shrink-0 mt-0.5 text-rose-400" />
                 <span>
-                  <strong>Post-Cutoff (14:35:00 CST Locked):</strong> The 14:35 CST hard cutoff has passed — zero alerts will trigger for the rest of this session.
+                  <strong>Post-Cutoff (14:33:00 CST Locked):</strong> The 14:33 CST hard cutoff has passed — zero alerts will trigger for the rest of this session.
                 </span>
               </div>
             )}

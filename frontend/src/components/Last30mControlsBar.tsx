@@ -12,6 +12,12 @@ export interface Last30mStrategyConfig {
   requireWallIntact: boolean;
   requireContango: boolean;
   anchorToWall: boolean;
+  skipMonthEnd: boolean;
+  requireRushGuard: boolean;
+  requireMinCredit: boolean;
+  requireVixSurgeGuard: boolean;
+  requireBcMiddayTrend: boolean;
+  requireBcVolGuard: boolean;
 }
 
 export const DEFAULT_LAST30M_CONFIG: Last30mStrategyConfig = {
@@ -24,9 +30,15 @@ export const DEFAULT_LAST30M_CONFIG: Last30mStrategyConfig = {
   requireWallIntact: true,
   requireContango: false,
   anchorToWall: false,
+  skipMonthEnd: true,
+  requireRushGuard: true,
+  requireMinCredit: true,
+  requireVixSurgeGuard: true,
+  requireBcMiddayTrend: true,
+  requireBcVolGuard: true,
 };
 
-export const LAST30M_CONFIG_STORAGE_KEY = "zero_dte_last30m_config_v1";
+export const LAST30M_CONFIG_STORAGE_KEY = "zero_dte_last30m_config_v3";
 
 export const DELTA_PRESETS: Array<{ label: string; min: number; max: number }> = [
   { label: "25–35Δ (Core)", min: 0.25, max: 0.35 },
@@ -80,6 +92,30 @@ function readStoredConfig(): Last30mStrategyConfig {
         typeof parsed.anchorToWall === "boolean"
           ? parsed.anchorToWall
           : DEFAULT_LAST30M_CONFIG.anchorToWall,
+      skipMonthEnd:
+        typeof parsed.skipMonthEnd === "boolean"
+          ? parsed.skipMonthEnd
+          : DEFAULT_LAST30M_CONFIG.skipMonthEnd,
+      requireRushGuard:
+        typeof parsed.requireRushGuard === "boolean"
+          ? parsed.requireRushGuard
+          : DEFAULT_LAST30M_CONFIG.requireRushGuard,
+      requireMinCredit:
+        typeof parsed.requireMinCredit === "boolean"
+          ? parsed.requireMinCredit
+          : DEFAULT_LAST30M_CONFIG.requireMinCredit,
+      requireVixSurgeGuard:
+        typeof parsed.requireVixSurgeGuard === "boolean"
+          ? parsed.requireVixSurgeGuard
+          : DEFAULT_LAST30M_CONFIG.requireVixSurgeGuard,
+      requireBcMiddayTrend:
+        typeof parsed.requireBcMiddayTrend === "boolean"
+          ? parsed.requireBcMiddayTrend
+          : DEFAULT_LAST30M_CONFIG.requireBcMiddayTrend,
+      requireBcVolGuard:
+        typeof parsed.requireBcVolGuard === "boolean"
+          ? parsed.requireBcVolGuard
+          : DEFAULT_LAST30M_CONFIG.requireBcVolGuard,
     };
   } catch {
     return DEFAULT_LAST30M_CONFIG;
@@ -211,6 +247,36 @@ export function Last30mControlsBar({ config, onChange }: Last30mControlsBarProps
             label: "Wall Intact",
             active: config.requireWallIntact,
             onClick: () => onChange({ requireWallIntact: !config.requireWallIntact }),
+          },
+          {
+            label: "Skip Month-End",
+            active: config.skipMonthEnd,
+            onClick: () => onChange({ skipMonthEnd: !config.skipMonthEnd }),
+          },
+          {
+            label: "15m Rush ≤ +10p",
+            active: config.requireRushGuard,
+            onClick: () => onChange({ requireRushGuard: !config.requireRushGuard }),
+          },
+          {
+            label: "Min Cr ≥ 10% BC / 11% BP",
+            active: config.requireMinCredit,
+            onClick: () => onChange({ requireMinCredit: !config.requireMinCredit }),
+          },
+          {
+            label: "30m VIX ≤ +0.30",
+            active: config.requireVixSurgeGuard,
+            onClick: () => onChange({ requireVixSurgeGuard: !config.requireVixSurgeGuard }),
+          },
+          {
+            label: "BC Midday > -0.10%",
+            active: config.requireBcMiddayTrend,
+            onClick: () => onChange({ requireBcMiddayTrend: !config.requireBcMiddayTrend }),
+          },
+          {
+            label: "BC VIX1D/VIX < 1.05",
+            active: config.requireBcVolGuard,
+            onClick: () => onChange({ requireBcVolGuard: !config.requireBcVolGuard }),
           },
           {
             label: "Contango (VIX1D < VIX)",

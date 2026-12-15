@@ -653,6 +653,11 @@ class Last30mLiveResponse(BaseModel):
     active_wall_distance_pts: Optional[float] = None
     active_wall_intact: bool = False
     bias_strategy: Optional[Last30mSpreadStrategy] = None
+    is_month_end: bool = False
+    rush_15m_pts: Optional[float] = None
+    vix_chg_30m: Optional[float] = None
+    bc_midday_ret_pct: Optional[float] = None
+    vix_ratio: Optional[float] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[Last30mSpreadCandidate] = None
     alt_width_recommendation: Optional[Last30mSpreadCandidate] = None
@@ -673,6 +678,12 @@ class Last30mBacktestRequest(BaseModel):
     require_wall_intact: bool = True
     require_contango: bool = False
     anchor_to_wall: bool = False
+    skip_month_end: bool = True
+    require_rush_guard: bool = True
+    require_min_credit: bool = True
+    require_vix_surge_guard: bool = True
+    require_bc_midday_trend: bool = True
+    require_bc_vol_guard: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -770,6 +781,12 @@ class Last30mBacktestResponse(BaseModel):
     require_wall_intact: bool
     require_contango: bool
     anchor_to_wall: bool
+    skip_month_end: bool = True
+    require_rush_guard: bool = True
+    require_min_credit: bool = True
+    require_vix_surge_guard: bool = True
+    require_bc_midday_trend: bool = True
+    require_bc_vol_guard: bool = True
     summary: Last30mBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1329,6 +1346,12 @@ class Last30mSimRequest(BaseModel):
     require_wall_intact: bool = True
     require_contango: bool = False
     anchor_to_wall: bool = False
+    skip_month_end: bool = True
+    require_rush_guard: bool = True
+    require_min_credit: bool = True
+    require_vix_surge_guard: bool = True
+    require_bc_midday_trend: bool = True
+    require_bc_vol_guard: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -1377,6 +1400,11 @@ class Last30mSimFrame(BaseModel):
     active_wall_distance_pts: float = 0.0
     active_wall_intact: bool = True
     bias_strategy: Optional[Last30mSpreadStrategy] = None
+    is_month_end: bool = False
+    rush_15m_pts: Optional[float] = None
+    vix_chg_30m: Optional[float] = None
+    bc_midday_ret_pct: Optional[float] = None
+    vix_ratio: Optional[float] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[Last30mSpreadCandidate] = None
     alt_width_recommendation: Optional[Last30mSpreadCandidate] = None
@@ -1398,6 +1426,12 @@ class Last30mSimResponse(BaseModel):
     require_wall_intact: bool
     require_contango: bool
     anchor_to_wall: bool
+    skip_month_end: bool = True
+    require_rush_guard: bool = True
+    require_min_credit: bool = True
+    require_vix_surge_guard: bool = True
+    require_bc_midday_trend: bool = True
+    require_bc_vol_guard: bool = True
     day_open: float = 0.0
     total_frames: int
     entry_frame_index: Optional[int] = None

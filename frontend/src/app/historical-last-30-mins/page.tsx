@@ -80,6 +80,12 @@ export default function HistoricalLast30MinsPage() {
             require_wall_intact: activeConfig.requireWallIntact,
             require_contango: activeConfig.requireContango,
             anchor_to_wall: activeConfig.anchorToWall,
+            skip_month_end: activeConfig.skipMonthEnd,
+            require_rush_guard: activeConfig.requireRushGuard,
+            require_min_credit: activeConfig.requireMinCredit,
+            require_vix_surge_guard: activeConfig.requireVixSurgeGuard,
+            require_bc_midday_trend: activeConfig.requireBcMiddayTrend,
+            require_bc_vol_guard: activeConfig.requireBcVolGuard,
           }),
         });
         if (!res.ok) {
@@ -214,7 +220,11 @@ export default function HistoricalLast30MinsPage() {
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Entry:</span>{" "}
                 <strong className="text-amber-300">14:30–14:32 CST</strong>{" "}
-                <span className="text-rose-300">(Hard Cutoff 14:35:00 CST)</span>
+                <span className="text-rose-300">(Hard Cutoff 14:33:00 CST)</span>
+              </span>
+              <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
+                <span className="text-slate-400">Pack H Guards:</span>{" "}
+                <strong className="text-emerald-300">No Month-End • 15m Rush ≤ +10p • Cr ≥ $1.00 BC / $1.10 BP • 30m ΔVIX ≤ +0.30 • BC Midday &gt; -0.10% • BC VIX1D/VIX &lt; 1.05</strong>
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Exit:</span>{" "}

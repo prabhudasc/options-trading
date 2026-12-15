@@ -378,8 +378,8 @@ async def test_auto_alert_fires_once_strict_10w_in_prime_and_hydrates_day_open(t
         await rt.db.close()
 
 
-async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_path: Path) -> None:
-    """Strictly verify zero alerts at/after 14:35:00 CST, late-grace <14:35, delayed-feed guard, and locked Live API."""
+async def test_last30m_strict_hard_cutoff_1433_and_strategy_h_boundaries(tmp_path: Path) -> None:
+    """Strictly verify zero alerts at/after 14:33:00 CST hard cutoff, delayed-feed guard, and locked Live API."""
     import json
     import pytest
     from dataclasses import replace
@@ -416,12 +416,12 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
             source="THETADATA",
         )
 
-        # 1. Pre-window (14:29:59), past-prime (14:33:00, 14:34:59), and hard cutoff (14:35:00, 14:35:01, 14:35:59, 14:36:00) -> ZERO alerts
+        # 1. Pre-window (14:29:59) and hard cutoff (14:33:00, 14:34:59, 14:35:00, 14:36:00) -> ZERO alerts
         blocked_times = [
             datetime(2026, 12, 8, 20, 29, 59, tzinfo=timezone.utc),  # 14:29:59 CST
-            datetime(2026, 12, 8, 20, 33, 0, tzinfo=timezone.utc),   # 14:33:00 CST (past 14:30-14:32 prime)
-            datetime(2026, 12, 8, 20, 34, 59, tzinfo=timezone.utc),  # 14:34:59 CST (past 14:30-14:32 prime)
-            datetime(2026, 12, 8, 20, 35, 0, tzinfo=timezone.utc),   # 14:35:00 CST (EXACT hard cutoff)
+            datetime(2026, 12, 8, 20, 33, 0, tzinfo=timezone.utc),   # 14:33:00 CST (EXACT hard cutoff)
+            datetime(2026, 12, 8, 20, 34, 59, tzinfo=timezone.utc),  # 14:34:59 CST
+            datetime(2026, 12, 8, 20, 35, 0, tzinfo=timezone.utc),   # 14:35:00 CST
             datetime(2026, 12, 8, 20, 35, 1, tzinfo=timezone.utc),   # 14:35:01 CST
             datetime(2026, 12, 8, 20, 35, 59, tzinfo=timezone.utc),  # 14:35:59 CST
             datetime(2026, 12, 8, 20, 36, 0, tzinfo=timezone.utc),   # 14:36:00 CST
@@ -439,7 +439,7 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
             assert live_eval.readiness != "ACTIONABLE"
             if ts.minute >= 33:
                 assert live_eval.readiness == "POST_WINDOW"
-                with pytest.raises(ValueError, match="hard cutoff 14:35:00 CST"):
+                with pytest.raises(ValueError, match="hard cutoff 14:33:00 CST"):
                     format_last30m_alert_event(live_eval)
             else:
                 assert live_eval.readiness == "READY_BEFORE_WINDOW"
@@ -447,17 +447,17 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
         assert "2026-12-08" not in rt._last30m_fired_by_date
         assert len(await rt.db.get_recent_alerts(limit=20)) == 0
 
-        # Even if entry_time_cst="14:35" is passed directly to evaluate_last30m_live, 14:35:00+ is STILL POST_WINDOW
-        ts_exact_1435 = datetime(2026, 12, 8, 20, 35, 0, tzinfo=timezone.utc)
-        live_1435_override = evaluate_last30m_live(
+        # Even if entry_time_cst="14:33" is passed directly to evaluate_last30m_live, 14:33:00+ is STILL POST_WINDOW
+        ts_exact_1433 = datetime(2026, 12, 8, 20, 33, 0, tzinfo=timezone.utc)
+        live_1433_override = evaluate_last30m_live(
             ticker="SPX",
-            latest_snapshot=replace(base_snap, timestamp=ts_exact_1435),
+            latest_snapshot=replace(base_snap, timestamp=ts_exact_1433),
             day_open_override=5985.0,
             live_ticks_dir=live_dir,
             cache_dir=tmp_path / "cache",
-            entry_time_cst="14:35",
+            entry_time_cst="14:33",
         )
-        assert live_1435_override.readiness == "POST_WINDOW"
+        assert live_1433_override.readiness == "POST_WINDOW"
 
         # 2. Delayed-feed wall-clock guard: snapshot stamped 14:32:55 CST arriving at live clock 14:33:00 CST -> BLOCKED
         ts_143255 = datetime(2026, 12, 9, 20, 32, 55, tzinfo=timezone.utc)
@@ -540,8 +540,8 @@ async def test_last30m_strict_hard_cutoff_1435_and_strategy_h_boundaries(tmp_pat
         assert 0.25 <= abs(payload["recommendation"]["short_delta"]) <= 0.35
         assert payload["alt_width_recommendation"] is None
 
-        # Inject snapshot at 14:35:00 CST -> endpoint MUST return POST_WINDOW (never ACTIONABLE)
-        ts_cutoff = datetime(2026, 12, 11, 20, 35, 0, tzinfo=timezone.utc)
+        # Inject snapshot at 14:33:00 CST -> endpoint MUST return POST_WINDOW (never ACTIONABLE)
+        ts_cutoff = datetime(2026, 12, 11, 20, 33, 0, tzinfo=timezone.utc)
         app.state.runtime.latest_snapshots["SPX"] = replace(
             app.state.runtime.latest_snapshots["SPX"], timestamp=ts_cutoff
         )
@@ -784,9 +784,468 @@ def test_live_historical_simulated_exact_parity_including_flat_gex_and_1435_cuto
     )
     assert sim_d3.triggered is False
 
-    # 4. Hard cutoff 14:35 CST enforced in Historical backtest too (entry_time_cst="14:35" -> 0 trades)
+    # 4. Hard cutoff 14:33 CST enforced in Historical backtest too (entry_time_cst="14:33" & "14:35" -> 0 trades)
+    bt_1433 = run_last30m_backtest(
+        Last30mBacktestRequest(ticker="SPX", entry_time_cst="14:33"),
+        cache_dir=cache_dir,
+    )
+    assert bt_1433.summary.total_trades == 0
     bt_1435 = run_last30m_backtest(
         Last30mBacktestRequest(ticker="SPX", entry_time_cst="14:35"),
         cache_dir=cache_dir,
     )
     assert bt_1435.summary.total_trades == 0
+
+
+def test_pack_g_plus_guardrails_live_alert_backtest_and_sim_parity(tmp_path: Path) -> None:
+    """Verify Pack G+ guardrails (Month-End, 15m Rush <= +10p, Min Credit >= $1.00, 30m VIX <= +0.30) across Live, Alerts, Backtest, and Simulated."""
+    import json
+    import pytest
+
+    cache_dir = tmp_path / "cache"
+    live_dir = tmp_path / "live_ticks"
+    live_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Live Guardrails: Month-End (Mon 2026-11-30 is last trading day of Nov 2026)
+    ts_me = datetime(2026, 11, 30, 20, 31, 0, tzinfo=timezone.utc)  # 14:31 CST
+    chain_me = _build_synthetic_chain(6000.0, pos_gex=True, call_wall_strike=6020.0, put_wall_strike=5980.0, exp="2026-11-30")
+    snap_me = RawMarketSnapshot(timestamp=ts_me, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=chain_me, source="THETADATA")
+    res_me = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_me,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert res_me.is_month_end is True
+    assert res_me.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="Month-End"):
+        format_last30m_alert_event(res_me)
+
+    res_me_off = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_me,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        skip_month_end=False,
+    )
+    assert res_me_off.readiness == "ACTIONABLE"
+
+    # 2. Live Guardrails: Directional 15m Pre-Entry Rush (> +10.0 pts toward short strike)
+    ts_norm = datetime(2026, 12, 4, 20, 31, 0, tzinfo=timezone.utc)
+    chain_pos = _build_synthetic_chain(6000.0, pos_gex=True, call_wall_strike=6020.0, put_wall_strike=5980.0, exp="2026-12-04")
+    snap_pos = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=chain_pos, source="THETADATA")
+    # Bear Call +12.5p 15m rally -> rushing INTO call short strike -> BLOCKED
+    res_bc_rush = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_pos,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=12.5,
+        vix_chg_30m_override=0.0,
+    )
+    assert res_bc_rush.rush_15m_pts == 12.5
+    assert res_bc_rush.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="15m rush"):
+        format_last30m_alert_event(res_bc_rush)
+
+    # Bear Call -12.5p 15m pullback -> moving AWAY from call short strike -> ALLOWED
+    res_bc_away = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_pos,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=-12.5,
+        vix_chg_30m_override=0.0,
+    )
+    assert res_bc_away.rush_15m_pts == -12.5
+    assert res_bc_away.readiness == "ACTIONABLE"
+
+    # Bull Put -12.5p 15m selloff -> rushing INTO put short strike -> BLOCKED
+    chain_neg = _build_synthetic_chain(6000.0, pos_gex=False, call_wall_strike=6020.0, put_wall_strike=5980.0, exp="2026-12-04")
+    snap_neg = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=18.5, vix1d=16.5, chain=chain_neg, source="THETADATA")
+    res_bp_rush = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_neg,
+        day_open_override=6018.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=-12.5,
+        vix_chg_30m_override=0.0,
+    )
+    assert res_bp_rush.rush_15m_pts == 12.5
+    assert res_bp_rush.readiness == "STAND_DOWN"
+
+    # 3. Live Guardrails: 30m VIX Surge (> +0.30)
+    res_vix = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_pos,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=1.0,
+        vix_chg_30m_override=0.45,
+    )
+    assert res_vix.vix_chg_30m == 0.45
+    assert res_vix.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="VIX surge"):
+        format_last30m_alert_event(res_vix)
+
+    # 4. Live Guardrails: Min Limit Credit (< $1.00 on 10-Wide)
+    thin_chain = chain_pos.with_columns(
+        (pl.col("bid") * 0.35).round(2).alias("bid"),
+        (pl.col("ask") * 0.35).round(2).alias("ask"),
+        (pl.col("mid") * 0.35).round(2).alias("mid"),
+    )
+    snap_thin = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=thin_chain, source="THETADATA")
+    res_thin = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_thin,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+    )
+    assert res_thin.recommendation is not None
+    assert res_thin.recommendation.credit_limit < 1.00
+    assert res_thin.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="Limit Credit"):
+        format_last30m_alert_event(res_thin)
+
+    res_thin_off = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_thin,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        require_min_credit=False,
+    )
+    assert res_thin_off.readiness == "ACTIONABLE"
+
+    # 5. Recorded live ticks fallback: reads exact T-15m/T-30m ticks and ignores stale 08:30 ticks
+    ts_live_ep = int(ts_norm.timestamp())
+    tick_file = live_dir / "SPX_2026-12-04_ticks.jsonl"
+    tick_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"epoch": ts_live_ep - 30 * 60, "spot": 5990.0, "vix": 16.0, "vix1d": 13.0}),
+                json.dumps({"epoch": ts_live_ep - 15 * 60, "spot": 5987.0, "vix": 16.2, "vix1d": 13.1}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res_from_ticks = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_pos,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+    )
+    assert res_from_ticks.rush_15m_pts == 13.0
+    assert res_from_ticks.vix_chg_30m == 0.50
+    assert res_from_ticks.readiness == "STAND_DOWN"
+
+    # 6. Historical Backtest + Simulated 1:1 parity across all 4 Pack G+ failure modes + 1 clean pass day
+    scenarios = [
+        ("2026-11-30", "MONTH_END"),     # Month-End blackout
+        ("2026-12-01", "RUSH_15M"),      # +14p 15m surge into 14:30
+        ("2026-12-02", "VIX_SURGE"),     # +0.50 30m VIX spike into 14:30
+        ("2026-12-03", "THIN_CREDIT"),   # Credit < $1.00 on 10-Wide
+        ("2026-12-04", "CLEAN_PASS"),    # Clean qualifying session
+    ]
+    for d_str, mode in scenarios:
+        day_dir = cache_dir / f"SPX_{d_str}_1m"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        year, month, day = map(int, d_str.split("-"))
+        base_ep = int(datetime(year, month, day, 19, 50, 0, tzinfo=timezone.utc).timestamp())  # 13:50 CST
+        bars = []
+        chains = []
+        for idx in range(71):  # 13:50..15:00 CST (idx 10=14:00, idx 25=14:15, idx 40=14:30, idx 70=15:00)
+            ep = base_ep + idx * 60
+            day_open = 5985.0
+            if mode == "RUSH_15M":
+                px = 5986.0 if idx <= 26 else (5995.0 if idx >= 68 else 6000.0)
+            else:
+                px = 5995.0 if idx >= 68 else 6000.0
+            vix_val = 16.0 if (mode == "VIX_SURGE" and idx <= 12) else (16.5 if mode == "VIX_SURGE" else 16.5)
+            bars.append(
+                {
+                    "bar_epoch": ep,
+                    "open": day_open if idx == 0 else px,
+                    "high": px + 1.0,
+                    "low": px - 1.0,
+                    "close": px,
+                    "vix": vix_val,
+                    "vix1d": 13.5,
+                }
+            )
+            if idx >= 20:
+                ch = _build_synthetic_chain(px, pos_gex=True, call_wall_strike=6020.0, put_wall_strike=5980.0, exp=d_str)
+                if mode == "THIN_CREDIT":
+                    ch = ch.with_columns(
+                        (pl.col("bid") * 0.35).round(2).alias("bid"),
+                        (pl.col("ask") * 0.35).round(2).alias("ask"),
+                        (pl.col("mid") * 0.35).round(2).alias("mid"),
+                    )
+                chains.append(ch.with_columns(pl.lit(ep).alias("bar_epoch")))
+        pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+        pl.concat(chains).write_parquet(day_dir / "chains.parquet")
+
+    bt_pack = run_last30m_backtest(Last30mBacktestRequest(ticker="SPX"), cache_dir=cache_dir)
+    assert [t.date for t in bt_pack.trades] == ["2026-12-04"]
+
+    bt_off = run_last30m_backtest(
+        Last30mBacktestRequest(
+            ticker="SPX",
+            skip_month_end=False,
+            require_rush_guard=False,
+            require_min_credit=False,
+            require_vix_surge_guard=False,
+        ),
+        cache_dir=cache_dir,
+    )
+    assert len(bt_off.trades) == 5
+
+    # Simulated 1:1 parity across all 5 synthetic days
+    for d_str, mode in scenarios:
+        sim = simulate_last30m_day(
+            Last30mSimRequest(ticker="SPX", date=d_str),
+            live_ticks_dir=tmp_path / "empty_live",
+            cache_dir=cache_dir,
+        )
+        if mode == "CLEAN_PASS":
+            assert sim.triggered is True
+            assert sim.final_limit_pnl == bt_pack.trades[0].limit_pnl
+        else:
+            assert sim.triggered is False, f"Expected Sim to block {mode} on {d_str}"
+
+
+def test_pack_h_clean_a_guardrails_live_historical_and_simulated_parity(tmp_path: Path) -> None:
+    """Verify Pack H-Clean A guards (BC Midday Fade, BC VIX1D/VIX >= 1.05, BP Min Credit >= $1.10) with 1:1 parity."""
+    import json
+    import pytest
+
+    live_dir = tmp_path / "live_ticks"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # 14:30 CST on 2026-12-04 = 20:30 UTC
+    ts_norm = datetime(2026, 12, 4, 20, 30, 0, tzinfo=timezone.utc)
+    chain_pos = _build_synthetic_chain(6000.0, pos_gex=True, call_wall_strike=6020.0, put_wall_strike=5980.0, exp="2026-12-04")
+    chain_neg = _build_synthetic_chain(6000.0, pos_gex=False, call_wall_strike=6020.0, put_wall_strike=5980.0, exp="2026-12-04")
+
+    # 1. Bear Call Midday Fade Guard: spot=6000 vs spot_1130=6010 -> -0.166% <= -0.10% -> BLOCKED
+    snap_bc = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=chain_pos, source="THETADATA")
+    res_bc_faded = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_bc,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=6010.0,
+    )
+    assert res_bc_faded.bc_midday_ret_pct is not None and res_bc_faded.bc_midday_ret_pct <= -0.10
+    assert res_bc_faded.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="11:30 CST"):
+        format_last30m_alert_event(res_bc_faded)
+
+    # Research toggle disables Bear Call midday fade guard
+    res_bc_fade_off = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_bc,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=6010.0,
+        require_bc_midday_trend=False,
+    )
+    assert res_bc_fade_off.readiness == "ACTIONABLE"
+
+    # Bull Put is EXEMPT from midday fade guard (afternoon bounce is positive confirmation)
+    snap_bp_backw = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=18.0, vix1d=21.0, chain=chain_neg, source="THETADATA")
+    res_bp_exempt = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_bp_backw,
+        day_open_override=6020.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=5980.0,
+    )
+    assert res_bp_exempt.readiness == "ACTIONABLE"
+    assert res_bp_exempt.bias_strategy == "BULL_PUT_SPREAD"
+
+    # 2. Bear Call Event Backwardation Guard: VIX1D/VIX = 19.0/18.0 = 1.056 >= 1.05 -> BLOCKED
+    snap_bc_backw = RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=18.0, vix1d=19.0, chain=chain_pos, source="THETADATA")
+    res_bc_backw = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_bc_backw,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=5995.0,
+    )
+    assert res_bc_backw.vix_ratio is not None and res_bc_backw.vix_ratio >= 1.05
+    assert res_bc_backw.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="event backwardation"):
+        format_last30m_alert_event(res_bc_backw)
+
+    # 3. Side-Aware Min Credit Floor: credit_limit ~$1.05 PASSES Bear Call (>= $1.00) but BLOCKS Bull Put (< $1.10)
+    scale_105 = 0.62  # base synthetic 10-wide mid is 1.80 -> *0.62 ~= 1.12 mid, lim ~= 1.07 ($1.00 <= 1.07 < $1.10)
+    chain_bc_105 = chain_pos.with_columns(
+        (pl.col("bid") * scale_105).round(2).alias("bid"),
+        (pl.col("ask") * scale_105).round(2).alias("ask"),
+        (pl.col("mid") * scale_105).round(2).alias("mid"),
+    )
+    chain_bp_105 = chain_neg.with_columns(
+        (pl.col("bid") * scale_105).round(2).alias("bid"),
+        (pl.col("ask") * scale_105).round(2).alias("ask"),
+        (pl.col("mid") * scale_105).round(2).alias("mid"),
+    )
+    res_bc_105 = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=chain_bc_105, source="THETADATA"),
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=5995.0,
+    )
+    assert res_bc_105.recommendation is not None
+    assert 1.00 <= res_bc_105.recommendation.credit_limit < 1.10
+    assert res_bc_105.readiness == "ACTIONABLE"
+
+    res_bp_105 = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=RawMarketSnapshot(timestamp=ts_norm, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=chain_bp_105, source="THETADATA"),
+        day_open_override=6020.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+        spot_1130_override=6010.0,
+    )
+    assert res_bp_105.recommendation is not None
+    assert 1.00 <= res_bp_105.recommendation.credit_limit < 1.10
+    assert res_bp_105.readiness == "STAND_DOWN"
+    with pytest.raises(ValueError, match="Limit Credit"):
+        format_last30m_alert_event(res_bp_105)
+
+    # 4. Recorded live ticks JSONL resolves causal 11:30 CST spot
+    ts_1130_ep = int(datetime(2026, 12, 4, 17, 30, 0, tzinfo=timezone.utc).timestamp())  # 11:30 CST
+    tick_file = live_dir / "SPX_2026-12-04_ticks.jsonl"
+    tick_file.write_text(
+        json.dumps({"epoch": ts_1130_ep, "spot": 6012.0, "vix": 16.5, "vix1d": 13.5}) + "\n",
+        encoding="utf-8",
+    )
+    res_from_ticks = evaluate_last30m_live(
+        ticker="SPX",
+        latest_snapshot=snap_bc,
+        day_open_override=5985.0,
+        live_ticks_dir=live_dir,
+        cache_dir=cache_dir,
+        mom_15m_override=0.0,
+        vix_chg_30m_override=0.0,
+    )
+    assert res_from_ticks.bc_midday_ret_pct is not None and res_from_ticks.bc_midday_ret_pct <= -0.10
+    assert res_from_ticks.readiness == "STAND_DOWN"
+
+    # 5. Historical Backtest & Simulated 1:1 parity across full-day 08:30..15:00 synthetic sessions
+    scenarios = [
+        ("2026-12-01", "BC_MIDDAY_FADE"),  # BC faded -0.20% since 11:30 -> BLOCK
+        ("2026-12-02", "BC_BACKW_108"),    # BC VIX1D/VIX = 1.08 -> BLOCK
+        ("2026-12-03", "BP_CR_105"),       # BP credit ~$1.07 (< $1.10) -> BLOCK
+        ("2026-12-04", "BP_BACKW_PASS"),   # BP VIX1D/VIX = 1.15, credit ~$1.72 -> PASS
+        ("2026-12-07", "BC_CR_105_PASS"),  # BC trend ok, calm VIX, credit ~$1.07 (>= $1.00) -> PASS
+    ]
+    for d_str, mode in scenarios:
+        day_dir = cache_dir / f"SPX_{d_str}_1m"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        year, month, day = map(int, d_str.split("-"))
+        open_ep = int(datetime(year, month, day, 14, 30, 0, tzinfo=timezone.utc).timestamp())  # 08:30 CST
+        bars = []
+        chains = []
+        is_bc_day = mode.startswith("BC_")
+        for idx in range(391):  # 08:30..15:00 CST (idx 180 = 11:30, idx 360 = 14:30, idx 390 = 15:00)
+            ep = open_ep + idx * 60
+            day_open = 5985.0 if is_bc_day else 6020.0
+            if mode == "BC_MIDDAY_FADE" and 170 <= idx <= 185:
+                px = 6012.0  # 11:30 peak -> 14:30 spot 6000 is -0.20% fade!
+            elif is_bc_day:
+                px = 5995.0 if idx >= 388 else (5992.0 if idx <= 185 else 6000.0)
+            else:
+                px = 6005.0 if idx >= 388 else 6000.0
+            vix_val = 18.0
+            if mode == "BC_BACKW_108":
+                vix1d_val = 19.44  # 1.08x
+            elif mode == "BP_BACKW_PASS":
+                vix1d_val = 20.70  # 1.15x (allowed for Bull Put!)
+            else:
+                vix1d_val = 14.5
+            bars.append(
+                {
+                    "bar_epoch": ep,
+                    "open": day_open if idx == 0 else px,
+                    "high": px + 1.0,
+                    "low": px - 1.0,
+                    "close": px,
+                    "vix": vix_val,
+                    "vix1d": vix1d_val,
+                }
+            )
+            if idx >= 340:
+                ch = _build_synthetic_chain(
+                    px, pos_gex=is_bc_day, call_wall_strike=6020.0, put_wall_strike=5980.0, exp=d_str
+                )
+                if mode in ("BP_CR_105", "BC_CR_105_PASS"):
+                    ch = ch.with_columns(
+                        (pl.col("bid") * scale_105).round(2).alias("bid"),
+                        (pl.col("ask") * scale_105).round(2).alias("ask"),
+                        (pl.col("mid") * scale_105).round(2).alias("mid"),
+                    )
+                chains.append(ch.with_columns(pl.lit(ep).alias("bar_epoch")))
+        pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+        pl.concat(chains).write_parquet(day_dir / "chains.parquet")
+
+    bt_pack_h = run_last30m_backtest(Last30mBacktestRequest(ticker="SPX"), cache_dir=cache_dir)
+    assert sorted(t.date for t in bt_pack_h.trades) == ["2026-12-04", "2026-12-07"]
+    pnl_by_date = {t.date: t.limit_pnl for t in bt_pack_h.trades}
+
+    bt_off = run_last30m_backtest(
+        Last30mBacktestRequest(
+            ticker="SPX",
+            require_min_credit=False,
+            require_bc_midday_trend=False,
+            require_bc_vol_guard=False,
+        ),
+        cache_dir=cache_dir,
+    )
+    assert len(bt_off.trades) == 5
+
+    for d_str, mode in scenarios:
+        sim = simulate_last30m_day(
+            Last30mSimRequest(ticker="SPX", date=d_str),
+            live_ticks_dir=tmp_path / "empty_live",
+            cache_dir=cache_dir,
+        )
+        if mode in ("BP_BACKW_PASS", "BC_CR_105_PASS"):
+            assert sim.triggered is True, f"Expected Sim to trigger {mode} on {d_str}"
+            assert sim.final_limit_pnl == pnl_by_date[d_str]
+        else:
+            assert sim.triggered is False, f"Expected Sim to block {mode} on {d_str}"

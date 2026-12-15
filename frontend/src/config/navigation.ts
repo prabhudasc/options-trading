@@ -471,7 +471,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/last-30-mins",
         icon: Timer,
         tone: "live",
-        description: "Strict 10-Wide 25–35Δ Strategy H readiness tracker (14:30–14:32 CST, cutoff 14:35)",
+        description: "Strict 10-Wide 25–35Δ Strategy H readiness tracker (14:30–14:32 CST, cutoff 14:33)",
       },
       {
         id: "simulated-last-30-mins",
@@ -491,7 +491,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/historical-last-30-mins",
         icon: LineChart,
         tone: "historical",
-        description: "Built-in 2-year historical backtest for 14:15–14:35 CST GEX Wall-Intact credit spreads",
+        description: "Built-in 5-year historical backtest for 14:15–14:32 CST GEX Wall-Intact credit spreads",
       },
     ],
   },

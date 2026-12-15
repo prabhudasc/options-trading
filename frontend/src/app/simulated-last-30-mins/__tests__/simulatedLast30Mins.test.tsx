@@ -269,6 +269,12 @@ describe("SimulatedLast30MinsPage", () => {
       delta_max: 0.25,
       entry_time_cst: "14:25",
       start_time_cst: "14:00",
+      skip_month_end: true,
+      require_rush_guard: true,
+      require_min_credit: true,
+      require_vix_surge_guard: true,
+      require_bc_midday_trend: true,
+      require_bc_vol_guard: true,
     });
 
     // Exact Strike & Credit Recommendation populated

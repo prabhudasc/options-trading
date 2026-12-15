@@ -36,34 +36,133 @@ from app.models import (
     RawMarketSnapshot,
 )
 from app.quant_engine import compute_gex_metrics
+from app.strategy import is_month_end_trading_date
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 DEFAULT_FEE_PER_LEG = 1.30
 DEFAULT_MIN_CREDIT = 0.30
 
-# Strictly enforced Live Last 30 Mins & Auto-Alert Strategy H production criteria (CST / America/Chicago)
+# Strictly enforced Live Last 30 Mins & Auto-Alert Strategy H + Pack H-Clean A production criteria (CST / America/Chicago)
 LAST30M_STRICT_WING_WIDTH = 10.0
 LAST30M_STRICT_DELTA_MIN = 0.25
 LAST30M_STRICT_DELTA_MAX = 0.35
 LAST30M_STRICT_ENTRY_TIME_CST = "14:30"
+LAST30M_MAX_RUSH_15M_PTS = 10.0                  # Block freight-train 15m rush (>+10 pts toward short strike)
+LAST30M_MIN_CREDIT_RATIO = 0.10                  # Bear Call Min Limit Credit >= 10% of wing width ($1.00 on 10-Wide)
+LAST30M_BP_MIN_CREDIT_RATIO = 0.11               # Bull Put Min Limit Credit >= 11% of wing width ($1.10 on 10-Wide)
+LAST30M_MAX_VIX_SURGE_30M = 0.30                 # Block sharp 30m VIX spike (>+0.30 from 14:00->14:30)
+LAST30M_MIDDAY_ANCHOR_MINS = 11 * 60 + 30        # 11:30 CST midday anchor for Bear Call already-faded check
+LAST30M_MIDDAY_ANCHOR_MIN_MINS = 11 * 60         # 11:00 CST freshness lower bound for 11:30 anchor
+LAST30M_MAX_BC_MIDDAY_FADE_PCT = -0.10           # Block Bear Calls if SPX faded <= -0.10% since 11:30 CST
+LAST30M_MAX_BC_VIX_RATIO = 1.05                  # Block Bear Calls if VIX1D/VIX >= 1.05 (event backwardation)
 LAST30M_PRIME_START_SECS = 14 * 3600 + 30 * 60   # 14:30:00 CST inclusive
 LAST30M_PRIME_END_SECS = 14 * 3600 + 33 * 60     # 14:33:00 CST exclusive (exact 14:30:00–14:32:59 CST window)
-LAST30M_HARD_CUTOFF_SECS = 14 * 3600 + 35 * 60   # 14:35:00 CST absolute hard cutoff (strictly blocked)
+LAST30M_HARD_CUTOFF_SECS = 14 * 3600 + 33 * 60   # 14:33:00 CST absolute hard cutoff (strictly blocked at 14:33:00+)
 LAST30M_SETTLE_SECS = 15 * 3600                  # 15:00:00 CST European cash settlement
 
-Last30mWindowPhase = Literal["PRE_WINDOW", "PRIME", "PAST_PRIME", "PAST_CUTOFF"]
+Last30mWindowPhase = Literal["PRE_WINDOW", "PRIME", "PAST_CUTOFF"]
 
 
 def get_last30m_window_phase(dt_cst: datetime) -> Last30mWindowPhase:
-    """Classify a CST timestamp into PRE_WINDOW, PRIME (14:30:00–14:32:59), PAST_PRIME (14:33–14:34:59), or PAST_CUTOFF (14:35:00+)."""
+    """Classify a CST timestamp into PRE_WINDOW (<14:30), PRIME (14:30:00–14:32:59), or PAST_CUTOFF (14:33:00+)."""
     cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
     if cur_secs < LAST30M_PRIME_START_SECS:
         return "PRE_WINDOW"
     if cur_secs < LAST30M_PRIME_END_SECS:
         return "PRIME"
-    if cur_secs < LAST30M_HARD_CUTOFF_SECS:
-        return "PAST_PRIME"
     return "PAST_CUTOFF"
+
+
+def _compute_min_limit_credit(wing_width: float, right: str = "C") -> float:
+    ratio = LAST30M_BP_MIN_CREDIT_RATIO if right == "P" else LAST30M_MIN_CREDIT_RATIO
+    return round(ratio * wing_width, 2)
+
+
+def _extract_causal_spot_1130(
+    bars_with_mins: list[tuple[int, int, float, float]],
+) -> Optional[float]:
+    """Return latest causal SPX close inside [11:00, 11:30] CST (660..690 mins)."""
+    ref: Optional[float] = None
+    for _ep, bm, spot, _vix in bars_with_mins:
+        if LAST30M_MIDDAY_ANCHOR_MIN_MINS <= bm <= LAST30M_MIDDAY_ANCHOR_MINS and spot > 0.0:
+            ref = spot
+    return round(ref, 2) if ref is not None else None
+
+
+def _compute_causal_bar_lookbacks(
+    bars_with_mins: list[tuple[int, int, float, float]],
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Compute causal (mom_15m_by_ep, vix_chg_30m_by_ep) from chronologically sorted (bar_epoch, mins, close, vix)."""
+    mom_15_by_ep: dict[int, float] = {}
+    vix_30_by_ep: dict[int, float] = {}
+    if not bars_with_mins:
+        return mom_15_by_ep, vix_30_by_ep
+    p15 = 0
+    p30 = 0
+    n = len(bars_with_mins)
+    for i in range(n):
+        ep, bm, spot, vix = bars_with_mins[i]
+        t15 = bm - 15
+        while p15 + 1 <= i and bars_with_mins[p15 + 1][1] <= t15:
+            p15 += 1
+        ref_spot = bars_with_mins[p15][2] if bars_with_mins[p15][1] <= t15 else bars_with_mins[0][2]
+        mom_15_by_ep[ep] = round(spot - ref_spot, 2)
+
+        t30 = bm - 30
+        while p30 + 1 <= i and bars_with_mins[p30 + 1][1] <= t30:
+            p30 += 1
+        ref_vix = bars_with_mins[p30][3] if bars_with_mins[p30][1] <= t30 else bars_with_mins[0][3]
+        vix_30_by_ep[ep] = round(vix - ref_vix, 2)
+    return mom_15_by_ep, vix_30_by_ep
+
+
+def _read_live_ticks_pre_entry_context(
+    ticker: str,
+    session_date: str,
+    live_ticks_dir: Path,
+    *,
+    max_epoch: int,
+    current_spot: float,
+    current_vix: float,
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Compute causal (mom_15m, vix_chg_30m, spot_1130) from recorded live ticks JSONL up to max_epoch."""
+    t_file = live_ticks_dir / f"{ticker.upper()}_{session_date}_ticks.jsonl"
+    if not t_file.exists():
+        return None, None, None
+    cut_15 = max_epoch - 15 * 60
+    min_15 = cut_15 - 10 * 60
+    cut_30 = max_epoch - 30 * 60
+    min_30 = cut_30 - 15 * 60
+    max_dt_cst = datetime.fromtimestamp(max_epoch, tz=timezone.utc).astimezone(CENTRAL_TZ)
+    past_midday = (max_dt_cst.hour * 60 + max_dt_cst.minute) >= LAST30M_MIDDAY_ANCHOR_MINS
+    spot_15: Optional[float] = None
+    vix_30: Optional[float] = None
+    spot_1130: Optional[float] = None
+    try:
+        with t_file.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                ep = int(obj["epoch"])
+                if ep > max_epoch:
+                    continue
+                sp = float(obj.get("spot", 0.0))
+                vx = float(obj.get("vix", 0.0))
+                if min_15 <= ep <= cut_15 and sp > 0.0:
+                    spot_15 = sp
+                if min_30 <= ep <= cut_30 and vx > 0.0:
+                    vix_30 = vx
+                if past_midday and sp > 0.0:
+                    dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                    bm = dt_c.hour * 60 + dt_c.minute
+                    if LAST30M_MIDDAY_ANCHOR_MIN_MINS <= bm <= LAST30M_MIDDAY_ANCHOR_MINS:
+                        spot_1130 = round(sp, 2)
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+        return None, None, None
+    mom_15 = round(current_spot - spot_15, 2) if (spot_15 is not None and current_spot > 0.0) else None
+    vix_30_chg = round(current_vix - vix_30, 2) if (vix_30 is not None and current_vix > 0.0) else None
+    return mom_15, vix_30_chg, spot_1130
 
 
 def evaluate_strategy_h_gates(
@@ -75,15 +174,25 @@ def evaluate_strategy_h_gates(
     put_wall: float,
     vix: float,
     vix1d: float,
+    session_date: Optional[str] = None,
+    mom_15m_pts: Optional[float] = None,
+    vix_chg_30m: Optional[float] = None,
+    spot_1130: Optional[float] = None,
     require_gex_alignment: bool = True,
     require_day_direction: bool = True,
     require_wall_intact: bool = True,
     require_contango: bool = False,
+    skip_month_end: bool = True,
+    require_rush_guard: bool = True,
+    require_vix_surge_guard: bool = True,
+    require_bc_midday_trend: bool = True,
+    require_bc_vol_guard: bool = True,
 ) -> dict[str, Any]:
-    """Single-source-of-truth Strategy H structural gate evaluator shared by Live, Historical, and Simulated engines."""
+    """Single-source-of-truth Strategy H + Pack H-Clean A structural gate evaluator shared by Live, Historical, and Simulated."""
     pos_gex = net_gex > 0.0
     flat_gex = net_gex == 0.0
     is_contango = vix1d < vix
+    vix_ratio = round(vix1d / vix, 3) if (vix > 0.0 and vix1d > 0.0) else None
 
     if require_gex_alignment:
         bias_right = "C" if pos_gex else "P"
@@ -101,6 +210,19 @@ def evaluate_strategy_h_gates(
     active_wall_dist = round(call_wall - spot, 2) if bias_right == "C" else round(spot - put_wall, 2)
     active_wall_intact = (not flat_gex if require_gex_alignment else True) and (active_wall_dist >= 0.0)
 
+    is_month_end = is_month_end_trading_date(session_date) if session_date else False
+    rush_15m_pts = (
+        round(mom_15m_pts if bias_right == "C" else -mom_15m_pts, 2)
+        if mom_15m_pts is not None
+        else None
+    )
+    raw_midday_ret_pct = (
+        ((spot - spot_1130) / spot_1130) * 100.0
+        if (spot_1130 is not None and spot_1130 > 0.0 and spot > 0.0)
+        else None
+    )
+    bc_midday_ret_pct = round(raw_midday_ret_pct, 3) if raw_midday_ret_pct is not None else None
+
     gex_ok = (not flat_gex) or (not require_gex_alignment)
     if require_day_direction:
         if require_gex_alignment:
@@ -112,12 +234,43 @@ def evaluate_strategy_h_gates(
 
     wall_ok = active_wall_intact or (not require_wall_intact)
     contango_ok = is_contango or (not require_contango)
-    structural_ok = gex_ok and day_dir_ok and wall_ok and contango_ok
+    month_end_ok = (not is_month_end) or (not skip_month_end)
+    rush_ok = (rush_15m_pts is None or rush_15m_pts <= LAST30M_MAX_RUSH_15M_PTS) or (not require_rush_guard)
+    vix_surge_ok = (vix_chg_30m is None or vix_chg_30m <= LAST30M_MAX_VIX_SURGE_30M) or (not require_vix_surge_guard)
+    bc_midday_ok = (
+        (bias_right != "C")
+        or (not require_bc_midday_trend)
+        or (raw_midday_ret_pct is None)
+        or (raw_midday_ret_pct > LAST30M_MAX_BC_MIDDAY_FADE_PCT)
+    )
+    bc_vol_ok = (
+        (bias_right != "C")
+        or (not require_bc_vol_guard)
+        or (vix <= 0.0)
+        or (vix1d <= 0.0)
+        or ((vix1d / vix) < LAST30M_MAX_BC_VIX_RATIO)
+    )
+    structural_ok = (
+        gex_ok
+        and day_dir_ok
+        and wall_ok
+        and contango_ok
+        and month_end_ok
+        and rush_ok
+        and vix_surge_ok
+        and bc_midday_ok
+        and bc_vol_ok
+    )
 
     return {
         "pos_gex": pos_gex,
         "flat_gex": flat_gex,
         "is_contango": is_contango,
+        "is_month_end": is_month_end,
+        "rush_15m_pts": rush_15m_pts,
+        "vix_chg_30m": vix_chg_30m,
+        "bc_midday_ret_pct": bc_midday_ret_pct,
+        "vix_ratio": vix_ratio,
         "bias_right": bias_right,
         "bias_strategy": bias_strategy,
         "active_wall_name": active_wall_name,
@@ -128,8 +281,132 @@ def evaluate_strategy_h_gates(
         "day_dir_ok": day_dir_ok,
         "wall_ok": wall_ok,
         "contango_ok": contango_ok,
+        "month_end_ok": month_end_ok,
+        "rush_ok": rush_ok,
+        "vix_surge_ok": vix_surge_ok,
+        "bc_midday_ok": bc_midday_ok,
+        "bc_vol_ok": bc_vol_ok,
         "structural_ok": structural_ok,
     }
+
+
+def _build_pack_g_plus_gate_items(
+    *,
+    sg: dict[str, Any],
+    skip_month_end: bool,
+    require_rush_guard: bool,
+    require_vix_surge_guard: bool,
+    require_bc_midday_trend: bool = True,
+    require_bc_vol_guard: bool = True,
+) -> tuple[Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem]:
+    """Build Pack G+ & Pack H-Clean A gate items shared by Live & Simulated."""
+    is_me = bool(sg["is_month_end"])
+    me_ok = bool(sg["month_end_ok"])
+    g_me = Last30mGateItem(
+        key="month_end",
+        label="Month-End Blackout",
+        status="PASS" if me_ok else "FAIL",
+        value="CLEAR" if not is_me else ("SKIP MONTH-END" if skip_month_end else "MONTH-END (OFF)"),
+        detail=(
+            "Not a Month-End rebalancing session — avoids pension/JPM-collar closing-bell shocks."
+            if not is_me
+            else (
+                "MONTH-END BLACKOUT: Closing-bell rebalancing expands 14:45–15:00 range — Last 30 Mins stands down."
+                if skip_month_end
+                else "Month-End session — guard disabled in research mode."
+            )
+        ),
+    )
+
+    rush_pts: Optional[float] = sg["rush_15m_pts"]
+    rush_ok = bool(sg["rush_ok"])
+    g_rush = Last30mGateItem(
+        key="rush_15m",
+        label="15m Pre-Entry Rush (≤ +10p)",
+        status="PASS" if rush_ok else "FAIL",
+        value=f"{rush_pts:+.1f} pts" if rush_pts is not None else "Pending 14:15 bar",
+        detail=(
+            "15m rush guard disabled in research mode."
+            if not require_rush_guard
+            else (
+                f"FREIGHT-TRAIN RUSH: SPX moved {rush_pts:+.1f} pts toward short strike in last 15m (> +{LAST30M_MAX_RUSH_15M_PTS:.0f}p) — stands down."
+                if (rush_pts is not None and not rush_ok)
+                else "Trailing 15m move toward short strike is contained (≤ +10.0 pts) — no active blowoff into 14:30."
+            )
+        ),
+    )
+
+    vix_chg: Optional[float] = sg["vix_chg_30m"]
+    vix_ok = bool(sg["vix_surge_ok"])
+    g_vix_surge = Last30mGateItem(
+        key="vix_surge_30m",
+        label="30m VIX Surge Guard (≤ +0.30)",
+        status="PASS" if vix_ok else "FAIL",
+        value=f"{vix_chg:+.2f} VIX" if vix_chg is not None else "Pending 14:00 VIX",
+        detail=(
+            "30m VIX surge guard disabled in research mode."
+            if not require_vix_surge_guard
+            else (
+                f"VIX SURGE: VIX jumped {vix_chg:+.2f} over trailing 30m (> +{LAST30M_MAX_VIX_SURGE_30M:.2f}) — elevated closing panic risk."
+                if (vix_chg is not None and not vix_ok)
+                else "Trailing 30m VIX change is calm (≤ +0.30) — safe late-day volatility regime."
+            )
+        ),
+    )
+
+    is_bc = sg["bias_right"] == "C"
+    midday_ret: Optional[float] = sg["bc_midday_ret_pct"]
+    bc_midday_ok = bool(sg["bc_midday_ok"])
+    g_bc_midday = Last30mGateItem(
+        key="bc_midday_trend",
+        label="BC Midday Trend (> -0.10% vs 11:30)",
+        status="PASS" if bc_midday_ok else "FAIL",
+        value=(
+            "Bull Put (Exempt)"
+            if not is_bc
+            else (f"{midday_ret:+.2f}% vs 11:30" if midday_ret is not None else "Pending 11:30 bar")
+        ),
+        detail=(
+            "Applies to Bear Calls only — Bull Puts benefit from afternoon bottoming and bounces."
+            if not is_bc
+            else (
+                "Bear Call midday fade guard disabled in research mode."
+                if not require_bc_midday_trend
+                else (
+                    f"ALREADY FADED PEAK: SPX dropped {midday_ret:+.2f}% since 11:30 CST (≤ {LAST30M_MAX_BC_MIDDAY_FADE_PCT:.2f}%) — avoids selling Bear Calls into an afternoon dip-buy snapback."
+                    if (midday_ret is not None and not bc_midday_ok)
+                    else "Bear Call afternoon trend intact (> -0.10% vs 11:30 CST) — fresh late-day fade edge."
+                )
+            )
+        ),
+    )
+
+    vix_ratio: Optional[float] = sg["vix_ratio"]
+    bc_vol_ok = bool(sg["bc_vol_ok"])
+    g_bc_vol = Last30mGateItem(
+        key="bc_vol_guard",
+        label="BC Vol Term Guard (VIX1D/VIX < 1.05)",
+        status="PASS" if bc_vol_ok else "FAIL",
+        value=(
+            "Bull Put (Exempt)"
+            if not is_bc
+            else (f"{vix_ratio:.2f}x ratio" if vix_ratio is not None else "VIX1D N/A")
+        ),
+        detail=(
+            "Applies to Bear Calls only — Bull Puts monetize elevated put-skew backwardation."
+            if not is_bc
+            else (
+                "Bear Call event backwardation guard disabled in research mode."
+                if not require_bc_vol_guard
+                else (
+                    f"EVENT BACKWARDATION: VIX1D/VIX is {vix_ratio:.2f}x (≥ {LAST30M_MAX_BC_VIX_RATIO:.2f}x) on a green day — elevated macro/squeeze risk, Bear Call stands down."
+                    if (vix_ratio is not None and not bc_vol_ok)
+                    else "Calm 0DTE term structure (VIX1D/VIX < 1.05x) — safe Bear Call vol regime."
+                )
+            )
+        ),
+    )
+    return g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol
 
 # Compact in-memory cache of per-day last-35m slices: (ticker, date_str) -> compact day dict
 _DAY_CACHE: dict[tuple[str, str, float], dict[str, Any]] = {}
@@ -191,7 +468,7 @@ def compute_last30m_settled_pnl(
 
 
 def format_last30m_alert_event(live_res: Last30mLiveResponse) -> AlertEvent:
-    """Build a strict 10-Wide Strategy H AlertEvent (Gmail/Discord/Telegram/SQLite) enforcing the 14:35:00 CST hard cutoff."""
+    """Build a strict 10-Wide Strategy H AlertEvent (Gmail/Discord/Telegram/SQLite) enforcing the 14:33:00 CST hard cutoff."""
     rec = live_res.recommendation
     if rec is None:
         raise ValueError("format_last30m_alert_event requires an actionable recommendation")
@@ -203,6 +480,30 @@ def format_last30m_alert_event(live_res: Last30mLiveResponse) -> AlertEvent:
         )
     if live_res.net_gex == 0.0 or not live_res.active_wall_intact:
         raise ValueError("Last 30 Mins alerts require non-zero GEX alignment and an intact active wall.")
+    if live_res.is_month_end:
+        raise ValueError("Last 30 Mins alerts strictly skip Month-End trading days.")
+    if live_res.rush_15m_pts is not None and live_res.rush_15m_pts > LAST30M_MAX_RUSH_15M_PTS:
+        raise ValueError(
+            f"Last 30 Mins alerts stand down when 15m rush toward short strike ({live_res.rush_15m_pts:+.1f} pts) exceeds +{LAST30M_MAX_RUSH_15M_PTS:.0f} pts."
+        )
+    if live_res.vix_chg_30m is not None and live_res.vix_chg_30m > LAST30M_MAX_VIX_SURGE_30M:
+        raise ValueError(
+            f"Last 30 Mins alerts stand down during 30m VIX surge ({live_res.vix_chg_30m:+.2f} > +{LAST30M_MAX_VIX_SURGE_30M:.2f})."
+        )
+    if rec.right == "C":
+        if live_res.bc_midday_ret_pct is not None and live_res.bc_midday_ret_pct <= LAST30M_MAX_BC_MIDDAY_FADE_PCT:
+            raise ValueError(
+                f"Last 30 Mins Bear Call alerts stand down when SPX faded {live_res.bc_midday_ret_pct:+.2f}% since 11:30 CST (<= {LAST30M_MAX_BC_MIDDAY_FADE_PCT:.2f}%)."
+            )
+        if live_res.vix > 0.0 and live_res.vix1d > 0.0 and (live_res.vix1d / live_res.vix) >= LAST30M_MAX_BC_VIX_RATIO:
+            raise ValueError(
+                f"Last 30 Mins Bear Call alerts stand down under event backwardation (VIX1D/VIX {live_res.vix1d / live_res.vix:.2f}x >= {LAST30M_MAX_BC_VIX_RATIO:.2f}x)."
+            )
+    min_cr_req = _compute_min_limit_credit(rec.wing_width, rec.right)
+    if rec.credit_limit < min_cr_req:
+        raise ValueError(
+            f"Last 30 Mins alerts require Limit Credit >= ${min_cr_req:.2f} (got ${rec.credit_limit:.2f})."
+        )
 
     ts_utc = datetime.fromisoformat(live_res.timestamp.replace("Z", "+00:00"))
     if ts_utc.tzinfo is None:
@@ -211,7 +512,7 @@ def format_last30m_alert_event(live_res: Last30mLiveResponse) -> AlertEvent:
     phase = get_last30m_window_phase(dt_cst)
     if phase != "PRIME":
         raise ValueError(
-            f"Blocked Last 30 Mins alert at {dt_cst.strftime('%H:%M:%S CST')} (phase={phase}; prime 14:30–14:32 CST, hard cutoff 14:35:00 CST)."
+            f"Blocked Last 30 Mins alert at {dt_cst.strftime('%H:%M:%S CST')} (phase={phase}; prime 14:30–14:32 CST, hard cutoff 14:33:00 CST)."
         )
 
     strat_lbl = "BEAR CALL SPREAD" if rec.strategy == "BEAR_CALL_SPREAD" else "BULL PUT SPREAD"
@@ -219,7 +520,7 @@ def format_last30m_alert_event(live_res: Last30mLiveResponse) -> AlertEvent:
     lk_lbl = f"{int(rec.long_strike)}" if float(rec.long_strike).is_integer() else f"{rec.long_strike:.1f}"
     primary_label = f"{sk_lbl}/{lk_lbl}{rec.right} (10-Wide)"
     window_tag = "14:30–14:32 CST"
-    window_detail = "PRIME (14:30–14:32 CST • Hard Cutoff 14:35)"
+    window_detail = "PRIME (14:30–14:32 CST • Hard Cutoff 14:33)"
     title = f"LAST 30 MINS ({window_tag}) • {strat_lbl} {sk_lbl}/{lk_lbl}{rec.right} (10-Wide)"
 
     details: dict[str, str | float | int] = {
@@ -513,6 +814,14 @@ def _load_fallback_snapshot(
             if best_row is not None:
                 _, m_ep, rows = best_row
                 spot, vix, vix1d = tick_by_min[m_ep]
+                mom_15, vix_30, spot_1130 = _read_live_ticks_pre_entry_context(
+                    t_upper,
+                    d_str,
+                    live_ticks_dir,
+                    max_epoch=m_ep + 59,
+                    current_spot=spot,
+                    current_vix=vix,
+                )
                 chain_df = pl.DataFrame(rows)
                 gex = compute_gex_metrics(chain_df, spot, profile_window=1)
                 exp, z_chain = _extract_0dte_chain_dict(chain_df)
@@ -531,6 +840,9 @@ def _load_fallback_snapshot(
                     "expected_move": gex.expected_move,
                     "expiration": exp,
                     "z_chain": z_chain,
+                    "mom_15m": mom_15,
+                    "vix_chg_30m": vix_30,
+                    "spot_1130": spot_1130,
                 }
 
     # 2. Fallback to latest ThetaData 1m cache day
@@ -563,6 +875,9 @@ def _load_fallback_snapshot(
                 "expected_move": snap["em"],
                 "expiration": day_data["min_exp"],
                 "z_chain": snap["z_chain"],
+                "mom_15m": snap.get("mom_15m"),
+                "vix_chg_30m": snap.get("vix_chg_30m"),
+                "spot_1130": day_data.get("spot_1130"),
             }
 
     return None
@@ -584,10 +899,19 @@ def evaluate_last30m_live(
     require_wall_intact: bool = True,
     require_contango: bool = False,
     anchor_to_wall: bool = False,
+    skip_month_end: bool = True,
+    require_rush_guard: bool = True,
+    require_min_credit: bool = True,
+    require_vix_surge_guard: bool = True,
+    require_bc_midday_trend: bool = True,
+    require_bc_vol_guard: bool = True,
+    mom_15m_override: Optional[float] = None,
+    vix_chg_30m_override: Optional[float] = None,
+    spot_1130_override: Optional[float] = None,
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> Last30mLiveResponse:
-    """Evaluate live 14:30 CST GEX Wall-Intact readiness gates and build exact credit spread ticket."""
+    """Evaluate live 14:30 CST GEX Wall-Intact + Pack H-Clean A readiness gates and build exact credit spread ticket."""
     t_upper = ticker.strip().upper() or "SPX"
     entry_mins = _parse_cst_mins(entry_time_cst)
 
@@ -598,6 +922,9 @@ def evaluate_last30m_live(
     net_gex = call_wall = put_wall = gamma_flip = expected_move = 0.0
     expiration = ""
     z_chain: dict[str, dict[float, tuple[float, float, float, float]]] = {"C": {}, "P": {}}
+    eff_mom_15m: Optional[float] = mom_15m_override
+    eff_vix_chg_30m: Optional[float] = vix_chg_30m_override
+    eff_spot_1130: Optional[float] = spot_1130_override
 
     if latest_snapshot is not None and not latest_snapshot.chain.is_empty() and latest_snapshot.spot > 0:
         source = "LIVE_FEED"
@@ -618,6 +945,21 @@ def evaluate_last30m_live(
         gamma_flip = gex.gamma_flip
         expected_move = gex.expected_move
         expiration, z_chain = _extract_0dte_chain_dict(latest_snapshot.chain)
+        if eff_mom_15m is None or eff_vix_chg_30m is None or eff_spot_1130 is None:
+            r_mom, r_vix, r_1130 = _read_live_ticks_pre_entry_context(
+                t_upper,
+                session_date,
+                live_ticks_dir,
+                max_epoch=int(ts_utc.timestamp()),
+                current_spot=spot,
+                current_vix=vix,
+            )
+            if eff_mom_15m is None:
+                eff_mom_15m = r_mom
+            if eff_vix_chg_30m is None:
+                eff_vix_chg_30m = r_vix
+            if eff_spot_1130 is None:
+                eff_spot_1130 = r_1130
     else:
         fb = _load_fallback_snapshot(t_upper, live_ticks_dir, cache_dir, entry_mins=entry_mins)
         if fb is not None:
@@ -635,6 +977,12 @@ def evaluate_last30m_live(
             expected_move = fb["expected_move"]
             expiration = fb["expiration"]
             z_chain = fb["z_chain"]
+            if eff_mom_15m is None:
+                eff_mom_15m = fb.get("mom_15m")
+            if eff_vix_chg_30m is None:
+                eff_vix_chg_30m = fb.get("vix_chg_30m")
+            if eff_spot_1130 is None:
+                eff_spot_1130 = fb.get("spot_1130")
 
     if source == "EMPTY":
         return Last30mLiveResponse(
@@ -664,7 +1012,7 @@ def evaluate_last30m_live(
     dt_cst = ts_utc.astimezone(CENTRAL_TZ)
     cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
     entry_start_secs = entry_mins * 60
-    # Strictly align Live entry window with Historical 14:30:00–14:32:59 CST (and never allow >= 14:35:00 CST)
+    # Strictly align Live entry window with Historical 14:30:00–14:32:59 CST (hard cutoff 14:33:00 CST)
     window_end_secs = min(entry_start_secs + 180, LAST30M_HARD_CUTOFF_SECS)
     if cur_secs < entry_start_secs:
         minutes_to_entry = max(1, math.ceil((entry_start_secs - cur_secs) / 60))
@@ -682,10 +1030,19 @@ def evaluate_last30m_live(
         put_wall=put_wall,
         vix=vix,
         vix1d=vix1d,
+        session_date=session_date,
+        mom_15m_pts=eff_mom_15m,
+        vix_chg_30m=eff_vix_chg_30m,
+        spot_1130=eff_spot_1130 if (dt_cst.hour * 60 + dt_cst.minute) >= LAST30M_MIDDAY_ANCHOR_MINS else None,
         require_gex_alignment=require_gex_alignment,
         require_day_direction=require_day_direction,
         require_wall_intact=require_wall_intact,
         require_contango=require_contango,
+        skip_month_end=skip_month_end,
+        require_rush_guard=require_rush_guard,
+        require_vix_surge_guard=require_vix_surge_guard,
+        require_bc_midday_trend=require_bc_midday_trend,
+        require_bc_vol_guard=require_bc_vol_guard,
     )
     pos_gex = sg["pos_gex"]
     flat_gex = sg["flat_gex"]
@@ -697,7 +1054,7 @@ def evaluate_last30m_live(
     active_wall_dist = sg["active_wall_dist"]
     active_wall_intact = sg["active_wall_intact"]
 
-    # Gate 1: Clock Window (Strict Prime 14:30:00–14:32:59 CST; blocked at 14:33:00+ and hard-locked at 14:35:00+)
+    # Gate 1: Clock Window (Strict Prime 14:30:00–14:32:59 CST; hard-locked at 14:33:00+)
     in_entry_window = entry_start_secs <= cur_secs < window_end_secs
     if in_entry_window:
         g_clock = Last30mGateItem(
@@ -705,7 +1062,7 @@ def evaluate_last30m_live(
             label="Entry Window",
             status="PASS",
             value=f"{dt_cst.strftime('%H:%M:%S CST')} • PRIME",
-            detail="Inside strict 14:30–14:32 CST execution window (hard cutoff 14:35:00 CST).",
+            detail="Inside strict 14:30–14:32 CST execution window (hard cutoff 14:33:00 CST).",
         )
     elif cur_secs < entry_start_secs:
         g_clock = Last30mGateItem(
@@ -713,15 +1070,7 @@ def evaluate_last30m_live(
             label="Entry Window",
             status="WAIT",
             value=f"T-{minutes_to_entry}m ({dt_cst.strftime('%H:%M CST')})",
-            detail="Entry window 14:30–14:32 CST • Hard cutoff 14:35:00 CST • Hold to 15:00 CST cash settlement.",
-        )
-    elif cur_secs < LAST30M_HARD_CUTOFF_SECS:
-        g_clock = Last30mGateItem(
-            key="clock",
-            label="Entry Window",
-            status="FAIL",
-            value=f"{dt_cst.strftime('%H:%M:%S CST')} • CLOSED",
-            detail="Past 14:30–14:32 CST prime window (hard cutoff 14:35:00 CST) — alerts locked for parity with Historical.",
+            detail="Entry window 14:30–14:32 CST • Hard cutoff 14:33:00 CST • Hold to 15:00 CST cash settlement.",
         )
     else:
         g_clock = Last30mGateItem(
@@ -729,7 +1078,7 @@ def evaluate_last30m_live(
             label="Entry Window",
             status="FAIL",
             value=f"{dt_cst.strftime('%H:%M:%S CST')} • LOCKED",
-            detail="Hard cutoff 14:35:00 CST reached — zero alerts allowed after 14:35 CST.",
+            detail="Hard cutoff 14:33:00 CST reached — zero alerts allowed at or after 14:33 CST.",
         )
 
     # Gate 2: Dealer GEX Regime (fail-closed if flat $0 GEX under Strategy H)
@@ -832,10 +1181,12 @@ def evaluate_last30m_live(
             fee_per_leg=fee_per_leg,
         )
 
-    spread_ok = primary_cand is not None
+    min_cr_req = _compute_min_limit_credit(wing_width, bias_right)
+    min_credit_ok = (primary_cand is not None) and ((not require_min_credit) or (primary_cand.credit_limit >= min_cr_req))
+    spread_ok = (primary_cand is not None) and min_credit_ok
     g_spread = Last30mGateItem(
         key="spread",
-        label=f"{int(wing_width)}-Wide {int(delta_min*100)}–{int(delta_max*100)}Δ Credit",
+        label=f"{int(wing_width)}-Wide {int(delta_min*100)}–{int(delta_max*100)}Δ Credit (≥ ${min_cr_req:.2f})",
         status="PASS" if spread_ok else "FAIL",
         value=(
             f"${primary_cand.credit_limit:.2f} Lim / ${primary_cand.credit_natural:.2f} Nat"
@@ -845,18 +1196,37 @@ def evaluate_last30m_live(
         detail=(
             f"{primary_cand.short_strike:.0f}/{primary_cand.long_strike:.0f}{primary_cand.right} "
             f"(Δ {abs(primary_cand.short_delta):.2f}, RoR {primary_cand.return_on_risk_pct:.1f}%)"
-            if primary_cand is not None
-            else f"No liquid {int(wing_width)}-wide {bias_right} spread found in {int(delta_min*100)}–{int(delta_max*100)}Δ band."
+            if (primary_cand is not None and min_credit_ok)
+            else (
+                f"THIN CREDIT: ${primary_cand.credit_limit:.2f} Lim < ${min_cr_req:.2f} floor on {primary_cand.short_strike:.0f}/{primary_cand.long_strike:.0f}{primary_cand.right} — stands down to avoid poor skew."
+                if primary_cand is not None
+                else f"No liquid {int(wing_width)}-wide {bias_right} spread found in {int(delta_min*100)}–{int(delta_max*100)}Δ band."
+            )
         ),
     )
 
-    gates = [g_clock, g_gex, g_day, g_wall, g_vol, g_spread]
-    setup_valid = gex_ok and day_dir_ok and wall_ok and contango_ok and spread_ok
+    g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol = _build_pack_g_plus_gate_items(
+        sg=sg,
+        skip_month_end=skip_month_end,
+        require_rush_guard=require_rush_guard,
+        require_vix_surge_guard=require_vix_surge_guard,
+        require_bc_midday_trend=require_bc_midday_trend,
+        require_bc_vol_guard=require_bc_vol_guard,
+    )
+
+    gates = [g_clock, g_gex, g_day, g_wall, g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol, g_spread]
+    if require_contango:
+        gates.insert(4, g_vol)
+    setup_valid = sg["structural_ok"] and spread_ok
 
     readiness: Last30mReadinessState
     if not setup_valid:
         readiness = "STAND_DOWN"
-        reasons = [g.label for g in (g_gex, g_day, g_wall, g_vol, g_spread) if g.status == "FAIL"]
+        reasons = [
+            g.label
+            for g in (g_gex, g_day, g_wall, g_vol, g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol, g_spread)
+            if g.status == "FAIL"
+        ]
         headline = "STAND DOWN — No Qualified Setup"
         subheadline = f"Blocked by: {', '.join(reasons)}."
     elif in_entry_window:
@@ -864,26 +1234,20 @@ def evaluate_last30m_live(
         strat_label = "BEAR CALL SPREAD" if bias_right == "C" else "BULL PUT SPREAD"
         headline = f"ACTIONABLE — Sell {strat_label}"
         subheadline = (
-            "All Strategy H gates aligned in 14:30–14:32 CST entry window (hard cutoff 14:35:00 CST). Hold to 15:00 CST cash settlement."
+            "All Strategy H + Pack H-Clean A gates aligned in 14:30–14:32 CST entry window (hard cutoff 14:33:00 CST). Hold to 15:00 CST cash settlement."
         )
     elif cur_secs < entry_start_secs:
         readiness = "READY_BEFORE_WINDOW"
         strat_label = "Bear Call Spread" if bias_right == "C" else "Bull Put Spread"
         headline = f"ARMED FOR 14:30–14:32 CST — {strat_label}"
         subheadline = (
-            f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor {wall_lbl} ({active_wall_level:.1f}) for 14:30–14:32 CST entry (hard cutoff 14:35:00 CST)."
+            f"All structural + Pack H-Clean A gates currently PASS (T-{minutes_to_entry}m). Monitor {wall_lbl} ({active_wall_level:.1f}) for 14:30–14:32 CST entry (hard cutoff 14:33:00 CST)."
         )
     else:
         readiness = "POST_WINDOW"
-        headline = (
-            "POST-CUTOFF (14:35 CST) — Alerts Locked"
-            if cur_secs >= LAST30M_HARD_CUTOFF_SECS
-            else "POST-WINDOW (14:30–14:32 CST Closed) — Alerts Locked"
-        )
+        headline = "POST-CUTOFF (14:33 CST) — Alerts Locked"
         subheadline = (
-            f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is at or past the 14:35:00 CST hard cutoff — no alerts will trigger."
-            if cur_secs >= LAST30M_HARD_CUTOFF_SECS
-            else f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is past the 14:30–14:32 CST entry window (hard cutoff 14:35:00 CST) — no alerts will trigger."
+            f"Snapshot at {dt_cst.strftime('%H:%M:%S CST')} is at or past the 14:33:00 CST hard cutoff — no alerts will trigger."
         )
 
     return Last30mLiveResponse(
@@ -914,6 +1278,11 @@ def evaluate_last30m_live(
         active_wall_distance_pts=active_wall_dist,
         active_wall_intact=active_wall_intact,
         bias_strategy=bias_strategy,
+        is_month_end=bool(sg["is_month_end"]),
+        rush_15m_pts=sg["rush_15m_pts"],
+        vix_chg_30m=sg["vix_chg_30m"],
+        bc_midday_ret_pct=sg["bc_midday_ret_pct"],
+        vix_ratio=sg["vix_ratio"],
         gates=gates,
         recommendation=primary_cand,
         alt_width_recommendation=alt_cand,
@@ -993,6 +1362,21 @@ def _load_cached_day_last35m(
     max_chain_ep = max(all_chain_by_ep.keys())
     has_close_aligned = any((int(r["bar_epoch"]) + 60) in all_chain_by_ep for r in raw_bars[-40:])
 
+    # Pre-compute causal 15m spot momentum and 30m VIX change across all session bars
+    bars_for_lookback: list[tuple[int, int, float, float]] = []
+    for r in raw_bars:
+        ep = int(r["bar_epoch"])
+        slice_ep = (ep + 60) if has_close_aligned else ep
+        vix_v = (
+            vix_by_ep.get(slice_ep, (round(float(r["vix"]), 2), 0.0))[0]
+            if has_close_aligned
+            else round(float(r["vix"]), 2)
+        )
+        dt_c = datetime.fromtimestamp(slice_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+        bars_for_lookback.append((slice_ep, dt_c.hour * 60 + dt_c.minute, float(r["close"]), vix_v))
+    mom_15_by_ep, vix_30_by_ep = _compute_causal_bar_lookbacks(bars_for_lookback)
+    spot_1130 = _extract_causal_spot_1130(bars_for_lookback)
+
     last_chain_ep = -1
     snaps: list[dict[str, Any]] = []
     for r in raw_bars:
@@ -1034,6 +1418,8 @@ def _load_cached_day_last35m(
                 "pw": pw,
                 "gf": gf,
                 "em": em,
+                "mom_15m": mom_15_by_ep.get(slice_ep),
+                "vix_chg_30m": vix_30_by_ep.get(slice_ep),
                 "z_chain": zero_dte_by_ep[c_ep],
             }
         )
@@ -1048,6 +1434,7 @@ def _load_cached_day_last35m(
     result = {
         "date": date_str,
         "day_open": round(day_open, 2),
+        "spot_1130": spot_1130,
         "min_exp": min_exp,
         "settle_spot": round(float(raw_bars[-1]["close"]), 2),
         "snaps": snaps,
@@ -1137,6 +1524,12 @@ def run_last30m_backtest(
             require_wall_intact=req.require_wall_intact,
             require_contango=req.require_contango,
             anchor_to_wall=req.anchor_to_wall,
+            skip_month_end=req.skip_month_end,
+            require_rush_guard=req.require_rush_guard,
+            require_min_credit=req.require_min_credit,
+            require_vix_surge_guard=req.require_vix_surge_guard,
+            require_bc_midday_trend=req.require_bc_midday_trend,
+            require_bc_vol_guard=req.require_bc_vol_guard,
             summary=empty_summary,
         )
 
@@ -1151,11 +1544,12 @@ def run_last30m_backtest(
 
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
     index_dir = cache_dir / ".last30m_index_v1"
-    bundle_path = index_dir / f"_bundle_{t_upper}_v1.pkl"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v3.pkl"
 
-    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s after restart)
+    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s; also caches None for half-days so bundle isn't rewritten)
     bundle_dirty = False
     missing_dates: list[str] = []
+    skipped_half_days: set[str] = set()
     mtimes_by_date: dict[str, tuple[float, int, int]] = {}
     for d_str in target_dates:
         day_dir = cache_dir / f"{t_upper}_{d_str}_1m"
@@ -1172,9 +1566,10 @@ def run_last30m_backtest(
     if missing_dates and bundle_path.exists():
         try:
             b_data = pickle.loads(bundle_path.read_bytes())
-            if isinstance(b_data, dict) and b_data.get("v") == 1:
-                b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
+            if isinstance(b_data, dict) and b_data.get("v") == 3:
+                b_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = b_data.get("days") or {}
                 hydrated: dict[tuple[str, str, float], dict[str, Any]] = {}
+                matched_count = 0
                 for ds in missing_dates:
                     entry = b_days.get(ds)
                     if entry is None:
@@ -1182,11 +1577,15 @@ def run_last30m_backtest(
                     b_bp_ns, b_cp_ns, payload = entry
                     cp_mt, bp_ns, cp_ns = mtimes_by_date[ds]
                     if b_bp_ns == bp_ns and b_cp_ns == cp_ns:
-                        hydrated[(t_upper, ds, cp_mt)] = payload
+                        matched_count += 1
+                        if payload is not None:
+                            hydrated[(t_upper, ds, cp_mt)] = payload
+                        else:
+                            skipped_half_days.add(ds)
                 if hydrated:
                     with _DAY_CACHE_LOCK:
                         _DAY_CACHE.update(hydrated)
-                if len(hydrated) < len(missing_dates):
+                if matched_count < len(missing_dates):
                     bundle_dirty = True
             else:
                 bundle_dirty = True
@@ -1195,31 +1594,33 @@ def run_last30m_backtest(
     elif missing_dates and not bundle_path.exists():
         bundle_dirty = True
 
-    def _load_one(d_str: str) -> Optional[dict[str, Any]]:
-        return _load_cached_day_last35m(t_upper, d_str, cache_dir)
+    def _load_one(d_str: str) -> tuple[str, Optional[dict[str, Any]]]:
+        if d_str in skipped_half_days:
+            return d_str, None
+        return d_str, _load_cached_day_last35m(t_upper, d_str, cache_dir)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        loaded_days = [d for d in pool.map(_load_one, target_dates) if d is not None]
+        loaded_pairs = list(pool.map(_load_one, target_dates))
+    loaded_days = [d for _, d in loaded_pairs if d is not None]
 
     # Atomically persist/refresh 1-file binary bundle when new or modified days were built
-    if bundle_dirty and loaded_days:
+    if bundle_dirty and loaded_pairs:
         try:
-            existing_days: dict[str, tuple[int, int, dict[str, Any]]] = {}
+            existing_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = {}
             if bundle_path.exists():
                 try:
                     prev = pickle.loads(bundle_path.read_bytes())
-                    if isinstance(prev, dict) and prev.get("v") == 1 and isinstance(prev.get("days"), dict):
+                    if isinstance(prev, dict) and prev.get("v") == 3 and isinstance(prev.get("days"), dict):
                         existing_days.update(prev["days"])
                 except Exception:
                     pass
-            for d_obj in loaded_days:
-                ds = str(d_obj.get("date") or "")
+            for ds, d_obj in loaded_pairs:
                 if ds in mtimes_by_date:
                     _, bp_ns, cp_ns = mtimes_by_date[ds]
                     existing_days[ds] = (bp_ns, cp_ns, d_obj)
             index_dir.mkdir(parents=True, exist_ok=True)
             tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 1, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.write_bytes(pickle.dumps({"v": 3, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
             tmp_b.replace(bundle_path)
         except Exception:
             pass
@@ -1250,7 +1651,7 @@ def run_last30m_backtest(
         _ = monthly_map[mo_key]
 
         matched: Optional[tuple[dict[str, Any], Last30mSpreadCandidate]] = None
-        # Hard cutoff 14:35:00 CST (875m): entries strictly inside [entry_mins, min(entry_mins+2, 874)] -> 14:30–14:32 for 14:30
+        # Hard cutoff 14:33:00 CST (873m): entries strictly inside [entry_mins, min(entry_mins+2, 872)] -> 14:30–14:32 for 14:30
         hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60
         max_entry_min = min(entry_mins + 2, hard_cutoff_mins - 1)
         for s in d["snaps"]:
@@ -1265,10 +1666,19 @@ def run_last30m_backtest(
                 put_wall=s["pw"],
                 vix=s["vix"],
                 vix1d=s["vix1d"],
+                session_date=dt_str,
+                mom_15m_pts=s.get("mom_15m"),
+                vix_chg_30m=s.get("vix_chg_30m"),
+                spot_1130=d.get("spot_1130"),
                 require_gex_alignment=req.require_gex_alignment,
                 require_day_direction=req.require_day_direction,
                 require_wall_intact=req.require_wall_intact,
                 require_contango=req.require_contango,
+                skip_month_end=req.skip_month_end,
+                require_rush_guard=req.require_rush_guard,
+                require_vix_surge_guard=req.require_vix_surge_guard,
+                require_bc_midday_trend=req.require_bc_midday_trend,
+                require_bc_vol_guard=req.require_bc_vol_guard,
             )
             if not sg["structural_ok"]:
                 continue
@@ -1286,7 +1696,8 @@ def run_last30m_backtest(
                 anchor_to_wall=req.anchor_to_wall,
                 fee_per_leg=req.fee_per_leg,
             )
-            if cand is not None:
+            min_cr_req = _compute_min_limit_credit(req.wing_width, sg["bias_right"])
+            if cand is not None and ((not req.require_min_credit) or (cand.credit_limit >= min_cr_req)):
                 matched = (s, cand)
                 break
 
@@ -1455,6 +1866,12 @@ def run_last30m_backtest(
         require_wall_intact=req.require_wall_intact,
         require_contango=req.require_contango,
         anchor_to_wall=req.anchor_to_wall,
+        skip_month_end=req.skip_month_end,
+        require_rush_guard=req.require_rush_guard,
+        require_min_credit=req.require_min_credit,
+        require_vix_surge_guard=req.require_vix_surge_guard,
+        require_bc_midday_trend=req.require_bc_midday_trend,
+        require_bc_vol_guard=req.require_bc_vol_guard,
         summary=summary,
         quarterly=quarterly,
         monthly=monthly,
@@ -1529,7 +1946,7 @@ def simulate_last30m_day(
     available = list_last30m_simulation_dates(t_upper, live_ticks_dir, cache_dir)
     start_mins = _parse_cst_mins(req.start_time_cst)
     entry_mins = _parse_cst_mins(req.entry_time_cst)
-    hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60  # 14:35 CST hard cutoff
+    hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60  # 14:33 CST hard cutoff
     end_entry_mins = min(entry_mins + 2, hard_cutoff_mins - 1)
     window_end_str = f"{end_entry_mins // 60:02d}:{end_entry_mins % 60:02d}"
     fees = round(2.0 * req.fee_per_leg, 2)
@@ -1539,6 +1956,7 @@ def simulate_last30m_day(
     min_exp = target_date
     day_open = 0.0
     settle_spot = 0.0
+    session_spot_1130: Optional[float] = None
     minute_records: list[dict[str, Any]] = []
 
     # 1. Prefer ThetaData 1m Parquet cache
@@ -1600,6 +2018,20 @@ def simulate_last30m_day(
                         len(probe) >= 5
                         and sum(1 for r in probe if (int(r["bar_epoch"]) + 60) in all_by_ep) >= max(3, len(probe) // 2)
                     )
+                    bars_for_lb: list[tuple[int, int, float, float]] = []
+                    for r in raw_bars:
+                        ep = int(r["bar_epoch"])
+                        s_ep = (ep + 60) if has_close_aligned else ep
+                        vv = (
+                            vix_by_ep.get(s_ep, (round(float(r["vix"]), 2), 0.0))[0]
+                            if has_close_aligned
+                            else round(float(r["vix"]), 2)
+                        )
+                        dc = datetime.fromtimestamp(s_ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                        bars_for_lb.append((s_ep, dc.hour * 60 + dc.minute, float(r["close"]), vv))
+                    mom_15_by_ep, vix_30_by_ep = _compute_causal_bar_lookbacks(bars_for_lb)
+                    session_spot_1130 = _extract_causal_spot_1130(bars_for_lb)
+
                     last_c_ep = -1
                     for r in raw_bars:
                         ep = int(r["bar_epoch"])
@@ -1636,6 +2068,8 @@ def simulate_last30m_day(
                                 "pw": pw,
                                 "gf": gf,
                                 "em": em,
+                                "mom_15m": mom_15_by_ep.get(slice_ep),
+                                "vix_chg_30m": vix_30_by_ep.get(slice_ep),
                                 "z_chain": z0_by_ep[c_ep],
                             }
                         )
@@ -1679,6 +2113,14 @@ def simulate_last30m_day(
                     except (KeyError, ValueError, TypeError, json.JSONDecodeError):
                         continue
             raw_mins.sort(key=lambda x: x[0])
+            tick_lb_rows: list[tuple[int, int, float, float]] = []
+            for ep_k in sorted(tick_by_min.keys()):
+                sp_k, vx_k, _ = tick_by_min[ep_k]
+                dc = datetime.fromtimestamp(ep_k, tz=timezone.utc).astimezone(CENTRAL_TZ)
+                tick_lb_rows.append((ep_k, dc.hour * 60 + dc.minute, sp_k, vx_k))
+            rec_mom_15_by_ep, rec_vix_30_by_ep = _compute_causal_bar_lookbacks(tick_lb_rows)
+            session_spot_1130 = _extract_causal_spot_1130(tick_lb_rows)
+
             for m_ep, rows in raw_mins:
                 if m_ep in seen_ep:
                     continue
@@ -1706,6 +2148,8 @@ def simulate_last30m_day(
                         "pw": gex.put_wall,
                         "gf": gex.gamma_flip,
                         "em": gex.expected_move,
+                        "mom_15m": rec_mom_15_by_ep.get(m_ep),
+                        "vix_chg_30m": rec_vix_30_by_ep.get(m_ep),
                         "z_chain": z_ch,
                     }
                 )
@@ -1755,10 +2199,19 @@ def simulate_last30m_day(
             put_wall=pw,
             vix=vix_v,
             vix1d=vix1d_v,
+            session_date=target_date,
+            mom_15m_pts=rec.get("mom_15m"),
+            vix_chg_30m=rec.get("vix_chg_30m"),
+            spot_1130=(session_spot_1130 if cur_mins >= LAST30M_MIDDAY_ANCHOR_MINS else None),
             require_gex_alignment=req.require_gex_alignment,
             require_day_direction=req.require_day_direction,
             require_wall_intact=req.require_wall_intact,
             require_contango=req.require_contango,
+            skip_month_end=req.skip_month_end,
+            require_rush_guard=req.require_rush_guard,
+            require_vix_surge_guard=req.require_vix_surge_guard,
+            require_bc_midday_trend=req.require_bc_midday_trend,
+            require_bc_vol_guard=req.require_bc_vol_guard,
         )
         pos_gex = sg["pos_gex"]
         flat_gex = sg["flat_gex"]
@@ -1778,7 +2231,7 @@ def simulate_last30m_day(
                 label="Entry Window",
                 status="PASS",
                 value=rec["time_cst"],
-                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST execution window (hard cutoff 14:35 CST).",
+                detail=f"Inside {req.entry_time_cst}–{window_end_str} CST execution window (hard cutoff 14:33 CST).",
             )
         elif cur_mins < entry_mins:
             g_clock = Last30mGateItem(
@@ -1786,7 +2239,7 @@ def simulate_last30m_day(
                 label="Entry Window",
                 status="WAIT",
                 value=f"T-{minutes_to_entry}m ({rec['time_cst']})",
-                detail=f"Target entry opens at {req.entry_time_cst} CST (hard cutoff 14:35 CST; hold to 15:00 CST settlement).",
+                detail=f"Target entry opens at {req.entry_time_cst} CST (hard cutoff 14:33 CST; hold to 15:00 CST settlement).",
             )
         else:
             g_clock = Last30mGateItem(
@@ -1797,7 +2250,7 @@ def simulate_last30m_day(
                 detail=(
                     f"Entered at {entry_time_actual} — monitoring position into 15:00 CST settlement."
                     if active_ticket is not None
-                    else f"Past {window_end_str} CST prime entry window (hard cutoff 14:35 CST) — no entry taken today."
+                    else f"Past {window_end_str} CST prime entry window (hard cutoff 14:33 CST) — no entry taken today."
                 ),
             )
 
@@ -1899,11 +2352,17 @@ def simulate_last30m_day(
 
         shown_cand = active_ticket if active_ticket is not None else live_cand
         shown_alt = active_alt if active_ticket is not None else live_alt
-        spread_ok = shown_cand is not None
+        min_cr_req = _compute_min_limit_credit(req.wing_width, bias_right)
+        shown_min_cr_req = _compute_min_limit_credit(
+            req.wing_width, shown_cand.right if shown_cand is not None else bias_right
+        )
+        live_min_cr_ok = (live_cand is not None) and ((not req.require_min_credit) or (live_cand.credit_limit >= min_cr_req))
+        shown_min_cr_ok = (shown_cand is not None) and ((not req.require_min_credit) or (shown_cand.credit_limit >= shown_min_cr_req))
+        spread_ok = (shown_cand is not None) and shown_min_cr_ok
 
         g_spread = Last30mGateItem(
             key="spread",
-            label=f"{int(req.wing_width)}-Wide {int(req.delta_min*100)}–{int(req.delta_max*100)}Δ Credit",
+            label=f"{int(req.wing_width)}-Wide {int(req.delta_min*100)}–{int(req.delta_max*100)}Δ Credit (≥ ${shown_min_cr_req:.2f})",
             status="PASS" if spread_ok else "FAIL",
             value=(
                 f"${shown_cand.credit_limit:.2f} Lim / ${shown_cand.credit_natural:.2f} Nat"
@@ -1913,13 +2372,28 @@ def simulate_last30m_day(
             detail=(
                 f"{shown_cand.short_strike:.0f}/{shown_cand.long_strike:.0f}{shown_cand.right} "
                 f"(Δ {abs(shown_cand.short_delta):.2f}, RoR {shown_cand.return_on_risk_pct:.1f}%)"
-                if shown_cand is not None
-                else f"No liquid {int(req.wing_width)}-wide {bias_right} spread found in {int(req.delta_min*100)}–{int(req.delta_max*100)}Δ band."
+                if (shown_cand is not None and shown_min_cr_ok)
+                else (
+                    f"THIN CREDIT: ${shown_cand.credit_limit:.2f} Lim < ${shown_min_cr_req:.2f} floor on {shown_cand.short_strike:.0f}/{shown_cand.long_strike:.0f}{shown_cand.right} — stands down."
+                    if shown_cand is not None
+                    else f"No liquid {int(req.wing_width)}-wide {bias_right} spread found in {int(req.delta_min*100)}–{int(req.delta_max*100)}Δ band."
+                )
             ),
         )
 
-        gates = [g_clock, g_gex, g_day, g_wall, g_vol, g_spread]
-        setup_valid = sg["structural_ok"] and (live_cand is not None)
+        g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol = _build_pack_g_plus_gate_items(
+            sg=sg,
+            skip_month_end=req.skip_month_end,
+            require_rush_guard=req.require_rush_guard,
+            require_vix_surge_guard=req.require_vix_surge_guard,
+            require_bc_midday_trend=req.require_bc_midday_trend,
+            require_bc_vol_guard=req.require_bc_vol_guard,
+        )
+
+        gates = [g_clock, g_gex, g_day, g_wall, g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol, g_spread]
+        if req.require_contango:
+            gates.insert(4, g_vol)
+        setup_valid = sg["structural_ok"] and live_min_cr_ok
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
         if active_ticket is None and in_window and setup_valid and live_cand is not None:
@@ -1953,7 +2427,11 @@ def simulate_last30m_day(
                 subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Short Strike {active_ticket.short_strike:.0f}{active_ticket.right}."
         elif not setup_valid:
             readiness = "STAND_DOWN"
-            reasons = [g.label for g in (g_day, g_wall, g_vol, g_spread) if g.status == "FAIL"]
+            reasons = [
+                g.label
+                for g in (g_gex, g_day, g_wall, g_vol, g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol, g_spread)
+                if g.status == "FAIL"
+            ]
             headline = "STAND DOWN — No Qualified Setup"
             subheadline = f"Blocked by: {', '.join(reasons)}."
         elif cur_mins < entry_mins:
@@ -2046,6 +2524,11 @@ def simulate_last30m_day(
                 active_wall_distance_pts=active_wall_dist,
                 active_wall_intact=active_wall_intact,
                 bias_strategy=bias_strategy,
+                is_month_end=bool(sg["is_month_end"]),
+                rush_15m_pts=sg["rush_15m_pts"],
+                vix_chg_30m=sg["vix_chg_30m"],
+                bc_midday_ret_pct=sg["bc_midday_ret_pct"],
+                vix_ratio=sg["vix_ratio"],
                 gates=gates,
                 recommendation=shown_cand,
                 alt_width_recommendation=shown_alt,
@@ -2068,6 +2551,12 @@ def simulate_last30m_day(
         require_wall_intact=req.require_wall_intact,
         require_contango=req.require_contango,
         anchor_to_wall=req.anchor_to_wall,
+        skip_month_end=req.skip_month_end,
+        require_rush_guard=req.require_rush_guard,
+        require_min_credit=req.require_min_credit,
+        require_vix_surge_guard=req.require_vix_surge_guard,
+        require_bc_midday_trend=req.require_bc_midday_trend,
+        require_bc_vol_guard=req.require_bc_vol_guard,
         day_open=day_open,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,
