@@ -181,6 +181,7 @@ describe("LiveMiddayButterflyPage", () => {
     const banner = screen.getByLabelText("Locked Live Midday Butterfly playbook criteria");
     expect(within(banner).getByText(/Strict Playbook Criteria Locked/i)).toBeInTheDocument();
     expect(within(banner).getByText(/20-Wide Only/i)).toBeInTheDocument();
+    expect(within(banner).getByText(/Pack M3/i)).toBeInTheDocument();
     expect(within(banner).getByText(/12:00–12:15 CST/i)).toBeInTheDocument();
     expect(within(banner).getByText(/Hard Cutoff 12:15:00 CST/i)).toBeInTheDocument();
 

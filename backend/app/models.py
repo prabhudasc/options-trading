@@ -869,10 +869,18 @@ class MiddayButterflyLiveResponse(BaseModel):
     is_pos_gex: bool
     is_contango: bool
     is_wednesday: bool = False
+    is_thursday: bool = False
     is_month_end: bool = False
+    call_wall_0dte: Optional[float] = None
+    put_wall_0dte: Optional[float] = None
+    net_gex_0dte: Optional[float] = None
+    is_inside_0dte_walls: bool = True
+    wing_smile_iv_pts: Optional[float] = None
+    is_steep_wing_smile: bool = False
     morning_range_pct: Optional[float] = None
     pos_in_morning_range: Optional[float] = None
     is_extended_hod_rally: bool = False
+    is_low_vix_hod_creep: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -889,8 +897,12 @@ class MiddayButterflyBacktestRequest(BaseModel):
     require_pos_gex: bool = True
     require_contango: bool = True
     skip_wednesday: bool = True
+    skip_thursday: bool = True
     skip_month_end: bool = True
     skip_extended_hod_rally: bool = True
+    require_inside_0dte_walls: bool = True
+    skip_steep_wing_smile: bool = True
+    skip_low_vix_hod_creep: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -917,6 +929,9 @@ class MiddayButterflyTradeRecord(BaseModel):
     cumulative_limit_pnl: float
     is_win: bool
     max_loss: bool
+    call_wall_0dte: Optional[float] = None
+    put_wall_0dte: Optional[float] = None
+    wing_smile_iv_pts: Optional[float] = None
 
 
 class MiddayButterflyBacktestSummary(BaseModel):
@@ -952,8 +967,12 @@ class MiddayButterflyBacktestResponse(BaseModel):
     require_pos_gex: bool
     require_contango: bool
     skip_wednesday: bool = True
+    skip_thursday: bool = True
     skip_month_end: bool = True
     skip_extended_hod_rally: bool = True
+    require_inside_0dte_walls: bool = True
+    skip_steep_wing_smile: bool = True
+    skip_low_vix_hod_creep: bool = True
     summary: MiddayButterflyBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -970,8 +989,12 @@ class MiddayButterflySimRequest(BaseModel):
     require_pos_gex: bool = True
     require_contango: bool = True
     skip_wednesday: bool = True
+    skip_thursday: bool = True
     skip_month_end: bool = True
     skip_extended_hod_rally: bool = True
+    require_inside_0dte_walls: bool = True
+    skip_steep_wing_smile: bool = True
+    skip_low_vix_hod_creep: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 
@@ -1012,10 +1035,18 @@ class MiddayButterflySimFrame(BaseModel):
     is_pos_gex: bool
     is_contango: bool
     is_wednesday: bool = False
+    is_thursday: bool = False
     is_month_end: bool = False
+    call_wall_0dte: Optional[float] = None
+    put_wall_0dte: Optional[float] = None
+    net_gex_0dte: Optional[float] = None
+    is_inside_0dte_walls: bool = True
+    wing_smile_iv_pts: Optional[float] = None
+    is_steep_wing_smile: bool = False
     morning_range_pct: Optional[float] = None
     pos_in_morning_range: Optional[float] = None
     is_extended_hod_rally: bool = False
+    is_low_vix_hod_creep: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -1033,8 +1064,12 @@ class MiddayButterflySimResponse(BaseModel):
     require_pos_gex: bool
     require_contango: bool
     skip_wednesday: bool = True
+    skip_thursday: bool = True
     skip_month_end: bool = True
     skip_extended_hod_rally: bool = True
+    require_inside_0dte_walls: bool = True
+    skip_steep_wing_smile: bool = True
+    skip_low_vix_hod_creep: bool = True
     total_frames: int
     entry_frame_index: Optional[int] = None
     triggered: bool = False

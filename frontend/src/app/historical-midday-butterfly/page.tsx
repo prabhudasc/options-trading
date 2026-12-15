@@ -76,8 +76,12 @@ export default function HistoricalMiddayButterflyPage() {
             require_pos_gex: activeConfig.requirePosGex,
             require_contango: activeConfig.requireContango,
             skip_wednesday: activeConfig.skipWednesday,
+            skip_thursday: activeConfig.skipThursday,
             skip_month_end: activeConfig.skipMonthEnd,
             skip_extended_hod_rally: activeConfig.skipExtendedHodRally,
+            require_inside_0dte_walls: activeConfig.requireInside0dteWalls,
+            skip_steep_wing_smile: activeConfig.skipSteepWingSmile,
+            skip_low_vix_hod_creep: activeConfig.skipLowVixHodCreep,
           }),
         });
         if (!res.ok) {
@@ -206,7 +210,9 @@ export default function HistoricalMiddayButterflyPage() {
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Gates:</span>{" "}
-                <strong className="text-emerald-300">POS_GEX (≥ +$1.0B) + Contango + Pack B (No Wed / Month-End / Ext-HOD)</strong>
+                <strong className="text-emerald-300">
+                  POS_GEX (≥ +$1.0B) + Contango + Pack M3 (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD)
+                </strong>
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Entry:</span>{" "}
@@ -561,6 +567,8 @@ export default function HistoricalMiddayButterflyPage() {
                       <th className="px-2 py-2 text-right">Lim Cr</th>
                       <th className="px-2 py-2 text-right">Nat Cr</th>
                       <th className="px-2 py-2 text-right">Max Risk</th>
+                      <th className="px-2 py-2 text-right">0DTE Walls</th>
+                      <th className="px-2 py-2 text-right">Smile</th>
                       <th className="px-2 py-2 text-right">Spot Price</th>
                       <th className="px-2 py-2 text-right">Settle</th>
                       <th className="px-2 py-2 text-right">Move</th>
@@ -572,7 +580,7 @@ export default function HistoricalMiddayButterflyPage() {
                   <tbody className="divide-y divide-slate-800/60">
                     {visibleTrades.length === 0 ? (
                       <tr>
-                        <td colSpan={12} className="px-4 py-6 text-center text-slate-500">
+                        <td colSpan={14} className="px-4 py-6 text-center text-slate-500">
                           No trades match this filter.
                         </td>
                       </tr>
@@ -597,6 +605,22 @@ export default function HistoricalMiddayButterflyPage() {
                           </td>
                           <td className="px-2 py-2 text-right text-slate-400">
                             ${t.max_risk_contract.toFixed(0)}
+                          </td>
+                          <td className="px-2 py-2 text-right text-slate-400">
+                            {t.put_wall_0dte != null && t.call_wall_0dte != null
+                              ? `${fmtStrike(t.put_wall_0dte)}–${fmtStrike(t.call_wall_0dte)}`
+                              : "—"}
+                          </td>
+                          <td
+                            className={`px-2 py-2 text-right ${
+                              t.wing_smile_iv_pts != null && t.wing_smile_iv_pts > 2.0
+                                ? "text-rose-300"
+                                : "text-slate-300"
+                            }`}
+                          >
+                            {t.wing_smile_iv_pts != null
+                              ? `${t.wing_smile_iv_pts >= 0 ? "+" : ""}${t.wing_smile_iv_pts.toFixed(2)}v`
+                              : "—"}
                           </td>
                           <td className="px-2 py-2 text-right text-slate-200">
                             {t.spot_entry.toFixed(2)}

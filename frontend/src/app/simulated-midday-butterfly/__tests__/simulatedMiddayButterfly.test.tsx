@@ -263,6 +263,13 @@ describe("SimulatedMiddayButterflyPage", () => {
       start_time_cst: "11:30",
       require_pos_gex: true,
       require_contango: true,
+      skip_wednesday: true,
+      skip_thursday: true,
+      skip_month_end: true,
+      skip_extended_hod_rally: true,
+      require_inside_0dte_walls: true,
+      skip_steep_wing_smile: true,
+      skip_low_vix_hod_creep: true,
     });
 
     // Exact 4-Leg Ticket populated

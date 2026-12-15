@@ -268,7 +268,9 @@ export default function LiveMiddayButterflyPage() {
           </span>
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
             <span className="text-slate-400">Gates:</span>{" "}
-            <strong className="text-emerald-300">POS_GEX + Contango + Pack B (No Wed / ME / Ext-HOD)</strong>
+            <strong className="text-emerald-300">
+              POS_GEX + Contango + Pack M3 (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD)
+            </strong>
           </span>
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
             <span className="text-slate-400">Entry:</span>{" "}
@@ -538,7 +540,7 @@ export default function LiveMiddayButterflyPage() {
               <div className="flex items-start gap-2 rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-400" />
                 <span>
-                  <strong>Preview Only (Stand Down):</strong> Positive GEX / Contango gate failed. Iron Butterflies lose heavily in Negative Gamma — no alert will trigger unless both gates pass before the 12:15:00 CST hard cutoff.
+                  <strong>Preview Only (Stand Down):</strong> One or more Pack M3 structural gates failed (POS_GEX, 0DTE Pin Corridor, Contango, Wing Smile ≤ +2.0v, Calendar, or HOD Creep) — no alert will trigger unless all gates pass before the 12:15:00 CST hard cutoff.
                 </span>
               </div>
             )}

@@ -50,6 +50,9 @@ BUTTERFLY_STRICT_ENTRY_TIME_CST = "12:00"
 BUTTERFLY_MIN_POS_GEX = 1_000_000_000.0           # +$1.0B minimum dealer gamma pin buffer (avoids $0–$1B knife-edge flips)
 BUTTERFLY_EXTENDED_HOD_MIN_POS = 0.85             # Top 15% of 08:30–entry morning high-low range
 BUTTERFLY_EXTENDED_HOD_MIN_RANGE_PCT = 0.70       # Morning high-low expansion > 0.70% of session open
+BUTTERFLY_MAX_WING_SMILE_IV_PTS = 2.0             # Pack M3: max (Wing IV - ATM Body IV) in vol pts (blocks fat-tail kurtosis pricing)
+BUTTERFLY_LOW_VIX_HOD_MAX_VIX = 14.0              # Pack M3: low-vol ceiling where thin credits lose HOD cushion
+BUTTERFLY_LOW_VIX_HOD_MIN_POS = 0.75              # Pack M3: top 25% of morning range under low VIX (<14)
 BUTTERFLY_WINDOW_START_SECS = 12 * 3600           # 12:00:00 CST inclusive
 BUTTERFLY_HARD_CUTOFF_SECS = 12 * 3600 + 15 * 60  # 12:15:00 CST exclusive -> 12:00:00–12:14:59 CST
 BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash settlement
@@ -66,6 +69,92 @@ def is_wednesday_date(trade_date_iso: str) -> bool:
         return date.fromisoformat(trade_date_iso.strip()[:10]).weekday() == 2
     except ValueError:
         return False
+
+
+def is_thursday_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso (YYYY-MM-DD) falls on a Thursday."""
+    try:
+        return date.fromisoformat(trade_date_iso.strip()[:10]).weekday() == 3
+    except ValueError:
+        return False
+
+
+def _norm_iv_pct(v: Any) -> float:
+    """Normalize an option IV reading to positive volatility percentage points (e.g. 0.165 -> 16.5)."""
+    if v is None:
+        return 0.0
+    try:
+        vf = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(vf) or vf <= 0.0:
+        return 0.0
+    return vf if vf > 3.0 else vf * 100.0
+
+
+def _extract_0dte_metrics_from_df(
+    chain_df: pl.DataFrame,
+    spot: float,
+) -> tuple[float, Optional[float], Optional[float], dict[str, dict[float, float]]]:
+    """Extract same-day 0DTE (net_gex_0dte, call_wall_0dte, put_wall_0dte, z_iv) identically to Parquet cache."""
+    empty_iv: dict[str, dict[float, float]] = {"C": {}, "P": {}}
+    if chain_df.is_empty() or spot <= 0.0:
+        return 0.0, None, None, empty_iv
+    min_exp = str(chain_df.select(pl.col("expiration").min()).item())
+    zero_df = chain_df.filter(pl.col("expiration") == min_exp)
+    if zero_df.is_empty():
+        return 0.0, None, None, empty_iv
+
+    has_iv = "iv" in zero_df.columns
+    cols = ["strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"] + (["iv"] if has_iv else [])
+    z0_tuples: list[tuple[float, str, float, float, float, float, float, float]] = []
+    z_iv: dict[str, dict[float, float]] = {"C": {}, "P": {}}
+
+    for row in zero_df.select(cols).iter_rows():
+        if has_iv:
+            k, r_raw, b, a, m, dl, gm, oi, iv_v = row
+        else:
+            k, r_raw, b, a, m, dl, gm, oi = row
+            iv_v = None
+        r = str(r_raw).upper()[:1]
+        if r not in ("C", "P"):
+            continue
+        kf = round(float(k), 2)
+        bf = float(b) if (b is not None and math.isfinite(b)) else 0.0
+        af = float(a) if (a is not None and math.isfinite(a)) else 0.0
+        mf = float(m) if (m is not None and math.isfinite(m) and m > 0.0) else 0.5 * (bf + af)
+        dlf = float(dl) if (dl is not None and math.isfinite(dl)) else 0.0
+        gmf = float(gm) if (gm is not None and math.isfinite(gm)) else 0.0
+        oif = float(oi) if (oi is not None and math.isfinite(oi)) else 0.0
+        z0_tuples.append((kf, r, bf, af, mf, dlf, gmf, oif))
+        if has_iv:
+            iv_pct = _norm_iv_pct(iv_v)
+            if iv_pct > 0.0:
+                z_iv[r][kf] = iv_pct
+
+    if not z0_tuples:
+        return 0.0, None, None, z_iv
+    gex_0, cw_0, pw_0, _, _ = _compute_gex_fast(z0_tuples, spot)
+    return round(gex_0, 2), round(cw_0, 2), round(pw_0, 2), z_iv
+
+
+def compute_butterfly_wing_smile_iv(
+    cand: Optional[MiddayButterflyCandidate],
+    z_iv: Optional[dict[str, dict[float, float]]],
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Compute (atm_body_iv_pct, wing_iv_pct, wing_smile_iv_pts = wing_iv - body_iv) for a 4-leg butterfly."""
+    if cand is None or not z_iv:
+        return None, None, None
+    cs = z_iv.get("C") or {}
+    ps = z_iv.get("P") or {}
+    sc_iv = _norm_iv_pct(cs.get(cand.center_strike))
+    sp_iv = _norm_iv_pct(ps.get(cand.center_strike))
+    lc_iv = _norm_iv_pct(cs.get(cand.long_call_strike))
+    lp_iv = _norm_iv_pct(ps.get(cand.long_put_strike))
+    atm_iv = round(0.5 * (sc_iv + sp_iv), 2) if (sc_iv > 0.0 and sp_iv > 0.0) else None
+    wing_iv = round(0.5 * (lc_iv + lp_iv), 2) if (lc_iv > 0.0 and lp_iv > 0.0) else None
+    wing_smile = round(wing_iv - atm_iv, 2) if (atm_iv is not None and wing_iv is not None) else None
+    return atm_iv, wing_iv, wing_smile
 
 
 def compute_morning_range_metrics(
@@ -148,111 +237,254 @@ def evaluate_midday_butterfly_gates(
     vix: float,
     vix1d: float,
     session_date: Optional[str] = None,
+    spot: Optional[float] = None,
+    call_wall_0dte: Optional[float] = None,
+    put_wall_0dte: Optional[float] = None,
+    wing_smile_iv_pts: Optional[float] = None,
     morning_range_pct: Optional[float] = None,
     pos_in_morning_range: Optional[float] = None,
     require_pos_gex: bool = True,
     require_contango: bool = True,
     skip_wednesday: bool = True,
+    skip_thursday: bool = True,
     skip_month_end: bool = True,
     skip_extended_hod_rally: bool = True,
+    require_inside_0dte_walls: bool = True,
+    skip_steep_wing_smile: bool = True,
+    skip_low_vix_hod_creep: bool = True,
 ) -> dict[str, bool]:
-    """Single-source-of-truth Midday Butterfly structural gate evaluator shared by Live, Historical, and Simulated."""
+    """Single-source-of-truth Midday Butterfly Pack M3 structural gate evaluator shared by Live, Historical, and Simulated."""
     is_pos_gex = net_gex >= BUTTERFLY_MIN_POS_GEX
     is_contango = vix1d < vix
     is_wed = is_wednesday_date(session_date) if session_date else False
+    is_thu = is_thursday_date(session_date) if session_date else False
     is_me = is_month_end_trading_date(session_date) if session_date else False
+
+    has_0dte_walls = (
+        spot is not None
+        and spot > 0.0
+        and call_wall_0dte is not None
+        and put_wall_0dte is not None
+        and call_wall_0dte > 0.0
+        and put_wall_0dte > 0.0
+    )
+    spot_r = round(float(spot), 2) if (spot is not None and spot > 0.0) else 0.0
+    is_inside_0dte_walls = (
+        (put_wall_0dte <= spot_r <= call_wall_0dte)  # type: ignore[operator]
+        if has_0dte_walls
+        else True
+    )
+    is_steep_wing_smile = (
+        wing_smile_iv_pts is not None
+        and wing_smile_iv_pts > BUTTERFLY_MAX_WING_SMILE_IV_PTS
+    )
     is_ext_hod = (
         morning_range_pct is not None
         and pos_in_morning_range is not None
         and pos_in_morning_range > BUTTERFLY_EXTENDED_HOD_MIN_POS
         and morning_range_pct > BUTTERFLY_EXTENDED_HOD_MIN_RANGE_PCT
     )
+    is_low_vix_hod = (
+        vix > 0.0
+        and vix < BUTTERFLY_LOW_VIX_HOD_MAX_VIX
+        and pos_in_morning_range is not None
+        and pos_in_morning_range > BUTTERFLY_LOW_VIX_HOD_MIN_POS
+    )
+
     gex_ok = is_pos_gex or (not require_pos_gex)
     contango_ok = is_contango or (not require_contango)
     wed_ok = (not is_wed) or (not skip_wednesday)
+    thu_ok = (not is_thu) or (not skip_thursday)
     me_ok = (not is_me) or (not skip_month_end)
-    hod_ok = (not is_ext_hod) or (not skip_extended_hod_rally)
+    walls_0dte_ok = is_inside_0dte_walls or (not require_inside_0dte_walls)
+    wing_smile_ok = (not is_steep_wing_smile) or (not skip_steep_wing_smile)
+    ext_hod_ok = (not is_ext_hod) or (not skip_extended_hod_rally)
+    low_vix_hod_ok = (not is_low_vix_hod) or (not skip_low_vix_hod_creep)
+    calendar_ok = wed_ok and thu_ok and me_ok
+    hod_ok = ext_hod_ok and low_vix_hod_ok
     return {
         "is_pos_gex": is_pos_gex,
         "is_contango": is_contango,
         "is_wednesday": is_wed,
+        "is_thursday": is_thu,
         "is_month_end": is_me,
+        "is_inside_0dte_walls": is_inside_0dte_walls,
+        "is_steep_wing_smile": is_steep_wing_smile,
         "is_extended_hod_rally": is_ext_hod,
+        "is_low_vix_hod_creep": is_low_vix_hod,
         "gex_ok": gex_ok,
         "contango_ok": contango_ok,
         "wed_ok": wed_ok,
+        "thu_ok": thu_ok,
         "me_ok": me_ok,
-        "calendar_ok": wed_ok and me_ok,
+        "calendar_ok": calendar_ok,
+        "walls_0dte_ok": walls_0dte_ok,
+        "wing_smile_ok": wing_smile_ok,
+        "ext_hod_ok": ext_hod_ok,
+        "low_vix_hod_ok": low_vix_hod_ok,
         "hod_ok": hod_ok,
-        "structural_ok": gex_ok and contango_ok and wed_ok and me_ok and hod_ok,
+        "structural_ok": (
+            gex_ok
+            and contango_ok
+            and calendar_ok
+            and walls_0dte_ok
+            and wing_smile_ok
+            and hod_ok
+        ),
     }
 
 
-def _build_pack_b_gate_items(
+def _build_pack_m3_gate_items(
     *,
     gates_eval: dict[str, bool],
+    spot: float,
+    vix: float,
+    call_wall_0dte: Optional[float],
+    put_wall_0dte: Optional[float],
+    wing_smile_iv_pts: Optional[float],
     morning_range_pct: Optional[float],
     pos_in_morning_range: Optional[float],
     skip_wednesday: bool,
+    skip_thursday: bool,
     skip_month_end: bool,
     skip_extended_hod_rally: bool,
-) -> tuple[Last30mGateItem, Last30mGateItem]:
-    """Build shared Calendar Guard (Skip Wed + Skip Month-End) and Extended HOD Rally Guard gate items."""
+    require_inside_0dte_walls: bool,
+    skip_steep_wing_smile: bool,
+    skip_low_vix_hod_creep: bool,
+) -> tuple[Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem]:
+    """Build Pack M3 gate items: 0DTE Pin Corridor, Wing Smile Guard, Calendar Guard, and Morning HOD/Low-VIX Guard."""
+    # 1. 0DTE Pin Corridor (PW0 <= Spot <= CW0)
+    walls_ok = gates_eval["walls_0dte_ok"]
+    in_walls = gates_eval["is_inside_0dte_walls"]
+    if call_wall_0dte is not None and put_wall_0dte is not None and call_wall_0dte > 0 and put_wall_0dte > 0:
+        if call_wall_0dte < put_wall_0dte:
+            w_val = f"INVERTED (CW0 {call_wall_0dte:.0f} < PW0 {put_wall_0dte:.0f})"
+        elif in_walls:
+            w_val = f"PW0 {put_wall_0dte:.0f} ≤ {spot:.1f} ≤ CW0 {call_wall_0dte:.0f}"
+        elif spot > call_wall_0dte:
+            w_val = f"ABOVE CW0 ({spot:.1f} > {call_wall_0dte:.0f})"
+        else:
+            w_val = f"BELOW PW0 ({spot:.1f} < {put_wall_0dte:.0f})"
+    else:
+        w_val = "0DTE walls unavailable"
+
+    if not require_inside_0dte_walls:
+        w_detail = "0DTE Pin Corridor guard disabled in research mode."
+    elif in_walls:
+        w_detail = "SPX is pinned inside today's same-day 0DTE [Put Wall, Call Wall] corridor — genuine 0DTE dealer pin active."
+    else:
+        w_detail = (
+            "0DTE PHANTOM PIN: SPX has already broken outside today's 0DTE [Put Wall, Call Wall] corridor "
+            "(or 0DTE walls are inverted) — stands down to avoid unpinned afternoon breakouts."
+        )
+
+    g_walls0 = Last30mGateItem(
+        key="walls_0dte",
+        label="0DTE Pin Corridor (PW0 ≤ Spot ≤ CW0)",
+        status="PASS" if walls_ok else "FAIL",
+        value=w_val,
+        detail=w_detail,
+    )
+
+    # 2. Butterfly Wing Smile Guard (Wing IV - Body IV <= +2.0 vol pts)
+    smile_ok = gates_eval["wing_smile_ok"]
+    steep_smile = gates_eval["is_steep_wing_smile"]
+    if wing_smile_iv_pts is not None:
+        s_val = (
+            f"{wing_smile_iv_pts:+.2f}v (> +{BUTTERFLY_MAX_WING_SMILE_IV_PTS:.1f}v)"
+            if steep_smile
+            else f"{wing_smile_iv_pts:+.2f}v (≤ +{BUTTERFLY_MAX_WING_SMILE_IV_PTS:.1f}v)"
+        )
+    else:
+        s_val = "N/A (no IV quote)"
+
+    if not skip_steep_wing_smile:
+        s_detail = "Wing Smile kurtosis guard disabled in research mode."
+    elif steep_smile:
+        s_detail = (
+            f"STEEP WING SMILE ({wing_smile_iv_pts:+.2f}v > +{BUTTERFLY_MAX_WING_SMILE_IV_PTS:.1f}v): "
+            "Institutions are bidding up 20-pt wings for fat-tail breakout risk — stands down."
+        )
+    else:
+        s_detail = "Balanced 20-pt wing-to-body IV smile — no fat-tail breakout kurtosis surcharge detected."
+
+    g_smile = Last30mGateItem(
+        key="wing_smile",
+        label=f"Wing Smile Guard (≤ +{BUTTERFLY_MAX_WING_SMILE_IV_PTS:.1f}v)",
+        status="PASS" if smile_ok else "FAIL",
+        value=s_val,
+        detail=s_detail,
+    )
+
+    # 3. Calendar Guard (Skip Wed, Thu & Month-End)
     is_wed = gates_eval["is_wednesday"]
+    is_thu = gates_eval["is_thursday"]
     is_me = gates_eval["is_month_end"]
     cal_ok = gates_eval["calendar_ok"]
     blocked_tags: list[str] = []
     if is_wed and skip_wednesday:
         blocked_tags.append("Wednesday")
+    if is_thu and skip_thursday:
+        blocked_tags.append("Thursday")
     if is_me and skip_month_end:
         blocked_tags.append("Month-End")
 
     g_cal = Last30mGateItem(
         key="calendar",
-        label="Calendar Guard (Skip Wed & Month-End)",
+        label="Calendar Guard (Skip Wed, Thu & Month-End)",
         status="PASS" if cal_ok else "FAIL",
         value="CLEAR" if cal_ok else f"BLOCKED ({' + '.join(blocked_tags)})",
         detail=(
-            "Non-Wednesday, non-Month-End session — avoids 12:00–13:00 CST Treasury auction / Fed minutes and month-end rebalancing drift."
+            "Mon/Tue/Fri non-Month-End session — avoids Wed/Thu 12:00 CST Treasury auctions, FOMC/Post-FOMC repricing, and month-end drift."
             if cal_ok
-            else f"Standing down on {' + '.join(blocked_tags)}: elevated afternoon macro/rebalance expansion historically degrades ATM butterfly pins."
+            else f"Standing down on {' + '.join(blocked_tags)}: 12:00 CST macro auctions, Post-FOMC repricing, or month-end rebalancing historically degrades ATM pins."
         ),
     )
 
+    # 4. Morning HOD & Low-VIX Creep Guard
     hod_ok = gates_eval["hod_ok"]
     is_ext_hod = gates_eval["is_extended_hod_rally"]
+    is_low_vix_hod = gates_eval["is_low_vix_hod_creep"]
     if morning_range_pct is not None and pos_in_morning_range is not None:
-        hod_val = f"Pos {pos_in_morning_range * 100:.0f}% · Rng {morning_range_pct:.2f}%"
+        hod_val = f"Pos {pos_in_morning_range * 100:.0f}% · Rng {morning_range_pct:.2f}% · VIX {vix:.1f}"
     else:
         hod_val = "Pending morning OHLC"
 
-    if not skip_extended_hod_rally:
-        hod_detail = "Extended HOD Rally guard disabled in research mode."
-    elif is_ext_hod:
+    if not skip_extended_hod_rally and not skip_low_vix_hod_creep:
+        hod_detail = "Morning HOD & Low-VIX Creep guards disabled in research mode."
+    elif is_ext_hod and skip_extended_hod_rally:
         hod_detail = (
             f"EXTENDED HOD RALLY: Spot at {pos_in_morning_range * 100:.0f}% of morning range (>85%) "
             f"after a {morning_range_pct:.2f}% morning expansion (>0.70%) — stands down to avoid midday bull-trap reversals / squeezes."
             if (morning_range_pct is not None and pos_in_morning_range is not None)
             else "Blocked by Extended HOD Rally guard."
         )
+    elif is_low_vix_hod and skip_low_vix_hod_creep:
+        hod_detail = (
+            f"LOW-VIX HOD CREEP: VIX {vix:.1f} (<14.0) with Spot at {pos_in_morning_range * 100:.0f}% of morning range (>75%) — "
+            "thin 20-wide credit cannot absorb slow low-vol upside drift; stands down."
+            if pos_in_morning_range is not None
+            else "Blocked by Low-VIX HOD Creep guard."
+        )
     else:
         hod_detail = (
-            "Morning structure is contained (not pinned >85% at HOD after a >0.70% expansion) — safe for midday ATM pin."
+            "Morning structure is contained (not Extended HOD >85%/>0.70% and not Low-VIX <14 HOD >75%) — safe for midday ATM pin."
         )
 
     g_hod = Last30mGateItem(
         key="extended_hod",
-        label="Extended HOD Rally Guard (≤85% or ≤0.70%)",
+        label="Morning HOD & Low-VIX Creep Guard",
         status="PASS" if hod_ok else "FAIL",
         value=hod_val,
         detail=hod_detail,
     )
-    return g_cal, g_hod
+    return g_walls0, g_smile, g_cal, g_hod
 
 
-# Compact in-memory cache of per-day 11:45..12:45 CST snapshots: (ticker, date_str, mtime) -> dict
-_FLY_DAY_CACHE: dict[tuple[str, str, float], dict[str, Any]] = {}
+# Compact in-memory cache of per-day 11:45..12:45 CST snapshots: (ticker, date_str, mtime) -> dict or None (half-day sentinel)
+_FLY_DAY_CACHE: dict[tuple[str, str, float], Optional[dict[str, Any]]] = {}
 _FLY_CACHE_LOCK = threading.Lock()
+_FLY_CACHE_SENTINEL = object()
 
 
 def pick_midday_iron_butterfly(
@@ -378,10 +610,16 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         raise ValueError(f"Midday Butterfly alerts require strictly 20-Wide spreads (got {rec.wing_width}).")
     if live_res.net_gex < BUTTERFLY_MIN_POS_GEX or not live_res.is_contango:
         raise ValueError("Midday Butterfly alerts strictly require POS_GEX (>= +$1.0B) and Contango (VIX1D < VIX).")
-    if live_res.is_wednesday or live_res.is_month_end:
-        raise ValueError("Midday Butterfly alerts strictly skip Wednesdays and Month-End trading days.")
+    if live_res.is_wednesday or live_res.is_thursday or live_res.is_month_end:
+        raise ValueError("Midday Butterfly alerts strictly skip Wednesdays, Thursdays, and Month-End trading days.")
+    if not live_res.is_inside_0dte_walls:
+        raise ValueError("Midday Butterfly alerts strictly require SPX inside today's 0DTE [Put Wall, Call Wall] corridor.")
+    if live_res.is_steep_wing_smile:
+        raise ValueError("Midday Butterfly alerts stand down when Wing Smile exceeds +2.0 vol pts (fat-tail pricing).")
     if live_res.is_extended_hod_rally:
         raise ValueError("Midday Butterfly alerts stand down during Extended Morning HOD Rallies (PosR > 85% & MornRng > 0.70%).")
+    if live_res.is_low_vix_hod_creep:
+        raise ValueError("Midday Butterfly alerts stand down during Low-VIX HOD Creep (VIX < 14.0 & PosR > 75%).")
 
     ts_utc = datetime.fromisoformat(live_res.timestamp.replace("Z", "+00:00"))
     if ts_utc.tzinfo is None:
@@ -412,7 +650,14 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         "spot_price": round(live_res.spot, 2),
         "net_gex": _fmt_gex(live_res.net_gex),
         "vol_structure": f"VIX1D {live_res.vix1d:.2f} < VIX {live_res.vix:.2f}",
+        "playbook": "Pack M3 (No Wed/Thu/ME • 0DTE Walls • Wing Smile <= +2.0v • No Low-VIX HOD)",
     }
+    if live_res.put_wall_0dte is not None and live_res.call_wall_0dte is not None:
+        details["zero_dte_walls"] = (
+            f"PW0 {live_res.put_wall_0dte:.0f} <= SPX {live_res.spot:.1f} <= CW0 {live_res.call_wall_0dte:.0f}"
+        )
+    if live_res.wing_smile_iv_pts is not None:
+        details["wing_smile"] = f"{live_res.wing_smile_iv_pts:+.2f}v"
 
     message = (
         f"20-Wide ATM Playbook: {rec.order_ticket_text}. "
@@ -497,6 +742,7 @@ def _load_fallback_midday_snapshot(
                 chain_df = pl.DataFrame(rows)
                 gex = compute_gex_metrics(chain_df, spot, profile_window=1)
                 exp, z_chain = _extract_0dte_chain_dict(chain_df)
+                gex_0, cw_0, pw_0, z_iv = _extract_0dte_metrics_from_df(chain_df, spot)
                 return {
                     "source": "RECORDED_LIVE",
                     "session_date": d_str,
@@ -509,8 +755,12 @@ def _load_fallback_midday_snapshot(
                     "put_wall": gex.put_wall,
                     "gamma_flip": gex.gamma_flip,
                     "expected_move": gex.expected_move,
+                    "net_gex_0dte": gex_0,
+                    "call_wall_0dte": cw_0,
+                    "put_wall_0dte": pw_0,
                     "expiration": exp,
                     "z_chain": z_chain,
+                    "z_iv": z_iv,
                     "morn_rng_pct": morn_rng_pct,
                     "pos_in_rng": pos_in_rng,
                 }
@@ -542,8 +792,12 @@ def _load_fallback_midday_snapshot(
                 "put_wall": snap["pw"],
                 "gamma_flip": snap["gf"],
                 "expected_move": snap["em"],
+                "net_gex_0dte": snap.get("gex_0"),
+                "call_wall_0dte": snap.get("cw_0"),
+                "put_wall_0dte": snap.get("pw_0"),
                 "expiration": day_data["min_exp"],
                 "z_chain": snap["z_chain"],
+                "z_iv": snap.get("z_iv") or {"C": {}, "P": {}},
                 "morn_rng_pct": snap.get("morn_rng_pct"),
                 "pos_in_rng": snap.get("pos_in_rng"),
             }
@@ -562,14 +816,18 @@ def evaluate_midday_butterfly_live(
     require_pos_gex: bool = True,
     require_contango: bool = True,
     skip_wednesday: bool = True,
+    skip_thursday: bool = True,
     skip_month_end: bool = True,
     skip_extended_hod_rally: bool = True,
+    require_inside_0dte_walls: bool = True,
+    skip_steep_wing_smile: bool = True,
+    skip_low_vix_hod_creep: bool = True,
     morning_range_pct: Optional[float] = None,
     pos_in_morning_range: Optional[float] = None,
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
 ) -> MiddayButterflyLiveResponse:
-    """Evaluate live 12:00 CST POS_GEX Iron Butterfly readiness and build 4-leg recommendation."""
+    """Evaluate live 12:00 CST POS_GEX Iron Butterfly readiness (Pack M3) and build 4-leg recommendation."""
     t_upper = ticker.strip().upper() or "SPX"
     entry_mins = _parse_cst_mins(entry_time_cst)
 
@@ -578,8 +836,12 @@ def evaluate_midday_butterfly_live(
     ts_utc = datetime.now(timezone.utc)
     spot = vix = vix1d = 0.0
     net_gex = call_wall = put_wall = gamma_flip = expected_move = 0.0
+    net_gex_0dte: Optional[float] = None
+    call_wall_0dte: Optional[float] = None
+    put_wall_0dte: Optional[float] = None
     expiration = ""
     z_chain: dict[str, dict[float, tuple[float, float, float, float]]] = {"C": {}, "P": {}}
+    z_iv: dict[str, dict[float, float]] = {"C": {}, "P": {}}
     eff_morn_rng_pct: Optional[float] = morning_range_pct
     eff_pos_in_rng: Optional[float] = pos_in_morning_range
 
@@ -601,6 +863,9 @@ def evaluate_midday_butterfly_live(
         gamma_flip = gex.gamma_flip
         expected_move = gex.expected_move
         expiration, z_chain = _extract_0dte_chain_dict(latest_snapshot.chain)
+        net_gex_0dte, call_wall_0dte, put_wall_0dte, z_iv = _extract_0dte_metrics_from_df(
+            latest_snapshot.chain, spot
+        )
         if eff_morn_rng_pct is None or eff_pos_in_rng is None:
             r_pct, r_pos = _read_live_ticks_morning_range(
                 t_upper,
@@ -627,8 +892,12 @@ def evaluate_midday_butterfly_live(
             put_wall = fb["put_wall"]
             gamma_flip = fb["gamma_flip"]
             expected_move = fb["expected_move"]
+            net_gex_0dte = fb.get("net_gex_0dte")
+            call_wall_0dte = fb.get("call_wall_0dte")
+            put_wall_0dte = fb.get("put_wall_0dte")
             expiration = fb["expiration"]
             z_chain = fb["z_chain"]
+            z_iv = fb.get("z_iv") or {"C": {}, "P": {}}
             if eff_morn_rng_pct is None:
                 eff_morn_rng_pct = fb.get("morn_rng_pct")
             if eff_pos_in_rng is None:
@@ -667,18 +936,48 @@ def evaluate_midday_butterfly_live(
     else:
         minutes_to_entry = -((cur_secs - entry_start_secs) // 60)
 
+    primary_cand = pick_midday_iron_butterfly(
+        z_chain,
+        spot=spot,
+        expiration=expiration,
+        ticker=t_upper,
+        wing_width=wing_width,
+        fee_per_leg=fee_per_leg,
+    )
+    alt_cand: Optional[MiddayButterflyCandidate] = None
+    if include_alt_width:
+        alt_width = 15.0 if wing_width >= 20.0 else 20.0
+        alt_cand = pick_midday_iron_butterfly(
+            z_chain,
+            spot=spot,
+            expiration=expiration,
+            ticker=t_upper,
+            wing_width=alt_width,
+            fee_per_leg=fee_per_leg,
+        )
+
+    _, _, wing_smile_iv_pts = compute_butterfly_wing_smile_iv(primary_cand, z_iv)
+
     gates_eval = evaluate_midday_butterfly_gates(
         net_gex=net_gex,
         vix=vix,
         vix1d=vix1d,
         session_date=session_date,
+        spot=spot,
+        call_wall_0dte=call_wall_0dte,
+        put_wall_0dte=put_wall_0dte,
+        wing_smile_iv_pts=wing_smile_iv_pts,
         morning_range_pct=eff_morn_rng_pct,
         pos_in_morning_range=eff_pos_in_rng,
         require_pos_gex=require_pos_gex,
         require_contango=require_contango,
         skip_wednesday=skip_wednesday,
+        skip_thursday=skip_thursday,
         skip_month_end=skip_month_end,
         skip_extended_hod_rally=skip_extended_hod_rally,
+        require_inside_0dte_walls=require_inside_0dte_walls,
+        skip_steep_wing_smile=skip_steep_wing_smile,
+        skip_low_vix_hod_creep=skip_low_vix_hod_creep,
     )
     is_pos_gex = gates_eval["is_pos_gex"]
     is_contango = gates_eval["is_contango"]
@@ -748,26 +1047,6 @@ def evaluate_midday_butterfly_live(
         ),
     )
 
-    primary_cand = pick_midday_iron_butterfly(
-        z_chain,
-        spot=spot,
-        expiration=expiration,
-        ticker=t_upper,
-        wing_width=wing_width,
-        fee_per_leg=fee_per_leg,
-    )
-    alt_cand: Optional[MiddayButterflyCandidate] = None
-    if include_alt_width:
-        alt_width = 15.0 if wing_width >= 20.0 else 20.0
-        alt_cand = pick_midday_iron_butterfly(
-            z_chain,
-            spot=spot,
-            expiration=expiration,
-            ticker=t_upper,
-            wing_width=alt_width,
-            fee_per_leg=fee_per_leg,
-        )
-
     fly_ok = primary_cand is not None
     g_fly = Last30mGateItem(
         key="butterfly",
@@ -786,32 +1065,41 @@ def evaluate_midday_butterfly_live(
         ),
     )
 
-    g_cal, g_hod = _build_pack_b_gate_items(
+    g_walls0, g_smile, g_cal, g_hod = _build_pack_m3_gate_items(
         gates_eval=gates_eval,
+        spot=spot,
+        vix=vix,
+        call_wall_0dte=call_wall_0dte,
+        put_wall_0dte=put_wall_0dte,
+        wing_smile_iv_pts=wing_smile_iv_pts,
         morning_range_pct=eff_morn_rng_pct,
         pos_in_morning_range=eff_pos_in_rng,
         skip_wednesday=skip_wednesday,
+        skip_thursday=skip_thursday,
         skip_month_end=skip_month_end,
         skip_extended_hod_rally=skip_extended_hod_rally,
+        require_inside_0dte_walls=require_inside_0dte_walls,
+        skip_steep_wing_smile=skip_steep_wing_smile,
+        skip_low_vix_hod_creep=skip_low_vix_hod_creep,
     )
 
-    gates = [g_clock, g_gex, g_vol, g_cal, g_hod, g_fly]
+    gates = [g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
     setup_valid = gates_eval["structural_ok"] and fly_ok
 
     readiness: Last30mReadinessState
     if not setup_valid:
         readiness = "STAND_DOWN"
-        reasons = [g.label for g in (g_gex, g_vol, g_cal, g_hod, g_fly) if g.status == "FAIL"]
+        reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
         headline = "STAND DOWN — No Qualified Butterfly"
         subheadline = f"Blocked by: {', '.join(reasons)}."
     elif in_entry_window:
         readiness = "ACTIONABLE"
         headline = f"ACTIONABLE — Sell {int(wing_width)}-Wide ATM Iron Butterfly"
-        subheadline = "POS_GEX + Contango + Pack B guards aligned inside 12:00–12:15 CST window (hard cutoff 12:15:00 CST). Hold to 15:00 CST cash settlement."
+        subheadline = "POS_GEX + 0DTE Pin Corridor + Contango + Pack M3 guards aligned inside 12:00–12:15 CST window (hard cutoff 12:15:00 CST). Hold to 15:00 CST cash settlement."
     elif cur_secs < entry_start_secs:
         readiness = "READY_BEFORE_WINDOW"
         headline = f"ARMED FOR 12:00–12:15 CST — {int(wing_width)}-Wide ATM Butterfly"
-        subheadline = f"All structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX, VIX1D & morning range into 12:00–12:15 CST (cutoff 12:15:00 CST)."
+        subheadline = f"All Pack M3 structural gates currently PASS (T-{minutes_to_entry}m). Monitor Net GEX, 0DTE Walls, Wing Smile & VIX1D into 12:00–12:15 CST (cutoff 12:15:00 CST)."
     else:
         readiness = "POST_WINDOW"
         headline = "POST-CUTOFF (12:15 CST) — Alerts Locked"
@@ -839,10 +1127,18 @@ def evaluate_midday_butterfly_live(
         is_pos_gex=is_pos_gex,
         is_contango=is_contango,
         is_wednesday=gates_eval["is_wednesday"],
+        is_thursday=gates_eval["is_thursday"],
         is_month_end=gates_eval["is_month_end"],
+        call_wall_0dte=call_wall_0dte,
+        put_wall_0dte=put_wall_0dte,
+        net_gex_0dte=net_gex_0dte,
+        is_inside_0dte_walls=gates_eval["is_inside_0dte_walls"],
+        wing_smile_iv_pts=wing_smile_iv_pts,
+        is_steep_wing_smile=gates_eval["is_steep_wing_smile"],
         morning_range_pct=eff_morn_rng_pct,
         pos_in_morning_range=eff_pos_in_rng,
         is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
+        is_low_vix_hod_creep=gates_eval["is_low_vix_hod_creep"],
         gates=gates,
         recommendation=primary_cand,
         alt_width_recommendation=alt_cand,
@@ -864,17 +1160,21 @@ def _load_cached_day_midday(
     mtime = chains_path.stat().st_mtime
     cache_key = (ticker, date_str, mtime)
     with _FLY_CACHE_LOCK:
-        cached = _FLY_DAY_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+        cached = _FLY_DAY_CACHE.get(cache_key, _FLY_CACHE_SENTINEL)
+        if cached is not _FLY_CACHE_SENTINEL:
+            return cached  # type: ignore[return-value]
 
     bars_df = pl.read_parquet(bars_path).sort("bar_epoch")
     if bars_df.is_empty() or bars_df.height < 180:
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
 
     raw_bars = list(bars_df.iter_rows(named=True))
     last_dt = datetime.fromtimestamp(int(raw_bars[-1]["bar_epoch"]), tz=timezone.utc).astimezone(CENTRAL_TZ)
     if (last_dt.hour * 60 + last_dt.minute) < 895:
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
 
     # Locate exact epoch bounds for 11:40..13:05 CST (mins 700..785) so scan_parquet reads only ~85 minutes!
@@ -886,25 +1186,40 @@ def _load_cached_day_midday(
         if 698 <= m <= 790:
             midday_eps.append(ep)
     if not midday_eps:
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
     ep_lo = min(midday_eps) - 60
     ep_hi = max(midday_eps) + 120
 
+    chains_lf = pl.scan_parquet(chains_path)
+    has_iv = "iv" in chains_lf.collect_schema().names()
+    sel_cols = ["bar_epoch", "expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"] + (
+        ["iv"] if has_iv else []
+    )
     mid_chains = (
-        pl.scan_parquet(chains_path)
+        chains_lf
         .filter((pl.col("bar_epoch") >= ep_lo) & (pl.col("bar_epoch") <= ep_hi))
-        .select(["bar_epoch", "expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"])
+        .select(sel_cols)
         .collect()
     )
     if mid_chains.is_empty():
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
 
     min_exp = str(mid_chains.select(pl.col("expiration").min()).item())
     all_chain_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)
+    z0_chain_tuples_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)
     zero_dte_by_ep: dict[int, dict[str, dict[float, tuple[float, float, float, float]]]] = {}
+    z0_iv_by_ep: dict[int, dict[str, dict[float, float]]] = {}
 
     for row in mid_chains.iter_rows():
-        cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi = row
+        if has_iv:
+            cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi, iv_raw = row
+        else:
+            cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi = row
+            iv_raw = None
         ep = int(cts_raw)
         r = str(r_raw).upper()[:1]
         if r not in ("C", "P"):
@@ -916,15 +1231,27 @@ def _load_cached_day_midday(
         df_ = float(delta) if (delta is not None and math.isfinite(delta)) else 0.0
         gf = float(gamma) if (gamma is not None and math.isfinite(gamma)) else 0.0
         oif = float(oi) if (oi is not None and math.isfinite(oi)) else 0.0
-        all_chain_by_ep[ep].append((kf, r, bf, af, mf, df_, gf, oif))
+        tup = (kf, r, bf, af, mf, df_, gf, oif)
+        all_chain_by_ep[ep].append(tup)
         if str(exp) == min_exp:
+            z0_chain_tuples_by_ep[ep].append(tup)
             bucket = zero_dte_by_ep.get(ep)
             if bucket is None:
                 bucket = {"P": {}, "C": {}}
                 zero_dte_by_ep[ep] = bucket
             bucket[r][kf] = (bf, af, mf, df_)
+            if has_iv:
+                iv_pct = _norm_iv_pct(iv_raw)
+                if iv_pct > 0.0:
+                    iv_bkt = z0_iv_by_ep.get(ep)
+                    if iv_bkt is None:
+                        iv_bkt = {"P": {}, "C": {}}
+                        z0_iv_by_ep[ep] = iv_bkt
+                    iv_bkt[r][kf] = iv_pct
 
     if not all_chain_by_ep:
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
 
     vix_by_ep = {int(r["bar_epoch"]): (round(float(r["vix"]), 2), round(float(r["vix1d"]), 2)) for r in raw_bars}
@@ -966,6 +1293,25 @@ def _load_cached_day_midday(
             spot=spot,
         )
         net_gex, cw, pw, gf, em = _compute_gex_fast(all_chain_by_ep[c_ep], spot)
+        z0_tups = z0_chain_tuples_by_ep.get(c_ep) or []
+        if z0_tups:
+            gex_0, cw_0, pw_0, _, _ = _compute_gex_fast(z0_tups, spot)
+            gex_0_v: Optional[float] = round(gex_0, 2)
+            cw_0_v: Optional[float] = round(cw_0, 2)
+            pw_0_v: Optional[float] = round(pw_0, 2)
+        else:
+            gex_0_v = cw_0_v = pw_0_v = None
+        # Trim stored 0DTE quotes & IVs to +/- 65 pts around spot (max wing_width=50) -> 15x smaller bundle, 0 math change
+        raw_z_chain = zero_dte_by_ep[c_ep]
+        raw_z_iv = z0_iv_by_ep.get(c_ep, {"C": {}, "P": {}})
+        trim_z_chain = {
+            "C": {k: v for k, v in raw_z_chain["C"].items() if abs(k - spot) <= 65.0},
+            "P": {k: v for k, v in raw_z_chain["P"].items() if abs(k - spot) <= 65.0},
+        }
+        trim_z_iv = {
+            "C": {k: v for k, v in raw_z_iv["C"].items() if abs(k - spot) <= 65.0},
+            "P": {k: v for k, v in raw_z_iv["P"].items() if abs(k - spot) <= 65.0},
+        }
         snaps.append(
             {
                 "ep": slice_ep,
@@ -979,13 +1325,19 @@ def _load_cached_day_midday(
                 "pw": pw,
                 "gf": gf,
                 "em": em,
+                "gex_0": gex_0_v,
+                "cw_0": cw_0_v,
+                "pw_0": pw_0_v,
                 "morn_rng_pct": morn_rng_pct,
                 "pos_in_rng": pos_in_rng,
-                "z_chain": zero_dte_by_ep[c_ep],
+                "z_chain": trim_z_chain,
+                "z_iv": trim_z_iv,
             }
         )
 
     if not snaps:
+        with _FLY_CACHE_LOCK:
+            _FLY_DAY_CACHE[cache_key] = None
         return None
 
     result = {
@@ -1044,8 +1396,12 @@ def run_midday_butterfly_backtest(
             require_pos_gex=req.require_pos_gex,
             require_contango=req.require_contango,
             skip_wednesday=req.skip_wednesday,
+            skip_thursday=req.skip_thursday,
             skip_month_end=req.skip_month_end,
             skip_extended_hod_rally=req.skip_extended_hod_rally,
+            require_inside_0dte_walls=req.require_inside_0dte_walls,
+            skip_steep_wing_smile=req.skip_steep_wing_smile,
+            skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
             summary=empty_summary,
         )
 
@@ -1059,9 +1415,9 @@ def run_midday_butterfly_backtest(
 
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
     index_dir = cache_dir / ".midday_butterfly_index_v1"
-    bundle_path = index_dir / f"_bundle_{t_upper}_v2.pkl"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v3.pkl"
 
-    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1-2s after restart)
+    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in <1s after restart)
     bundle_dirty = False
     missing_dates: list[str] = []
     mtimes_by_date: dict[str, tuple[float, int, int]] = {}
@@ -1080,9 +1436,9 @@ def run_midday_butterfly_backtest(
     if missing_dates and bundle_path.exists():
         try:
             b_data = pickle.loads(bundle_path.read_bytes())
-            if isinstance(b_data, dict) and b_data.get("v") == 2:
-                b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
-                hydrated: dict[tuple[str, str, float], dict[str, Any]] = {}
+            if isinstance(b_data, dict) and b_data.get("v") == 4:
+                b_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = b_data.get("days") or {}
+                hydrated: dict[tuple[str, str, float], Optional[dict[str, Any]]] = {}
                 for ds in missing_dates:
                     entry = b_days.get(ds)
                     if entry is None:
@@ -1103,31 +1459,31 @@ def run_midday_butterfly_backtest(
     elif missing_dates and not bundle_path.exists():
         bundle_dirty = True
 
-    def _load_one(d_str: str) -> Optional[dict[str, Any]]:
-        return _load_cached_day_midday(t_upper, d_str, cache_dir)
+    def _load_one(d_str: str) -> tuple[str, Optional[dict[str, Any]]]:
+        return d_str, _load_cached_day_midday(t_upper, d_str, cache_dir)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        loaded_days = [d for d in pool.map(_load_one, target_dates) if d is not None]
+        loaded_pairs = list(pool.map(_load_one, target_dates))
+    loaded_days = [d for _, d in loaded_pairs if d is not None]
 
-    # Atomically persist/refresh 1-file binary bundle when new or modified days were built
-    if bundle_dirty and loaded_days:
+    # Atomically persist/refresh 1-file binary bundle when new or modified days were built (including None sentinels for half-days)
+    if bundle_dirty and loaded_pairs:
         try:
-            existing_days: dict[str, tuple[int, int, dict[str, Any]]] = {}
+            existing_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = {}
             if bundle_path.exists():
                 try:
                     prev = pickle.loads(bundle_path.read_bytes())
-                    if isinstance(prev, dict) and prev.get("v") == 2 and isinstance(prev.get("days"), dict):
+                    if isinstance(prev, dict) and prev.get("v") == 4 and isinstance(prev.get("days"), dict):
                         existing_days.update(prev["days"])
                 except Exception:
                     pass
-            for d_obj in loaded_days:
-                ds = str(d_obj.get("date") or "")
+            for ds, d_obj in loaded_pairs:
                 if ds in mtimes_by_date:
                     _, bp_ns, cp_ns = mtimes_by_date[ds]
                     existing_days[ds] = (bp_ns, cp_ns, d_obj)
             index_dir.mkdir(parents=True, exist_ok=True)
             tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 2, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.write_bytes(pickle.dumps({"v": 4, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
             tmp_b.replace(bundle_path)
         except Exception:
             pass
@@ -1160,24 +1516,9 @@ def run_midday_butterfly_backtest(
         q_key = f"{dt_str[:4]}Q{(int(dt_str[5:7]) - 1) // 3 + 1}"
         _ = monthly_map[mo_key]
 
-        matched: Optional[tuple[dict[str, Any], MiddayButterflyCandidate]] = None
+        matched: Optional[tuple[dict[str, Any], MiddayButterflyCandidate, Optional[float]]] = None
         for s in d["snaps"]:
             if not (entry_mins <= s["mins"] <= end_entry_mins):
-                continue
-            ge = evaluate_midday_butterfly_gates(
-                net_gex=s["net_gex"],
-                vix=s["vix"],
-                vix1d=s["vix1d"],
-                session_date=dt_str,
-                morning_range_pct=s.get("morn_rng_pct"),
-                pos_in_morning_range=s.get("pos_in_rng"),
-                require_pos_gex=req.require_pos_gex,
-                require_contango=req.require_contango,
-                skip_wednesday=req.skip_wednesday,
-                skip_month_end=req.skip_month_end,
-                skip_extended_hod_rally=req.skip_extended_hod_rally,
-            )
-            if not ge["structural_ok"]:
                 continue
             cand = pick_midday_iron_butterfly(
                 s["z_chain"],
@@ -1187,9 +1528,34 @@ def run_midday_butterfly_backtest(
                 wing_width=req.wing_width,
                 fee_per_leg=req.fee_per_leg,
             )
-            if cand is not None:
-                matched = (s, cand)
-                break
+            if cand is None:
+                continue
+            _, _, wing_smile = compute_butterfly_wing_smile_iv(cand, s.get("z_iv"))
+            ge = evaluate_midday_butterfly_gates(
+                net_gex=s["net_gex"],
+                vix=s["vix"],
+                vix1d=s["vix1d"],
+                session_date=dt_str,
+                spot=s["spot"],
+                call_wall_0dte=s.get("cw_0"),
+                put_wall_0dte=s.get("pw_0"),
+                wing_smile_iv_pts=wing_smile,
+                morning_range_pct=s.get("morn_rng_pct"),
+                pos_in_morning_range=s.get("pos_in_rng"),
+                require_pos_gex=req.require_pos_gex,
+                require_contango=req.require_contango,
+                skip_wednesday=req.skip_wednesday,
+                skip_thursday=req.skip_thursday,
+                skip_month_end=req.skip_month_end,
+                skip_extended_hod_rally=req.skip_extended_hod_rally,
+                require_inside_0dte_walls=req.require_inside_0dte_walls,
+                skip_steep_wing_smile=req.skip_steep_wing_smile,
+                skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+            )
+            if not ge["structural_ok"]:
+                continue
+            matched = (s, cand, wing_smile)
+            break
 
         if matched is None:
             daily_lim.append(0.0)
@@ -1203,7 +1569,7 @@ def run_midday_butterfly_backtest(
             )
             continue
 
-        s, cand = matched
+        s, cand, wing_smile = matched
         c_pay = max(0.0, settle - cand.center_strike) - max(0.0, settle - cand.long_call_strike)
         p_pay = max(0.0, cand.center_strike - settle) - max(0.0, cand.long_put_strike - settle)
         payout = round(max(0.0, c_pay + p_pay), 2)
@@ -1259,6 +1625,9 @@ def run_midday_butterfly_backtest(
                 cumulative_limit_pnl=cum_lim,
                 is_win=is_win,
                 max_loss=is_max_loss,
+                call_wall_0dte=s.get("cw_0"),
+                put_wall_0dte=s.get("pw_0"),
+                wing_smile_iv_pts=wing_smile,
             )
         )
         equity_curve.append(
@@ -1342,8 +1711,12 @@ def run_midday_butterfly_backtest(
         require_pos_gex=req.require_pos_gex,
         require_contango=req.require_contango,
         skip_wednesday=req.skip_wednesday,
+        skip_thursday=req.skip_thursday,
         skip_month_end=req.skip_month_end,
         skip_extended_hod_rally=req.skip_extended_hod_rally,
+        require_inside_0dte_walls=req.require_inside_0dte_walls,
+        skip_steep_wing_smile=req.skip_steep_wing_smile,
+        skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
         summary=summary,
         quarterly=quarterly,
         monthly=monthly,
@@ -1460,18 +1833,29 @@ def simulate_midday_butterfly_day(
                     target_bar_eps.append(ep)
             ep_lo = (min(target_bar_eps) - 60) if target_bar_eps else int(raw_bars[0]["bar_epoch"])
 
+            sim_chains_lf = pl.scan_parquet(chains_path)
+            sim_has_iv = "iv" in sim_chains_lf.collect_schema().names()
+            sim_sel_cols = [
+                "bar_epoch", "expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"
+            ] + (["iv"] if sim_has_iv else [])
             sub_chains = (
-                pl.scan_parquet(chains_path)
+                sim_chains_lf
                 .filter(pl.col("bar_epoch") >= ep_lo)
-                .select(["bar_epoch", "expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "open_interest"])
+                .select(sim_sel_cols)
                 .collect()
             )
             if not sub_chains.is_empty():
                 min_exp = str(sub_chains.select(pl.col("expiration").min()).item())
                 all_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)
+                z0_tups_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)
                 z0_by_ep: dict[int, dict[str, dict[float, tuple[float, float, float, float]]]] = {}
+                z0_iv_by_ep: dict[int, dict[str, dict[float, float]]] = {}
                 for row in sub_chains.iter_rows():
-                    cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi = row
+                    if sim_has_iv:
+                        cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi, iv_raw = row
+                    else:
+                        cts_raw, exp, k, r_raw, bid, ask, mid, delta, gamma, oi = row
+                        iv_raw = None
                     ep = int(cts_raw)
                     r = str(r_raw).upper()[:1]
                     if r not in ("C", "P"):
@@ -1483,10 +1867,17 @@ def simulate_midday_butterfly_day(
                     df_ = float(delta) if (delta is not None and math.isfinite(delta)) else 0.0
                     gf = float(gamma) if (gamma is not None and math.isfinite(gamma)) else 0.0
                     oif = float(oi) if (oi is not None and math.isfinite(oi)) else 0.0
-                    all_by_ep[ep].append((kf, r, bf, af, mf, df_, gf, oif))
+                    tup = (kf, r, bf, af, mf, df_, gf, oif)
+                    all_by_ep[ep].append(tup)
                     if str(exp) == min_exp:
+                        z0_tups_by_ep[ep].append(tup)
                         bkt = z0_by_ep.setdefault(ep, {"C": {}, "P": {}})
                         bkt[r][kf] = (bf, af, mf, df_)
+                        if sim_has_iv:
+                            iv_pct = _norm_iv_pct(iv_raw)
+                            if iv_pct > 0.0:
+                                iv_bkt = z0_iv_by_ep.setdefault(ep, {"C": {}, "P": {}})
+                                iv_bkt[r][kf] = iv_pct
 
                 if all_by_ep:
                     source = "THETADATA_CACHE"
@@ -1541,6 +1932,14 @@ def simulate_midday_butterfly_day(
                             spot=spot,
                         )
                         net_gex, cw, pw, gf, em = _compute_gex_fast(all_by_ep[c_ep], spot)
+                        z0_tups = z0_tups_by_ep.get(c_ep) or []
+                        if z0_tups:
+                            gex_0, cw_0, pw_0, _, _ = _compute_gex_fast(z0_tups, spot)
+                            gex_0_v: Optional[float] = round(gex_0, 2)
+                            cw_0_v: Optional[float] = round(cw_0, 2)
+                            pw_0_v: Optional[float] = round(pw_0, 2)
+                        else:
+                            gex_0_v = cw_0_v = pw_0_v = None
                         minute_records.append(
                             {
                                 "ep": slice_ep,
@@ -1554,9 +1953,13 @@ def simulate_midday_butterfly_day(
                                 "pw": pw,
                                 "gf": gf,
                                 "em": em,
+                                "gex_0": gex_0_v,
+                                "cw_0": cw_0_v,
+                                "pw_0": pw_0_v,
                                 "morn_rng_pct": morn_rng_pct,
                                 "pos_in_rng": pos_in_rng,
                                 "z_chain": z0_by_ep[c_ep],
+                                "z_iv": z0_iv_by_ep.get(c_ep, {"C": {}, "P": {}}),
                             }
                         )
 
@@ -1625,6 +2028,7 @@ def simulate_midday_butterfly_day(
                 cdf = pl.DataFrame(rows)
                 gex = compute_gex_metrics(cdf, spot, profile_window=1)
                 exp_s, z_ch = _extract_0dte_chain_dict(cdf)
+                gex_0_rec, cw_0_rec, pw_0_rec, z_iv_rec = _extract_0dte_metrics_from_df(cdf, spot)
                 if exp_s:
                     min_exp = exp_s
                 minute_records.append(
@@ -1640,9 +2044,13 @@ def simulate_midday_butterfly_day(
                         "pw": gex.put_wall,
                         "gf": gex.gamma_flip,
                         "em": gex.expected_move,
+                        "gex_0": gex_0_rec,
+                        "cw_0": cw_0_rec,
+                        "pw_0": pw_0_rec,
                         "morn_rng_pct": morn_rng_pct,
                         "pos_in_rng": pos_in_rng,
                         "z_chain": z_ch,
+                        "z_iv": z_iv_rec,
                     }
                 )
             if minute_records:
@@ -1677,18 +2085,37 @@ def simulate_midday_butterfly_day(
         net_gex = rec["net_gex"]
         vix_v = rec["vix"]
         vix1d_v = rec["vix1d"]
+        # Compute live ATM candidate at this minute (strictly locked width, no alternate width)
+        live_cand = pick_midday_iron_butterfly(
+            rec["z_chain"],
+            spot=spot,
+            expiration=min_exp,
+            ticker=t_upper,
+            wing_width=req.wing_width,
+            fee_per_leg=req.fee_per_leg,
+        )
+        _, _, wing_smile_iv_pts = compute_butterfly_wing_smile_iv(live_cand, rec.get("z_iv"))
+
         gates_eval = evaluate_midday_butterfly_gates(
             net_gex=net_gex,
             vix=vix_v,
             vix1d=vix1d_v,
             session_date=target_date,
+            spot=spot,
+            call_wall_0dte=rec.get("cw_0"),
+            put_wall_0dte=rec.get("pw_0"),
+            wing_smile_iv_pts=wing_smile_iv_pts,
             morning_range_pct=rec.get("morn_rng_pct"),
             pos_in_morning_range=rec.get("pos_in_rng"),
             require_pos_gex=req.require_pos_gex,
             require_contango=req.require_contango,
             skip_wednesday=req.skip_wednesday,
+            skip_thursday=req.skip_thursday,
             skip_month_end=req.skip_month_end,
             skip_extended_hod_rally=req.skip_extended_hod_rally,
+            require_inside_0dte_walls=req.require_inside_0dte_walls,
+            skip_steep_wing_smile=req.skip_steep_wing_smile,
+            skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
         )
         is_pos = gates_eval["is_pos_gex"]
         is_cont = gates_eval["is_contango"]
@@ -1761,16 +2188,6 @@ def simulate_midday_butterfly_day(
             ),
         )
 
-        # Compute live ATM candidate at this minute (strictly locked width, no alternate width)
-        live_cand = pick_midday_iron_butterfly(
-            rec["z_chain"],
-            spot=spot,
-            expiration=min_exp,
-            ticker=t_upper,
-            wing_width=req.wing_width,
-            fee_per_leg=req.fee_per_leg,
-        )
-
         shown_cand = active_ticket if active_ticket is not None else live_cand
         shown_alt = None
         fly_ok = shown_cand is not None
@@ -1791,15 +2208,24 @@ def simulate_midday_butterfly_day(
                 else f"Could not price symmetrical {int(req.wing_width)}-wide 0DTE ATM Iron Butterfly."
             ),
         )
-        g_cal, g_hod = _build_pack_b_gate_items(
+        g_walls0, g_smile, g_cal, g_hod = _build_pack_m3_gate_items(
             gates_eval=gates_eval,
+            spot=spot,
+            vix=vix_v,
+            call_wall_0dte=rec.get("cw_0"),
+            put_wall_0dte=rec.get("pw_0"),
+            wing_smile_iv_pts=wing_smile_iv_pts,
             morning_range_pct=rec.get("morn_rng_pct"),
             pos_in_morning_range=rec.get("pos_in_rng"),
             skip_wednesday=req.skip_wednesday,
+            skip_thursday=req.skip_thursday,
             skip_month_end=req.skip_month_end,
             skip_extended_hod_rally=req.skip_extended_hod_rally,
+            require_inside_0dte_walls=req.require_inside_0dte_walls,
+            skip_steep_wing_smile=req.skip_steep_wing_smile,
+            skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
         )
-        gates = [g_clock, g_gex, g_vol, g_cal, g_hod, g_fly]
+        gates = [g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
         setup_valid = gates_eval["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
@@ -1830,7 +2256,7 @@ def simulate_midday_butterfly_day(
                 subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Profit zone {active_ticket.lower_breakeven:.1f}–{active_ticket.upper_breakeven:.1f}."
         elif not setup_valid:
             readiness = "STAND_DOWN"
-            reasons = [g.label for g in (g_gex, g_vol, g_cal, g_hod, g_fly) if g.status == "FAIL"]
+            reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
             headline = "STAND DOWN — No Qualified Butterfly"
             subheadline = f"Blocked by: {', '.join(reasons)}."
         elif cur_mins < entry_mins:
@@ -1909,10 +2335,18 @@ def simulate_midday_butterfly_day(
                 is_pos_gex=is_pos,
                 is_contango=is_cont,
                 is_wednesday=gates_eval["is_wednesday"],
+                is_thursday=gates_eval["is_thursday"],
                 is_month_end=gates_eval["is_month_end"],
+                call_wall_0dte=rec.get("cw_0"),
+                put_wall_0dte=rec.get("pw_0"),
+                net_gex_0dte=rec.get("gex_0"),
+                is_inside_0dte_walls=gates_eval["is_inside_0dte_walls"],
+                wing_smile_iv_pts=wing_smile_iv_pts,
+                is_steep_wing_smile=gates_eval["is_steep_wing_smile"],
                 morning_range_pct=rec.get("morn_rng_pct"),
                 pos_in_morning_range=rec.get("pos_in_rng"),
                 is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
+                is_low_vix_hod_creep=gates_eval["is_low_vix_hod_creep"],
                 gates=gates,
                 recommendation=shown_cand,
                 alt_width_recommendation=shown_alt,
@@ -1931,8 +2365,12 @@ def simulate_midday_butterfly_day(
         require_pos_gex=req.require_pos_gex,
         require_contango=req.require_contango,
         skip_wednesday=req.skip_wednesday,
+        skip_thursday=req.skip_thursday,
         skip_month_end=req.skip_month_end,
         skip_extended_hod_rally=req.skip_extended_hod_rally,
+        require_inside_0dte_walls=req.require_inside_0dte_walls,
+        skip_steep_wing_smile=req.skip_steep_wing_smile,
+        skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,
         triggered=active_ticket is not None,

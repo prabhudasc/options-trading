@@ -151,8 +151,12 @@ describe("HistoricalMiddayButterflyPage", () => {
     expect(firstBody.require_pos_gex).toBe(true);
     expect(firstBody.require_contango).toBe(true);
     expect(firstBody.skip_wednesday).toBe(true);
+    expect(firstBody.skip_thursday).toBe(true);
     expect(firstBody.skip_month_end).toBe(true);
     expect(firstBody.skip_extended_hod_rally).toBe(true);
+    expect(firstBody.require_inside_0dte_walls).toBe(true);
+    expect(firstBody.skip_steep_wing_smile).toBe(true);
+    expect(firstBody.skip_low_vix_hod_creep).toBe(true);
 
     expect(screen.getByText(/Live Rules Parity Locked/i)).toBeInTheDocument();
     expect(screen.queryByLabelText("Butterfly entry time CST")).not.toBeInTheDocument();

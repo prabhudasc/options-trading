@@ -1647,8 +1647,12 @@ class EngineRuntime:
             require_pos_gex=True,
             require_contango=True,
             skip_wednesday=True,
+            skip_thursday=True,
             skip_month_end=True,
             skip_extended_hod_rally=True,
+            require_inside_0dte_walls=True,
+            skip_steep_wing_smile=True,
+            skip_low_vix_hod_creep=True,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -1660,8 +1664,12 @@ class EngineRuntime:
             or live_res.net_gex < BUTTERFLY_MIN_POS_GEX
             or not live_res.is_contango
             or live_res.is_wednesday
+            or live_res.is_thursday
             or live_res.is_month_end
+            or not live_res.is_inside_0dte_walls
+            or live_res.is_steep_wing_smile
             or live_res.is_extended_hod_rally
+            or live_res.is_low_vix_hod_creep
             or abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6
         ):
             return
@@ -2284,8 +2292,12 @@ def create_app(
             require_pos_gex=True,
             require_contango=True,
             skip_wednesday=True,
+            skip_thursday=True,
             skip_month_end=True,
             skip_extended_hod_rally=True,
+            require_inside_0dte_walls=True,
+            skip_steep_wing_smile=True,
+            skip_low_vix_hod_creep=True,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -2342,8 +2354,12 @@ def create_app(
                 "require_pos_gex": True,
                 "require_contango": True,
                 "skip_wednesday": True,
+                "skip_thursday": True,
                 "skip_month_end": True,
                 "skip_extended_hod_rally": True,
+                "require_inside_0dte_walls": True,
+                "skip_steep_wing_smile": True,
+                "skip_low_vix_hod_creep": True,
             }
         )
         try:
@@ -3084,8 +3100,12 @@ def create_app(
                     require_pos_gex=True,
                     require_contango=True,
                     skip_wednesday=True,
+                    skip_thursday=True,
                     skip_month_end=True,
                     skip_extended_hod_rally=True,
+                    require_inside_0dte_walls=True,
+                    skip_steep_wing_smile=True,
+                    skip_low_vix_hod_creep=True,
                     morning_range_pct=bfly_morn_rng_pct,
                     pos_in_morning_range=bfly_pos_in_rng,
                     include_alt_width=False,

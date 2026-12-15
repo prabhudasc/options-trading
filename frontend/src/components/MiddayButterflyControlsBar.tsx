@@ -8,8 +8,12 @@ export interface MiddayButterflyConfig {
   requirePosGex: boolean;
   requireContango: boolean;
   skipWednesday: boolean;
+  skipThursday: boolean;
   skipMonthEnd: boolean;
   skipExtendedHodRally: boolean;
+  requireInside0dteWalls: boolean;
+  skipSteepWingSmile: boolean;
+  skipLowVixHodCreep: boolean;
 }
 
 export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
@@ -18,11 +22,15 @@ export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
   requirePosGex: true,
   requireContango: true,
   skipWednesday: true,
+  skipThursday: true,
   skipMonthEnd: true,
   skipExtendedHodRally: true,
+  requireInside0dteWalls: true,
+  skipSteepWingSmile: true,
+  skipLowVixHodCreep: true,
 };
 
-export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v2";
+export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v3";
 
 // Strict entry bounds: avoid entering before 11:45 AM or after 12:45 PM CST
 export const BUTTERFLY_ENTRY_TIMES = ["11:45", "12:00", "12:15", "12:30", "12:45"];
@@ -60,6 +68,10 @@ function readStoredConfig(): MiddayButterflyConfig {
         typeof parsed.skipWednesday === "boolean"
           ? parsed.skipWednesday
           : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipWednesday,
+      skipThursday:
+        typeof parsed.skipThursday === "boolean"
+          ? parsed.skipThursday
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipThursday,
       skipMonthEnd:
         typeof parsed.skipMonthEnd === "boolean"
           ? parsed.skipMonthEnd
@@ -68,6 +80,18 @@ function readStoredConfig(): MiddayButterflyConfig {
         typeof parsed.skipExtendedHodRally === "boolean"
           ? parsed.skipExtendedHodRally
           : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipExtendedHodRally,
+      requireInside0dteWalls:
+        typeof parsed.requireInside0dteWalls === "boolean"
+          ? parsed.requireInside0dteWalls
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.requireInside0dteWalls,
+      skipSteepWingSmile:
+        typeof parsed.skipSteepWingSmile === "boolean"
+          ? parsed.skipSteepWingSmile
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipSteepWingSmile,
+      skipLowVixHodCreep:
+        typeof parsed.skipLowVixHodCreep === "boolean"
+          ? parsed.skipLowVixHodCreep
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipLowVixHodCreep,
     };
   } catch {
     return DEFAULT_MIDDAY_BUTTERFLY_CONFIG;
@@ -192,6 +216,17 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
         </button>
         <button
           type="button"
+          onClick={() => onChange({ skipThursday: !config.skipThursday })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipThursday
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Thursday
+        </button>
+        <button
+          type="button"
           onClick={() => onChange({ skipMonthEnd: !config.skipMonthEnd })}
           className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
             config.skipMonthEnd
@@ -203,6 +238,28 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
         </button>
         <button
           type="button"
+          onClick={() => onChange({ requireInside0dteWalls: !config.requireInside0dteWalls })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireInside0dteWalls
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          0DTE Pin Corridor (PW0–CW0)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipSteepWingSmile: !config.skipSteepWingSmile })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipSteepWingSmile
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Wing Smile ≤ +2.0v
+        </button>
+        <button
+          type="button"
           onClick={() => onChange({ skipExtendedHodRally: !config.skipExtendedHodRally })}
           className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
             config.skipExtendedHodRally
@@ -211,6 +268,17 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
           }`}
         >
           Skip Ext. HOD (&gt;85% &amp; &gt;0.70%)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipLowVixHodCreep: !config.skipLowVixHodCreep })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipLowVixHodCreep
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Low-VIX HOD (&lt;14 &amp; &gt;75%)
         </button>
       </div>
     </section>

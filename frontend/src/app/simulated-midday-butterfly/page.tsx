@@ -148,7 +148,7 @@ export default function SimulatedMiddayButterflyPage() {
       setLoading(true);
       setError(null);
 
-      // Strictly locked 1:1 to Live Midday Butterfly playbook (20-Wide, 12:00–12:15 CST, POS_GEX + Contango)
+      // Strictly locked 1:1 to Live Midday Butterfly Pack M3 playbook (20-Wide, 12:00–12:15 CST)
       const payload = {
         ticker: "SPX",
         date: overrides?.date ?? selectedDate,
@@ -158,8 +158,12 @@ export default function SimulatedMiddayButterflyPage() {
         require_pos_gex: true,
         require_contango: true,
         skip_wednesday: true,
+        skip_thursday: true,
         skip_month_end: true,
         skip_extended_hod_rally: true,
+        require_inside_0dte_walls: true,
+        skip_steep_wing_smile: true,
+        skip_low_vix_hod_creep: true,
       };
 
       try {
@@ -363,7 +367,9 @@ export default function SimulatedMiddayButterflyPage() {
             </span>
             <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
               <span className="text-slate-400">Gates:</span>{" "}
-              <strong className="text-emerald-300">POS_GEX + Contango + Pack B (No Wed / ME / Ext-HOD)</strong>
+              <strong className="text-emerald-300">
+                POS_GEX + Contango + Pack M3 (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD)
+              </strong>
             </span>
             <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
               <span className="text-slate-400">Entry:</span>{" "}

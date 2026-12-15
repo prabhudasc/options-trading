@@ -29,16 +29,39 @@ def _build_butterfly_chain(
     *,
     pos_gex: bool = True,
     exp: str = "2026-12-07",
+    wing_smile_pts: float = 0.5,
+    outside_0dte_walls: bool = False,
 ) -> pl.DataFrame:
     rows: list[dict] = []
     strikes = [spot - 30.0 + 5.0 * i for i in range(13)]  # -30 .. +30 in 5-pt steps
     for k in strikes:
-        c_oi = 10000 if pos_gex else 500
-        p_oi = 500 if pos_gex else 10000
+        offset = round(k - spot, 2)
+        if pos_gex:
+            if outside_0dte_walls:
+                # 0DTE Call Wall below spot (spot-10) and Put Wall at spot-25 -> spot sits ABOVE CW0 while Net GEX > +$1B
+                if abs(offset - (-10.0)) < 1e-6:
+                    c_oi, p_oi = 25000, 500
+                elif abs(offset - (-25.0)) < 1e-6:
+                    c_oi, p_oi = 500, 8000
+                else:
+                    c_oi, p_oi = 8000, 500
+            else:
+                # Realistic positive-gamma 0DTE pin corridor: Put Wall at spot-20, Call Wall at spot+20, Net GEX >> +$1B
+                if abs(offset - 20.0) < 1e-6:
+                    c_oi, p_oi = 25000, 500
+                elif abs(offset - (-20.0)) < 1e-6:
+                    c_oi, p_oi = 500, 8000
+                else:
+                    c_oi, p_oi = 10000, 500
+        else:
+            c_oi = 500
+            p_oi = 10000
         dist = abs(k - spot)
         # ATM call/put ~$7.00 each -> straddle ~$14.00; 20w wings ~$1.15 each -> fly credit ~$11.70
         c_mid = round(max(0.25, 7.00 - 0.30 * dist + max(0.0, spot - k)), 2)
         p_mid = round(max(0.25, 7.00 - 0.30 * dist + max(0.0, k - spot)), 2)
+        # Realistic 0DTE IV smile (body = 15.0%, 20-pt wings = 15.0% + wing_smile_pts)
+        iv_val = round((15.0 + wing_smile_pts * (dist / 20.0)) / 100.0, 4)
         rows.append(
             {
                 "strike": k,
@@ -49,6 +72,7 @@ def _build_butterfly_chain(
                 "mid": c_mid,
                 "delta": 0.50,
                 "gamma": 0.015,
+                "iv": iv_val,
                 "open_interest": c_oi,
             }
         )
@@ -62,6 +86,7 @@ def _build_butterfly_chain(
                 "mid": p_mid,
                 "delta": -0.50,
                 "gamma": 0.015,
+                "iv": iv_val,
                 "open_interest": p_oi,
             }
         )
@@ -522,11 +547,12 @@ async def test_midday_butterfly_strict_1215_cutoff_research_bounds_and_3way_pari
     await rt.alerts.start()
     try:
         assert live_snap_1210 is not None
+        # Use Friday 2026-12-18 (non-Wed, non-Thu, non-Month-End) to test exact second-level cutoff
         for ts_blocked in [
-            datetime(2026, 12, 17, 17, 59, 59, tzinfo=timezone.utc),  # 11:59:59 CST (Thu)
-            datetime(2026, 12, 17, 18, 15, 0, tzinfo=timezone.utc),   # 12:15:00 CST (exact hard cutoff)
-            datetime(2026, 12, 17, 18, 15, 1, tzinfo=timezone.utc),   # 12:15:01 CST
-            datetime(2026, 12, 17, 18, 16, 0, tzinfo=timezone.utc),   # 12:16:00 CST
+            datetime(2026, 12, 18, 17, 59, 59, tzinfo=timezone.utc),  # 11:59:59 CST (Fri)
+            datetime(2026, 12, 18, 18, 15, 0, tzinfo=timezone.utc),   # 12:15:00 CST (exact hard cutoff)
+            datetime(2026, 12, 18, 18, 15, 1, tzinfo=timezone.utc),   # 12:15:01 CST
+            datetime(2026, 12, 18, 18, 16, 0, tzinfo=timezone.utc),   # 12:16:00 CST
         ]:
             s_blk = replace(live_snap_1210, timestamp=ts_blocked)
             await rt._evaluate_midday_butterfly_auto_alert(s_blk, ts_blocked)
@@ -542,22 +568,22 @@ async def test_midday_butterfly_strict_1215_cutoff_research_bounds_and_3way_pari
                 with pytest.raises(ValueError, match="Blocked Midday Butterfly alert"):
                     format_midday_butterfly_alert_event(ev)
 
-        assert "2026-12-17" not in rt._butterfly_fired_by_date
+        assert "2026-12-18" not in rt._butterfly_fired_by_date
 
         # Delayed-feed wall-clock guard: 12:14:55 snapshot arriving at 12:15:00 CST -> blocked!
-        ts_121455 = datetime(2026, 12, 17, 18, 14, 55, tzinfo=timezone.utc)
-        wall_121500 = datetime(2026, 12, 17, 18, 15, 0, tzinfo=timezone.utc)
+        ts_121455 = datetime(2026, 12, 18, 18, 14, 55, tzinfo=timezone.utc)
+        wall_121500 = datetime(2026, 12, 18, 18, 15, 0, tzinfo=timezone.utc)
         await rt._evaluate_midday_butterfly_auto_alert(
             replace(live_snap_1210, timestamp=ts_121455), ts_121455, wall_now_utc=wall_121500
         )
-        assert "2026-12-17" not in rt._butterfly_fired_by_date
+        assert "2026-12-18" not in rt._butterfly_fired_by_date
 
         # Valid 12:14:59 CST tick with 12:14:59 wall clock -> fires strictly 20-Wide once!
-        ts_121459 = datetime(2026, 12, 17, 18, 14, 59, tzinfo=timezone.utc)
+        ts_121459 = datetime(2026, 12, 18, 18, 14, 59, tzinfo=timezone.utc)
         await rt._evaluate_midday_butterfly_auto_alert(
             replace(live_snap_1210, timestamp=ts_121459), ts_121459, wall_now_utc=ts_121459
         )
-        fired = rt._butterfly_fired_by_date.get("2026-12-17")
+        fired = rt._butterfly_fired_by_date.get("2026-12-18")
         assert fired is not None
         assert fired.primary_20w.wing_width == 20.0
         assert fired.alt_15w is None
@@ -738,4 +764,159 @@ def test_midday_butterfly_pack_b_guards_block_wednesday_month_end_and_extended_h
         cache_dir=cache_dir,
     )
     assert bt_research.summary.total_trades == 1
+
+
+def test_midday_butterfly_pack_m3_guards_3way_parity(tmp_path: Path) -> None:
+    """Pack M3 guards (Skip Thu, Inside 0DTE Walls, Wing Smile <= +2.0v, Skip Low-VIX HOD Creep) enforce 1:1 parity across Live, Sim, and Historical."""
+    import pytest
+    from app.midday_butterfly import evaluate_midday_butterfly_gates
+
+    # 1. Pure gate boundary verification
+    g_thu = evaluate_midday_butterfly_gates(net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-17")
+    assert g_thu["is_thursday"] is True and g_thu["structural_ok"] is False
+
+    g_out = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-07", spot=6010.0, call_wall_0dte=6000.0, put_wall_0dte=5960.0
+    )
+    assert g_out["is_inside_0dte_walls"] is False and g_out["structural_ok"] is False
+
+    g_inv = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-07", spot=6000.0, call_wall_0dte=5990.0, put_wall_0dte=6010.0
+    )
+    assert g_inv["is_inside_0dte_walls"] is False and g_inv["structural_ok"] is False
+
+    g_smile = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-07", wing_smile_iv_pts=2.01
+    )
+    assert g_smile["is_steep_wing_smile"] is True and g_smile["structural_ok"] is False
+
+    g_smile_ok = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=17.0, vix1d=12.0, session_date="2026-12-07", wing_smile_iv_pts=2.00
+    )
+    assert g_smile_ok["is_steep_wing_smile"] is False and g_smile_ok["structural_ok"] is True
+
+    g_lv_hod = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=13.5, vix1d=11.0, session_date="2026-12-07", morning_range_pct=0.45, pos_in_morning_range=0.80
+    )
+    assert g_lv_hod["is_low_vix_hod_creep"] is True and g_lv_hod["is_extended_hod_rally"] is False and g_lv_hod["structural_ok"] is False
+
+    # Same morning HOD with VIX >= 14.0 and range <= 0.70% MUST pass!
+    g_mid_vix = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=14.0, vix1d=11.0, session_date="2026-12-07", morning_range_pct=0.45, pos_in_morning_range=0.80
+    )
+    assert g_mid_vix["is_low_vix_hod_creep"] is False and g_mid_vix["structural_ok"] is True
+
+    # 2. Live evaluator + format_midday_butterfly_alert_event enforce all 4 Pack M3 blocks
+    scenarios = [
+        # (date, vix, vix1d, pos_rng, wing_smile, outside_walls, gate_key, err_pat)
+        ("2026-12-17", 17.0, 12.0, 0.50, 0.5, False, "calendar", "Thursdays"),
+        ("2026-12-07", 17.0, 12.0, 0.50, 0.5, True, "walls_0dte", "0DTE"),
+        ("2026-12-07", 17.0, 12.0, 0.50, 2.8, False, "wing_smile", "Wing Smile"),
+        ("2026-12-07", 13.2, 11.0, 0.82, 0.5, False, "extended_hod", "Low-VIX HOD"),
+    ]
+    for d_str, vix_v, v1d_v, pos_r, sm_pts, out_w, g_key, err_pat in scenarios:
+        y, mo, da = map(int, d_str.split("-"))
+        ts = datetime(y, mo, da, 18, 2, 0, tzinfo=timezone.utc)
+        snap = RawMarketSnapshot(
+            ticker="SPX",
+            timestamp=ts,
+            spot=6000.0,
+            vix=vix_v,
+            vix1d=v1d_v,
+            chain=_build_butterfly_chain(
+                6000.0, pos_gex=True, exp=d_str, wing_smile_pts=sm_pts, outside_0dte_walls=out_w
+            ),
+        )
+        res = evaluate_midday_butterfly_live(
+            ticker="SPX",
+            latest_snapshot=snap,
+            live_ticks_dir=tmp_path / "ticks",
+            cache_dir=tmp_path / "cache",
+            morning_range_pct=0.45,
+            pos_in_morning_range=pos_r,
+        )
+        assert res.readiness == "STAND_DOWN"
+        gate = next(g for g in res.gates if g.key == g_key)
+        assert gate.status == "FAIL"
+        with pytest.raises(ValueError, match=err_pat):
+            format_midday_butterfly_alert_event(res)
+
+    # 3. Historical + Simulated 1:1 parity across 5 cached days (1 clean Mon + 4 Pack M3-blocked days)
+    cache_dir = tmp_path / "m3_cache"
+    days_cfg = [
+        ("2026-12-07", 17.0, 12.0, False, 0.5, False, True),   # Clean Mon -> TRIGGERS
+        ("2026-12-10", 17.0, 12.0, False, 0.5, False, False),  # Thursday -> BLOCKED
+        ("2026-12-08", 17.0, 12.0, False, 0.5, True, False),   # Tue Outside 0DTE Walls -> BLOCKED
+        ("2026-12-11", 17.0, 12.0, False, 2.6, False, False),  # Fri Steep Wing Smile -> BLOCKED
+        ("2026-12-14", 13.0, 10.5, True, 0.5, False, False),   # Mon Low-VIX HOD Creep -> BLOCKED
+    ]
+    for d_str, vix_v, v1d_v, creep_hod, sm_pts, out_w, _expect in days_cfg:
+        day_dir = cache_dir / f"SPX_{d_str}_1m"
+        day_dir.mkdir(parents=True, exist_ok=True)
+        y, mo, da = map(int, d_str.split("-"))
+        base_ep = int(datetime(y, mo, da, 14, 30, 0, tzinfo=timezone.utc).timestamp())  # 08:30 CST
+        bars = []
+        chains = []
+        for idx in range(391):
+            ep = base_ep + idx * 60
+            # Quiet +20pt (+0.33% <= 0.70%) creep to HOD at 12:00 if creep_hod else flat
+            if creep_hod:
+                px = round(5980.0 + min(idx, 210) * (20.0 / 210.0), 2)
+            else:
+                px = 6001.0 if idx >= 360 else 6000.0
+            bars.append(
+                {
+                    "bar_epoch": ep,
+                    "open": px,
+                    "high": px + 0.5,
+                    "low": px - 0.5,
+                    "close": px,
+                    "vix": vix_v,
+                    "vix1d": v1d_v,
+                }
+            )
+            if 195 <= idx <= 275:
+                chains.append(
+                    _build_butterfly_chain(
+                        px, pos_gex=True, exp=d_str, wing_smile_pts=sm_pts, outside_0dte_walls=out_w
+                    ).with_columns(pl.lit(ep).alias("bar_epoch"))
+                )
+        pl.DataFrame(bars).write_parquet(day_dir / "bars.parquet")
+        pl.concat(chains).write_parquet(day_dir / "chains.parquet")
+
+    bt_m3 = run_midday_butterfly_backtest(
+        MiddayButterflyBacktestRequest(ticker="SPX", wing_width=20.0, entry_time_cst="12:00"),
+        cache_dir=cache_dir,
+    )
+    assert bt_m3.summary.total_days_scanned == 5
+    assert bt_m3.summary.total_trades == 1
+    assert bt_m3.trades[0].date == "2026-12-07"
+    assert bt_m3.trades[0].wing_smile_iv_pts == 0.5
+    assert bt_m3.trades[0].call_wall_0dte == 6020.0
+    assert bt_m3.trades[0].put_wall_0dte == 5980.0
+
+    # Simulated matches Historical 1:1 on ALL 5 days!
+    for d_str, _, _, _, _, _, expect_trig in days_cfg:
+        sim = simulate_midday_butterfly_day(
+            MiddayButterflySimRequest(ticker="SPX", date=d_str, start_time_cst="11:30"),
+            live_ticks_dir=tmp_path / "ticks",
+            cache_dir=cache_dir,
+        )
+        assert sim.triggered is expect_trig
+
+    # Research Mode disabling Pack M3 flags unlocks all 5 days
+    bt_all = run_midday_butterfly_backtest(
+        MiddayButterflyBacktestRequest(
+            ticker="SPX",
+            wing_width=20.0,
+            entry_time_cst="12:00",
+            skip_thursday=False,
+            require_inside_0dte_walls=False,
+            skip_steep_wing_smile=False,
+            skip_low_vix_hod_creep=False,
+        ),
+        cache_dir=cache_dir,
+    )
+    assert bt_all.summary.total_trades == 5
+
 
