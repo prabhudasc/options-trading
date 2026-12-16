@@ -79,7 +79,7 @@ CROWDED_FLOW_POLL_INTERVAL_SECS = 15.0
 SINGLE_LEG_OPRA_CONDITIONS = [18, 95, 13, 40]
 
 _CF_DAY_CACHE_LOCK = threading.Lock()
-_CF_DAY_CACHE: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+_CF_DAY_CACHE: dict[tuple[str, str, int, int, int], list[dict[str, Any]]] = {}
 
 
 def _fk(val: float) -> str:
@@ -109,11 +109,22 @@ def _index_dir(cache_dir: Path) -> Path:
 def list_crowded_flow_dates(
     ticker: str,
     cache_dir: Path,
+    *,
+    live_ticks_dir: Optional[Path] = None,
 ) -> tuple[list[str], list[str]]:
     """Return (cached_micro_dates_desc, all_cacheable_spx_dates_desc)."""
     t_upper = ticker.strip().upper() or "SPX"
+    all_spx: list[str] = []
+    if cache_dir.exists():
+        for p in cache_dir.glob(f"{t_upper}_*_1m"):
+            parts = p.name.split("_")
+            if len(parts) == 3 and (p / "bars.parquet").exists() and (p / "chains.parquet").exists():
+                all_spx.append(parts[1])
+    all_spx.sort(reverse=True)
+    all_spx_set = set(all_spx)
+
     idx_dir = _index_dir(cache_dir)
-    cached: list[str] = []
+    cached_set: set[str] = set()
     if idx_dir.exists():
         prefix = f"{t_upper}_"
         suffix = "_micro.parquet"
@@ -122,16 +133,19 @@ def list_crowded_flow_dates(
             if name.startswith(prefix) and name.endswith(suffix):
                 ds = name[len(prefix) : -len(suffix)]
                 if len(ds) == 10:
-                    cached.append(ds)
-    cached.sort(reverse=True)
+                    cached_set.add(ds)
 
-    all_spx: list[str] = []
-    if cache_dir.exists():
-        for p in cache_dir.glob(f"{t_upper}_*_1m"):
-            parts = p.name.split("_")
-            if len(parts) == 3 and (p / "bars.parquet").exists() and (p / "chains.parquet").exists():
-                all_spx.append(parts[1])
-    all_spx.sort(reverse=True)
+    if live_ticks_dir is not None and live_ticks_dir.exists():
+        prefix = f"{t_upper}_"
+        suffix = "_crowded_flow.jsonl"
+        for p in live_ticks_dir.glob(f"{t_upper}_*_crowded_flow.jsonl"):
+            name = p.name
+            if name.startswith(prefix) and name.endswith(suffix) and p.stat().st_size > 0:
+                ds = name[len(prefix) : -len(suffix)]
+                if len(ds) == 10 and ds in all_spx_set:
+                    cached_set.add(ds)
+
+    cached = sorted(cached_set, reverse=True)
     return cached, all_spx
 
 
@@ -147,6 +161,15 @@ def aggregate_trade_quote_to_minutes(
 
     tq_norm = tq_df.with_columns(
         (pl.col("trade_timestamp").dt.epoch("s") // 60 * 60).cast(pl.Int64).alias("bar_epoch"),
+        (
+            (
+                pl.col("trade_timestamp").dt.epoch("ms").cast(pl.Float64)
+                - ((pl.col("trade_timestamp").dt.epoch("s") // 60 * 60).cast(pl.Float64) * 1000.0)
+            )
+            / 60000.0
+        )
+        .clip(0.0, 1.0)
+        .alias("sec_frac"),
         pl.col("strike").cast(pl.Float64),
         pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right_c"),
         pl.col("price").cast(pl.Float64),
@@ -163,7 +186,24 @@ def aggregate_trade_quote_to_minutes(
     shift = -60 if sum(1 for e in bar_eps if (e + 60) in ch_eps) > sum(1 for e in bar_eps if e in ch_eps) else 0
     zc = z_chains_df.with_columns((pl.col("bar_epoch") + shift).alias("bar_epoch")) if shift != 0 else z_chains_df
 
-    joined = tq_norm.join(zc, on=["bar_epoch", "strike", "right_c"], how="inner")
+    # Pair bar-open Greeks (ep) with bar-close Greeks (ep + 60) so every OPRA print
+    # uses linearly interpolated execution-time delta/gamma (eliminating open-of-minute lag on fast moves).
+    zc_next = zc.select(
+        (pl.col("bar_epoch") - 60).cast(pl.Int64).alias("bar_epoch"),
+        pl.col("strike"),
+        pl.col("right_c"),
+        pl.col("delta").alias("delta_next"),
+        pl.col("gamma").alias("gamma_next"),
+    )
+    zc_pair = zc.join(zc_next, on=["bar_epoch", "strike", "right_c"], how="left").with_columns(
+        pl.col("delta_next").fill_null(pl.col("delta")),
+        pl.col("gamma_next").fill_null(pl.col("gamma")),
+    )
+
+    joined = tq_norm.join(zc_pair, on=["bar_epoch", "strike", "right_c"], how="inner").with_columns(
+        (pl.col("delta") + pl.col("sec_frac") * (pl.col("delta_next") - pl.col("delta"))).alias("delta"),
+        (pl.col("gamma") + pl.col("sec_frac") * (pl.col("gamma_next") - pl.col("gamma"))).alias("gamma"),
+    )
     if joined.is_empty():
         return pl.DataFrame()
 
@@ -439,20 +479,111 @@ def compute_causal_micro_features(raw_rows: list[dict[str, Any]]) -> list[dict[s
     return out
 
 
-def _load_cached_micro_day(ticker: str, date_str: str, cache_dir: Path) -> Optional[list[dict[str, Any]]]:
+_LIVE_CF_OVERLAY_FIELDS = (
+    "sl_delta_ofi",
+    "aggr_delta_ofi",
+    "sl_abs_delta_vol",
+    "atm_net_qi",
+    "atm_mp_edge_abs",
+    "sl_contracts",
+    "cob_contracts",
+)
+
+
+def _read_live_crowded_flow_buckets(live_p: Path) -> dict[int, dict[str, Any]]:
+    """Read recorded 15s-polled live Crowded-Flow minute buckets from SPX_{date}_crowded_flow.jsonl."""
+    buckets: dict[int, dict[str, Any]] = {}
+    try:
+        with live_p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                obj = json.loads(line_s)
+                ep = int(obj["bar_epoch"])
+                buckets[ep] = obj
+    except Exception as exc:
+        logger.warning("Failed reading live crowded_flow jsonl %s: %s", live_p, exc)
+        return {}
+    return buckets
+
+
+def _load_cached_micro_day(
+    ticker: str,
+    date_str: str,
+    cache_dir: Path,
+    *,
+    live_ticks_dir: Optional[Path] = None,
+) -> Optional[list[dict[str, Any]]]:
     p = _index_dir(cache_dir) / f"{ticker}_{date_str}_micro.parquet"
-    if not p.exists():
+    live_p = (live_ticks_dir / f"{ticker}_{date_str}_crowded_flow.jsonl") if live_ticks_dir is not None else None
+    bars_p = cache_dir / f"{ticker}_{date_str}_1m" / "bars.parquet"
+
+    has_micro = p.exists()
+    has_live = live_p is not None and live_p.exists() and live_p.stat().st_size > 0
+    if not has_micro and not (has_live and bars_p.exists()):
         return None
-    mt = p.stat().st_mtime_ns
-    key = (ticker, date_str, mt)
+
+    mt_micro = p.stat().st_mtime_ns if has_micro else 0
+    mt_live = live_p.stat().st_mtime_ns if (has_live and live_p is not None) else 0
+    mt_bars = bars_p.stat().st_mtime_ns if bars_p.exists() else 0
+    key = (ticker, date_str, mt_micro, mt_live, mt_bars)
     with _CF_DAY_CACHE_LOCK:
         cached = _CF_DAY_CACHE.get(key)
         if cached is not None:
             return cached
-    df = pl.read_parquet(p)
-    if df.is_empty():
+
+    base_rows: list[dict[str, Any]] = []
+    if has_micro:
+        df = pl.read_parquet(p)
+        if not df.is_empty():
+            base_rows = [dict(r) for r in df.iter_rows(named=True)]
+    elif bars_p.exists():
+        bdf = pl.read_parquet(bars_p).sort("bar_epoch")
+        if not bdf.is_empty():
+            for r in bdf.iter_rows(named=True):
+                base_rows.append(
+                    {
+                        "date": date_str,
+                        "bar_epoch": int(r["bar_epoch"]),
+                        "open": float(r.get("open", 0.0)),
+                        "high": float(r.get("high", 0.0)),
+                        "low": float(r.get("low", 0.0)),
+                        "close": float(r.get("close", 0.0)),
+                        "vix": float(r.get("vix", 0.0)),
+                        "vix1d": float(r.get("vix1d", 0.0)),
+                        "sl_delta_ofi": 0.0,
+                        "aggr_delta_ofi": 0.0,
+                        "sl_abs_delta_vol": 0.0,
+                        "atm_net_qi": 0.0,
+                        "atm_mp_edge_abs": 0.0,
+                        "sl_contracts": 0.0,
+                        "cob_contracts": 0.0,
+                    }
+                )
+
+    if not base_rows:
         return None
-    feats = compute_causal_micro_features(list(df.iter_rows(named=True)))
+
+    # Prefer recorded live 15s-polled OPRA buckets on days where Live actually ran so
+    # Simulated/Historical match Live 1:1 while retaining full 08:30-15:00 CST bars & settle spot.
+    if has_live and live_p is not None:
+        live_by_ep = _read_live_crowded_flow_buckets(live_p)
+        if len(live_by_ep) >= 10:
+            by_ep = {int(r["bar_epoch"]): r for r in base_rows}
+            for ep, lrow in live_by_ep.items():
+                dst = by_ep.get(ep)
+                if dst is not None:
+                    for fld in _LIVE_CF_OVERLAY_FIELDS:
+                        if fld in lrow:
+                            dst[fld] = float(lrow[fld])
+                else:
+                    by_ep[ep] = dict(lrow)
+            base_rows = [by_ep[k] for k in sorted(by_ep.keys())]
+        elif not has_micro:
+            return None
+
+    feats = compute_causal_micro_features(base_rows)
     with _CF_DAY_CACHE_LOCK:
         _CF_DAY_CACHE[key] = feats
     return feats
@@ -1161,18 +1292,19 @@ def simulate_crowded_flow_day(
     *,
     cache_dir: Path,
     api_key: str = "",
+    live_ticks_dir: Optional[Path] = None,
 ) -> CrowdedFlowSimResponse:
     """Minute-by-minute 11:00–15:00 CST replay of Crowded-Flow Fade on any cached (or on-demand fetched) date."""
     t_upper = req.ticker.strip().upper() or "SPX"
     d_str = req.date.strip()
-    cached_dates, all_dates = list_crowded_flow_dates(t_upper, cache_dir)
+    cached_dates, all_dates = list_crowded_flow_dates(t_upper, cache_dir, live_ticks_dir=live_ticks_dir)
 
-    feats = _load_cached_micro_day(t_upper, d_str, cache_dir)
+    feats = _load_cached_micro_day(t_upper, d_str, cache_dir, live_ticks_dir=live_ticks_dir)
     if feats is None and req.auto_fetch_if_missing and api_key.strip():
         fetched = fetch_and_cache_crowded_flow_day(t_upper, d_str, cache_dir=cache_dir, api_key=api_key)
         if fetched is not None:
-            feats = _load_cached_micro_day(t_upper, d_str, cache_dir)
-            cached_dates, all_dates = list_crowded_flow_dates(t_upper, cache_dir)
+            feats = _load_cached_micro_day(t_upper, d_str, cache_dir, live_ticks_dir=live_ticks_dir)
+            cached_dates, all_dates = list_crowded_flow_dates(t_upper, cache_dir, live_ticks_dir=live_ticks_dir)
 
     if not feats:
         raise LookupError(
@@ -1429,10 +1561,11 @@ def run_crowded_flow_backtest(
     req: CrowdedFlowBacktestRequest,
     *,
     cache_dir: Path,
+    live_ticks_dir: Optional[Path] = None,
 ) -> CrowdedFlowBacktestResponse:
     """Fast multi-day backtest across all cached .crowded_flow_index_v1 sessions (includes Placebo FOLLOW benchmark)."""
     t_upper = req.ticker.strip().upper() or "SPX"
-    cached_desc, all_spx_desc = list_crowded_flow_dates(t_upper, cache_dir)
+    cached_desc, all_spx_desc = list_crowded_flow_dates(t_upper, cache_dir, live_ticks_dir=live_ticks_dir)
     cached_asc = sorted(cached_desc)
     all_spx_asc = sorted(all_spx_desc)
     cached_set = set(cached_asc)
@@ -1486,7 +1619,7 @@ def run_crowded_flow_backtest(
     cur_consec = max_consec = 0
 
     for ds in target_dates:
-        feats = _load_cached_micro_day(t_upper, ds, cache_dir)
+        feats = _load_cached_micro_day(t_upper, ds, cache_dir, live_ticks_dir=live_ticks_dir)
         if not feats:
             continue
         cp = cache_dir / f"{t_upper}_{ds}_1m" / "chains.parquet"

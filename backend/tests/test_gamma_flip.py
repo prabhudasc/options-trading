@@ -58,9 +58,9 @@ def _make_chain_for_spot(
         # Concentrate peak Call Wall +30 pts above Gamma Flip & Put Wall -30 pts below so Wall Room >= 0.35 EM passes cleanly
         if abs(k - (gamma_flip_target + 30.0)) <= 2.6:
             c_oi = 90000 if positive_net_gex else 60000
-        p_oi = (12000 if positive_net_gex else 25000) if k < gamma_flip_target else 500
+        p_oi = (12000 if positive_net_gex else 35000) if k < gamma_flip_target else 500
         if abs(k - (gamma_flip_target - 30.0)) <= 2.6:
-            p_oi = 30000 if positive_net_gex else 60000
+            p_oi = 30000 if positive_net_gex else 80000
 
         c_delta = max(0.05, min(0.95, 0.50 - (k - spot) * 0.012))
         p_delta = -max(0.05, min(0.95, 0.50 + (k - spot) * 0.012))
@@ -445,6 +445,96 @@ def test_sniper_pack_v2_guards_block_fomc_sleepy_open_and_pos_gex_iv_crush(tmp_p
         tmp_path,
     )
     assert len(bt_v1.trades) == 5
+
+
+def test_gamma_flip_close_aligned_gex_prevents_phantom_pre_window_cross(tmp_path: Path) -> None:
+    """Bar [ep, ep+59s] close must pair with close-time GEX (ep+60), preventing phantom open-GEX crosses before 08:55 CST."""
+    date_str = "2026-12-15"
+    day_dir = tmp_path / f"SPX_{date_str}_1m"
+    day_dir.mkdir(parents=True, exist_ok=True)
+    start_dt = datetime(2026, 12, 15, 14, 30, 0, tzinfo=timezone.utc)  # 08:30 CST
+
+    bar_rows: list[dict] = []
+    chain_frames: list[pl.DataFrame] = []
+    for idx in range(75):  # 08:30..09:44 CST
+        ep = int((start_dt + timedelta(minutes=idx)).timestamp())
+        # Replicate Dec 15 shape:
+        # - 08:30..08:47 (idx 0..17): spot stays above ~7005 (OR width > 15p so Active Open passes)
+        # - 08:48 (idx 18): drops 7005 -> 6994.7; open-time GF at 08:48 is 6997 (stale!), close-time GF at 08:49 is 6992!
+        #   So close 6994.7 > 6992 -> NO cross at 08:48!
+        # - 08:49..08:54 (idx 19..24): bounces above 7000
+        # - 08:55 (idx 25): clean downward cross below close-time GF 6995 -> closes 6988!
+        if idx < 18:
+            op = 7020.0 - idx * 0.8
+            cl = op - 0.5
+            gf_t = 6997.0
+        elif idx == 18:
+            op = 7005.0
+            cl = 6994.7
+            gf_t = 6997.0  # open-time GF at 08:48:00 (stale relative to 08:48:59 close 6994.7!)
+        elif idx == 19:
+            op = 6994.7
+            cl = 7001.0
+            gf_t = 6992.0  # close-time GF at 08:49:00 -> 6994.7 > 6992.0 => NO cross at 08:48!
+        elif idx < 25:
+            op = 7001.0
+            cl = 7002.0
+            gf_t = 6995.0
+        elif idx == 25:
+            op = 7000.0
+            cl = 6988.0  # strong downward close below 6995 -> genuine fresh cross at 08:55!
+            gf_t = 6995.0
+        else:
+            op = 6988.0 - min(idx - 26, 20) * 1.2
+            cl = op - 0.5
+            gf_t = 6995.0
+
+        hi = max(op, cl) + 1.0
+        lo = min(op, cl) - 1.0
+        bar_rows.append(
+            {
+                "bar_epoch": ep,
+                "open": round(op, 2),
+                "high": round(hi, 2),
+                "low": round(lo, 2),
+                "close": round(cl, 2),
+                "vix": 24.0,
+                "vix1d": 18.0,
+            }
+        )
+        ch = _make_chain_for_spot(
+            op,
+            gamma_flip_target=gf_t,
+            exp=date_str,
+            ask_45d=12.0,
+            option_iv=0.19,
+            positive_net_gex=False,
+        ).with_columns(pl.lit(ep).alias("bar_epoch"))
+        chain_frames.append(ch)
+
+    pl.DataFrame(bar_rows).write_parquet(day_dir / "bars.parquet")
+    pl.concat(chain_frames).write_parquet(day_dir / "chains.parquet")
+
+    bt = run_gamma_flip_backtest(
+        GammaFlipBacktestRequest(start_date=date_str, end_date=date_str),
+        tmp_path,
+    )
+    assert bt.summary.total_trades == 1
+    assert bt.trades[0].right == "P"
+    assert bt.trades[0].trigger_time_cst == "08:55 CST"
+
+    sim = simulate_gamma_flip_day(
+        GammaFlipSimRequest(date=date_str),
+        live_ticks_dir=tmp_path,
+        cache_dir=tmp_path,
+    )
+    assert sim.triggered is True
+    assert sim.entry_frame_index is not None
+    entry_pos = sim.frames[sim.entry_frame_index].position
+    assert entry_pos is not None
+    assert entry_pos.trigger_time_cst == "08:55 CST"
+    assert sim.final_limit_pnl == bt.trades[0].limit_pnl
+
 
 
 @pytest.mark.asyncio

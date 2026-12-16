@@ -1445,8 +1445,8 @@ def _load_cached_day_gamma_flip(
     if not (bp.exists() and cp.exists()):
         return None
 
-    # Check tiny on-disk versioned Core Scalp index cache (v3 includes pre-window H/L for Active Open guard)
-    index_dir = cache_dir / ".gamma_flip_scalp_index_v3"
+    # Check tiny on-disk versioned Core Scalp index cache (v4 uses close-aligned ep+60 GEX matching bar close & live)
+    index_dir = cache_dir / ".gamma_flip_scalp_index_v4"
     index_path = index_dir / f"{ticker}_{date_str}.json"
     try:
         src_mtime = max(bp.stat().st_mtime, cp.stat().st_mtime)
@@ -1510,7 +1510,11 @@ def _load_cached_day_gamma_flip(
         ep = int(r["bar_epoch"])
         dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
         cur_mins = dt_c.hour * 60 + dt_c.minute
-        ng, cw, pw, gf, em = gex_map.get(ep, (0.0, float(r["close"]), float(r["close"]), float(r["close"]), 0.0))
+        # Bar [ep, ep+59s] closes at ep+60; pair bar close with close-time GEX snapshot (ep+60, fallback ep on final bar)
+        ng, cw, pw, gf, em = gex_map.get(
+            ep + 60,
+            gex_map.get(ep, (0.0, float(r["close"]), float(r["close"]), float(r["close"]), 0.0)),
+        )
         raw_bars.append(
             {
                 "ep": ep,
@@ -2763,7 +2767,11 @@ def simulate_gamma_flip_day(
     for r in bars_df.iter_rows(named=True):
         ep = int(r["bar_epoch"])
         dt_c = datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ)
-        ng, cw, pw, gf, em = gex_map.get(ep, (0.0, float(r["close"]), float(r["close"]), float(r["close"]), 0.0))
+        # Bar [ep, ep+59s] closes at ep+60; pair bar close with close-time GEX snapshot (ep+60, fallback ep on final bar)
+        ng, cw, pw, gf, em = gex_map.get(
+            ep + 60,
+            gex_map.get(ep, (0.0, float(r["close"]), float(r["close"]), float(r["close"]), 0.0)),
+        )
         raw_bars.append(
             {
                 "ep": ep,

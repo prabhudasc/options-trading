@@ -13,10 +13,12 @@ from app.config import Settings
 from app.crowded_flow import (
     CROWDED_FLOW_INDEX_DIRNAME,
     CrowdedFlowLiveTracker,
+    aggregate_trade_quote_to_minutes,
     compute_causal_micro_features,
     compute_crowded_flow_settled_pnl,
     evaluate_crowded_flow_live,
     format_crowded_flow_alert_event,
+    list_crowded_flow_dates,
     pick_crowded_flow_spread,
     run_crowded_flow_backtest,
     simulate_crowded_flow_day,
@@ -429,4 +431,131 @@ def test_backtest_date_range_filtering_and_cache_coverage_counts(tmp_path: Path)
     assert bt_gap.spx_sessions_in_range == 1
     assert bt_gap.missing_dates_in_range == 1
     assert bt_gap.monthly == []
+
+
+def test_aggregate_trade_quote_interpolates_subminute_delta() -> None:
+    """OPRA prints executed mid-minute must use linearly interpolated delta between ep (0s) and ep+60 (60s)."""
+    ep0 = int(datetime(2026, 12, 15, 12, 0, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc).timestamp())
+    ep1 = ep0 + 60
+    bars_df = pl.DataFrame(
+        [
+            {"bar_epoch": ep0, "open": 6932.8, "high": 6944.1, "low": 6932.8, "close": 6944.1, "vix": 24.0, "vix1d": 18.0},
+            {"bar_epoch": ep1, "open": 6944.1, "high": 6947.0, "low": 6944.1, "close": 6945.3, "vix": 24.0, "vix1d": 18.0},
+        ]
+    )
+    # 6965C delta jumps from 0.16 at 12:00:00 to 0.26 at 12:01:00 (matching Dec 15 fast rally)
+    z_chains_df = pl.DataFrame(
+        [
+            {"bar_epoch": ep0, "strike": 6965.0, "right_c": "C", "delta": 0.16, "gamma": 0.010},
+            {"bar_epoch": ep1, "strike": 6965.0, "right_c": "C", "delta": 0.26, "gamma": 0.020},
+        ]
+    )
+    # Aggressive single-leg buy of 100 contracts at 12:00:45 (sec_frac = 0.75 -> delta = 0.16 + 0.75 * 0.10 = 0.235)
+    t_45 = datetime(2026, 12, 15, 12, 0, 45, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+    tq_df = pl.DataFrame(
+        [
+            {
+                "trade_timestamp": t_45,
+                "strike": 6965.0,
+                "right": "C",
+                "price": 4.20,
+                "size": 100.0,
+                "bid": 4.10,
+                "ask": 4.20,
+                "bid_size": 50.0,
+                "ask_size": 50.0,
+                "condition": 18,
+            }
+        ]
+    )
+    agg = aggregate_trade_quote_to_minutes(tq_df, z_chains_df, bars_df, "2026-12-15")
+    row0 = agg.filter(pl.col("bar_epoch") == ep0).to_dicts()[0]
+    # Open-of-minute bug gave 100 * 0.16 = 16.0; interpolated gives 100 * 0.235 = 23.5
+    assert row0["aggr_delta_ofi"] == pytest.approx(23.5, abs=0.05)
+
+
+def test_live_recorded_crowded_flow_jsonl_overrides_borderline_micro_parquet_and_keeps_1500_settle(
+    tmp_path: Path,
+) -> None:
+    """When live SPX_{date}_crowded_flow.jsonl exists, Sim & Backtest prefer it over borderline _micro.parquet
+    while preserving full 11:00-15:00 CST bars and 15:00 CST settlement spot."""
+    import json
+
+    cache_dir = tmp_path / "cache"
+    live_dir = tmp_path / "live_ticks"
+    live_dir.mkdir(parents=True, exist_ok=True)
+    date_str = "2026-12-15"
+    _seed_synthetic_day_cache(cache_dir, date_str)
+
+    # Downgrade _micro.parquet so pure micro peaks below 2,500 (e.g. ~2,400 like Dec 15 open-aligned micro)
+    micro_p = cache_dir / CROWDED_FLOW_INDEX_DIRNAME / f"SPX_{date_str}_micro.parquet"
+    mdf = pl.read_parquet(micro_p).with_columns(
+        (pl.col("aggr_delta_ofi") * 0.55).alias("aggr_delta_ofi"),
+        (pl.col("sl_delta_ofi") * 0.55).alias("sl_delta_ofi"),
+    )
+    # Distinct 15:00 settle spot (7390.0) vs 14:20 close (7402.0) to prove settle comes from 15:00 bars
+    max_ep = int(mdf["bar_epoch"].max())
+    mdf = mdf.with_columns(
+        pl.when(pl.col("bar_epoch") == max_ep).then(7390.0).otherwise(pl.col("close")).alias("close")
+    )
+    mdf.write_parquet(micro_p)
+
+    # Pure micro without live_ticks_dir misses the 2,500 threshold
+    bt_micro_only = run_crowded_flow_backtest(
+        CrowdedFlowBacktestRequest(start_date=date_str, end_date=date_str),
+        cache_dir=cache_dir,
+        live_ticks_dir=None,
+    )
+    assert bt_micro_only.summary.total_trades == 0
+
+    # Write recorded live 11:00-14:20 CST buckets crossing +2,700 at 12:00 CST
+    live_lines: list[str] = []
+    for mins in range(11 * 60, 14 * 60 + 21):
+        h, m = divmod(mins, 60)
+        ep = int(datetime(2026, 12, 15, h, m, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc).timestamp())
+        aggr = 250.0 if (11 * 60 + 46 <= mins <= 12 * 60 + 2) else 10.0
+        live_lines.append(
+            json.dumps(
+                {
+                    "date": date_str,
+                    "bar_epoch": ep,
+                    "close": 7402.0,
+                    "vix": 16.8,
+                    "vix1d": 12.1,
+                    "sl_delta_ofi": aggr * 1.1,
+                    "aggr_delta_ofi": aggr,
+                    "sl_abs_delta_vol": 600.0,
+                    "atm_net_qi": 0.12,
+                    "atm_mp_edge_abs": 0.025,
+                    "sl_contracts": 850.0,
+                    "cob_contracts": 400.0,
+                }
+            )
+        )
+    (live_dir / f"SPX_{date_str}_crowded_flow.jsonl").write_text("\n".join(live_lines) + "\n", encoding="utf-8")
+
+    # Both Backtest and Sim must trigger using the live buckets AND settle at 15:00 CST (7390.0)
+    cached_dates, _ = list_crowded_flow_dates("SPX", cache_dir, live_ticks_dir=live_dir)
+    assert date_str in cached_dates
+
+    bt_live = run_crowded_flow_backtest(
+        CrowdedFlowBacktestRequest(start_date=date_str, end_date=date_str),
+        cache_dir=cache_dir,
+        live_ticks_dir=live_dir,
+    )
+    assert bt_live.summary.total_trades == 1
+    assert bt_live.trades[0].direction == "BEAR_CALL_SPREAD"
+    assert bt_live.trades[0].settle_spot == pytest.approx(7390.0, abs=0.01)
+
+    sim_live = simulate_crowded_flow_day(
+        CrowdedFlowSimRequest(date=date_str, auto_fetch_if_missing=False),
+        cache_dir=cache_dir,
+        live_ticks_dir=live_dir,
+    )
+    assert sim_live.triggered is True
+    assert sim_live.direction == "BEAR_CALL_SPREAD"
+    assert sim_live.total_frames == 241
+    assert sim_live.final_settle_spot == pytest.approx(7390.0, abs=0.01)
+    assert sim_live.final_limit_pnl == bt_live.trades[0].limit_pnl
+
 

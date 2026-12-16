@@ -3546,3 +3546,142 @@ class LongStrangleBacktestResponse(BaseModel):
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
     equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
     trades: list[LongStrangleTradeRecord] = Field(default_factory=list)
+
+
+# ==============================================================================
+# Consolidated Alerts — Historical Portfolio Backtest & Single-Day Simulation
+# ==============================================================================
+
+
+class ConsolidatedHistoricalTrade(BaseModel):
+    id: str
+    date: str
+    strategy_id: ConsolidatedStrategyId
+    strategy_label: str
+    direction: ConsolidatedDirection
+    order_side: ConsolidatedOrderSide
+    contract: str
+    entry_time_cst: str
+    exit_time_cst: str
+    entry_mins_cst: int
+    exit_mins_cst: int
+    spot_entry: float
+    spot_exit: float
+    entry_price: float
+    exit_value: float
+    max_risk_contract: float
+    limit_pnl: float
+    natural_pnl: float
+    cumulative_limit_pnl: float = 0.0
+    exit_reason: str
+    is_win: bool
+    detail_note: str = ""
+
+
+class ConsolidatedStrategyAttribution(BaseModel):
+    strategy_id: ConsolidatedStrategyId
+    strategy_label: str
+    trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    limit_pnl: float = 0.0
+    natural_pnl: float = 0.0
+    profit_factor: float = 0.0
+    max_drawdown: float = 0.0
+    avg_trade_pnl: float = 0.0
+    avg_max_risk: float = 0.0
+    share_of_pnl_pct: float = 0.0
+
+
+class ConsolidatedBacktestSummary(BaseModel):
+    total_days_scanned: int = 0
+    active_days: int = 0
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_trade_limit_pnl: float = 0.0
+    profit_factor: float = 0.0
+    max_drawdown: float = 0.0
+    t_stat: float = 0.0
+    sharpe_ratio: float = 0.0
+    green_months: int = 0
+    total_months: int = 0
+    max_consecutive_losses: int = 0
+    peak_concurrent_risk: float = 0.0
+    peak_concurrent_positions: int = 0
+    peak_concurrent_date: Optional[str] = None
+    peak_concurrent_time_cst: Optional[str] = None
+    avg_daily_peak_risk: float = 0.0
+
+
+class ConsolidatedBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    strategies: Optional[list[ConsolidatedStrategyId]] = Field(default=None)
+
+
+class ConsolidatedBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    active_strategies: list[ConsolidatedStrategyId] = Field(default_factory=list)
+    summary: ConsolidatedBacktestSummary
+    strategy_attribution: list[ConsolidatedStrategyAttribution] = Field(default_factory=list)
+    quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[ConsolidatedHistoricalTrade] = Field(default_factory=list)
+
+
+class ConsolidatedSimBar(BaseModel):
+    bar_index: int
+    time_epoch: int
+    time_cst: str
+    mins_cst: int
+    spot: float
+    vix: float
+    vix1d: float
+
+
+class ConsolidatedSimDeskSummary(BaseModel):
+    strategy_id: ConsolidatedStrategyId
+    strategy_label: str
+    window_cst: str
+    fired_count: int = 0
+    wins: int = 0
+    limit_pnl: float = 0.0
+    natural_pnl: float = 0.0
+
+
+class ConsolidatedSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    fetch_if_missing: bool = True
+    strategies: Optional[list[ConsolidatedStrategyId]] = Field(default=None)
+
+
+class ConsolidatedSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    total_bars: int = 0
+    total_alerts: int = 0
+    wins: int = 0
+    losses: int = 0
+    total_limit_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    peak_concurrent_risk: float = 0.0
+    peak_concurrent_positions: int = 0
+    peak_concurrent_time_cst: Optional[str] = None
+    desk_summaries: list[ConsolidatedSimDeskSummary] = Field(default_factory=list)
+    bars: list[ConsolidatedSimBar] = Field(default_factory=list)
+    alerts: list[ConsolidatedHistoricalTrade] = Field(default_factory=list)
+

@@ -128,6 +128,11 @@ from app.wall_break import (
     simulate_wall_break_day,
 )
 from app.consolidated_alerts import build_consolidated_live_alerts
+from app.consolidated_replay import (
+    list_consolidated_simulation_dates,
+    run_consolidated_alerts_backtest,
+    simulate_consolidated_alerts_day,
+)
 from app.crowded_flow import (
     CROWDED_FLOW_CUTOFF_SECS,
     CROWDED_FLOW_DEFAULT_OFI_THRESHOLD,
@@ -138,6 +143,7 @@ from app.crowded_flow import (
     CrowdedFlowLiveTracker,
     compute_crowded_flow_settled_pnl,
     evaluate_crowded_flow_live,
+    fetch_and_cache_crowded_flow_day,
     format_crowded_flow_alert_event,
     list_crowded_flow_dates,
     run_crowded_flow_backtest,
@@ -166,7 +172,11 @@ from app.models import (
     AlertEvent,
     BlackoutWindow,
     CandleBar,
+    ConsolidatedBacktestRequest,
+    ConsolidatedBacktestResponse,
     ConsolidatedLiveAlertsResponse,
+    ConsolidatedSimRequest,
+    ConsolidatedSimResponse,
     CrowdedFlowBacktestRequest,
     CrowdedFlowBacktestResponse,
     CrowdedFlowLiveResponse,
@@ -2674,6 +2684,7 @@ def create_app(
             run_crowded_flow_backtest,
             req,
             cache_dir=rt.settings.resolved_cache_dir,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
         )
 
     @app.get("/api/crowded-flow/simulate/dates")
@@ -2686,6 +2697,7 @@ def create_app(
             list_crowded_flow_dates,
             t_upper,
             rt.settings.resolved_cache_dir,
+            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
         )
         return {
             "ticker": t_upper,
@@ -2703,6 +2715,7 @@ def create_app(
                 req,
                 cache_dir=rt.settings.resolved_cache_dir,
                 api_key=rt.settings.thetadata_api_key,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -3216,6 +3229,107 @@ def create_app(
             long_strangle_fired=ls_fired_today,
             recent_db_alerts=recent_db_alerts,
         )
+
+    @app.post("/api/consolidated-alerts/backtest", response_model=ConsolidatedBacktestResponse)
+    async def post_consolidated_alerts_backtest(
+        req: ConsolidatedBacktestRequest,
+    ) -> ConsolidatedBacktestResponse:
+        """Aggregate historical alerts across all 10 live desks using locked Live production rules (read-only, zero emails)."""
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await run_consolidated_alerts_backtest(
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+                sim_manager=rt.simulation,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/consolidated-alerts/simulate/dates")
+    async def get_consolidated_alerts_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(
+            list_consolidated_simulation_dates,
+            ticker,
+            rt.settings.resolved_live_ticks_dir,
+            rt.settings.resolved_cache_dir,
+        )
+        return {
+            "ticker": ticker.strip().upper() or "SPX",
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/consolidated-alerts/simulate", response_model=ConsolidatedSimResponse)
+    async def post_consolidated_alerts_simulate(
+        req: ConsolidatedSimRequest,
+    ) -> ConsolidatedSimResponse:
+        """Simulate all 10 live strategy desks chronologically (08:30-15:00 CST) for a trading date.
+
+        Proactively fetches ThetaData 1m Parquet whenever SPX_{date}_1m is missing (even if live ticks exist)
+        so all 10 desks simulate 1:1 with Historical; if ThetaData is unavailable yet, falls back to SQLite alerts.
+        """
+        rt: EngineRuntime = app.state.runtime
+        t_upper = req.ticker.strip().upper() or "SPX"
+        target_date = req.date.strip()
+        try:
+            date.fromisoformat(target_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid date: {target_date}") from exc
+
+        day_dir = rt.settings.resolved_cache_dir / f"{t_upper}_{target_date}_1m"
+        has_parquet = (day_dir / "bars.parquet").exists() and (day_dir / "chains.parquet").exists()
+        if not has_parquet and req.fetch_if_missing:
+            try:
+                await rt.simulation.ensure_day_cached(t_upper, target_date, "1m")
+            except SimulationDataError as fetch_exc:
+                has_live_ticks = (
+                    rt.settings.resolved_live_ticks_dir / f"{t_upper}_{target_date}_ticks.jsonl"
+                ).exists()
+                if not has_live_ticks:
+                    raise HTTPException(status_code=fetch_exc.status_code, detail=fetch_exc.message) from fetch_exc
+
+        # Also sync Crowded-Flow OPRA trade_quote micro cache for target_date when missing so Crowded-Flow simulates 1:1
+        wants_cf = req.strategies is None or "CROWDED_FLOW" in req.strategies
+        cf_micro_path = (
+            rt.settings.resolved_cache_dir
+            / ".crowded_flow_index_v1"
+            / f"{t_upper}_{target_date}_micro.parquet"
+        )
+        if (
+            req.fetch_if_missing
+            and wants_cf
+            and not cf_micro_path.exists()
+            and (day_dir / "bars.parquet").exists()
+            and (day_dir / "chains.parquet").exists()
+            and rt.settings.thetadata_api_key.strip()
+        ):
+            try:
+                await asyncio.to_thread(
+                    fetch_and_cache_crowded_flow_day,
+                    t_upper,
+                    target_date,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    api_key=rt.settings.thetadata_api_key,
+                )
+            except Exception as cf_exc:
+                logger.warning("Crowded-Flow micro auto-sync skipped for %s %s: %s", t_upper, target_date, cf_exc)
+
+        try:
+            return await simulate_consolidated_alerts_day(
+                req,
+                cache_dir=rt.settings.resolved_cache_dir,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                sim_manager=rt.simulation,
+                db=rt.db,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/live-alerts", response_model=LiveAlertsSnapshotResponse)
     async def get_live_alerts(

@@ -139,6 +139,36 @@ export const NAV_SECTIONS: NavSection[] = [
       },
     ],
   },
+  {
+    id: "consolidated-alerts-group",
+    title: "Consolidated Alerts",
+    icon: BellRing,
+    collapsible: true,
+    defaultOpen: false,
+    dividerAfter: true,
+    items: [
+      {
+        id: "simulated-consolidated-alerts",
+        label: "Simulated",
+        fullLabel: "Simulated Consolidated Alerts",
+        shortLabel: "Sim All",
+        href: "/simulated-consolidated-alerts",
+        icon: FastForward,
+        tone: "simulated",
+        description: "08:30–15:00 CST chronological replay of all alerts across all 10 live strategy desks",
+      },
+      {
+        id: "historical-consolidated-alerts",
+        label: "Historical",
+        fullLabel: "Historical Consolidated Alerts",
+        shortLabel: "Hist All",
+        href: "/historical-consolidated-alerts",
+        icon: LineChart,
+        tone: "historical",
+        description: "Multi-year unified portfolio backtest across all 10 live strategy desks with quarterly, monthly & strategy attribution",
+      },
+    ],
+  },
   // ---------------- MORNING (08:30 – 11:30 CST) ----------------
   {
     id: "gamma-flip-group",

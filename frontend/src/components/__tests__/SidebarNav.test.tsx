@@ -35,6 +35,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
   it("orders demarcated strategy groups chronologically from 08:30 AM to 3:00 PM CST and preserves Terminal & Tools sections", () => {
     expect(NAV_SECTIONS.map((s) => s.id)).toEqual([
       "terminal",
+      "consolidated-alerts-group",
       "gamma-flip-group",
       "live-alerts-group",
       "iron-condor-group",
@@ -72,6 +73,7 @@ describe("SidebarNav & NAV_SECTIONS", () => {
 
     // Each strategy section ends with a demarcation line
     for (const id of [
+      "consolidated-alerts-group",
       "live-alerts-group",
       "iron-condor-group",
       "long-strangles-group",

@@ -3096,3 +3096,122 @@ export interface LongStrangleBacktestResponse {
   equity_curve: Last30mEquityPoint[];
   trades: LongStrangleTradeRecord[];
 }
+
+export interface ConsolidatedHistoricalTrade {
+  id: string;
+  date: string;
+  strategy_id: ConsolidatedStrategyId;
+  strategy_label: string;
+  direction: ConsolidatedDirection;
+  order_side: ConsolidatedOrderSide;
+  contract: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  entry_mins_cst: number;
+  exit_mins_cst: number;
+  spot_entry: number;
+  spot_exit: number;
+  entry_price: number;
+  exit_value: number;
+  max_risk_contract: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  cumulative_limit_pnl: number;
+  exit_reason: string;
+  is_win: boolean;
+  detail_note: string;
+}
+
+export interface ConsolidatedStrategyAttribution {
+  strategy_id: ConsolidatedStrategyId;
+  strategy_label: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  limit_pnl: number;
+  natural_pnl: number;
+  profit_factor: number;
+  max_drawdown: number;
+  avg_trade_pnl: number;
+  avg_max_risk: number;
+  share_of_pnl_pct: number;
+}
+
+export interface ConsolidatedBacktestSummary {
+  total_days_scanned: number;
+  active_days: number;
+  total_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  avg_trade_limit_pnl: number;
+  profit_factor: number;
+  max_drawdown: number;
+  t_stat: number;
+  sharpe_ratio: number;
+  green_months: number;
+  total_months: number;
+  max_consecutive_losses: number;
+  peak_concurrent_risk: number;
+  peak_concurrent_positions: number;
+  peak_concurrent_date: string | null;
+  peak_concurrent_time_cst: string | null;
+  avg_daily_peak_risk: number;
+}
+
+export interface ConsolidatedBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  active_strategies: ConsolidatedStrategyId[];
+  summary: ConsolidatedBacktestSummary;
+  strategy_attribution: ConsolidatedStrategyAttribution[];
+  quarterly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: ConsolidatedHistoricalTrade[];
+}
+
+export interface ConsolidatedSimBar {
+  bar_index: number;
+  time_epoch: number;
+  time_cst: string;
+  mins_cst: number;
+  spot: number;
+  vix: number;
+  vix1d: number;
+}
+
+export interface ConsolidatedSimDeskSummary {
+  strategy_id: ConsolidatedStrategyId;
+  strategy_label: string;
+  window_cst: string;
+  fired_count: number;
+  wins: number;
+  limit_pnl: number;
+  natural_pnl: number;
+}
+
+export interface ConsolidatedSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  total_bars: number;
+  total_alerts: number;
+  wins: number;
+  losses: number;
+  total_limit_pnl: number;
+  total_natural_pnl: number;
+  peak_concurrent_risk: number;
+  peak_concurrent_positions: number;
+  peak_concurrent_time_cst: string | null;
+  desk_summaries: ConsolidatedSimDeskSummary[];
+  bars: ConsolidatedSimBar[];
+  alerts: ConsolidatedHistoricalTrade[];
+}
