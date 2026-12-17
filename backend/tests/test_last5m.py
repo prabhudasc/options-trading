@@ -282,6 +282,58 @@ def test_evaluate_last5m_live_phases_and_consolidated_desk() -> None:
     assert any(a.strategy_id == "LAST_5_MINS" and a.uid == "last5m:2026-12-08" for a in cons_fb.alerts)
 
 
+def test_last5m_locks_1455_close_and_blocks_mid_1456_phantom_dquote(tmp_path: Path) -> None:
+    """Regression for 2026-12-16 (-$960.60): if 14:55 closes flat/down (-0.76p vs 14:54), a mid-14:56 bounce
+    at 14:56:36 (+2.97p vs 14:54) must NOT fabricate a phantom 14:55 d-Quote alert."""
+    import asyncio
+    from app.config import Settings
+
+    df = _sample_chain_df("2026-12-16")
+    # 1) evaluate_last5m_live with locked spot_1455_close=5997.24 vs spot_1454=5998.0 (-0.76p), even though live 14:56:36 spot=6001.5 (+3.5p)
+    t_5636 = datetime(2026, 12, 16, 14, 56, 36, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+    snap_5636 = RawMarketSnapshot(
+        ticker="SPX", timestamp=t_5636, spot=6001.5, vix=23.5, vix1d=21.6, source="THETADATA", chain=df
+    )
+    res_locked = evaluate_last5m_live(
+        ticker="SPX",
+        latest_snapshot=snap_5636,
+        spot_1449=5994.0,
+        spot_1454=5998.0,
+        spot_1455_close=5997.24,
+        now_utc=t_5636,
+    )
+    assert res_locked.signal.status == "NO_SIGNAL"
+    assert res_locked.signal.bar55_pts == -0.76
+
+    # 2) Full EngineRuntime._evaluate_last5m_auto_alert tick sequence (14:54:58 -> 14:55:56 -> 14:56:36)
+    settings = Settings(
+        mock_mode=True,
+        thetadata_api_key="",
+        gmail_smtp_user="",
+        gmail_app_password="",
+        database_path=str(tmp_path / "l5_lock.db"),
+        thetadata_cache_dir=str(tmp_path / "cache"),
+        live_ticks_dir=str(tmp_path / "ticks"),
+    )
+    app = create_app(settings)
+    with TestClient(app):
+        rt = app.state.runtime
+        t_54 = datetime(2026, 12, 16, 14, 54, 58, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+        t_55 = datetime(2026, 12, 16, 14, 55, 56, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+        snap_54 = RawMarketSnapshot(
+            ticker="SPX", timestamp=t_54, spot=5998.0, vix=23.5, vix1d=21.5, source="THETADATA", chain=df
+        )
+        snap_55 = RawMarketSnapshot(
+            ticker="SPX", timestamp=t_55, spot=5997.24, vix=23.5, vix1d=21.5, source="THETADATA", chain=df
+        )
+        asyncio.run(rt._evaluate_last5m_auto_alert(snap_54, t_54, wall_now_utc=t_54))
+        asyncio.run(rt._evaluate_last5m_auto_alert(snap_55, t_55, wall_now_utc=t_55))
+        asyncio.run(rt._evaluate_last5m_auto_alert(snap_5636, t_5636, wall_now_utc=t_5636))
+        assert rt._last5m_1454_spot[("SPX", "2026-12-16")] == 5998.0
+        assert rt._last5m_1455_close_spot[("SPX", "2026-12-16")] == 5997.24
+        assert "2026-12-16" not in rt._last5m_fired_by_date
+
+
 def test_last5m_api_routes_smoke() -> None:
     app = create_app()
     with TestClient(app) as client:
@@ -301,8 +353,8 @@ def test_production_cache_parity_if_present() -> None:
     cache_dir = Path("backend/data/thetadata_cache")
     if not cache_dir.exists() or len(list(cache_dir.glob("SPX_*_1m"))) < 1000:
         return
-    # Default Option A (±2.0p, STEP_OUT_10PT): 200 trades, 9L, 95.5% WR, +$9,272 Lim / +$8,447 Nat, PF 6.92, MDD $600
-    res = run_last5m_backtest(Last5mBacktestRequest(ticker="SPX"), cache_dir=cache_dir)
+    # Default Option A (±2.0p, STEP_OUT_10PT) through 2026-12-08: 200 trades, 9L, 95.5% WR, +$9,272 Lim / +$8,447 Nat, PF 6.92, MDD $600
+    res = run_last5m_backtest(Last5mBacktestRequest(ticker="SPX", end_date="2026-12-08"), cache_dir=cache_dir)
     s = res.summary
     assert s.total_trades == 200
     assert s.losses == 9
@@ -315,17 +367,19 @@ def test_production_cache_parity_if_present() -> None:
 
     # Strict ±3.0p reference parity checks (141t/7L Option A, 152t/12L OFF, 130t/6L SKIP)
     res_3p = run_last5m_backtest(
-        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0), cache_dir=cache_dir
+        Last5mBacktestRequest(ticker="SPX", end_date="2026-12-08", bar55_threshold_pts=3.0), cache_dir=cache_dir
     )
     assert res_3p.summary.total_trades == 141 and res_3p.summary.losses == 7
 
     res_off = run_last5m_backtest(
-        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0, triple_conflict_mode="OFF"), cache_dir=cache_dir
+        Last5mBacktestRequest(ticker="SPX", end_date="2026-12-08", bar55_threshold_pts=3.0, triple_conflict_mode="OFF"),
+        cache_dir=cache_dir,
     )
     assert res_off.summary.total_trades == 152 and res_off.summary.losses == 12
 
     res_skip = run_last5m_backtest(
-        Last5mBacktestRequest(ticker="SPX", bar55_threshold_pts=3.0, triple_conflict_mode="SKIP"), cache_dir=cache_dir
+        Last5mBacktestRequest(ticker="SPX", end_date="2026-12-08", bar55_threshold_pts=3.0, triple_conflict_mode="SKIP"),
+        cache_dir=cache_dir,
     )
     assert res_skip.summary.total_trades == 130 and res_skip.summary.losses == 6
 

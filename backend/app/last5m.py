@@ -649,6 +649,7 @@ def evaluate_last5m_live(
     latest_snapshot: Optional[RawMarketSnapshot] = None,
     spot_1449: Optional[float] = None,
     spot_1454: Optional[float] = None,
+    spot_1455_close: Optional[float] = None,
     day_open: Optional[float] = None,
     net_gex: Optional[float] = None,
     triple_conflict_mode: Last5mTripleConflictMode = LAST5M_DEFAULT_TRIPLE_CONFLICT_MODE,
@@ -748,13 +749,19 @@ def evaluate_last5m_live(
             ),
         )
     elif cur_secs >= LAST5M_CUTOFF_SECS:
-        bar55_v = round(spot - spot_1454, 2) if spot_1454 is not None else None
+        locked_1456 = (
+            round(float(spot_1455_close), 2)
+            if (spot_1455_close is not None and spot_1455_close > 0.0)
+            else spot
+        )
+        bar55_v = round(locked_1456 - spot_1454, 2) if spot_1454 is not None else None
         moc_pre = round(spot_1454 - spot_1449, 2) if (spot_1449 is not None and spot_1454 is not None) else None
         sig = Last5mSignal(
             status="NO_SIGNAL",
             session_date=s_date,
             spot_1449=spot_1449,
             spot_1454=spot_1454,
+            spot_1456=locked_1456 if locked_1456 > 0.0 else None,
             moc_pre_pts=moc_pre,
             bar55_pts=bar55_v,
             day_open=day_open_val,
@@ -774,12 +781,17 @@ def evaluate_last5m_live(
                 detail="Live feed connected after 14:55 CST without recorded 14:54 close / 14:55 open anchor.",
             )
         else:
+            locked_1456 = (
+                round(float(spot_1455_close), 2)
+                if (spot_1455_close is not None and spot_1455_close > 0.0)
+                else spot
+            )
             exp_s, z_ch = _extract_0dte_chain_dict(latest_snapshot.chain)
             sig = build_last5m_signal(
                 session_date=s_date,
                 ticker=t_upper,
                 spot_1454=spot_1454,
-                spot_1456=spot,
+                spot_1456=locked_1456,
                 z_chain_1456=z_ch,
                 expiration=exp_s or s_date,
                 triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),

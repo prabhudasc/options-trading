@@ -34,6 +34,7 @@ from app.last5m import (
     LAST5M_CUTOFF_SECS,
     LAST5M_MOC_BASE_MINS,
     LAST5M_PRE_DQUOTE_MINS,
+    LAST5M_TRIGGER_MINS,
     LAST5M_TRIGGER_SECS,
     build_last5m_signal,
     evaluate_last5m_live,
@@ -384,6 +385,7 @@ class EngineRuntime:
         self._crowded_flow_fired_by_date: dict[str, CrowdedFlowTriggeredAlert] = {}
         self._crowded_flow_fired_dates_from_db: set[str] = set()
         self._last5m_1454_spot: dict[tuple[str, str], float] = {}
+        self._last5m_1455_close_spot: dict[tuple[str, str], float] = {}
         self._last5m_fired_by_date: dict[str, Last5mTriggeredAlert] = {}
         self._last5m_fired_dates_from_db: set[str] = set()
         self._long_strangle_fired_by_key: dict[tuple[str, str], LongStrangleTriggeredAlert] = {}
@@ -1162,8 +1164,14 @@ class EngineRuntime:
         # Capture 14:54 close (updated through 14:54:59) or first 14:55 tick fallback
         if cur_mins == LAST5M_PRE_DQUOTE_MINS:
             self._last5m_1454_spot[base_key] = round(float(snapshot.spot), 2)
-        elif cur_mins == LAST5M_BAR55_MINS and base_key not in self._last5m_1454_spot:
-            self._last5m_1454_spot[base_key] = round(float(snapshot.spot), 2)
+        elif cur_mins == LAST5M_BAR55_MINS:
+            if base_key not in self._last5m_1454_spot:
+                self._last5m_1454_spot[base_key] = round(float(snapshot.spot), 2)
+            # Lock the 14:55 d-Quote bar close (updated through 14:55:59) so mid-14:56 drift never fabricates a phantom d-Quote
+            self._last5m_1455_close_spot[base_key] = round(float(snapshot.spot), 2)
+        elif cur_mins == LAST5M_TRIGGER_MINS and base_key not in self._last5m_1455_close_spot:
+            # Fallback if feed connected right at 14:56:00: lock first 14:56 tick once (never overwrite on later 14:56:xx ticks)
+            self._last5m_1455_close_spot[base_key] = round(float(snapshot.spot), 2)
 
         # Settle already-fired Last 5 Mins spread at 15:00 CST cash close
         existing = self._last5m_fired_by_date.get(cst_date_str)
@@ -1227,6 +1235,21 @@ class EngineRuntime:
             if spot_1449 is not None:
                 self._post_moc_1449_spot[base_key] = spot_1449
 
+        spot_1455_close = self._last5m_1455_close_spot.get(base_key)
+        if spot_1455_close is None:
+            spot_1455_close = await asyncio.to_thread(
+                read_recorded_spot_at_minute,
+                t_upper,
+                cst_date_str,
+                LAST5M_TRIGGER_MINS,
+                self.settings.resolved_live_ticks_dir,
+            )
+            if spot_1455_close is not None:
+                self._last5m_1455_close_spot[base_key] = spot_1455_close
+        if spot_1455_close is None:
+            spot_1455_close = round(float(snapshot.spot), 2)
+            self._last5m_1455_close_spot[base_key] = spot_1455_close
+
         day_open = await self._resolve_session_day_open(t_upper, snap_utc, float(snapshot.spot))
         gex_now = compute_gex_metrics(snapshot.chain, float(snapshot.spot))
         exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
@@ -1235,7 +1258,7 @@ class EngineRuntime:
             session_date=cst_date_str,
             ticker=t_upper,
             spot_1454=spot_1454,
-            spot_1456=float(snapshot.spot),
+            spot_1456=spot_1455_close,
             z_chain_1456=z_ch,
             expiration=exp_s or cst_date_str,
             triggered_time_cst=triggered_cst,
@@ -2839,6 +2862,7 @@ def create_app(
             latest_snapshot=snap,
             spot_1449=rt._post_moc_1449_spot.get((t_upper, today_cst)),
             spot_1454=rt._last5m_1454_spot.get((t_upper, today_cst)),
+            spot_1455_close=rt._last5m_1455_close_spot.get((t_upper, today_cst)),
             day_open=day_open_v,
             net_gex=st_l5.gex.net_gex if st_l5 is not None else None,
             triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
@@ -3186,6 +3210,7 @@ def create_app(
                 latest_snapshot=snap,
                 spot_1449=rt._post_moc_1449_spot.get(("SPX", today_cst)),
                 spot_1454=rt._last5m_1454_spot.get(("SPX", today_cst)),
+                spot_1455_close=rt._last5m_1455_close_spot.get(("SPX", today_cst)),
                 day_open=l5_day_open,
                 net_gex=st_spx.gex.net_gex if st_spx is not None else None,
                 triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
