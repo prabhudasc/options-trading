@@ -2852,6 +2852,7 @@ class Last5mSimRequest(BaseModel):
     skip_month_end: bool = False
     require_contango: bool = False
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    fetch_if_missing: bool = True
 
 
 class Last5mSimPositionState(BaseModel):

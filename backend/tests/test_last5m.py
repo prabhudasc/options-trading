@@ -349,6 +349,42 @@ def test_last5m_api_routes_smoke() -> None:
         assert "available_dates" in r_dates.json()
 
 
+def test_last5m_simulate_auto_fetches_missing_date(tmp_path: Path) -> None:
+    """POST /api/last5m/simulate must invoke ensure_day_cached when cache is missing and fetch_if_missing=True."""
+    from unittest.mock import AsyncMock
+    from app.config import Settings
+
+    settings = Settings(
+        mock_mode=True,
+        thetadata_api_key="",
+        gmail_smtp_user="",
+        gmail_app_password="",
+        database_path=str(tmp_path / "l5_fetch.db"),
+        thetadata_cache_dir=str(tmp_path / "cache"),
+        live_ticks_dir=str(tmp_path / "ticks"),
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        rt = app.state.runtime
+        rt.simulation.ensure_day_cached = AsyncMock(return_value=None)
+
+        # fetch_if_missing=False -> 404 without calling ensure_day_cached
+        r_no = client.post(
+            "/api/last5m/simulate",
+            json={"ticker": "SPX", "date": "2026-12-16", "fetch_if_missing": False},
+        )
+        assert r_no.status_code == 404
+        assert rt.simulation.ensure_day_cached.await_count == 0
+
+        # fetch_if_missing=True (default) -> calls ensure_day_cached(ticker, date, "1m")
+        r_yes = client.post(
+            "/api/last5m/simulate",
+            json={"ticker": "SPX", "date": "2026-12-16"},
+        )
+        assert rt.simulation.ensure_day_cached.await_count == 1
+        assert r_yes.status_code == 404  # mock didn't write parquet, so retry cleanly returns 404
+
+
 def test_production_cache_parity_if_present() -> None:
     cache_dir = Path("backend/data/thetadata_cache")
     if not cache_dir.exists() or len(list(cache_dir.glob("SPX_*_1m"))) < 1000:

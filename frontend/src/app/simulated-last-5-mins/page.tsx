@@ -210,46 +210,85 @@ function SimulatedLast5MinsInner() {
     })();
   }, [initialDateParam]);
 
-  const runSim = useCallback(async () => {
-    if (!selectedDate) return;
-    setLoading(true);
-    setError(null);
-    setPlaying(false);
-    try {
-      const res = await fetch(`${API_BASE}/api/last5m/simulate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ticker: "SPX",
-          date: selectedDate,
-          wing_width: researchMode ? wingWidth : 10,
-          otm_cushion_pts: researchMode ? otmCushion : 5,
-          bar55_threshold_pts: researchMode ? bar55Thresh : 2.0,
-          min_credit_limit: researchMode ? minCredit : 0.20,
-          dquote_filter: researchMode ? dquoteFilter : "ALL",
-          side_mode: researchMode ? sideMode : "BOTH",
-          triple_conflict_mode: researchMode ? tripleConflictMode : "STEP_OUT_10PT",
-          skip_month_end: researchMode ? skipMonthEnd : false,
-          require_contango: researchMode ? requireContango : false,
-        }),
-      });
-      if (!res.ok) {
-        const txt = await res.text();
-        throw new Error(`HTTP ${res.status}: ${txt}`);
+  const runSim = useCallback(
+    async (opts?: { fetchIfMissing?: boolean; autoPlay?: boolean }) => {
+      if (!selectedDate) return;
+      const shouldFetch = opts?.fetchIfMissing ?? true;
+      setLoading(true);
+      setError(null);
+      setPlaying(false);
+      try {
+        const res = await fetch(`${API_BASE}/api/last5m/simulate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ticker: "SPX",
+            date: selectedDate,
+            wing_width: researchMode ? wingWidth : 10,
+            otm_cushion_pts: researchMode ? otmCushion : 5,
+            bar55_threshold_pts: researchMode ? bar55Thresh : 2.0,
+            min_credit_limit: researchMode ? minCredit : 0.20,
+            dquote_filter: researchMode ? dquoteFilter : "ALL",
+            side_mode: researchMode ? sideMode : "BOTH",
+            triple_conflict_mode: researchMode ? tripleConflictMode : "STEP_OUT_10PT",
+            skip_month_end: researchMode ? skipMonthEnd : false,
+            require_contango: researchMode ? requireContango : false,
+            fetch_if_missing: shouldFetch,
+          }),
+        });
+        if (!res.ok) {
+          let detail = `HTTP ${res.status}`;
+          try {
+            const errJson = (await res.json()) as { detail?: string };
+            if (errJson?.detail) detail = errJson.detail;
+          } catch {
+            const txt = await res.text();
+            if (txt) detail = `HTTP ${res.status}: ${txt}`;
+          }
+          throw new Error(detail);
+        }
+        const json = (await res.json()) as Last5mSimResponse;
+        setSim(json);
+        setAvailableDates((prev) =>
+          prev.includes(selectedDate) ? prev : [...prev, selectedDate].sort().reverse()
+        );
+        if (opts?.autoPlay) {
+          setFrameIdx(0);
+          setPlaying(json.total_frames > 1);
+        } else {
+          setFrameIdx(
+            json.entry_frame_index != null
+              ? json.entry_frame_index
+              : Math.max(0, json.total_frames - 1)
+          );
+        }
+      } catch (err) {
+        setSim(null);
+        setError(err instanceof Error ? err.message : "Failed to load Last 5 Mins replay");
+      } finally {
+        setLoading(false);
       }
-      const json = (await res.json()) as Last5mSimResponse;
-      setSim(json);
-      setFrameIdx(json.entry_frame_index != null ? json.entry_frame_index : Math.max(0, json.total_frames - 1));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load Last 5 Mins replay");
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango]);
+    },
+    [selectedDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango]
+  );
 
   useEffect(() => {
-    void runSim();
+    void runSim({ fetchIfMissing: true, autoPlay: false });
   }, [runSim]);
+
+  const handlePlayClick = useCallback(() => {
+    if (loading || !selectedDate) return;
+    if (!sim || sim.date !== selectedDate) {
+      void runSim({ fetchIfMissing: true, autoPlay: true });
+      return;
+    }
+    if (frameIdx >= sim.total_frames - 1) {
+      setFrameIdx(0);
+      setPlaying(true);
+      return;
+    }
+    setPlaying((p) => !p);
+  }, [loading, selectedDate, sim, frameIdx, runSim]);
 
   useEffect(() => {
     if (!playing || !sim) return;
@@ -344,8 +383,9 @@ function SimulatedLast5MinsInner() {
             </button>
             <button
               type="button"
-              onClick={() => setPlaying((p) => !p)}
-              className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200"
+              onClick={handlePlayClick}
+              disabled={loading || !selectedDate}
+              className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 disabled:opacity-50"
             >
               {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
               {playing ? "Pause" : "Play"}
