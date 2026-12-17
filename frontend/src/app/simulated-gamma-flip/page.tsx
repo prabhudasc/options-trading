@@ -188,6 +188,7 @@ export default function SimulatedGammaFlipPage() {
             skip_fomc: config.skipFomc,
             require_active_open: config.requireActiveOpen,
             require_pos_gex_iv_guard: config.requirePosGexIvGuard,
+            require_range_extreme: config.requireRangeExtreme,
             fill_delay_minutes: config.fillDelayMinutes,
           }),
         });
@@ -510,6 +511,17 @@ export default function SimulatedGammaFlipPage() {
             }`}
           >
             Skip FOMC
+          </button>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireRangeExtreme: !config.requireRangeExtreme })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireRangeExtreme
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Range Extreme (≥90%)
           </button>
           <button
             type="button"

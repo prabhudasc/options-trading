@@ -1936,6 +1936,7 @@ class EngineRuntime:
             skip_fomc=cfg.skip_fomc,
             require_active_open=cfg.require_active_open,
             require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
+            require_range_extreme=cfg.require_range_extreme,
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
@@ -2524,6 +2525,7 @@ def create_app(
         skip_fomc: Optional[bool] = Query(default=None),
         require_active_open: Optional[bool] = Query(default=None),
         require_pos_gex_iv_guard: Optional[bool] = Query(default=None),
+        require_range_extreme: Optional[bool] = Query(default=None),
     ) -> GammaFlipLiveResponse:
         rt: EngineRuntime = app.state.runtime
         cfg = rt._gamma_flip_config
@@ -2555,6 +2557,9 @@ def create_app(
             require_active_open=cfg.require_active_open if require_active_open is None else require_active_open,
             require_pos_gex_iv_guard=(
                 cfg.require_pos_gex_iv_guard if require_pos_gex_iv_guard is None else require_pos_gex_iv_guard
+            ),
+            require_range_extreme=(
+                cfg.require_range_extreme if require_range_extreme is None else require_range_extreme
             ),
             auto_alert_enabled=cfg.auto_alert_enabled,
         )
@@ -3176,6 +3181,7 @@ def create_app(
                     skip_fomc=cfg.skip_fomc,
                     require_active_open=cfg.require_active_open,
                     require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
+                    require_range_extreme=cfg.require_range_extreme,
                     auto_alert_enabled=cfg.auto_alert_enabled,
                 ),
                 return_exceptions=True,

@@ -1371,6 +1371,7 @@ export interface GammaFlipConfig {
   skip_fomc?: boolean;
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
+  require_range_extreme?: boolean;
   auto_alert_enabled: boolean;
 }
 
@@ -1600,6 +1601,7 @@ export interface GammaFlipBacktestResponse {
   skip_fomc?: boolean;
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
+  require_range_extreme?: boolean;
   fill_delay_minutes: number;
   summary: GammaFlipBacktestSummary;
   yearly: Last30mPeriodPnl[];
@@ -1687,6 +1689,7 @@ export interface GammaFlipSimResponse {
   skip_fomc?: boolean;
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
+  require_range_extreme?: boolean;
   fill_delay_minutes: number;
   total_frames: number;
   entry_frame_index: number | null;

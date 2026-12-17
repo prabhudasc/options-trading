@@ -26,6 +26,7 @@ export interface GammaFlipUiConfig {
   skipFomc: boolean;
   requireActiveOpen: boolean;
   requirePosGexIvGuard: boolean;
+  requireRangeExtreme: boolean;
   autoAlertEnabled: boolean;
   fillDelayMinutes: number;
 }
@@ -33,7 +34,7 @@ export interface GammaFlipUiConfig {
 export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   windowStart: "08:55",
   windowEnd: "11:00",
-  minVix: 16,
+  minVix: 18,
   deltaTier: "45D_OTM",
   maxEntryAsk: null,
   sideMode: "BOTH",
@@ -46,11 +47,12 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   skipFomc: true,
   requireActiveOpen: true,
   requirePosGexIvGuard: true,
+  requireRangeExtreme: true,
   autoAlertEnabled: true,
   fillDelayMinutes: 0,
 };
 
-export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v3";
+export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v4";
 
 export const GAMMA_FLIP_WINDOWS = [
   {
@@ -113,6 +115,7 @@ function toApiConfig(cfg: GammaFlipUiConfig): ApiGammaFlipConfig {
     skip_fomc: cfg.skipFomc,
     require_active_open: cfg.requireActiveOpen,
     require_pos_gex_iv_guard: cfg.requirePosGexIvGuard,
+    require_range_extreme: cfg.requireRangeExtreme,
     auto_alert_enabled: cfg.autoAlertEnabled,
   };
 }
@@ -121,7 +124,7 @@ function fromApiConfig(api: ApiGammaFlipConfig, prevFillDelay = 0): GammaFlipUiC
   return {
     windowStart: api.window_start_cst || "08:55",
     windowEnd: api.window_end_cst || "11:00",
-    minVix: typeof api.min_vix === "number" ? api.min_vix : 16,
+    minVix: typeof api.min_vix === "number" ? api.min_vix : 18,
     deltaTier: api.delta_tier || "45D_OTM",
     maxEntryAsk: typeof api.max_entry_ask === "number" ? api.max_entry_ask : null,
     sideMode: api.side_mode || "BOTH",
@@ -140,6 +143,8 @@ function fromApiConfig(api: ApiGammaFlipConfig, prevFillDelay = 0): GammaFlipUiC
       typeof api.require_active_open === "boolean" ? api.require_active_open : true,
     requirePosGexIvGuard:
       typeof api.require_pos_gex_iv_guard === "boolean" ? api.require_pos_gex_iv_guard : true,
+    requireRangeExtreme:
+      typeof api.require_range_extreme === "boolean" ? api.require_range_extreme : true,
     autoAlertEnabled:
       typeof api.auto_alert_enabled === "boolean" ? api.auto_alert_enabled : true,
     fillDelayMinutes: prevFillDelay,
@@ -213,6 +218,10 @@ function readStoredConfig(): GammaFlipUiConfig {
         typeof parsed.requirePosGexIvGuard === "boolean"
           ? parsed.requirePosGexIvGuard
           : DEFAULT_GAMMA_FLIP_CONFIG.requirePosGexIvGuard,
+      requireRangeExtreme:
+        typeof parsed.requireRangeExtreme === "boolean"
+          ? parsed.requireRangeExtreme
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireRangeExtreme,
       autoAlertEnabled:
         typeof parsed.autoAlertEnabled === "boolean"
           ? parsed.autoAlertEnabled
@@ -432,8 +441,9 @@ export function GammaFlipControlsBar({
             }}
             className="rounded-md border border-slate-800 bg-[#070b11] px-2 py-1 text-xs font-mono-num text-slate-200 focus:border-sky-500 focus:outline-none"
           >
-            <option value="16">VIX ≥ 16 (Core)</option>
-            <option value="18">VIX ≥ 18 (Elevated)</option>
+            <option value="16">VIX ≥ 16 (Legacy)</option>
+            <option value="17">VIX ≥ 17 (Balanced)</option>
+            <option value="18">VIX ≥ 18 (Sniper v3 Core)</option>
             <option value="20">VIX ≥ 20 (High Vol)</option>
             <option value="OFF">Off (All VIX)</option>
           </select>
@@ -503,11 +513,22 @@ export function GammaFlipControlsBar({
         )}
       </div>
 
-      {/* Row 3: Sniper Pack v2 Toggleable Pitfall-Avoidance Guard Pills (Default ALL ON) */}
+      {/* Row 3: Sniper Pack v3 Toggleable Pitfall-Avoidance Guard Pills (Default ALL ON) */}
       <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2">
         <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
-          Sniper Pack v2 Guards
+          Sniper Pack v3 Guards
         </span>
+        <button
+          type="button"
+          onClick={() => onChange({ requireRangeExtreme: !config.requireRangeExtreme })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireRangeExtreme
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Range Extreme (≥90% Day Range)
+        </button>
         <button
           type="button"
           onClick={() => onChange({ skipFomc: !config.skipFomc })}

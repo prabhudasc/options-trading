@@ -745,3 +745,29 @@ def test_gamma_flip_rest_api_endpoints(tmp_path: Path) -> None:
         sim_json = r_sim.json()
         assert sim_json["triggered"] is True
         assert sim_json["exit_reason"] == "TRAILING_STOP"
+
+
+def test_sniper_pack_v3_range_extreme_guard_and_vix18_default() -> None:
+    """Sniper Pack v3 defaults to min_vix=18.0 + require_range_extreme=True (aligned_rp >= 0.90)."""
+    from app.gamma_flip import SNIPER_MIN_RANGE_EXTREME_POS, compute_aligned_range_position
+
+    cfg = GammaFlipConfig()
+    assert cfg.min_vix == 18.0
+    assert cfg.require_range_extreme is True
+    assert SNIPER_MIN_RANGE_EXTREME_POS == 0.90
+
+    bt_req = GammaFlipBacktestRequest()
+    assert bt_req.min_vix == 18.0
+    assert bt_req.require_range_extreme is True
+
+    sim_req = GammaFlipSimRequest(date="2026-12-15")
+    assert sim_req.min_vix == 18.0
+    assert sim_req.require_range_extreme is True
+
+    # Range [6000..6100]: Call at 6095 -> 0.95 (PASS); Call at 6050 -> 0.50 (FAIL mid-range chop)
+    assert compute_aligned_range_position(6100.0, 6000.0, 6095.0, "C") >= SNIPER_MIN_RANGE_EXTREME_POS
+    assert compute_aligned_range_position(6100.0, 6000.0, 6050.0, "C") < SNIPER_MIN_RANGE_EXTREME_POS
+    # Put at 6005 -> 0.95 (PASS); Put at 6060 -> 0.40 (FAIL mid-range chop)
+    assert compute_aligned_range_position(6100.0, 6000.0, 6005.0, "P") >= SNIPER_MIN_RANGE_EXTREME_POS
+    assert compute_aligned_range_position(6100.0, 6000.0, 6060.0, "P") < SNIPER_MIN_RANGE_EXTREME_POS
+

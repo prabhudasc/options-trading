@@ -91,6 +91,7 @@ SNIPER_MIN_CLOSE_STRENGTH = 0.70     # Trigger bar must close in top/bottom 30% 
 SNIPER_MIN_WALL_ROOM_EM = 0.35       # Opposing dealer gamma wall must be >= 0.35 * Expected Move away
 SNIPER_MIN_OPENING_RANGE_EM = 0.50   # 08:30-08:54 CST Opening Range width must be >= 0.50 * Expected Move (reject sleepy pins)
 SNIPER_POS_GEX_MAX_IV_VIX = 1.35     # When Net GEX > 0, reject overpriced 0DTE ATM IV / VIX > 1.35x (IV-crush dealer pin trap)
+SNIPER_MIN_RANGE_EXTREME_POS = 0.90  # Sniper Pack v3: trigger bar must close in top/bottom 10% of session range (reject mid-range chop)
 SNIPER_DEFAULT_MAX_SPREAD_PCT = 0.05 # Tight 5% spread liquidity guard
 SNIPER_PRE_ARM_PTS = 5.0             # Live Pre-Armed UI staging when SPX approaches within 5 pts of Gamma Flip
 
@@ -387,6 +388,25 @@ def compute_close_strength(high: float, low: float, close: float, right: Literal
     return round(max(0.0, min(1.0, (high - close) / rng)), 3)
 
 
+def compute_aligned_range_position(
+    session_high: float,
+    session_low: float,
+    close: float,
+    right: Literal["C", "P"],
+) -> float:
+    """Strictly causal intraday range position in direction of trade [0.0..1.0].
+
+    1.0 = close at exact session high (Call) or exact session low (Put).
+    0.5 = middle of the morning range (already-hedged dealer chop zone).
+    """
+    rng = session_high - session_low
+    if rng <= 0.01:
+        return 1.0
+    if right == "C":
+        return max(0.0, min(1.0, (close - session_low) / rng))
+    return max(0.0, min(1.0, (session_high - close) / rng))
+
+
 def compute_wall_room(
     spot: float,
     call_wall: float,
@@ -463,6 +483,46 @@ def _compute_opening_range_from_pre_hl(pre_bars_hl: list[list[float]], start_min
             lo = min(lo, l)
             found = True
     return round(max(0.0, hi - lo), 2) if found and hi >= lo else 0.0
+
+
+def _hydrate_candidate_session_hl(
+    candidates: list[dict[str, Any]],
+    pre_bars_hl: list[list[float]],
+    bars_path: Path,
+) -> None:
+    """Backfill strictly causal [08:30..candidate_bar] day_high/day_low onto legacy v4 index candidates without rebuilding chains."""
+    missing = [c for c in candidates if "day_high" not in c or "day_low" not in c]
+    if not missing:
+        return
+    needs_bars = any(int(c["mins"]) >= 600 for c in missing) or not pre_bars_hl
+    hl_by_min: list[tuple[int, float, float]] = []
+    if needs_bars and bars_path.exists():
+        try:
+            bdf = pl.read_parquet(bars_path, columns=["bar_epoch", "high", "low"]).sort("bar_epoch")
+            for ep_v, h_v, l_v in bdf.iter_rows():
+                dt_c = datetime.fromtimestamp(int(ep_v), tz=timezone.utc).astimezone(CENTRAL_TZ)
+                hl_by_min.append((dt_c.hour * 60 + dt_c.minute, float(h_v), float(l_v)))
+        except Exception:
+            hl_by_min = []
+    elif pre_bars_hl:
+        hl_by_min = [(int(r[0]), float(r[1]), float(r[2])) for r in pre_bars_hl if len(r) >= 3]
+
+    if not hl_by_min:
+        return
+    for c in missing:
+        cm = int(c["mins"])
+        hi = -1e18
+        lo = 1e18
+        for m_i, h_i, l_i in hl_by_min:
+            if m_i > cm:
+                break
+            if h_i > hi:
+                hi = h_i
+            if l_i < lo:
+                lo = l_i
+        if hi >= lo:
+            c["day_high"] = round(hi, 2)
+            c["day_low"] = round(lo, 2)
 
 
 def compute_0dte_atm_iv(
@@ -557,8 +617,12 @@ def _evaluate_gamma_flip_gates(
     skip_fomc: bool = True,
     require_active_open: bool = True,
     require_pos_gex_iv_guard: bool = True,
+    require_range_extreme: bool = True,
+    session_high: Optional[float] = None,
+    session_low: Optional[float] = None,
     active_open_stood_down: bool = False,
     pos_gex_iv_stood_down: bool = False,
+    range_ext_stood_down: bool = False,
     live_spot_for_pre_arm: Optional[float] = None,
     live_gf_for_pre_arm: Optional[float] = None,
     fee_per_leg: float = 1.30,
@@ -1038,6 +1102,63 @@ def _evaluate_gamma_flip_gates(
             detail="Net GEX > 0 with reasonably priced 0DTE ATM IV (≤1.35× VIX) — clear of IV-crush pin quadrant.",
         )
 
+    # Gate 6c (Sniper Pack v3): Intraday Range-Extreme Breakout (aligned_rp >= 0.90 -> reject mid-range chop)
+    eff_day_hi = session_high if (session_high is not None and session_high > 0.0) else bar_high
+    eff_day_lo = session_low if (session_low is not None and session_low > 0.0) else bar_low
+    eval_right_rp: Literal["C", "P"] = ("C" if cross_dir == "LONG_CALL" else "P") if cross_dir is not None else preview_right
+    aligned_rp = compute_aligned_range_position(eff_day_hi, eff_day_lo, spot, eval_right_rp)
+    range_ext_ok = (not require_range_extreme) or (
+        (not range_ext_stood_down) and ((cross_dir is None) or (aligned_rp >= SNIPER_MIN_RANGE_EXTREME_POS))
+    )
+    if not require_range_extreme:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="INFO",
+            value=f"{int(round(aligned_rp * 100))}% (Gate Off)",
+            detail="Intraday Range-Extreme Breakout guard bypassed in settings.",
+        )
+    elif locked_ticket is not None:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="PASS",
+            value="Cleared @ Entry",
+            detail="Entry cleared Sniper Pack v3 Range-Extreme guard (fresh session-extreme dealer gamma breakout).",
+        )
+    elif range_ext_stood_down:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="FAIL",
+            value="Stood Down (1st Cross Mid-Range Chop)",
+            detail="First qualifying cross fired inside the existing morning range (<90%) — standing down for morning.",
+        )
+    elif cross_dir is None:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="PASS" if aligned_rp >= SNIPER_MIN_RANGE_EXTREME_POS else "WAIT",
+            value=f"{int(round(aligned_rp * 100))}% of [{eff_day_lo:.0f}–{eff_day_hi:.0f}]",
+            detail="Cross must close in the top/bottom 10% of the intraday range to avoid already-hedged mid-range chop.",
+        )
+    elif aligned_rp >= SNIPER_MIN_RANGE_EXTREME_POS:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="PASS",
+            value=f"{int(round(aligned_rp * 100))}% Extreme [{eff_day_lo:.0f}–{eff_day_hi:.0f}]",
+            detail="Clean session-extreme Gamma-Flip breakout — forces trapped dealers to chase delta.",
+        )
+    else:
+        g_range_ext = Last30mGateItem(
+            key="range_extreme",
+            label=f"Range Extreme (≥{int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}% Day Range)",
+            status="FAIL",
+            value=f"Mid-Range Chop ({int(round(aligned_rp * 100))}% < {int(SNIPER_MIN_RANGE_EXTREME_POS * 100)}%)",
+            detail="Cross occurred inside the existing morning range where dealers are already hedged on both sides.",
+        )
+
     gates = [
         g_win,
         g_fomc,
@@ -1045,6 +1166,7 @@ def _evaluate_gamma_flip_gates(
         g_open_rng,
         g_vix,
         g_cross,
+        g_range_ext,
         g_wall,
         g_pos_gex_iv,
         g_delta,
@@ -1061,7 +1183,7 @@ def _evaluate_gamma_flip_gates(
         and guard_ok
         and warmed_up
     )
-    trigger_ready = regime_ready and (cross_dir is not None) and close_ok
+    trigger_ready = regime_ready and (cross_dir is not None) and close_ok and range_ext_ok
     pre_arm_spot = live_spot_for_pre_arm if live_spot_for_pre_arm is not None else spot
     pre_arm_gf = live_gf_for_pre_arm if live_gf_for_pre_arm is not None else gamma_flip
     pre_armed = (
@@ -1143,6 +1265,7 @@ class GammaFlipLiveBarTracker:
         self._seeded_dates: set[str] = set()
         self._pos_gex_iv_stood_down_dates: set[str] = set()
         self._active_open_stood_down_dates: set[str] = set()
+        self._range_ext_stood_down_dates: set[str] = set()
 
     def is_pos_gex_iv_stood_down(self, session_date: str) -> bool:
         with self._lock:
@@ -1159,6 +1282,14 @@ class GammaFlipLiveBarTracker:
     def mark_active_open_stood_down(self, session_date: str) -> None:
         with self._lock:
             self._active_open_stood_down_dates.add(session_date)
+
+    def is_range_ext_stood_down(self, session_date: str) -> bool:
+        with self._lock:
+            return session_date in self._range_ext_stood_down_dates
+
+    def mark_range_ext_stood_down(self, session_date: str) -> None:
+        with self._lock:
+            self._range_ext_stood_down_dates.add(session_date)
 
     def seed_from_recorded_ticks(self, ticker: str, session_date: str, live_ticks_dir: Path) -> None:
         """Seed today's 1m bars & Gamma Flip from JSONL recordings so mid-session restarts keep full warmup."""
@@ -1468,14 +1599,17 @@ def _load_cached_day_gamma_flip(
                 for sk_key, ep_map in raw.get("quote_bids", {}).items():
                     st_s, r_s = sk_key.split("|", 1)
                     bid_re[(float(st_s), r_s)] = {int(ep_s): float(bv) for ep_s, bv in ep_map.items()}
+                cands_raw = raw.get("candidates", [])
+                pre_hl_raw = raw.get("pre_bars_hl", [])
+                _hydrate_candidate_session_hl(cands_raw, pre_hl_raw, bp)
                 payload = {
                     "date": str(raw["date"]),
                     "min_exp": str(raw["min_exp"]),
                     "settle_spot": float(raw["settle_spot"]),
                     "fallback_bar": raw.get("fallback_bar"),
                     "bars_meta": raw.get("bars_meta", []),
-                    "pre_bars_hl": raw.get("pre_bars_hl", []),
-                    "candidates": raw.get("candidates", []),
+                    "pre_bars_hl": pre_hl_raw,
+                    "candidates": cands_raw,
                     "z_chains_by_ep": z_re,
                     "quote_bids": bid_re,
                 }
@@ -1558,8 +1692,19 @@ def _load_cached_day_gamma_flip(
     needed_entry_eps: set[int] = set()
     candidates: list[dict[str, Any]] = []
     path_ep_set: set[int] = set()
-    for i in range(15, n - 1):
-        b = enriched[i]
+    run_hi = -1e18
+    run_lo = 1e18
+    for i in range(n):
+        b_i = enriched[i]
+        bh_i = float(b_i["high"])
+        bl_i = float(b_i["low"])
+        if bh_i > run_hi:
+            run_hi = bh_i
+        if bl_i < run_lo:
+            run_lo = bl_i
+        if i < 15 or i >= n - 1:
+            continue
+        b = b_i
         prev_gf = enriched[i - 1]["gf"]
         c_dir = detect_gamma_flip_cross(
             prev_close=b["prev_close"],
@@ -1592,6 +1737,8 @@ def _load_cached_day_gamma_flip(
             if fill_bars:
                 cand_bar = dict(b)
                 cand_bar["prev_gf"] = prev_gf
+                cand_bar["day_high"] = round(run_hi, 2)
+                cand_bar["day_low"] = round(run_lo, 2)
                 cand_bar["cross_dir"] = c_dir
                 cand_bar["fill_bars"] = fill_bars
                 candidates.append(cand_bar)
@@ -1768,7 +1915,7 @@ def evaluate_gamma_flip_live(
     bar_tracker: Optional[GammaFlipLiveBarTracker] = None,
     window_start_cst: str = "08:55",
     window_end_cst: str = "11:00",
-    min_vix: float = 16.0,
+    min_vix: float = 18.0,
     delta_tier: GammaFlipDeltaTier = "45D_OTM",
     max_entry_ask: Optional[float] = None,
     side_mode: GammaFlipSideMode = "BOTH",
@@ -1781,6 +1928,7 @@ def evaluate_gamma_flip_live(
     skip_fomc: bool = True,
     require_active_open: bool = True,
     require_pos_gex_iv_guard: bool = True,
+    require_range_extreme: bool = True,
     fee_per_leg: float = 1.30,
     auto_alert_enabled: bool = True,
 ) -> GammaFlipLiveResponse:
@@ -1800,8 +1948,11 @@ def evaluate_gamma_flip_live(
     warmup_bars = 0
     prior_crosses_before_window = 0
     opening_range_pts = 0.0
+    session_high: Optional[float] = None
+    session_low: Optional[float] = None
     active_open_stood_down = False
     pos_gex_iv_stood_down = False
+    range_ext_stood_down = False
     expiration = session_date
     z_chain: dict[str, dict[float, tuple[float, float, float, float, float, float]]] = {"C": {}, "P": {}}
 
@@ -1842,6 +1993,7 @@ def evaluate_gamma_flip_live(
             prior_crosses_before_window = count_prior_crosses_before_window(enriched[:-1], start_mins) if len(enriched) >= 2 else 0
             active_open_stood_down = bar_tracker.is_active_open_stood_down(session_date)
             pos_gex_iv_stood_down = bar_tracker.is_pos_gex_iv_stood_down(session_date)
+            range_ext_stood_down = bar_tracker.is_range_ext_stood_down(session_date)
 
             # Completed-Bar Parity Fix: evaluate signal strictly on the last COMPLETED 1m bar (enriched[-2]),
             # never on the unclosed mid-minute bar (enriched[-1]), matching Historical & Simulated 1:1.
@@ -1849,6 +2001,8 @@ def evaluate_gamma_flip_live(
             if len(enriched) >= 2:
                 eval_b = enriched[-2]
                 prev_b = enriched[-3] if len(enriched) >= 3 else eval_b
+                session_high = max(float(x["high"]) for x in enriched[:-1])
+                session_low = min(float(x["low"]) for x in enriched[:-1])
                 spot = float(eval_b["close"])
                 prev_close = float(eval_b["prev_close"])
                 bar_high = float(eval_b["high"])
@@ -1909,6 +2063,8 @@ def evaluate_gamma_flip_live(
             warmup_bars = int(b["warmup_bars"])
             prior_crosses_before_window = int(fb.get("prior_crosses_before_window", 0))
             opening_range_pts = float(fb.get("opening_range_pts", 0.0))
+            session_high = float(b["day_high"]) if b.get("day_high") is not None else bar_high
+            session_low = float(b["day_low"]) if b.get("day_low") is not None else bar_low
             expiration = fb["expiration"]
             z_chain = fb["z_chain"]
 
@@ -2010,8 +2166,12 @@ def evaluate_gamma_flip_live(
         skip_fomc=skip_fomc,
         require_active_open=require_active_open,
         require_pos_gex_iv_guard=require_pos_gex_iv_guard,
+        require_range_extreme=require_range_extreme,
+        session_high=session_high,
+        session_low=session_low,
         active_open_stood_down=active_open_stood_down,
         pos_gex_iv_stood_down=pos_gex_iv_stood_down,
+        range_ext_stood_down=range_ext_stood_down,
         live_spot_for_pre_arm=live_spot_tick,
         live_gf_for_pre_arm=live_gf_tick,
         fee_per_leg=fee_per_leg,
@@ -2021,6 +2181,13 @@ def evaluate_gamma_flip_live(
     # fails Active Open or Pos-GEX IV-Crush Guard, latch stand-down for the remainder of the morning.
     in_window = start_mins <= cur_mins <= end_mins
     if source == "LIVE_FEED" and bar_tracker is not None and in_window and cross_dir is not None:
+        live_rp_right: Literal["C", "P"] = "C" if cross_dir == "LONG_CALL" else "P"
+        live_aligned_rp = compute_aligned_range_position(
+            session_high if session_high is not None else bar_high,
+            session_low if session_low is not None else bar_low,
+            spot,
+            live_rp_right,
+        )
         base_ok = (
             (not skip_fomc or not is_fomc_day)
             and (not require_fresh_flip or prior_crosses_before_window == 0)
@@ -2029,7 +2196,10 @@ def evaluate_gamma_flip_live(
             and (not require_wall_room or wall_room_em >= SNIPER_MIN_WALL_ROOM_EM)
         )
         if base_ok:
-            if require_active_open and or_em_ratio < SNIPER_MIN_OPENING_RANGE_EM:
+            if require_range_extreme and live_aligned_rp < SNIPER_MIN_RANGE_EXTREME_POS:
+                bar_tracker.mark_range_ext_stood_down(session_date)
+                range_ext_stood_down = True
+            elif require_active_open and or_em_ratio < SNIPER_MIN_OPENING_RANGE_EM:
                 bar_tracker.mark_active_open_stood_down(session_date)
                 active_open_stood_down = True
             elif (
@@ -2419,6 +2589,13 @@ def run_gamma_flip_backtest(
                 if w_em < SNIPER_MIN_WALL_ROOM_EM:
                     continue
 
+            # Sniper Pack v3 Gate: Intraday Range-Extreme Breakout (>= 90% session range; stand down morning if 1st cross is mid-range chop)
+            if req.require_range_extreme:
+                d_hi = float(b.get("day_high") or b["high"])
+                d_lo = float(b.get("day_low") or b["low"])
+                if compute_aligned_range_position(d_hi, d_lo, float(b["close"]), right) < SNIPER_MIN_RANGE_EXTREME_POS:
+                    break
+
             # Sniper Pack v2 Gate: Active Opening Range (>= 0.50 * EM, stand down morning if sleepy pin)
             if req.require_active_open:
                 em_bar = max(float(b["em"]), 1.0)
@@ -2697,6 +2874,7 @@ def run_gamma_flip_backtest(
         skip_fomc=req.skip_fomc,
         require_active_open=req.require_active_open,
         require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
+        require_range_extreme=req.require_range_extreme,
         fill_delay_minutes=req.fill_delay_minutes,
         summary=summary,
         yearly=yearly,
@@ -2815,6 +2993,7 @@ def simulate_gamma_flip_day(
     entry_spot_actual = 0.0
     active_open_stood_down = False
     pos_gex_iv_stood_down = False
+    range_ext_stood_down = False
     # Pending exact causal fill: (fill_bar_idx, trig_time_cst, right, trig_spot, trig_gf, trig_net_gex, trig_vix)
     pending_fill: Optional[tuple[int, str, Literal["C", "P"], float, float, float, float]] = None
 
@@ -2902,6 +3081,8 @@ def simulate_gamma_flip_day(
             if cur_mins >= win_start_mins
             else compute_opening_range_width(enriched[: raw_idx + 1], win_start_mins)
         )
+        sim_day_hi = max(float(x["high"]) for x in enriched[: raw_idx + 1])
+        sim_day_lo = min(float(x["low"]) for x in enriched[: raw_idx + 1])
         (
             gates,
             cross_dir,
@@ -2960,8 +3141,12 @@ def simulate_gamma_flip_day(
             skip_fomc=req.skip_fomc,
             require_active_open=req.require_active_open,
             require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
+            require_range_extreme=req.require_range_extreme,
+            session_high=sim_day_hi,
+            session_low=sim_day_lo,
             active_open_stood_down=active_open_stood_down,
             pos_gex_iv_stood_down=pos_gex_iv_stood_down,
+            range_ext_stood_down=range_ext_stood_down,
             fee_per_leg=req.fee_per_leg,
             locked_ticket=active_ticket,
             locked_alt=active_alt,
@@ -2974,12 +3159,23 @@ def simulate_gamma_flip_day(
         vix_ok = (not req.require_vix_gate) or (float(b["vix"]) >= req.min_vix)
         fresh_ok = (not req.require_fresh_flip) or (prior_crosses_before_window == 0)
         close_ok = (not req.require_strong_close) or (close_str_now >= SNIPER_MIN_CLOSE_STRENGTH)
+        range_ext_ok = (
+            (not req.require_range_extreme)
+            or (cross_dir is None)
+            or (
+                compute_aligned_range_position(
+                    sim_day_hi, sim_day_lo, spot, "C" if cross_dir == "LONG_CALL" else "P"
+                )
+                >= SNIPER_MIN_RANGE_EXTREME_POS
+            )
+        )
         wall_ok = (not req.require_wall_room) or (wall_em_now >= SNIPER_MIN_WALL_ROOM_EM)
         if (
             active_ticket is None
             and pending_fill is None
             and not active_open_stood_down
             and not pos_gex_iv_stood_down
+            and not range_ext_stood_down
             and in_window
             and fomc_ok
             and vix_ok
@@ -2989,7 +3185,9 @@ def simulate_gamma_flip_day(
             and cross_dir is not None
         ):
             em_bar_sim = max(float(b["em"]), 1.0)
-            if req.require_active_open and (or_pts_now / em_bar_sim) < SNIPER_MIN_OPENING_RANGE_EM:
+            if req.require_range_extreme and not range_ext_ok:
+                range_ext_stood_down = True
+            elif req.require_active_open and (or_pts_now / em_bar_sim) < SNIPER_MIN_OPENING_RANGE_EM:
                 active_open_stood_down = True
             else:
                 f_right: Literal["C", "P"] = "C" if cross_dir == "LONG_CALL" else "P"
@@ -3197,6 +3395,7 @@ def simulate_gamma_flip_day(
         skip_fomc=req.skip_fomc,
         require_active_open=req.require_active_open,
         require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
+        require_range_extreme=req.require_range_extreme,
         fill_delay_minutes=req.fill_delay_minutes,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,

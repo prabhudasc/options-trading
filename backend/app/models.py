@@ -1496,7 +1496,7 @@ class GammaFlipConfig(BaseModel):
         pattern=r"^\d{2}:\d{2}$",
         description="Cutoff in CST (11:00 CST = Morning-Only 12:00 ET; 14:00 CST = Full-Session 15:00 ET)",
     )
-    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(
         default=None,
@@ -1514,6 +1514,7 @@ class GammaFlipConfig(BaseModel):
     skip_fomc: bool = True
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
+    require_range_extreme: bool = True
     auto_alert_enabled: bool = True
 
 
@@ -1643,7 +1644,7 @@ class GammaFlipBacktestRequest(BaseModel):
     end_date: Optional[str] = None
     window_start_cst: str = Field(default="08:55", pattern=r"^\d{2}:\d{2}$")
     window_end_cst: str = Field(default="11:00", pattern=r"^\d{2}:\d{2}$")
-    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
@@ -1656,6 +1657,7 @@ class GammaFlipBacktestRequest(BaseModel):
     skip_fomc: bool = True
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
+    require_range_extreme: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1766,6 +1768,7 @@ class GammaFlipBacktestResponse(BaseModel):
     skip_fomc: bool = True
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
+    require_range_extreme: bool = True
     fill_delay_minutes: int
     summary: GammaFlipBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1781,7 +1784,7 @@ class GammaFlipSimRequest(BaseModel):
     window_start_cst: str = Field(default="08:55", pattern=r"^\d{2}:\d{2}$")
     window_end_cst: str = Field(default="11:00", pattern=r"^\d{2}:\d{2}$")
     start_time_cst: str = Field(default="08:45", pattern=r"^\d{2}:\d{2}$")
-    min_vix: float = Field(default=16.0, ge=0.0, le=80.0)
+    min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
@@ -1794,6 +1797,7 @@ class GammaFlipSimRequest(BaseModel):
     skip_fomc: bool = True
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
+    require_range_extreme: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -1876,6 +1880,7 @@ class GammaFlipSimResponse(BaseModel):
     skip_fomc: bool = True
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
+    require_range_extreme: bool = True
     fill_delay_minutes: int
     total_frames: int
     entry_frame_index: Optional[int] = None
