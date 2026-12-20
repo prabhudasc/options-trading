@@ -1178,7 +1178,8 @@ class WallBreakBacktestRequest(BaseModel):
     require_neg_gex: bool = True
     require_contango: bool = True
     require_liquidity_guard: bool = True
-    max_debit_pct: float = Field(default=0.45, ge=0.20, le=0.85)
+    require_sniper_pack: bool = True
+    max_debit_pct: float = Field(default=0.50, ge=0.20, le=0.85)
     max_spread_cost: float = Field(default=0.60, ge=0.10, le=5.0)
     require_fresh_break: bool = False
     max_wall_dist_past: float = Field(default=20.0, ge=2.0, le=200.0)
@@ -1264,6 +1265,7 @@ class WallBreakBacktestResponse(BaseModel):
     require_neg_gex: bool
     require_contango: bool
     require_liquidity_guard: bool
+    require_sniper_pack: bool = True
     require_fresh_break: bool
     confirm_bars: int
     fill_delay_minutes: int
@@ -1285,7 +1287,8 @@ class WallBreakSimRequest(BaseModel):
     require_neg_gex: bool = True
     require_contango: bool = True
     require_liquidity_guard: bool = True
-    max_debit_pct: float = Field(default=0.45, ge=0.20, le=0.85)
+    require_sniper_pack: bool = True
+    max_debit_pct: float = Field(default=0.50, ge=0.20, le=0.85)
     max_spread_cost: float = Field(default=0.60, ge=0.10, le=5.0)
     require_fresh_break: bool = False
     max_wall_dist_past: float = Field(default=20.0, ge=2.0, le=200.0)
@@ -1351,6 +1354,7 @@ class WallBreakSimResponse(BaseModel):
     require_neg_gex: bool
     require_contango: bool
     require_liquidity_guard: bool
+    require_sniper_pack: bool = True
     require_fresh_break: bool
     confirm_bars: int
     fill_delay_minutes: int

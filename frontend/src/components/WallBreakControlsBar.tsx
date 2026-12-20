@@ -11,6 +11,7 @@ export interface WallBreakConfig {
   requireNegGex: boolean;
   requireContango: boolean;
   requireLiquidityGuard: boolean;
+  requireSniperPack: boolean;
   requireFreshBreak: boolean;
   confirmBars: number;
   fillDelayMinutes: number;
@@ -24,12 +25,13 @@ export const DEFAULT_WALL_BREAK_CONFIG: WallBreakConfig = {
   requireNegGex: true,
   requireContango: true,
   requireLiquidityGuard: true,
+  requireSniperPack: true,
   requireFreshBreak: false,
   confirmBars: 1,
   fillDelayMinutes: 1,
 };
 
-export const WALL_BREAK_STORAGE_KEY = "zero_dte_wall_break_config_v1";
+export const WALL_BREAK_STORAGE_KEY = "zero_dte_wall_break_config_v2";
 
 export const WALL_BREAK_WING_WIDTHS = [
   { w: 15, label: "15-Wide (~$490 risk • Core)" },
@@ -77,6 +79,10 @@ function readStoredConfig(): WallBreakConfig {
         typeof parsed.requireLiquidityGuard === "boolean"
           ? parsed.requireLiquidityGuard
           : DEFAULT_WALL_BREAK_CONFIG.requireLiquidityGuard,
+      requireSniperPack:
+        typeof parsed.requireSniperPack === "boolean"
+          ? parsed.requireSniperPack
+          : DEFAULT_WALL_BREAK_CONFIG.requireSniperPack,
       requireFreshBreak:
         typeof parsed.requireFreshBreak === "boolean"
           ? parsed.requireFreshBreak
@@ -267,6 +273,18 @@ export function WallBreakControlsBar({
         </button>
         <button
           type="button"
+          onClick={() => onChange({ requireSniperPack: !config.requireSniperPack })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireSniperPack
+              ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+          title="Pack S Ultra-Sniper: Completed 1m Close + Validated +1m Fill, Bracketing ITM1 Strike, Deep NEG_GEX (-GEX/Spot² ≥ 60), ≤1.10× EM Exhaustion & V-Squeeze Stand-Down"
+        >
+          Pack S Ultra-Sniper
+        </button>
+        <button
+          type="button"
           onClick={() => onChange({ requireLiquidityGuard: !config.requireLiquidityGuard })}
           className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
             config.requireLiquidityGuard
@@ -274,7 +292,7 @@ export function WallBreakControlsBar({
               : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
           }`}
         >
-          Debit ≤45% &amp; Spread ≤$0.60
+          Debit ≤50% &amp; Spread ≤$0.60
         </button>
         <button
           type="button"

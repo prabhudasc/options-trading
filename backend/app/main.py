@@ -121,6 +121,7 @@ from app.gamma_flip import (
     simulate_gamma_flip_day,
 )
 from app.wall_break import (
+    WallBreakLiveBarTracker,
     evaluate_wall_break_live,
     format_wall_break_alert_event,
     list_wall_break_simulation_dates,
@@ -370,6 +371,7 @@ class EngineRuntime:
         self._last30m_fired_dates_from_db: set[str] = set()
         self._butterfly_fired_by_date: dict[str, MiddayButterflyTriggeredAlert] = {}
         self._butterfly_fired_dates_from_db: set[str] = set()
+        self._wall_break_bar_tracker = WallBreakLiveBarTracker()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
         self._wall_break_fired_dates_from_db: set[str] = set()
         self._gamma_flip_config_path = self.settings.resolved_database_path.parent / "gamma_flip_config.json"
@@ -1741,6 +1743,26 @@ class EngineRuntime:
         cst_date_str = dt_cst.date().isoformat()
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
 
+        # Track full-session 08:30-15:05 CST 1m completed bars, 11:30 EM, and Pack S stand-down latches
+        if 510 <= cur_mins <= 905:
+            gex_wb = await asyncio.to_thread(compute_gex_metrics, snapshot.chain, float(snapshot.spot), 1)
+            await asyncio.to_thread(
+                self._wall_break_bar_tracker.seed_from_recorded_ticks,
+                t_upper,
+                cst_date_str,
+                self.settings.resolved_live_ticks_dir,
+                self.settings.resolved_cache_dir,
+            )
+            await asyncio.to_thread(
+                self._wall_break_bar_tracker.update_snapshot,
+                snapshot,
+                snap_utc,
+                net_gex=gex_wb.net_gex,
+                call_wall=gex_wb.call_wall,
+                put_wall=gex_wb.put_wall,
+                expected_move=gex_wb.expected_move,
+            )
+
         existing = self._wall_break_fired_by_date.get(cst_date_str)
         if existing is not None:
             if cur_mins >= 900 and existing.settled_spot is None:
@@ -1773,6 +1795,9 @@ class EngineRuntime:
             require_neg_gex=True,
             require_contango=True,
             require_liquidity_guard=True,
+            require_sniper_pack=True,
+            max_debit_pct=0.50,
+            bar_tracker=self._wall_break_bar_tracker,
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
             return
@@ -2418,8 +2443,9 @@ def create_app(
         require_neg_gex: bool = Query(default=True),
         require_contango: bool = Query(default=True),
         require_liquidity_guard: bool = Query(default=True),
+        require_sniper_pack: bool = Query(default=True),
         require_fresh_break: bool = Query(default=False),
-        max_debit_pct: float = Query(default=0.45, ge=0.20, le=0.85),
+        max_debit_pct: float = Query(default=0.50, ge=0.20, le=0.85),
         max_spread_cost: float = Query(default=0.60, ge=0.10, le=5.0),
     ) -> WallBreakLiveResponse:
         rt: EngineRuntime = app.state.runtime
@@ -2438,9 +2464,11 @@ def create_app(
             require_neg_gex=require_neg_gex,
             require_contango=require_contango,
             require_liquidity_guard=require_liquidity_guard,
+            require_sniper_pack=require_sniper_pack,
             require_fresh_break=require_fresh_break,
             max_debit_pct=max_debit_pct,
             max_spread_cost=max_spread_cost,
+            bar_tracker=rt._wall_break_bar_tracker,
         )
         triggered = rt._wall_break_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -3174,6 +3202,7 @@ def create_app(
                     latest_snapshot=snap,
                     live_ticks_dir=rt.settings.resolved_live_ticks_dir,
                     cache_dir=rt.settings.resolved_cache_dir,
+                    bar_tracker=rt._wall_break_bar_tracker,
                 ),
                 asyncio.to_thread(
                     evaluate_gamma_flip_live,

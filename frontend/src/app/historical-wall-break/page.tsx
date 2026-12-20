@@ -73,6 +73,7 @@ export default function HistoricalWallBreakPage() {
             require_neg_gex: config.requireNegGex,
             require_contango: config.requireContango,
             require_liquidity_guard: config.requireLiquidityGuard,
+            require_sniper_pack: config.requireSniperPack,
             require_fresh_break: config.requireFreshBreak,
             confirm_bars: config.confirmBars,
             fill_delay_minutes: config.fillDelayMinutes,

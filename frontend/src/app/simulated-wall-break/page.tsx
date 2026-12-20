@@ -105,6 +105,7 @@ export default function SimulatedWallBreakPage() {
   const [requireNegGex, setRequireNegGex] = useState<boolean>(true);
   const [requireContango, setRequireContango] = useState<boolean>(true);
   const [requireLiquidityGuard, setRequireLiquidityGuard] = useState<boolean>(true);
+  const [requireSniperPack, setRequireSniperPack] = useState<boolean>(true);
   const [requireFreshBreak, setRequireFreshBreak] = useState<boolean>(false);
   const [fillDelayMinutes, setFillDelayMinutes] = useState<number>(1);
   const [confirmBars, setConfirmBars] = useState<number>(1);
@@ -167,6 +168,7 @@ export default function SimulatedWallBreakPage() {
             require_neg_gex: requireNegGex,
             require_contango: requireContango,
             require_liquidity_guard: requireLiquidityGuard,
+            require_sniper_pack: requireSniperPack,
             require_fresh_break: requireFreshBreak,
             confirm_bars: confirmBars,
             fill_delay_minutes: fillDelayMinutes,
@@ -203,6 +205,7 @@ export default function SimulatedWallBreakPage() {
       requireNegGex,
       requireContango,
       requireLiquidityGuard,
+      requireSniperPack,
       requireFreshBreak,
       confirmBars,
       fillDelayMinutes,
@@ -455,6 +458,18 @@ export default function SimulatedWallBreakPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setRequireSniperPack((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                requireSniperPack
+                  ? "border-amber-400/50 bg-amber-500/15 text-amber-200"
+                  : "border-slate-700 bg-[#070b11] text-slate-400"
+              }`}
+              title="Pack S Ultra-Sniper: Completed 1m Close + Validated +1m Fill, Bracketing ITM1 Strike, Deep NEG_GEX (-GEX/Spot² ≥ 60), ≤1.10× EM Exhaustion & V-Squeeze Stand-Down"
+            >
+              Pack S Ultra-Sniper
+            </button>
             <button
               type="button"
               onClick={() => setRequireNegGex((v) => !v)}

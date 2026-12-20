@@ -140,6 +140,7 @@ export default function LiveWallBreakPage() {
       require_neg_gex: String(config.requireNegGex),
       require_contango: String(config.requireContango),
       require_liquidity_guard: String(config.requireLiquidityGuard),
+      require_sniper_pack: String(config.requireSniperPack),
       require_fresh_break: String(config.requireFreshBreak),
     });
     try {

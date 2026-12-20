@@ -539,7 +539,7 @@ def _run_sync_desk_backtest(
                     natural_pnl=round(tr.natural_pnl, 2),
                     exit_reason="CASH_SETTLED",
                     is_win=tr.is_win,
-                    detail_note=f"Wall {tr.wall_level:.0f}",
+                    detail_note=f"Wall {tr.wall_level:.0f} • Pack S",
                 )
             )
         return out

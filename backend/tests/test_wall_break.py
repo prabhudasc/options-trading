@@ -294,7 +294,7 @@ async def test_wall_break_auto_alert_backtest_sim_and_api_routes(tmp_path: Path)
     await rt.db.init()
     await rt.alerts.start()
     try:
-        ts_1235 = datetime(2026, 12, 7, 18, 35, 10, tzinfo=timezone.utc)  # 12:35 CST
+        ts_1235 = datetime(2026, 12, 7, 18, 35, 10, tzinfo=timezone.utc)  # 12:35:10 CST (intrabar poke!)
         snap = RawMarketSnapshot(
             timestamp=ts_1235,
             ticker="SPX",
@@ -304,7 +304,13 @@ async def test_wall_break_auto_alert_backtest_sim_and_api_routes(tmp_path: Path)
             chain=_build_wall_break_chain(5998.0, neg_gex=True, put_wall_strike=6000.0, exp="2026-12-07"),
             source="THETADATA",
         )
+        # First intrabar poke at 12:35:10 must NOT fire before 12:35 1m candle closes!
         await rt._evaluate_wall_break_auto_alert(snap, ts_1235)
+        assert rt._wall_break_fired_by_date.get("2026-12-07") is None
+
+        # Once 12:35 candle closes <= 6000 and 12:36:05 tick holds <= 6000 -> FIRES 1x/day!
+        ts_1236 = datetime(2026, 12, 7, 18, 36, 5, tzinfo=timezone.utc)
+        await rt._evaluate_wall_break_auto_alert(replace(snap, timestamp=ts_1236, spot=5997.5), ts_1236)
         fired = rt._wall_break_fired_by_date.get("2026-12-07")
         assert fired is not None
         assert fired.primary_15w.wing_width == 15.0
@@ -343,3 +349,56 @@ async def test_wall_break_auto_alert_backtest_sim_and_api_routes(tmp_path: Path)
         assert r_sim.json()["triggered"] is True
         assert client.post("/api/wall-break/simulate", json={"ticker": "SPX", "date": "2020-01-02"}).status_code == 404
         assert client.post("/api/wall-break/simulate", json={"ticker": "SPX", "date": "bad-date"}).status_code == 400
+
+
+def test_pack_s_sniper_guards_and_bracket_itm() -> None:
+    from app.wall_break import compute_spot_norm_gex, evaluate_sniper_bar_checks
+
+    # 1. Bracketing ITM1 strike: spot=5996.20 -> Put picks 6000P (ceil), Call picks 5995C (floor)
+    z = {
+        "P": {
+            6000.0: (7.10, 7.20, 7.15, -0.58),
+            5995.0: (4.80, 4.90, 4.85, -0.45),
+            5985.0: (1.50, 1.60, 1.55, -0.18),
+            5980.0: (0.80, 0.90, 0.85, -0.10),
+        },
+        "C": {
+            5995.0: (7.10, 7.20, 7.15, 0.58),
+            6000.0: (4.80, 4.90, 4.85, 0.45),
+            6010.0: (1.50, 1.60, 1.55, 0.18),
+            6015.0: (0.80, 0.90, 0.85, 0.10),
+        },
+    }
+    p_itm = pick_wall_break_debit_vertical(
+        z, right="P", spot=5996.20, wall_level=6000.0, expiration="2026-12-07", wing_width=15.0, bracket_itm=True
+    )
+    p_atm = pick_wall_break_debit_vertical(
+        z, right="P", spot=5996.20, wall_level=6000.0, expiration="2026-12-07", wing_width=15.0, bracket_itm=False
+    )
+    assert p_itm is not None and p_itm.long_strike == 6000.0 and p_itm.short_strike == 5985.0
+    assert p_atm is not None and p_atm.long_strike == 5995.0 and p_atm.short_strike == 5980.0
+
+    # 2. Scale-invariant Norm GEX (-Net_GEX / Spot^2 >= 60)
+    assert compute_spot_norm_gex(-1.0e9, 7200.0) < 60.0
+    assert compute_spot_norm_gex(-4.0e9, 7200.0) >= 60.0
+
+    # 3. Directional EM Exhaustion (> 1.10x EM) latches day stand-down
+    sc_blk, ex_latch, vs_latch = evaluate_sniper_bar_checks(
+        direction="P", spot=6940.0, day_open=7000.0, hi_so_far=7005.0, lo_so_far=6935.0,
+        em_ref=40.0, bar_high=6945.0, bar_low=6938.0, bar_close=6940.0, c5=6945.0, c15=6950.0,
+    )
+    assert not sc_blk and ex_latch and not vs_latch
+
+    # 4. V-Bottom Squeeze Counter-Bounce latches day stand-down
+    sc_blk2, ex_latch2, vs_latch2 = evaluate_sniper_bar_checks(
+        direction="P", spot=6980.0, day_open=7000.0, hi_so_far=7005.0, lo_so_far=6950.0,
+        em_ref=40.0, bar_high=6980.5, bar_low=6975.0, bar_close=6980.0, c5=6974.0, c15=6968.0,
+    )
+    assert not sc_blk2 and not ex_latch2 and vs_latch2
+
+    # 5. Red-day lower-half Bull Call is blocked without latching Put side
+    sc_blk3, ex_latch3, vs_latch3 = evaluate_sniper_bar_checks(
+        direction="C", spot=6970.0, day_open=7000.0, hi_so_far=7010.0, lo_so_far=6950.0,
+        em_ref=40.0, bar_high=6972.0, bar_low=6968.0, bar_close=6970.0, c5=6967.0, c15=6962.0,
+    )
+    assert sc_blk3 and not ex_latch3 and not vs_latch3

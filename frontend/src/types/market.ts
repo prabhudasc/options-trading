@@ -1175,6 +1175,7 @@ export interface WallBreakBacktestResponse {
   require_neg_gex: boolean;
   require_contango: boolean;
   require_liquidity_guard: boolean;
+  require_sniper_pack?: boolean;
   require_fresh_break: boolean;
   confirm_bars: number;
   fill_delay_minutes: number;
@@ -1242,6 +1243,7 @@ export interface WallBreakSimResponse {
   require_neg_gex: boolean;
   require_contango: boolean;
   require_liquidity_guard: boolean;
+  require_sniper_pack?: boolean;
   require_fresh_break: boolean;
   confirm_bars: number;
   fill_delay_minutes: number;
