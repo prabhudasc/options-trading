@@ -105,6 +105,27 @@ from app.midday_butterfly import (
     run_midday_butterfly_backtest,
     simulate_midday_butterfly_day,
 )
+from app.midday_diagonal import (
+    MiddayDiagonalLiveAlertTracker,
+    _list_cached_dates as list_diagonal_cached_dates,
+    evaluate_midday_diagonal_live,
+    run_midday_diagonal_backtest,
+    run_midday_diagonal_simulation,
+)
+from app.bwb_desk import (
+    BwbLiveAlertTracker,
+    evaluate_bwb_live,
+    list_bwb_cached_dates,
+    run_bwb_backtest,
+    run_bwb_simulation,
+)
+from app.non_me_strangle import (
+    NonMeStrangleLiveAlertTracker,
+    evaluate_non_me_strangle_live,
+    list_non_me_strangle_dates,
+    run_non_me_strangle_backtest,
+    run_non_me_strangle_simulation,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipLiveBarTracker,
@@ -224,6 +245,25 @@ from app.models import (
     MiddayButterflySimRequest,
     MiddayButterflySimResponse,
     MiddayButterflyTriggeredAlert,
+    MiddayDiagonalBacktestRequest,
+    MiddayDiagonalBacktestResponse,
+    MiddayDiagonalLiveResponse,
+    MiddayDiagonalSimRequest,
+    MiddayDiagonalSimResponse,
+    MiddayDiagonalTriggeredAlert,
+    BwbBacktestRequest,
+    BwbBacktestResponse,
+    BwbLiveResponse,
+    BwbSimRequest,
+    BwbSimResponse,
+    BwbTriggeredAlert,
+    NonMeStrangleBacktestRequest,
+    NonMeStrangleBacktestResponse,
+    NonMeStrangleLiveResponse,
+    NonMeStranglePreset,
+    NonMeStrangleSimRequest,
+    NonMeStrangleSimResponse,
+    NonMeStrangleTriggeredAlert,
     GammaFlipBacktestRequest,
     GammaFlipBacktestResponse,
     GammaFlipConfig,
@@ -280,6 +320,7 @@ from app.strategy import (
     is_calm_contango_regime,
     is_long_option_strategy,
     is_long_otm_regime_allowed,
+    load_prior_day_high_low,
     select_credit_spread,
     select_long_otm_option,
 )
@@ -371,6 +412,13 @@ class EngineRuntime:
         self._last30m_fired_dates_from_db: set[str] = set()
         self._butterfly_fired_by_date: dict[str, MiddayButterflyTriggeredAlert] = {}
         self._butterfly_fired_dates_from_db: set[str] = set()
+        self._diagonal_tracker = MiddayDiagonalLiveAlertTracker()
+        self._diagonal_fired_by_date: dict[str, MiddayDiagonalTriggeredAlert] = {}
+        self._bwb_tracker = BwbLiveAlertTracker()
+        self._bwb_fired_by_date: dict[str, list[BwbTriggeredAlert]] = {}
+        self._non_me_strangle_tracker = NonMeStrangleLiveAlertTracker("RETAIL_CAP")
+        self._non_me_strangle_fired_by_date: dict[str, list[NonMeStrangleTriggeredAlert]] = {}
+        self._seeded_intraday_dates: set[str] = set()
         self._wall_break_bar_tracker = WallBreakLiveBarTracker()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
         self._wall_break_fired_dates_from_db: set[str] = set()
@@ -432,6 +480,16 @@ class EngineRuntime:
                 tr_k = str(ev.details.get("tranche") or "").strip()
                 if tr_k:
                     self._long_strangle_fired_keys_from_db.add((s_date, tr_k))
+            elif tag == "MIDDAY_DIAGONAL" and s_date:
+                self._diagonal_tracker.mark_fired_from_db(s_date)
+            elif tag == "BWB_DESK" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._bwb_tracker.mark_fired_from_db(s_date, tr_k)
+            elif tag == "NON_ME_STRANGLE" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._non_me_strangle_tracker.mark_fired_from_db(s_date, tr_k)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -552,6 +610,11 @@ class EngineRuntime:
                     and daily_count < self.settings.long_otm_max_daily_trades
                     and consecutive_losses < self.settings.long_otm_max_consecutive_losses
                 ):
+                    prev_day_high, prev_day_low = load_prior_day_high_low(
+                        self.settings.resolved_cache_dir,
+                        snapshot.ticker,
+                        snap_utc.astimezone(CENTRAL_TZ).date().isoformat(),
+                    )
                     active_ticket = select_long_otm_option(
                         chain=snapshot.chain,
                         spot=snapshot.spot,
@@ -577,6 +640,13 @@ class EngineRuntime:
                         panic_vix1d_threshold=self.settings.long_otm_panic_vix1d_threshold,
                         panic_min_conviction_score=self.settings.long_otm_panic_min_conviction_score,
                         panic_stop_loss_multiplier=self.settings.long_otm_panic_stop_loss_multiplier,
+                        require_level_conquest=self.settings.long_otm_require_level_conquest,
+                        prev_day_high=prev_day_high,
+                        prev_day_low=prev_day_low,
+                        min_close_strength=self.settings.long_otm_min_close_strength,
+                        min_ker15=self.settings.long_otm_min_ker15,
+                        max_vix1d=self.settings.long_otm_max_vix1d,
+                        min_norm_gamma_per_dollar=self.settings.long_otm_min_norm_gamma_per_dollar,
                     )
 
             if active_ticket is None and regime == "MEAN_REVERSION":
@@ -669,12 +739,137 @@ class EngineRuntime:
             )
             await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
+            await self._evaluate_midday_diagonal_auto_alert(snapshot, snap_utc)
+            await self._seed_new_desk_trackers_if_needed(snapshot, snap_utc)
+            await self._evaluate_bwb_auto_alert(snapshot, snap_utc)
+            await self._evaluate_non_me_strangle_auto_alert(snapshot, snap_utc)
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
             await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
             await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
             await self._evaluate_long_strangle_auto_alert(snapshot, snap_utc)
+
+    async def _evaluate_midday_diagonal_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, event = await asyncio.to_thread(
+            self._diagonal_tracker.process_snapshot,
+            snapshot,
+            "LIVE_FEED",
+            self.alerts.webhooks_configured,
+        )
+        if resp.triggered_alert is not None:
+            self._diagonal_fired_by_date[resp.session_date] = resp.triggered_alert
+        if event is not None:
+            persisted = await self.alerts.emit(event)
+            self._diagonal_tracker.mark_dispatched(persisted.id or 0, bool(persisted.webhook_sent or self.alerts.webhooks_configured))
+            updated = self._diagonal_tracker.get_triggered_alert(resp.session_date)
+            if updated is not None:
+                self._diagonal_fired_by_date[resp.session_date] = updated
+
+    async def _seed_new_desk_trackers_if_needed(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        """Seed authentic 08:30 CST open, VIX open, intraday closes & 14:00-14:30 range after a mid-day restart."""
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.strftime("%Y-%m-%d")
+        if session_date in self._seeded_intraday_dates:
+            return
+        self._seeded_intraday_dates.add(session_date)
+
+        live_feed = self.ingestion.live_feed
+        if live_feed is None:
+            return
+        try:
+            bars = await live_feed.get_intraday_ohlc_today("SPX", dt_cst.date())
+            if not bars:
+                return
+            open_px = 0.0
+            minute_closes: list[float] = []
+            hi_1400 = 0.0
+            lo_1400 = 0.0
+            for bar_ts, o_px, h_px, l_px, c_px in bars:
+                b_utc = bar_ts.replace(tzinfo=timezone.utc) if bar_ts.tzinfo is None else bar_ts.astimezone(timezone.utc)
+                b_cst = b_utc.astimezone(CENTRAL_TZ)
+                if open_px <= 0.0 and o_px > 0.0:
+                    open_px = float(o_px)
+                if c_px > 0.0:
+                    minute_closes.append(float(c_px))
+                b_secs = b_cst.hour * 3600 + b_cst.minute * 60
+                if 14 * 3600 <= b_secs <= 14 * 3600 + 30 * 60:
+                    if h_px > 0.0 and (hi_1400 <= 0.0 or h_px > hi_1400):
+                        hi_1400 = float(h_px)
+                    if l_px > 0.0 and (lo_1400 <= 0.0 or l_px < lo_1400):
+                        lo_1400 = float(l_px)
+
+            open_vix = 0.0
+            try:
+                vix_bars = await live_feed.get_intraday_ohlc_today("VIX", dt_cst.date())
+                if vix_bars and vix_bars[0][1] > 0.0:
+                    open_vix = float(vix_bars[0][1])
+            except Exception:
+                open_vix = 0.0
+
+            if open_px > 0.0:
+                self._diagonal_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
+                self._bwb_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
+                self._non_me_strangle_tracker.seed_intraday_context(session_date, open_px, hi_1400, lo_1400)
+        except Exception as exc:
+            logger.info("Intraday context seed skipped for %s: %s", session_date, exc)
+
+    async def _evaluate_bwb_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, events = await asyncio.to_thread(
+            self._bwb_tracker.process_snapshot,
+            snapshot,
+            "LIVE_FEED",
+            self.alerts.webhooks_configured,
+        )
+        for tid, ev in events:
+            persisted = await self.alerts.emit(ev)
+            self._bwb_tracker.mark_dispatched(tid, persisted.id or 0, bool(persisted.webhook_sent or self.alerts.webhooks_configured))
+        fired_map = self._bwb_tracker.get_triggered_map(resp.session_date)
+        if fired_map:
+            self._bwb_fired_by_date[resp.session_date] = list(fired_map.values())
+
+    async def _evaluate_non_me_strangle_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, events = await asyncio.to_thread(
+            self._non_me_strangle_tracker.process_snapshot,
+            snapshot,
+            self.settings.resolved_cache_dir,
+            "LIVE_FEED",
+            self.alerts.webhooks_configured,
+        )
+        for tid, ev in events:
+            persisted = await self.alerts.emit(ev)
+            self._non_me_strangle_tracker.mark_dispatched(
+                tid,
+                persisted.id or 0,
+                bool(persisted.webhook_sent or self.alerts.webhooks_configured),
+            )
+        fired_map = self._non_me_strangle_tracker.get_triggered_map(resp.session_date)
+        if fired_map:
+            self._non_me_strangle_fired_by_date[resp.session_date] = list(fired_map.values())
 
     async def _resolve_session_morning_range(
         self,
@@ -2030,6 +2225,8 @@ class EngineRuntime:
                 trailing_arm_multiplier=self.settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self.settings.long_otm_trailing_pullback_pct,
                 trailing_floor_multiplier=self.settings.long_otm_trailing_floor_multiplier,
+                trailing_stage2_arm_multiplier=self.settings.long_otm_trailing_stage2_arm_multiplier,
+                trailing_stage2_pullback_pct=self.settings.long_otm_trailing_stage2_pullback_pct,
                 time_stop_minutes=self.settings.long_otm_time_stop_minutes,
             )
             meta["peak_mark"] = max(meta["peak_mark"], current_mark)
@@ -2432,6 +2629,186 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/midday-diagonal/live", response_model=MiddayDiagonalLiveResponse)
+    async def get_midday_diagonal_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> MiddayDiagonalLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live 0DTE/1DTE snapshot for {t_upper}.")
+        open_px, open_vix, twap = rt._diagonal_tracker.get_session_context()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        fired = rt._diagonal_fired_by_date.get(today_cst) or rt._diagonal_tracker.get_triggered_alert(today_cst)
+        return await asyncio.to_thread(
+            evaluate_midday_diagonal_live,
+            snap,
+            source="LIVE_FEED",
+            open_price=open_px,
+            open_vix=open_vix,
+            twap=twap,
+            triggered_alert=fired,
+            webhooks_configured=rt.alerts.webhooks_configured,
+        )
+
+    @app.post("/api/midday-diagonal/backtest", response_model=MiddayDiagonalBacktestResponse)
+    async def post_midday_diagonal_backtest(
+        req: MiddayDiagonalBacktestRequest,
+    ) -> MiddayDiagonalBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_midday_diagonal_backtest,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/midday-diagonal/simulate/dates")
+    async def get_midday_diagonal_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        rows = await asyncio.to_thread(list_diagonal_cached_dates, rt.settings.resolved_cache_dir, t_upper)
+        dates = [d for d, _ in reversed(rows)]
+        return {
+            "ticker": t_upper,
+            "available_dates": dates,
+            "latest_date": dates[0] if dates else None,
+        }
+
+    @app.post("/api/midday-diagonal/simulate", response_model=MiddayDiagonalSimResponse)
+    async def post_midday_diagonal_simulate(
+        req: MiddayDiagonalSimRequest,
+    ) -> MiddayDiagonalSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(
+                run_midday_diagonal_simulation,
+                req,
+                rt.settings.resolved_cache_dir,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/bwb/live", response_model=BwbLiveResponse)
+    async def get_bwb_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> BwbLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE chain for {t_upper}.")
+        open_px, open_vix, rv_intra = rt._bwb_tracker.get_context()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        fired_map = rt._bwb_tracker.get_triggered_map(today_cst)
+        return await asyncio.to_thread(
+            evaluate_bwb_live,
+            snap,
+            source="LIVE_FEED",
+            open_price=open_px,
+            open_vix=open_vix,
+            rv_intra=rv_intra,
+            triggered_by_tranche=fired_map,
+            webhooks_configured=rt.alerts.webhooks_configured,
+        )
+
+    @app.post("/api/bwb/backtest", response_model=BwbBacktestResponse)
+    async def post_bwb_backtest(req: BwbBacktestRequest) -> BwbBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_bwb_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/bwb/simulate/dates")
+    async def get_bwb_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        rows = await asyncio.to_thread(list_bwb_cached_dates, rt.settings.resolved_cache_dir, t_upper)
+        dates = [d for d, _ in reversed(rows)]
+        return {"ticker": t_upper, "available_dates": dates, "latest_date": dates[0] if dates else None}
+
+    @app.post("/api/bwb/simulate", response_model=BwbSimResponse)
+    async def post_bwb_simulate(req: BwbSimRequest) -> BwbSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_bwb_simulation, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/non-me-strangle/live", response_model=NonMeStrangleLiveResponse)
+    async def get_non_me_strangle_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        preset: NonMeStranglePreset = Query(default="RETAIL_CAP"),
+    ) -> NonMeStrangleLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE/1DTE chain for {t_upper}.")
+        open_px, pre30 = rt._non_me_strangle_tracker.get_context()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        fired_map = rt._non_me_strangle_tracker.get_triggered_map(today_cst) if preset == "RETAIL_CAP" else {}
+        return await asyncio.to_thread(
+            evaluate_non_me_strangle_live,
+            snap,
+            rt.settings.resolved_cache_dir,
+            preset=preset,
+            open_price=open_px,
+            pre30m_range_pts=pre30,
+            triggered_by_tranche=fired_map,
+            webhooks_configured=rt.alerts.webhooks_configured,
+            source="LIVE_FEED",
+        )
+
+    @app.post("/api/non-me-strangle/backtest", response_model=NonMeStrangleBacktestResponse)
+    async def post_non_me_strangle_backtest(req: NonMeStrangleBacktestRequest) -> NonMeStrangleBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_non_me_strangle_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/non-me-strangle/simulate/dates")
+    async def get_non_me_strangle_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_non_me_strangle_dates, rt.settings.resolved_cache_dir, t_upper)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/non-me-strangle/simulate", response_model=NonMeStrangleSimResponse)
+    async def post_non_me_strangle_simulate(req: NonMeStrangleSimRequest) -> NonMeStrangleSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_non_me_strangle_simulation, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/wall-break/live", response_model=WallBreakLiveResponse)
     async def get_wall_break_live(
@@ -3276,6 +3653,58 @@ def create_app(
         vix_v = st.vix if st is not None else (mb_live.vix if mb_live is not None else 0.0)
         vix1d_v = st.vix1d if st is not None else (mb_live.vix1d if mb_live is not None else 0.0)
 
+        md_live: Optional[MiddayDiagonalLiveResponse] = None
+        if snap is not None:
+            md_open_px, md_open_vix, md_twap = rt._diagonal_tracker.get_session_context()
+            try:
+                md_live = await asyncio.to_thread(
+                    evaluate_midday_diagonal_live,
+                    snap,
+                    source="LIVE_FEED",
+                    open_price=md_open_px,
+                    open_vix=md_open_vix,
+                    twap=md_twap,
+                    triggered_alert=rt._diagonal_fired_by_date.get(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                )
+            except Exception:
+                md_live = None
+
+        bwb_live: Optional[BwbLiveResponse] = None
+        if snap is not None:
+            b_open, b_ovix, b_rv = rt._bwb_tracker.get_context()
+            try:
+                bwb_live = await asyncio.to_thread(
+                    evaluate_bwb_live,
+                    snap,
+                    source="LIVE_FEED",
+                    open_price=b_open,
+                    open_vix=b_ovix,
+                    rv_intra=b_rv,
+                    triggered_by_tranche=rt._bwb_tracker.get_triggered_map(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                )
+            except Exception:
+                bwb_live = None
+
+        nms_live: Optional[NonMeStrangleLiveResponse] = None
+        if snap is not None:
+            nms_open, nms_pre30 = rt._non_me_strangle_tracker.get_context()
+            try:
+                nms_live = await asyncio.to_thread(
+                    evaluate_non_me_strangle_live,
+                    snap,
+                    rt.settings.resolved_cache_dir,
+                    preset="RETAIL_CAP",
+                    open_price=nms_open,
+                    pre30m_range_pts=nms_pre30,
+                    triggered_by_tranche=rt._non_me_strangle_tracker.get_triggered_map(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                    source="LIVE_FEED",
+                )
+            except Exception:
+                nms_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -3291,6 +3720,10 @@ def create_app(
             last30m_fired=rt._last30m_fired_by_date.get(today_cst),
             butterfly_live=mb_live,
             butterfly_fired=rt._butterfly_fired_by_date.get(today_cst),
+            diagonal_live=md_live,
+            diagonal_fired=rt._diagonal_fired_by_date.get(today_cst),
+            bwb_live=bwb_live,
+            bwb_fired=rt._bwb_fired_by_date.get(today_cst, []),
             wall_break_live=wb_live,
             wall_break_fired=rt._wall_break_fired_by_date.get(today_cst),
             gamma_flip_live=gf_live,
@@ -3303,6 +3736,8 @@ def create_app(
             last5m_fired=rt._last5m_fired_by_date.get(today_cst),
             long_strangle_live=ls_live,
             long_strangle_fired=ls_fired_today,
+            non_me_strangle_live=nms_live,
+            non_me_strangle_fired=rt._non_me_strangle_fired_by_date.get(today_cst, []),
             recent_db_alerts=recent_db_alerts,
         )
 
@@ -3611,6 +4046,7 @@ def create_app(
             "max_spread_liquidity_ratio": s.max_spread_liquidity_ratio,
             "take_profit_pct": s.take_profit_pct,
             "stop_loss_multiplier": s.stop_loss_multiplier,
+            "long_otm_require_level_conquest": s.long_otm_require_level_conquest,
             "long_otm_default_regime_mode": s.long_otm_default_regime_mode,
             "long_otm_delta_min": s.long_otm_delta_min,
             "long_otm_delta_max": s.long_otm_delta_max,
@@ -3622,6 +4058,8 @@ def create_app(
             "long_otm_trailing_arm_multiplier": s.long_otm_trailing_arm_multiplier,
             "long_otm_trailing_pullback_pct": s.long_otm_trailing_pullback_pct,
             "long_otm_trailing_floor_multiplier": s.long_otm_trailing_floor_multiplier,
+            "long_otm_trailing_stage2_arm_multiplier": s.long_otm_trailing_stage2_arm_multiplier,
+            "long_otm_trailing_stage2_pullback_pct": s.long_otm_trailing_stage2_pullback_pct,
             "live_alert_strategy_mode": s.live_alert_strategy_mode,
             "ic_wing_width": s.ic_wing_width,
             "opening_lockout_et": "08:30–09:00 AM CST",

@@ -455,7 +455,7 @@ export default function WeeklyMonthlyOtmBacktestPage() {
           <p className="text-xs text-slate-400">
             {strategyMode === "IRON_CONDOR"
               ? "Multi-day 2-Tranche 10-Wide Cash-Settled Iron Condor (09:45 + 12:45 CST · Hold to 15:00 CST · FOMC Blackout) with Mid & Est. Net P&L"
-              : "Multi-day C6-SL30 Long OTM (09:05–11:00 CST · TWAP ≤ 0.25 EM · Mom ≤ 2.2 ATR · POS_GEX · Uncapped Trail +45%/+20% Floor · -30% SL) with Mid & Est. Net P&L"}
+              : "Multi-day Pack L-Balanced Long OTM (09:00–11:00 CST · Calm Contango Level-Conquest · 2-Stage Trail +30%/+75% · -48% SL) with Mid & Est. Net P&L"}
           </p>
         </div>
       </div>

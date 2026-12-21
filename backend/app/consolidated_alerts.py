@@ -38,6 +38,12 @@ from app.models import (
     LongStrangleTriggeredAlert,
     MiddayButterflyLiveResponse,
     MiddayButterflyTriggeredAlert,
+    MiddayDiagonalLiveResponse,
+    MiddayDiagonalTriggeredAlert,
+    BwbLiveResponse,
+    BwbTriggeredAlert,
+    NonMeStrangleLiveResponse,
+    NonMeStrangleTriggeredAlert,
     PostMocSignal,
     PostMocTriggeredAlert,
     WallBreakLiveResponse,
@@ -272,6 +278,218 @@ def normalize_last30m_alert(tr: Last30mTriggeredAlert) -> ConsolidatedAlertItem:
             f"Day {tr.day_change_pts:+.1f} pts",
             f"Wall {tr.wall_level:.0f} ({tr.wall_distance_pts:.1f} pts)",
         ],
+    )
+
+
+def normalize_bwb_alert(tr: BwbTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    opt_c = c.option_type[0]
+    settled = tr.settled_cob_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    side: ConsolidatedOrderSide = "CREDIT" if c.net_debit_cob <= 0.0 else "DEBIT"
+    px_lbl = (
+        f"${abs(c.net_debit_cob):.2f} Net Credit (Zero {c.zero_risk_side.title()} Risk)"
+        if c.net_debit_cob <= 0.0
+        else f"${c.net_debit_cob:.2f} Net Debit"
+    )
+    legs = [
+        ConsolidatedOrderLeg(action="BUY", option_type=c.option_type, strike=float(c.long_inner_strike), role="Long inner wing (1x)"),
+        ConsolidatedOrderLeg(action="SELL", option_type=c.option_type, strike=float(c.short_center_strike), role="Short center body (2x)"),
+        ConsolidatedOrderLeg(action="BUY", option_type=c.option_type, strike=float(c.long_outer_strike), role="Long broken outer wing (1x)"),
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"bwb_desk:{tr.session_date}:{tr.tranche}",
+        strategy_id="BWB_DESK",
+        strategy_label="Broken-Wing Fly (BWB)",
+        strategy_href="/bwb",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=c.direction,
+        structure_label=c.tranche_label,
+        status=status,
+        status_detail=f"Cash Settled @ {tr.settled_spot:.2f}" if (settled and tr.settled_spot is not None) else "Hold to 15:00 CST Cash Settle",
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{c.tranche_label} · Buy {_fk(c.long_inner_strike)} / Sell 2x {_fk(c.short_center_strike)} / Buy {_fk(c.long_outer_strike)}{opt_c}",
+        order_ticket_text=c.order_ticket_text,
+        order_side=side,
+        robinhood_strategy_name=f"Broken-Wing {c.option_type.title()} Butterfly",
+        entry_price_label=px_lbl,
+        max_risk_label=f"${c.max_risk_contract:,.0f} / ct (Max +${c.max_reward_contract:,.0f})",
+        exit_rule_label="Hold to 15:00 CST Cash Settle ($0 exit fee/slip)",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_cob_pnl,
+        live_pnl_pct=(
+            round((tr.settled_cob_pnl / c.max_risk_contract) * 100.0, 1)
+            if (tr.settled_cob_pnl is not None and c.max_risk_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"VIX {tr.vix:.1f} (Δ{tr.dvix_am:+.1f})",
+            f"PutSlope {tr.put_skew_slope:+.1f}v",
+            f"Smile {tr.smile_bfly:+.1f}v · RV {tr.rv_intra:.0f}%",
+        ],
+        webhook_dispatched=tr.webhook_dispatched,
+    )
+
+
+def normalize_non_me_strangle_alert(tr: NonMeStrangleTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled_nat_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    preset_tag = "Retail-Cap" if tr.preset == "RETAIL_CAP" else "Apex"
+    legs = [
+        ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=float(c.put_strike), role="Long 0DTE Put"),
+        ConsolidatedOrderLeg(action="BUY", option_type="CALL", strike=float(c.call_strike), role="Long 0DTE Call"),
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"non_me_strangle:{tr.session_date}:{tr.tranche}",
+        strategy_id="NON_ME_STRANGLE",
+        strategy_label="Long Strangles (Non-ME)",
+        strategy_href="/non-me-strangles",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="NEUTRAL",
+        structure_label=f"{c.tranche_label} · {c.structure_label}",
+        status=status,
+        status_detail=(
+            f"{_fmt_exit_reason(tr.exit_reason)} @ {tr.exit_time_cst or '15:00 CST'}"
+            if settled
+            else c.exit_rule_label
+        ),
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"NON-ME ({preset_tag}) · Buy {_fk(c.put_strike)}P / Buy {_fk(c.call_strike)}C ({c.structure_label})",
+        order_ticket_text=c.order_ticket_text,
+        order_side="DEBIT",
+        robinhood_strategy_name="Long Straddle" if c.put_strike == c.call_strike else "Long Strangle",
+        entry_price_label=f"${c.debit_nat_usd / 100.0:.2f} Nat (${c.debit_nat_usd:,.0f})",
+        max_risk_label=f"${c.debit_nat_usd:,.0f} / ct (Defined Debit)",
+        exit_rule_label=c.exit_rule_label,
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_nat_pnl,
+        live_pnl_pct=(
+            round((tr.settled_nat_pnl / c.debit_nat_usd) * 100.0, 1)
+            if (tr.settled_nat_pnl is not None and c.debit_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"HV5/20 {tr.hv5_hv20_ratio:.2f}x",
+            f"PW {_fk(tr.put_wall)}",
+            f"Term {tr.term_slope:+.1f}v · Pre30 {tr.pre30m_range_pts:.1f}p",
+        ],
+        webhook_dispatched=tr.webhook_dispatched,
+    )
+
+
+def normalize_midday_diagonal_alert(tr: MiddayDiagonalTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    opt_c = c.option_type[0]
+    is_closed = tr.exit_reason is not None
+    status: ConsolidatedAlertStatus = "CLOSED" if is_closed else "ACTIVE"
+    status_detail = (
+        f"{_fmt_exit_reason(tr.exit_reason)} @ {tr.exit_time_cst or '14:50 CST'}"
+        if is_closed
+        else f"TP +{int(round(c.tp_pct * 100))}% / SL -{int(round(c.sl_pct * 100))}% · EOD 14:50 CST"
+    )
+    legs = [
+        ConsolidatedOrderLeg(action="SELL", option_type=c.option_type, strike=float(c.short_strike), role=f"Short 0DTE ({c.short_expiration})"),
+        ConsolidatedOrderLeg(action="BUY", option_type=c.option_type, strike=float(c.long_strike), role=f"Long 1DTE ({c.long_expiration})"),
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"midday_diagonal:{tr.session_date}",
+        strategy_id="MIDDAY_DIAGONAL",
+        strategy_label="Midday Diagonal",
+        strategy_href="/midday-diagonal",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=c.direction,
+        structure_label=c.regime_label,
+        status=status,
+        status_detail=status_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{c.regime_label} · STO {_fk(c.short_strike)}{opt_c} / BTO {_fk(c.long_strike)}{opt_c}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="DEBIT",
+        robinhood_strategy_name=f"0DTE/1DTE {c.option_type.title()} Diagonal Spread",
+        entry_price_label=f"${c.debit_cob:.2f} COB Limit Debit (Mid ${c.debit_mid:.2f})",
+        max_risk_label=f"${c.debit_contract:,.0f} debit (Risk ${c.risk_basis_contract:,.0f})",
+        exit_rule_label=f"TP ${c.tp_target_value:.2f} (+{int(round(c.tp_pct * 100))}%) / SL ${c.sl_stop_value:.2f} (-{int(round(c.sl_pct * 100))}%) or 14:50 CST",
+        exit_price_label=f"Exit ${tr.exit_value_mid:.2f}" if tr.exit_value_mid is not None else None,
+        live_pnl=tr.settled_cob_pnl,
+        live_pnl_pct=(
+            round((tr.settled_cob_pnl / c.debit_contract) * 100.0, 1)
+            if (tr.settled_cob_pnl is not None and c.debit_contract > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"GEX {_fmt_gex(tr.net_gex)}",
+            f"VIX {tr.vix:.1f} (Δ{tr.dvix_am:+.1f})",
+            f"0DTE {c.short_expiration} / 1DTE {c.long_expiration}",
+        ],
+        webhook_dispatched=tr.webhook_dispatched,
+    )
+
+
+def normalize_non_me_strangle_alert(tr: NonMeStrangleTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled_nat_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    preset_tag = "Retail-Cap" if tr.preset == "RETAIL_CAP" else "Apex"
+    legs = [
+        ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=float(c.put_strike), role="Long 0DTE Put"),
+        ConsolidatedOrderLeg(action="BUY", option_type="CALL", strike=float(c.call_strike), role="Long 0DTE Call"),
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"non_me_strangle:{tr.session_date}:{tr.tranche}",
+        strategy_id="NON_ME_STRANGLE",
+        strategy_label="Long Strangles (Non-ME)",
+        strategy_href="/non-me-strangles",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="NEUTRAL",
+        structure_label=f"{c.tranche_label} · {c.structure_label}",
+        status=status,
+        status_detail=(
+            f"{_fmt_exit_reason(tr.exit_reason)} @ {tr.exit_time_cst or '15:00 CST'}"
+            if settled
+            else c.exit_rule_label
+        ),
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"NON-ME ({preset_tag}) · Buy {_fk(c.put_strike)}P / Buy {_fk(c.call_strike)}C ({c.structure_label})",
+        order_ticket_text=c.order_ticket_text,
+        order_side="DEBIT",
+        robinhood_strategy_name="Long Straddle" if c.put_strike == c.call_strike else "Long Strangle",
+        entry_price_label=f"${c.debit_nat_usd / 100.0:.2f} Nat (${c.debit_nat_usd:,.0f})",
+        max_risk_label=f"${c.debit_nat_usd:,.0f} / ct (Defined Debit)",
+        exit_rule_label=c.exit_rule_label,
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.settled_nat_pnl,
+        live_pnl_pct=(
+            round((tr.settled_nat_pnl / c.debit_nat_usd) * 100.0, 1)
+            if (tr.settled_nat_pnl is not None and c.debit_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"HV5/20 {tr.hv5_hv20_ratio:.2f}x",
+            f"PW {_fk(tr.put_wall)}",
+            f"Term {tr.term_slope:+.1f}v · Pre30 {tr.pre30m_range_pts:.1f}p",
+        ],
+        webhook_dispatched=tr.webhook_dispatched,
     )
 
 
@@ -1160,6 +1378,10 @@ def build_consolidated_live_alerts(
     last30m_fired: Optional[Last30mTriggeredAlert] = None,
     butterfly_live: Optional[MiddayButterflyLiveResponse] = None,
     butterfly_fired: Optional[MiddayButterflyTriggeredAlert] = None,
+    diagonal_live: Optional[MiddayDiagonalLiveResponse] = None,
+    diagonal_fired: Optional[MiddayDiagonalTriggeredAlert] = None,
+    bwb_live: Optional[BwbLiveResponse] = None,
+    bwb_fired: list[BwbTriggeredAlert] = (),  # type: ignore[assignment]
     wall_break_live: Optional[WallBreakLiveResponse] = None,
     wall_break_fired: Optional[WallBreakTriggeredAlert] = None,
     gamma_flip_live: Optional[GammaFlipLiveResponse] = None,
@@ -1172,6 +1394,8 @@ def build_consolidated_live_alerts(
     last5m_fired: Optional[Last5mTriggeredAlert] = None,
     long_strangle_live: Optional[LongStrangleLiveResponse] = None,
     long_strangle_fired: list[LongStrangleTriggeredAlert] = (),  # type: ignore[assignment]
+    non_me_strangle_live: Optional[NonMeStrangleLiveResponse] = None,
+    non_me_strangle_fired: list[NonMeStrangleTriggeredAlert] = (),  # type: ignore[assignment]
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -1194,6 +1418,17 @@ def build_consolidated_live_alerts(
     if butterfly_fired is not None and butterfly_fired.session_date == session_date:
         item = normalize_midday_butterfly_alert(butterfly_fired)
         items_by_uid[item.uid] = item
+    if diagonal_fired is not None and diagonal_fired.session_date == session_date:
+        item = normalize_midday_diagonal_alert(diagonal_fired)
+        items_by_uid[item.uid] = item
+    for nms_tr in non_me_strangle_fired or ():
+        if nms_tr.session_date == session_date:
+            item = normalize_non_me_strangle_alert(nms_tr)
+            items_by_uid[item.uid] = item
+    for bwb_tr in bwb_fired or []:
+        if bwb_tr.session_date == session_date:
+            item = normalize_bwb_alert(bwb_tr)
+            items_by_uid[item.uid] = item
     if wall_break_fired is not None and wall_break_fired.session_date == session_date:
         item = normalize_wall_break_alert(wall_break_fired)
         items_by_uid[item.uid] = item
@@ -1248,12 +1483,15 @@ def build_consolidated_live_alerts(
         "IRON_CONDOR": 0,
         "GAMMA_FLIP": 0,
         "MIDDAY_BUTTERFLY": 0,
+        "MIDDAY_DIAGONAL": 0,
+        "BWB_DESK": 0,
         "WALL_BREAK": 0,
         "LAST_30_MINS": 0,
         "POST_MOC": 0,
         "CROWDED_FLOW": 0,
         "LAST_5_MINS": 0,
         "LONG_STRANGLE_ME": 0,
+        "NON_ME_STRANGLE": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -1410,6 +1648,71 @@ def build_consolidated_live_alerts(
             detail=mb_detail,
             fired_count=mb_fired_cnt,
             active_count=mb_active_cnt,
+        )
+    )
+
+    # Desk 3b: Midday Diagonal (0DTE/1DTE SF-2b & PT-1b)
+    md_fired_cnt = counts_by_strat["MIDDAY_DIAGONAL"]
+    md_active_cnt = active_by_strat["MIDDAY_DIAGONAL"]
+    if md_fired_cnt > 0:
+        md_state: ConsolidatedDeskState = "FIRED"
+        md_text = "FIRED" if md_active_cnt > 0 else "CLOSED"
+        md_detail = (
+            f"{diagonal_fired.candidate.regime_label} · {diagonal_fired.triggered_time_cst}"
+            if diagonal_fired is not None
+            else "1x/day Midday Diagonal fired"
+        )
+    elif diagonal_live is not None:
+        md_state = _map_readiness(diagonal_live.readiness)
+        if diagonal_live.minutes_to_entry is not None and diagonal_live.minutes_to_entry > 0:
+            md_text = f"T-{diagonal_live.minutes_to_entry}m"
+        else:
+            md_text = diagonal_live.readiness.replace("_", " ")
+        md_detail = f"GEX {_fmt_gex(diagonal_live.net_gex)} · VIX {diagonal_live.vix:.1f} · ΔVIX {diagonal_live.dvix_am:+.1f}"
+    else:
+        md_state = "OFFLINE"
+        md_text = "OFFLINE"
+        md_detail = "Awaiting 0DTE+1DTE snapshot"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="MIDDAY_DIAGONAL",
+            label="Midday Diagonal",
+            window_label="12:00–12:15 CST",
+            href="/midday-diagonal",
+            status=md_state,
+            status_text=md_text,
+            detail=md_detail,
+            fired_count=md_fired_cnt,
+            active_count=md_active_cnt,
+        )
+    )
+
+    # Desk 3c: Broken-Wing Butterfly (BWB) Desk B-OPT-HOLD
+    bwb_fired_cnt = counts_by_strat["BWB_DESK"]
+    bwb_active_cnt = active_by_strat["BWB_DESK"]
+    if bwb_fired_cnt > 0:
+        bwb_state: ConsolidatedDeskState = "FIRED"
+        bwb_text = f"{bwb_fired_cnt} FIRED" if bwb_active_cnt > 0 else "SETTLED"
+        bwb_detail = f"{bwb_fired_cnt} BWB tranche(s) active · Hold to 15:00 CST"
+    elif bwb_live is not None:
+        bwb_state = _map_readiness(bwb_live.overall_readiness)
+        bwb_text = bwb_live.overall_readiness.replace("_", " ")
+        bwb_detail = f"PutSlope {bwb_live.put_skew_slope:+.1f}v · Smile {bwb_live.smile_bfly:+.1f}v · RV {bwb_live.rv_intra:.0f}%"
+    else:
+        bwb_state = "OFFLINE"
+        bwb_text = "OFFLINE"
+        bwb_detail = "Awaiting SPX 0DTE chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="BWB_DESK",
+            label="Broken-Wing Fly (BWB)",
+            window_label="09:00 / 12:00 / 13:00 CST",
+            href="/bwb",
+            status=bwb_state,
+            status_text=bwb_text,
+            detail=bwb_detail,
+            fired_count=bwb_fired_cnt,
+            active_count=bwb_active_cnt,
         )
     )
 
@@ -1692,19 +1995,51 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 10 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 13: Long Strangles (Non-ME Sniper) (09:00 & 14:30 CST)
+    nms_fired_cnt = counts_by_strat["NON_ME_STRANGLE"]
+    nms_active_cnt = active_by_strat["NON_ME_STRANGLE"]
+    if nms_fired_cnt > 0:
+        nms_state: ConsolidatedDeskState = "FIRED"
+        nms_text = f"{nms_fired_cnt} FIRED" if nms_active_cnt > 0 else "SETTLED"
+        nms_detail = f"{nms_fired_cnt} Non-ME Sniper tranche(s) fired today"
+    elif non_me_strangle_live is not None:
+        nms_state = _map_readiness(non_me_strangle_live.overall_readiness)
+        nms_text = non_me_strangle_live.overall_readiness.replace("_", " ")
+        nms_detail = f"HV {non_me_strangle_live.hv5_hv20_ratio:.2f}x · PW {_fk(non_me_strangle_live.put_wall)} · Term {non_me_strangle_live.term_slope:+.1f}v"
+    else:
+        nms_state = "OFFLINE"
+        nms_text = "OFFLINE"
+        nms_detail = "Awaiting SPX 0DTE/1DTE chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="NON_ME_STRANGLE",
+            label="Long Strangles (Non-ME)",
+            window_label="09:00 & 14:30 CST",
+            href="/non-me-strangles",
+            status=nms_state,
+            status_text=nms_text,
+            detail=nms_detail,
+            fired_count=nms_fired_cnt,
+            active_count=nms_active_cnt,
+        )
+    )
+
+    # Order all 13 desks chronologically from 08:30 AM CST to 03:00 PM CST
     # (1:1 parity with left-navigation trading-day order)
     _desk_chrono_order = {
         "GAMMA_FLIP": 0,        # 08:55–11:00 CST
-        "LIVE_ALERTS": 1,       # 09:05–11:00 CST
-        "IRON_CONDOR": 2,       # 09:45 & 12:45 CST
-        "LONG_STRANGLE_ME": 3,  # 10:30 & 14:45 CST
-        "CROWDED_FLOW": 4,      # 11:30–14:15 CST
-        "MIDDAY_BUTTERFLY": 5,  # 12:00–12:15 CST
-        "WALL_BREAK": 6,        # 12:30–14:30 CST
-        "LAST_30_MINS": 7,      # 14:30–14:32 CST
-        "POST_MOC": 8,          # 14:51–14:53 CST
-        "LAST_5_MINS": 9,       # 14:56–14:58 CST
+        "LIVE_ALERTS": 1,       # 09:00–11:00 CST
+        "NON_ME_STRANGLE": 2,   # 09:00 & 14:30 CST
+        "BWB_DESK": 3,          # 09:00 / 12:00 / 13:00 CST
+        "IRON_CONDOR": 4,       # 09:45 & 12:45 CST
+        "LONG_STRANGLE_ME": 5,  # 10:30 & 14:45 CST
+        "CROWDED_FLOW": 6,      # 11:30–14:15 CST
+        "MIDDAY_BUTTERFLY": 7,  # 12:00–12:15 CST
+        "MIDDAY_DIAGONAL": 8,   # 12:00–12:15 CST
+        "WALL_BREAK": 9,        # 12:30–14:30 CST
+        "LAST_30_MINS": 10,     # 14:30–14:32 CST
+        "POST_MOC": 11,         # 14:51–14:53 CST
+        "LAST_5_MINS": 12,      # 14:56–14:58 CST
     }
     desks.sort(key=lambda d: _desk_chrono_order.get(d.strategy_id, 99))
 

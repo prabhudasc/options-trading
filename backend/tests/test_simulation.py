@@ -13,6 +13,21 @@ from app.config import Settings
 from app.main import create_app
 from app.simulation import ThetaDataHistoricalLoader
 
+_LEGACY_C6_KWARGS = {
+    "long_otm_require_level_conquest": False,
+    "long_otm_default_regime_mode": "POS_GEX_ONLY",
+    "long_otm_entry_start_et": "10:05",
+    "long_otm_max_twap_em_ratio": 0.25,
+    "long_otm_max_daily_trades": 6,
+    "long_otm_stop_loss_multiplier": 0.70,
+    "long_otm_panic_stop_loss_multiplier": 0.70,
+    "long_otm_trailing_arm_multiplier": 1.45,
+    "long_otm_trailing_floor_multiplier": 1.20,
+    "long_otm_trailing_pullback_pct": 0.20,
+    "long_otm_trailing_stage2_arm_multiplier": 0.0,
+    "long_otm_time_stop_minutes": 30,
+}
+
 
 class _FakeThetaClient:
     """Deterministic Polars-only mock of ThetaData v3 historical methods for unit/integration tests."""
@@ -511,6 +526,7 @@ def test_long_otm_backtest_endpoint_returns_only_long_calls_and_puts(tmp_path: P
         tickers="",
         database_path=str(tmp_path / "sim_backtest.db"),
         thetadata_cache_dir=str(tmp_path / "cache_backtest"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _FakeLongOtmThetaClient())
     app = create_app(settings, sim_loader=loader)
@@ -600,6 +616,7 @@ def test_thetadata_local_parquet_cache_reused_across_loader_instances(tmp_path: 
         tickers="",
         database_path=str(tmp_path / "run1.db"),
         thetadata_cache_dir=str(cache_dir),
+        **_LEGACY_C6_KWARGS,
     )
     loader1 = ThetaDataHistoricalLoader(settings1, client_factory=_counting_factory)
     app1 = create_app(settings1, sim_loader=loader1)
@@ -626,6 +643,7 @@ def test_thetadata_local_parquet_cache_reused_across_loader_instances(tmp_path: 
         tickers="",
         database_path=str(tmp_path / "run2.db"),
         thetadata_cache_dir=str(cache_dir),
+        **_LEGACY_C6_KWARGS,
     )
     loader2 = ThetaDataHistoricalLoader(settings2, client_factory=_forbid_thetadata_call)
     app2 = create_app(settings2, sim_loader=loader2)
@@ -693,6 +711,7 @@ def test_simulation_skips_holiday_1dte_expiration_with_no_data_found(tmp_path: P
         tickers="",
         database_path=str(tmp_path / "sim_holiday.db"),
         thetadata_cache_dir=str(cache_dir),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _ThanksgivingHolidayNoDataClient())
     app = create_app(settings, sim_loader=loader)
@@ -742,6 +761,7 @@ def test_simulation_uses_option_list_expirations_to_skip_holidays(tmp_path: Path
         tickers="",
         database_path=str(tmp_path / "sim_exp_list.db"),
         thetadata_cache_dir=str(cache_dir),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _ExpirationListHolidayClient())
     app = create_app(settings, sim_loader=loader)
@@ -870,6 +890,7 @@ def test_long_otm_backtest_enforces_single_position_cooldown_and_cutoff(tmp_path
         tickers="",
         database_path=str(tmp_path / "sim_disc.db"),
         thetadata_cache_dir=str(tmp_path / "cache_disc"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _DisciplineCheckThetaClient())
     app = create_app(settings, sim_loader=loader)
@@ -1011,6 +1032,7 @@ def test_long_otm_backtest_adaptive_panic_and_two_loss_halt(tmp_path: Path) -> N
         tickers="",
         database_path=str(tmp_path / "sim_panic.db"),
         thetadata_cache_dir=str(tmp_path / "cache_panic"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _PanicAndTwoLossThetaClient())
     app = create_app(settings, sim_loader=loader)
@@ -1060,6 +1082,7 @@ def test_calm_contango_only_allows_pos_gex_breakouts_unlike_trend_volatile(tmp_p
         tickers="",
         database_path=str(tmp_path / "sim_posgex_calm.db"),
         thetadata_cache_dir=str(tmp_path / "cache_posgex_calm"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _PosGexCalmBreakoutThetaClient())
     app = create_app(settings, sim_loader=loader)
@@ -1284,6 +1307,7 @@ def test_tsla_backtest_derives_price_via_put_call_parity_when_stock_ohlc_denied(
         tickers="",
         database_path=str(tmp_path / "sim_tsla_parity.db"),
         thetadata_cache_dir=str(cache_dir),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _TslaPutCallParityClient())
     app = create_app(settings, sim_loader=loader)
@@ -1333,6 +1357,7 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         tickers="",
         database_path=str(tmp_path / "sim_range.db"),
         thetadata_cache_dir=str(tmp_path / "cache_range"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _RangeBacktestMultiDayClient())
     app = create_app(settings, sim_loader=loader)
@@ -1580,6 +1605,7 @@ def test_long_otm_backtest_and_range_hybrid_5s_exit_mode(tmp_path: Path) -> None
         tickers="",
         database_path=str(tmp_path / "sim_hybrid.db"),
         thetadata_cache_dir=str(tmp_path / "cache_hybrid"),
+        **_LEGACY_C6_KWARGS,
     )
     loader = ThetaDataHistoricalLoader(settings, client_factory=lambda: _Hybrid5sBacktestClient())
     app = create_app(settings, sim_loader=loader)

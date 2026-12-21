@@ -90,6 +90,7 @@ from app.strategy import (
     is_pos_gex_regime,
     is_sweet_spot_regime,
     is_thursday_date,
+    load_prior_day_high_low,
     parse_hhmm_minutes,
     select_credit_spread,
     select_iron_condor,
@@ -1879,6 +1880,9 @@ class SimulationSession:
                     and self._otm_daily_trades < self._settings.long_otm_max_daily_trades
                     and self._otm_consecutive_losses < self._settings.long_otm_max_consecutive_losses
                 ):
+                    prev_day_high, prev_day_low = load_prior_day_high_low(
+                        self._settings.resolved_cache_dir, ticker, bar.timestamp_utc.astimezone(CENTRAL_TZ).date().isoformat()
+                    )
                     active_ticket = select_long_otm_option(
                         chain=bar.chain,
                         spot=bar.spot,
@@ -1904,6 +1908,13 @@ class SimulationSession:
                         panic_vix1d_threshold=self._settings.long_otm_panic_vix1d_threshold,
                         panic_min_conviction_score=self._settings.long_otm_panic_min_conviction_score,
                         panic_stop_loss_multiplier=self._settings.long_otm_panic_stop_loss_multiplier,
+                        require_level_conquest=self._settings.long_otm_require_level_conquest,
+                        prev_day_high=prev_day_high,
+                        prev_day_low=prev_day_low,
+                        min_close_strength=self._settings.long_otm_min_close_strength,
+                        min_ker15=self._settings.long_otm_min_ker15,
+                        max_vix1d=self._settings.long_otm_max_vix1d,
+                        min_norm_gamma_per_dollar=self._settings.long_otm_min_norm_gamma_per_dollar,
                     )
 
             if active_ticket is None and regime == "MEAN_REVERSION":
@@ -2356,6 +2367,9 @@ class LiveAlertReplaySession:
                     open_px = candles[-2].close
                     high_px = max(high_px, open_px)
                     low_px = min(low_px, open_px)
+                pdh_sim, pdl_sim = load_prior_day_high_low(
+                    self._settings.resolved_cache_dir, ticker, trade_date_cst
+                )
                 ctx = self._tracker.update(
                     timestamp_utc=bar.timestamp_utc,
                     open_px=open_px,
@@ -2364,10 +2378,15 @@ class LiveAlertReplaySession:
                     close_px=bar.spot,
                     vix1d=bar.vix1d,
                     chain=bar.chain,
+                    prev_day_high=pdh_sim,
+                    prev_day_low=pdl_sim,
                 )
                 self._last_ctx = ctx
                 self._last_bar_minute = bar_min
         else:
+            pdh_sim, pdl_sim = load_prior_day_high_low(
+                self._settings.resolved_cache_dir, ticker, trade_date_cst
+            )
             ctx = self._tracker.update(
                 timestamp_utc=bar.timestamp_utc,
                 open_px=bar.candle.open,
@@ -2376,6 +2395,8 @@ class LiveAlertReplaySession:
                 close_px=bar.spot,
                 vix1d=bar.vix1d,
                 chain=bar.chain,
+                prev_day_high=pdh_sim,
+                prev_day_low=pdl_sim,
             )
 
         gex_metrics = compute_gex_metrics(bar.chain, bar.spot)
@@ -2437,6 +2458,8 @@ class LiveAlertReplaySession:
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
                 trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
+                trailing_stage2_arm_multiplier=self._settings.long_otm_trailing_stage2_arm_multiplier,
+                trailing_stage2_pullback_pct=self._settings.long_otm_trailing_stage2_pullback_pct,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
             exit_spot_val = round(bar.spot, 2)
@@ -2746,6 +2769,9 @@ class LiveAlertReplaySession:
                 self._settings.long_otm_panic_vix1d_threshold,
             )
         ):
+            prev_day_high, prev_day_low = load_prior_day_high_low(
+                self._settings.resolved_cache_dir, ticker, trade_date_cst
+            )
             ticket = select_long_otm_option(
                 chain=bar.chain,
                 spot=bar.spot,
@@ -2771,6 +2797,13 @@ class LiveAlertReplaySession:
                 panic_vix1d_threshold=self._settings.long_otm_panic_vix1d_threshold,
                 panic_min_conviction_score=self._settings.long_otm_panic_min_conviction_score,
                 panic_stop_loss_multiplier=self._settings.long_otm_panic_stop_loss_multiplier,
+                require_level_conquest=self._settings.long_otm_require_level_conquest,
+                prev_day_high=prev_day_high,
+                prev_day_low=prev_day_low,
+                min_close_strength=self._settings.long_otm_min_close_strength,
+                min_ker15=self._settings.long_otm_min_ker15,
+                max_vix1d=self._settings.long_otm_max_vix1d,
+                min_norm_gamma_per_dollar=self._settings.long_otm_min_norm_gamma_per_dollar,
             )
             if ticket is not None and ticket.strategy in ("LONG_CALL", "LONG_PUT"):
                 opt_letter = "C" if ticket.strategy == "LONG_CALL" else "P"
@@ -3586,10 +3619,16 @@ class SimulationManager:
                                 pos.entry_credit > 0.0
                                 and effective_peak >= pos.entry_credit * self._settings.long_otm_trailing_arm_multiplier
                             ):
+                                s2_arm = self._settings.long_otm_trailing_stage2_arm_multiplier
+                                eff_pb = (
+                                    self._settings.long_otm_trailing_stage2_pullback_pct
+                                    if (s2_arm > 1.0 and effective_peak >= pos.entry_credit * s2_arm)
+                                    else self._settings.long_otm_trailing_pullback_pct
+                                )
                                 trail_stop = round(
                                     max(
                                         pos.entry_credit * self._settings.long_otm_trailing_floor_multiplier,
-                                        effective_peak * (1.0 - self._settings.long_otm_trailing_pullback_pct),
+                                        effective_peak * (1.0 - eff_pb),
                                     ),
                                     2,
                                 )
@@ -3644,6 +3683,8 @@ class SimulationManager:
                         trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                         trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
                         trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
+                        trailing_stage2_arm_multiplier=self._settings.long_otm_trailing_stage2_arm_multiplier,
+                        trailing_stage2_pullback_pct=self._settings.long_otm_trailing_stage2_pullback_pct,
                         time_stop_minutes=self._settings.long_otm_time_stop_minutes,
                     )
                     open_trade["peak_mark"] = max(open_trade["peak_mark"], current_mark)
@@ -3678,6 +3719,9 @@ class SimulationManager:
                             }
                         )
 
+            pdh_bt, pdl_bt = load_prior_day_high_low(
+                self._settings.resolved_cache_dir, dataset.ticker, sim_date_iso
+            )
             ctx = tracker.update(
                 timestamp_utc=bar.timestamp_utc,
                 open_px=bar.candle.open,
@@ -3686,6 +3730,8 @@ class SimulationManager:
                 close_px=bar.spot,
                 vix1d=bar.vix1d,
                 chain=bar.chain,
+                prev_day_high=pdh_bt,
+                prev_day_low=pdl_bt,
             )
 
             if include_series:
@@ -3729,6 +3775,9 @@ class SimulationManager:
                 and not time_cb.active
                 and regime_allowed
             ):
+                prev_day_high, prev_day_low = load_prior_day_high_low(
+                    self._settings.resolved_cache_dir, dataset.ticker, sim_date_iso
+                )
                 ticket = select_long_otm_option(
                     chain=bar.chain,
                     spot=bar.spot,
@@ -3754,6 +3803,13 @@ class SimulationManager:
                     panic_vix1d_threshold=self._settings.long_otm_panic_vix1d_threshold,
                     panic_min_conviction_score=self._settings.long_otm_panic_min_conviction_score,
                     panic_stop_loss_multiplier=self._settings.long_otm_panic_stop_loss_multiplier,
+                    require_level_conquest=self._settings.long_otm_require_level_conquest,
+                    prev_day_high=prev_day_high,
+                    prev_day_low=prev_day_low,
+                    min_close_strength=self._settings.long_otm_min_close_strength,
+                    min_ker15=self._settings.long_otm_min_ker15,
+                    max_vix1d=self._settings.long_otm_max_vix1d,
+                    min_norm_gamma_per_dollar=self._settings.long_otm_min_norm_gamma_per_dollar,
                 )
                 if ticket is not None:
                     daily_trades += 1

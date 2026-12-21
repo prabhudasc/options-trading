@@ -31,6 +31,9 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "IRON_CONDOR",
   "LONG_STRANGLE_ME",
   "MIDDAY_BUTTERFLY",
+  "MIDDAY_DIAGONAL",
+  "BWB_DESK",
+  "NON_ME_STRANGLE",
   "WALL_BREAK",
   "CROWDED_FLOW",
   "LAST_30_MINS",
@@ -61,6 +64,18 @@ const STRATEGY_STYLE: Record<
   MIDDAY_BUTTERFLY: {
     short: "Midday Fly",
     badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  },
+  MIDDAY_DIAGONAL: {
+    short: "Midday Diag",
+    badge: "border-orange-500/40 bg-orange-500/15 text-orange-300",
+  },
+  BWB_DESK: {
+    short: "BWB Desk",
+    badge: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+  },
+  NON_ME_STRANGLE: {
+    short: "Strangle Non-ME",
+    badge: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
   },
   WALL_BREAK: {
     short: "Wall-Break",

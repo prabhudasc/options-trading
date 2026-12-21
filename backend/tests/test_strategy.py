@@ -734,3 +734,218 @@ def test_iron_condor_selection_settlement_parsing_and_fomc() -> None:
     assert "6860/6850P" in msg
     assert details["credit_mid"] == "$1.35"
 
+
+def test_pack_l_balanced_level_conquest_and_two_stage_trail() -> None:
+    ts_ok = datetime(2026, 11, 24, 10, 15, 0, tzinfo=ET).astimezone(timezone.utc)
+    gex = GexMetrics(
+        net_gex=2_000_000_000.0,
+        call_wall=7050.0,
+        put_wall=6950.0,
+        gamma_flip=7000.0,
+        expected_move=35.0,
+        profile=[],
+    )
+    # High-convexity 30d call: gamma * spot^2 / mid = 0.008 * 7020^2 / 6.00 = 65,707 >= 45,000
+    chain = pl.DataFrame(
+        {
+            "expiration": ["2026-11-24"] * 2,
+            "strike": [7035.0, 6995.0],
+            "right": ["C", "P"],
+            "bid": [5.90, 5.90],
+            "ask": [6.10, 6.10],
+            "mid": [6.00, 6.00],
+            "delta": [0.30, -0.30],
+            "gamma": [0.008, 0.008],
+            "iv": [0.16, 0.16],
+            "open_interest": [2000.0, 2000.0],
+        }
+    )
+
+    base_ctx = IntradaySignalSnapshot(
+        ema9=7015.0,
+        ema21=7010.0,
+        ema50=7005.0,
+        twap=7012.0,  # |7020 - 7012| = 8 <= 0.35 * 35 = 12.25 (coiled!)
+        atr14=4.5,
+        momentum=6.0,
+        bar_body=3.5,
+        atm_iv=0.16,
+        atm_iv_avg=0.16,
+        skew_25d=0.03,
+        skew_change=-0.002,
+        vix1d_change=-0.2,
+        bar_count=35,
+        bar_high=7020.5,
+        bar_low=7016.5,  # close=7020 -> close_str = 3.5 / 4.0 = 0.875 >= 0.70
+        prev_session_high=7018.0,
+        prev_session_low=6998.0,
+        or30_high=7018.0,
+        or30_low=6998.0,
+        ker15=0.52,
+    )
+
+    # 1. Coiled ORB30 + Pre-Bar Session HOD conquered on completed 1m close -> ACTIONABLE
+    tkt = select_long_otm_option(
+        chain,
+        spot=7020.0,
+        gex=gex,
+        momentum=6.0,
+        stop_loss_multiplier=0.52,
+        max_twap_em_ratio=0.35,
+        entry_start_et="10:00",
+        context=base_ctx,
+        timestamp_utc=ts_ok,
+        vix=17.0,
+        vix1d=14.5,
+        require_level_conquest=True,
+        prev_day_high=7040.0,
+        prev_day_low=6960.0,
+    )
+    assert tkt is not None
+    assert tkt.strategy == "LONG_CALL"
+    assert tkt.stop_loss == round(6.00 * 0.52, 2)
+    assert any("Coiled-ORB30" in r for r in tkt.signal_reasons)
+
+    # 2. Prior-Day High (PDH) conquered -> tagged Pack L · PDH even if > 0.35 EM from TWAP
+    tkt_pdh = select_long_otm_option(
+        chain,
+        spot=7020.0,
+        gex=gex,
+        momentum=6.0,
+        stop_loss_multiplier=0.52,
+        max_twap_em_ratio=0.35,
+        entry_start_et="10:00",
+        context=replace(base_ctx, twap=7000.0),
+        timestamp_utc=ts_ok,
+        vix=17.0,
+        vix1d=14.5,
+        require_level_conquest=True,
+        prev_day_high=7019.0,
+        prev_day_low=6960.0,
+    )
+    assert tkt_pdh is not None and any("PDH" in r for r in tkt_pdh.signal_reasons)
+
+    # 3. Mid-range chop (NOT conquering prev_session_high) -> BLOCKED
+    assert (
+        select_long_otm_option(
+            chain,
+            spot=7020.0,
+            gex=gex,
+            momentum=6.0,
+            context=replace(base_ctx, prev_session_high=7022.0),
+            timestamp_utc=ts_ok,
+            vix=17.0,
+            vix1d=14.5,
+            require_level_conquest=True,
+        )
+        is None
+    )
+
+    # 4. Upper rejection wick (close_str < 0.70) -> BLOCKED
+    assert (
+        select_long_otm_option(
+            chain,
+            spot=7020.0,
+            gex=gex,
+            momentum=6.0,
+            context=replace(base_ctx, bar_high=7025.0, bar_low=7018.0),
+            timestamp_utc=ts_ok,
+            vix=17.0,
+            vix1d=14.5,
+            require_level_conquest=True,
+        )
+        is None
+    )
+
+    # 5. Choppy KER15 (< 0.35) -> BLOCKED
+    assert (
+        select_long_otm_option(
+            chain,
+            spot=7020.0,
+            gex=gex,
+            momentum=6.0,
+            context=replace(base_ctx, ker15=0.22),
+            timestamp_utc=ts_ok,
+            vix=17.0,
+            vix1d=14.5,
+            require_level_conquest=True,
+        )
+        is None
+    )
+
+    # 6. Backwardation (VIX1D >= VIX) -> BLOCKED
+    assert (
+        select_long_otm_option(
+            chain,
+            spot=7020.0,
+            gex=gex,
+            momentum=6.0,
+            context=base_ctx,
+            timestamp_utc=ts_ok,
+            vix=17.0,
+            vix1d=18.5,
+            require_level_conquest=True,
+        )
+        is None
+    )
+
+    # 7. 2-Stage Wide Profit-Lock exit physics:
+    pos = TrackedPosition(
+        id=99,
+        ticker="SPX",
+        strategy="LONG_CALL",
+        expiration="2026-11-24",
+        short_strike=7035.0,
+        long_strike=7035.0,
+        short_delta=0.30,
+        entry_credit=6.00,
+        max_risk=6.00,
+        take_profit=0.0,
+        stop_loss=3.12,  # -48%
+        current_mark=6.00,
+        unrealized_pnl=0.0,
+        pnl_pct_of_max=0.0,
+        status="OPEN",
+        opened_at="2026-11-24T15:15:00Z",
+    )
+
+    def _c(mid: float) -> pl.DataFrame:
+        return chain.filter(pl.col("right") == "C").with_columns(
+            pl.lit(mid).alias("mid"), pl.lit(mid - 0.05).alias("bid"), pl.lit(mid + 0.05).alias("ask")
+        )
+
+    # Stage-1 armed at peak=8.40 (+40% >= +30%): stop = max(1.10*6=6.60, 0.76*8.40=6.38) = 6.60
+    assert (
+        evaluate_mechanical_exit(
+            pos, _c(6.70), peak_mark=8.40,
+            trailing_arm_multiplier=1.30, trailing_floor_multiplier=1.10, trailing_pullback_pct=0.24,
+            trailing_stage2_arm_multiplier=1.75, trailing_stage2_pullback_pct=0.20, time_stop_minutes=0,
+        )[1]
+        is None
+    )
+    assert (
+        evaluate_mechanical_exit(
+            pos, _c(6.55), peak_mark=8.40,
+            trailing_arm_multiplier=1.30, trailing_floor_multiplier=1.10, trailing_pullback_pct=0.24,
+            trailing_stage2_arm_multiplier=1.75, trailing_stage2_pullback_pct=0.20, time_stop_minutes=0,
+        )[1]
+        == "EXIT_TRAILING_STOP"
+    )
+    # Stage-2 armed at peak=11.00 (+83% >= +75%): tightens pullback to 20% -> stop = 0.80*11.00 = 8.80
+    assert (
+        evaluate_mechanical_exit(
+            pos, _c(8.85), peak_mark=11.00,
+            trailing_arm_multiplier=1.30, trailing_floor_multiplier=1.10, trailing_pullback_pct=0.24,
+            trailing_stage2_arm_multiplier=1.75, trailing_stage2_pullback_pct=0.20, time_stop_minutes=0,
+        )[1]
+        is None
+    )
+    assert (
+        evaluate_mechanical_exit(
+            pos, _c(8.75), peak_mark=11.00,
+            trailing_arm_multiplier=1.30, trailing_floor_multiplier=1.10, trailing_pullback_pct=0.24,
+            trailing_stage2_arm_multiplier=1.75, trailing_stage2_pullback_pct=0.20, time_stop_minutes=0,
+        )[1]
+        == "EXIT_TRAILING_STOP"
+    )
+

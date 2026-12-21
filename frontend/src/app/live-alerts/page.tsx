@@ -41,7 +41,7 @@ const STRATEGY_MODES: {
   {
     value: "BOTH",
     label: "Both",
-    title: "Run 0DTE Iron Condor (09:45 + 12:45 CST) and Long OTM C6-SL30 (09:05–11:00 CST) simultaneously",
+    title: "Run 0DTE Iron Condor (09:45 + 12:45 CST) and Long OTM Pack L-Balanced (09:00–11:00 CST) simultaneously",
     activeCls: "bg-sky-500/25 text-sky-200 border-sky-500/40",
   },
   {
@@ -53,7 +53,7 @@ const STRATEGY_MODES: {
   {
     value: "LONG_OTM",
     label: "Long OTM",
-    title: "C6-SL30 25–35Δ OTM Long Call / Long Put (09:05–11:00 CST · POS_GEX · Uncapped Trail +45% / -30% SL)",
+    title: "Pack L-Balanced 25–35Δ OTM Level-Conquest (09:00–11:00 CST · Calm Contango · PDH/PDL, Wall, or Coiled ORB30 · 2-Stage Trail +30%/+75% · -48% SL)",
     activeCls: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
   },
 ];
@@ -476,7 +476,7 @@ export default function LiveAlertsPage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Real-time ThetaData Greeks OTM Buy Call &amp; Put engine (C6-SL30 · 09:05–11:00 CST · POS_GEX · Trail +45% / -30% SL)
+            Real-time ThetaData Greeks OTM Buy Call &amp; Put engine (Pack L-Balanced · 09:00–11:00 CST · Calm Contango Level-Conquest · 2-Stage Trail +30%/+75% · -48% SL)
           </p>
         </div>
 

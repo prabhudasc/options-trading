@@ -94,7 +94,11 @@ class Settings(BaseSettings):
     take_profit_pct: float = Field(default=0.50, gt=0.0, lt=1.0)
     stop_loss_multiplier: float = Field(default=2.0, gt=1.0)
 
-    # Long OTM Call/Put parameters (C6-SL30: POS_GEX Launch Hygiene + Uncapped Convexity)
+    # Long OTM Call/Put parameters (Pack L-Balanced: Completed 1m Level-Conquest + 2-Stage Wide Profit-Lock)
+    long_otm_require_level_conquest: bool = Field(
+        default=True,
+        description="Pack L-Balanced: require completed 1m candle close conquering PDH/PDL, Dealer Wall, or Coiled ORB30 + Pre-Bar Session HOD/LOD",
+    )
     long_otm_default_regime_mode: Literal[
         "POS_GEX_ONLY",
         "CALM_CONTANGO_ONLY",
@@ -102,8 +106,8 @@ class Settings(BaseSettings):
         "SWEET_SPOT_ONLY",
         "ALL_REGIMES",
     ] = Field(
-        default="POS_GEX_ONLY",
-        description="Default volatility/GEX regime gate for Long OTM (POS_GEX_ONLY = Net GEX > 0)",
+        default="CALM_CONTANGO_ONLY",
+        description="Default volatility/GEX regime gate for Long OTM (CALM_CONTANGO_ONLY = VIX1D < VIX & VIX1D < 28)",
     )
     long_otm_delta_min: float = Field(default=0.25, gt=0.0, lt=0.50)
     long_otm_delta_max: float = Field(default=0.35, gt=0.0, lt=0.50)
@@ -111,27 +115,60 @@ class Settings(BaseSettings):
     long_otm_min_conviction_score: int = Field(default=70, ge=0, le=100)
     long_otm_max_theta_15m_pct: float = Field(default=0.08, gt=0.0, le=1.0)
     long_otm_max_mom_atr: float = Field(default=2.2, gt=0.0, le=10.0)
-    long_otm_max_twap_em_ratio: float = Field(default=0.25, gt=0.0, le=5.0)
-    long_otm_max_daily_trades: int = Field(default=6, ge=1, le=50)
+    long_otm_max_twap_em_ratio: float = Field(default=0.35, gt=0.0, le=5.0)
+    long_otm_min_close_strength: float = Field(
+        default=0.70,
+        ge=0.0,
+        le=1.0,
+        description="Pack L-Balanced: min candle close strength (top/bottom 30% of 1m bar, blocks rejection wicks)",
+    )
+    long_otm_min_ker15: float = Field(
+        default=0.35,
+        ge=0.0,
+        le=1.0,
+        description="Pack L-Balanced: min 15-bar Kaufman Efficiency Ratio for clean directional thrust",
+    )
+    long_otm_max_vix1d: float = Field(
+        default=28.0,
+        gt=0.0,
+        description="Pack L-Balanced: max VIX1D allowed for calm contango level-conquest entries",
+    )
+    long_otm_min_norm_gamma_per_dollar: float = Field(
+        default=45000.0,
+        ge=0.0,
+        description="Pack L-Balanced: min spot-normalized convexity Gamma * Spot^2 / Mid on SPX 0DTE contracts",
+    )
+    long_otm_max_daily_trades: int = Field(default=1, ge=1, le=50)
     long_otm_cooldown_sl_minutes: int = Field(default=15, ge=0, le=120)
     long_otm_cooldown_tp_minutes: int = Field(default=5, ge=0, le=120)
-    long_otm_entry_start_et: str = Field(default="10:05")
+    long_otm_entry_start_et: str = Field(default="10:00")
     long_otm_entry_cutoff_et: str = Field(default="12:00")
     long_otm_min_warmup_bars: int = Field(default=20, ge=1, le=60)
     long_otm_max_consecutive_losses: int = Field(default=2, ge=1, le=20)
     long_otm_panic_vix1d_threshold: float = Field(default=30.0, gt=0.0)
     long_otm_panic_min_conviction_score: int = Field(default=85, ge=0, le=100)
-    long_otm_panic_stop_loss_multiplier: float = Field(default=0.70, gt=0.0, lt=1.0)
-    long_otm_trailing_arm_multiplier: float = Field(default=1.45, gt=1.0)
-    long_otm_trailing_pullback_pct: float = Field(default=0.20, gt=0.0, lt=1.0)
-    long_otm_trailing_floor_multiplier: float = Field(default=1.20, gt=1.0)
-    long_otm_time_stop_minutes: int = Field(default=30, ge=0, le=240)
+    long_otm_panic_stop_loss_multiplier: float = Field(default=0.52, gt=0.0, lt=1.0)
+    long_otm_trailing_arm_multiplier: float = Field(default=1.30, gt=1.0)
+    long_otm_trailing_pullback_pct: float = Field(default=0.24, gt=0.0, lt=1.0)
+    long_otm_trailing_floor_multiplier: float = Field(default=1.10, gt=1.0)
+    long_otm_trailing_stage2_arm_multiplier: float = Field(
+        default=1.75,
+        ge=0.0,
+        description="Pack L-Balanced Stage-2 runner trail arm multiplier (0 = disabled)",
+    )
+    long_otm_trailing_stage2_pullback_pct: float = Field(
+        default=0.20,
+        gt=0.0,
+        lt=1.0,
+        description="Pack L-Balanced Stage-2 runner trail pullback pct once peak >= stage2 arm",
+    )
+    long_otm_time_stop_minutes: int = Field(default=0, ge=0, le=240)
     long_otm_take_profit_multiplier: float = Field(
         default=0.0,
         ge=0.0,
-        description="0.0 = Uncapped runner via trailing stop; >1.0 sets a hard TP ceiling",
+        description="0.0 = Uncapped runner via 2-stage trailing stop; >1.0 sets a hard TP ceiling",
     )
-    long_otm_stop_loss_multiplier: float = Field(default=0.70, gt=0.0, lt=1.0)
+    long_otm_stop_loss_multiplier: float = Field(default=0.52, gt=0.0, lt=1.0)
     long_otm_fee_per_leg: float = Field(default=1.30, ge=0.0)
     momentum_lookback_bars: int = Field(default=5, ge=1, le=60)
 

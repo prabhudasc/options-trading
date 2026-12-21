@@ -295,9 +295,59 @@ def is_long_option_strategy(strategy: str) -> bool:
     return strategy in ("LONG_CALL", "LONG_PUT")
 
 
+_PRIOR_DAY_HL_CACHE: dict[tuple[str, str, str], tuple[Optional[float], Optional[float]]] = {}
+
+
+def load_prior_day_high_low(
+    cache_dir: Optional[Path],
+    ticker: str,
+    session_date: str,
+) -> tuple[Optional[float], Optional[float]]:
+    """Return strictly causal (prev_day_high, prev_day_low) from the latest cached 1m bars strictly < session_date."""
+    if cache_dir is None or not session_date:
+        return None, None
+    t_upper = ticker.strip().upper() or "SPX"
+    cache_key = (str(cache_dir), t_upper, session_date)
+    if cache_key in _PRIOR_DAY_HL_CACHE:
+        return _PRIOR_DAY_HL_CACHE[cache_key]
+
+    if not cache_dir.exists():
+        return None, None
+
+    prefix = f"{t_upper}_"
+    suffix = "_1m"
+    prev_date: Optional[str] = None
+    for entry in cache_dir.iterdir():
+        name = entry.name
+        if not (name.startswith(prefix) and name.endswith(suffix)):
+            continue
+        ds = name[len(prefix) : -len(suffix)]
+        if len(ds) != 10 or ds >= session_date:
+            continue
+        if prev_date is None or ds > prev_date:
+            if (entry / "bars.parquet").exists():
+                prev_date = ds
+
+    if prev_date is None:
+        _PRIOR_DAY_HL_CACHE[cache_key] = (None, None)
+        return None, None
+
+    try:
+        bdf = pl.read_parquet(cache_dir / f"{t_upper}_{prev_date}_1m" / "bars.parquet", columns=["high", "low"])
+        if bdf.is_empty():
+            res: tuple[Optional[float], Optional[float]] = (None, None)
+        else:
+            res = (round(float(bdf["high"].max()), 2), round(float(bdf["low"].min()), 2))
+    except Exception:
+        res = (None, None)
+
+    _PRIOR_DAY_HL_CACHE[cache_key] = res
+    return res
+
+
 @dataclass(frozen=True, slots=True)
 class IntradaySignalSnapshot:
-    """Rolling intraday microstructure, multi-EMA trend, TWAP, ATR, IV, and 25Δ skew."""
+    """Rolling intraday microstructure, multi-EMA trend, TWAP, ATR, IV, 25Δ skew, and structural levels."""
 
     ema9: float
     ema21: float
@@ -313,6 +363,21 @@ class IntradaySignalSnapshot:
     vix1d_change: float
     bar_count: int
     skew_avg: Optional[float] = None
+    bar_high: Optional[float] = None
+    bar_low: Optional[float] = None
+    prev_session_high: Optional[float] = None
+    prev_session_low: Optional[float] = None
+    or15_high: Optional[float] = None
+    or15_low: Optional[float] = None
+    or30_high: Optional[float] = None
+    or30_low: Optional[float] = None
+    ker15: Optional[float] = None
+    first_or15_up_ext: bool = False
+    first_or15_dn_ext: bool = False
+    first_or30_up_ext: bool = False
+    first_or30_dn_ext: bool = False
+    first_pdh_ext: bool = False
+    first_pdl_ext: bool = False
 
 
 def _parse_cutoff_time(cutoff_str: str) -> time:
@@ -343,6 +408,18 @@ class IntradayContextTracker:
         self._ema50: Optional[float] = None
         self._twap_sum: float = 0.0
         self._bar_count: int = 0
+        self._session_high: Optional[float] = None
+        self._session_low: Optional[float] = None
+        self._or15_high: Optional[float] = None
+        self._or15_low: Optional[float] = None
+        self._or30_high: Optional[float] = None
+        self._or30_low: Optional[float] = None
+        self._or15_up_ext_seen: bool = False
+        self._or15_dn_ext_seen: bool = False
+        self._or30_up_ext_seen: bool = False
+        self._or30_dn_ext_seen: bool = False
+        self._pdh_ext_seen: bool = False
+        self._pdl_ext_seen: bool = False
 
     def reset(self) -> None:
         self._session_date = None
@@ -359,6 +436,18 @@ class IntradayContextTracker:
         self._ema50 = None
         self._twap_sum = 0.0
         self._bar_count = 0
+        self._session_high = None
+        self._session_low = None
+        self._or15_high = None
+        self._or15_low = None
+        self._or30_high = None
+        self._or30_low = None
+        self._or15_up_ext_seen = False
+        self._or15_dn_ext_seen = False
+        self._or30_up_ext_seen = False
+        self._or30_dn_ext_seen = False
+        self._pdh_ext_seen = False
+        self._pdl_ext_seen = False
 
     @staticmethod
     def _extract_chain_vol_metrics(chain: pl.DataFrame, spot: float) -> tuple[float, float]:
@@ -410,16 +499,24 @@ class IntradayContextTracker:
         close_px: float,
         vix1d: float,
         chain: pl.DataFrame,
+        *,
+        prev_day_high: Optional[float] = None,
+        prev_day_low: Optional[float] = None,
     ) -> IntradaySignalSnapshot:
         ts_aware = (
             timestamp_utc.replace(tzinfo=timezone.utc)
             if timestamp_utc.tzinfo is None
             else timestamp_utc
         )
-        et_date = ts_aware.astimezone(EASTERN_TZ).date()
+        et_dt = ts_aware.astimezone(EASTERN_TZ)
+        et_date = et_dt.date()
         if self._session_date is not None and et_date != self._session_date:
             self.reset()
         self._session_date = et_date
+
+        # Capture strictly causal pre-bar session extremes BEFORE updating with current bar
+        prev_session_high = self._session_high
+        prev_session_low = self._session_low
 
         self._bar_count += 1
         prev_close = self._closes[-1] if self._closes else open_px
@@ -431,6 +528,17 @@ class IntradayContextTracker:
         self._highs.append(high_px)
         self._lows.append(low_px)
         self._vix1ds.append(vix1d)
+
+        self._session_high = high_px if self._session_high is None else max(self._session_high, high_px)
+        self._session_low = low_px if self._session_low is None else min(self._session_low, low_px)
+
+        # Accumulate ORB15 (09:30-09:44 ET) and ORB30 (09:30-09:59 ET) strictly from close timestamps
+        if et_dt.time() <= time(9, 45, 0):
+            self._or15_high = high_px if self._or15_high is None else max(self._or15_high, high_px)
+            self._or15_low = low_px if self._or15_low is None else min(self._or15_low, low_px)
+        if et_dt.time() <= OPENING_END_ET:
+            self._or30_high = high_px if self._or30_high is None else max(self._or30_high, high_px)
+            self._or30_low = low_px if self._or30_low is None else min(self._or30_low, low_px)
 
         self._ema9 = close_px if self._ema9 is None else (2.0 / 10.0) * close_px + (8.0 / 10.0) * self._ema9
         self._ema21 = close_px if self._ema21 is None else (2.0 / 22.0) * close_px + (20.0 / 22.0) * self._ema21
@@ -448,6 +556,15 @@ class IntradayContextTracker:
         else:
             momentum = close_px - open_px
 
+        # 15-bar Kaufman Efficiency Ratio (net directional move / total bar-to-bar path)
+        closes_list = list(self._closes)
+        if len(closes_list) >= 2:
+            win = closes_list[-16:]
+            path15 = sum(abs(win[k] - win[k - 1]) for k in range(1, len(win)))
+            ker15 = abs(win[-1] - win[0]) / path15 if path15 > 0.0 else 0.0
+        else:
+            ker15 = 0.0
+
         atm_iv, skew_25d = self._extract_chain_vol_metrics(chain, close_px)
         if atm_iv > 0.0:
             self._atm_ivs.append(atm_iv)
@@ -464,6 +581,59 @@ class IntradayContextTracker:
         skew_change = skew_25d - self._skews[0] if len(self._skews) >= 2 else 0.0
         vix1d_change = vix1d - self._vix1ds[0] if len(self._vix1ds) >= 2 else 0.0
 
+        or15_ready = et_dt.time() > time(9, 45, 0)
+        or30_ready = et_dt.time() > OPENING_END_ET
+
+        # Track first EMA/TWAP-aligned session-extreme conquest per boundary (prevents late 4th-push chasing)
+        up_aligned = (
+            self._ema9 > self._ema21
+            and close_px > self._ema9
+            and close_px > twap
+            and (close_px - open_px) > 0.0
+            and prev_session_high is not None
+            and close_px > prev_session_high
+        )
+        dn_aligned = (
+            self._ema9 < self._ema21
+            and close_px < self._ema9
+            and close_px < twap
+            and (close_px - open_px) < 0.0
+            and prev_session_low is not None
+            and close_px < prev_session_low
+        )
+
+        first_or15_up = False
+        first_or15_dn = False
+        first_or30_up = False
+        first_or30_dn = False
+        first_pdh = False
+        first_pdl = False
+
+        if or15_ready and self._or15_high is not None and up_aligned and close_px > self._or15_high:
+            if not self._or15_up_ext_seen:
+                first_or15_up = True
+                self._or15_up_ext_seen = True
+        if or15_ready and self._or15_low is not None and dn_aligned and close_px < self._or15_low:
+            if not self._or15_dn_ext_seen:
+                first_or15_dn = True
+                self._or15_dn_ext_seen = True
+        if or30_ready and self._or30_high is not None and up_aligned and close_px > self._or30_high:
+            if not self._or30_up_ext_seen:
+                first_or30_up = True
+                self._or30_up_ext_seen = True
+        if or30_ready and self._or30_low is not None and dn_aligned and close_px < self._or30_low:
+            if not self._or30_dn_ext_seen:
+                first_or30_dn = True
+                self._or30_dn_ext_seen = True
+        if or15_ready and prev_day_high is not None and up_aligned and close_px > prev_day_high:
+            if not self._pdh_ext_seen:
+                first_pdh = True
+                self._pdh_ext_seen = True
+        if or15_ready and prev_day_low is not None and dn_aligned and close_px < prev_day_low:
+            if not self._pdl_ext_seen:
+                first_pdl = True
+                self._pdl_ext_seen = True
+
         return IntradaySignalSnapshot(
             ema9=self._ema9,
             ema21=self._ema21,
@@ -479,6 +649,21 @@ class IntradayContextTracker:
             vix1d_change=vix1d_change,
             bar_count=self._bar_count,
             skew_avg=skew_avg,
+            bar_high=high_px,
+            bar_low=low_px,
+            prev_session_high=prev_session_high,
+            prev_session_low=prev_session_low,
+            or15_high=self._or15_high if or15_ready else None,
+            or15_low=self._or15_low if or15_ready else None,
+            or30_high=self._or30_high if or30_ready else None,
+            or30_low=self._or30_low if or30_ready else None,
+            ker15=ker15,
+            first_or15_up_ext=first_or15_up,
+            first_or15_dn_ext=first_or15_dn,
+            first_or30_up_ext=first_or30_up,
+            first_or30_dn_ext=first_or30_dn,
+            first_pdh_ext=first_pdh,
+            first_pdl_ext=first_pdl,
         )
 
 
@@ -561,18 +746,26 @@ def select_long_otm_option(
     panic_vix1d_threshold: float = 30.0,
     panic_min_conviction_score: int = 85,
     panic_stop_loss_multiplier: float = 0.70,
+    require_level_conquest: bool = False,
+    prev_day_high: Optional[float] = None,
+    prev_day_low: Optional[float] = None,
+    min_close_strength: float = 0.70,
+    min_ker15: float = 0.35,
+    max_vix1d: float = 28.0,
+    min_norm_gamma_per_dollar: float = 45000.0,
 ) -> Optional[TradeTicket]:
-    """Select only high-conviction OTM Long Call / Long Put alerts using Greeks & structure (C6-SL30).
+    """Select high-conviction OTM Long Call / Long Put alerts using Greeks & structure.
 
-    When ``context`` (IntradaySignalSnapshot) is provided (Live, /simulation, /backtest):
-    - Enforces morning launch window [10:05 ET, 12:00 ET) (09:05–11:00 CST), session warmup,
-      EMA-9/21 + TWAP + candle alignment, Negative-GEX LONG_CALL EMA21 > EMA50 guard,
-      ATR-normalized impulse band (1.0–2.2 ATR, blocking climax spikes),
-      TWAP launch proximity guard (<= 0.25 EM, blocking overextended chases),
-      Dealer Gamma Wall clearance, ATM IV spike crush guard (<= 1.12x rolling mean),
-      tight liquidity, 15m analytic Theta cap, delta-ATR leverage floor, 5-pillar Conviction Score >= 70/100,
-      and Uncapped Convexity exits (take_profit=0.0 -> trail arm +45% / +20% floor / 20% pullback, -30% SL).
+    When ``require_level_conquest=True`` (Pack L-Balanced — production default):
+    - Enforces Completed 1m Candle-Close Level Conquest inside [10:00 ET, 12:00 ET) (09:00–11:00 CST):
+      * Calm Contango vol gate (VIX1D < VIX and VIX1D < 28)
+      * EMA-9/21 + TWAP + directional body + Pre-Bar Session Extreme (HOD/LOD) conquered
+      * Institutional boundary conquered on close: PDH/PDL, Dealer Call/Put Wall, or Coiled ORB30 (|spot-TWAP| <= 0.35 EM)
+      * Anti-fakeout microstructure: Close Strength >= 0.70, KER15 >= 0.35, Wall Runway >= 0.20 EM (or Wall Conquered)
+      * Scale-invariant SPX convexity: Gamma * Spot^2 / Mid >= 45,000 on liquid 25–35Δ strictly-OTM contracts
+      * 2-Stage Wide Profit-Lock (-48% SL, Stage-1 +30% -> +10% floor / 24% pullback, Stage-2 +75% -> 20% pullback)
 
+    When ``require_level_conquest=False`` (legacy C6-SL30 mode): evaluates original 5-pillar momentum & GEX gates.
     When ``context`` is None (direct unit calls): evaluates Gamma Flip + Momentum + Wall clearance.
     """
     if timestamp_utc is not None:
@@ -601,8 +794,113 @@ def select_long_otm_option(
 
     direction: Optional[Literal["LONG_CALL", "LONG_PUT"]] = None
     mom_atr = 0.0
+    conquest_tag: Optional[str] = None
+    close_str_val: float = 1.0
 
-    if context is not None:
+    if context is not None and require_level_conquest:
+        if context.bar_count < min_warmup_bars or context.atr14 <= 0.0:
+            return None
+        if vix is not None and vix1d is not None and vix > 0.0:
+            if vix1d >= vix or vix1d >= max_vix1d:
+                return None
+
+        if (
+            context.ema9 > context.ema21
+            and spot > context.ema9
+            and spot > context.twap
+            and context.bar_body > 0.0
+        ):
+            direction = "LONG_CALL"
+        elif (
+            context.ema9 < context.ema21
+            and spot < context.ema9
+            and spot < context.twap
+            and context.bar_body < 0.0
+        ):
+            direction = "LONG_PUT"
+        else:
+            return None
+
+        # Pre-bar session extreme must be conquered on completed 1m close (defeats prior wick fakeouts)
+        if direction == "LONG_CALL":
+            if context.prev_session_high is None or spot <= context.prev_session_high:
+                return None
+        else:
+            if context.prev_session_low is None or spot >= context.prev_session_low:
+                return None
+
+        # Candle close strength (no rejection wick)
+        if context.bar_high is not None and context.bar_low is not None:
+            bar_rng = max(0.01, context.bar_high - context.bar_low)
+            close_str_val = (
+                (spot - context.bar_low) / bar_rng
+                if direction == "LONG_CALL"
+                else (context.bar_high - spot) / bar_rng
+            )
+            if close_str_val < min_close_strength:
+                return None
+
+        # 15-bar Kaufman Efficiency Ratio (clean directional thrust)
+        if context.ker15 is not None and context.ker15 < min_ker15:
+            return None
+
+        # Wall runway check: either Wall is ALREADY conquered (<= 0) OR at least 0.20 EM runway ahead
+        em_val = max(0.0, gex.expected_move)
+        wall_room = (gex.call_wall - spot) if direction == "LONG_CALL" else (spot - gex.put_wall)
+        if em_val > 0.0 and 0.0 < wall_room < 0.20 * em_val:
+            return None
+
+        # Institutional Boundary Conquest (STRICTLY on first aligned session-extreme break per boundary):
+        # 1) PDH/PDL first break, 2) Dealer Wall conquered on first ORB15/ORB30 break, 3) Coiled ORB30 first break
+        if direction == "LONG_CALL":
+            pd_conq = bool(
+                prev_day_high is not None
+                and spot > prev_day_high
+                and (context.first_pdh_ext or context.or15_high is None)
+            )
+            orb_fresh = context.first_or30_up_ext or context.first_or15_up_ext or context.or15_high is None
+            wall_conq = wall_room <= 0.0 and orb_fresh and (
+                (context.or30_high is not None and spot > context.or30_high)
+                or (context.or15_high is not None and spot > context.or15_high)
+                or context.or15_high is None
+            )
+            twap_coiled = em_val <= 0.0 or abs(spot - context.twap) <= max_twap_em_ratio * em_val
+            orb30_conq = bool(
+                context.or30_high is not None
+                and spot > context.or30_high
+                and twap_coiled
+                and (context.first_or30_up_ext or context.or15_high is None)
+            )
+        else:
+            pd_conq = bool(
+                prev_day_low is not None
+                and spot < prev_day_low
+                and (context.first_pdl_ext or context.or15_low is None)
+            )
+            orb_fresh = context.first_or30_dn_ext or context.first_or15_dn_ext or context.or15_low is None
+            wall_conq = wall_room <= 0.0 and orb_fresh and (
+                (context.or30_low is not None and spot < context.or30_low)
+                or (context.or15_low is not None and spot < context.or15_low)
+                or context.or15_low is None
+            )
+            twap_coiled = em_val <= 0.0 or abs(spot - context.twap) <= max_twap_em_ratio * em_val
+            orb30_conq = bool(
+                context.or30_low is not None
+                and spot < context.or30_low
+                and twap_coiled
+                and (context.first_or30_dn_ext or context.or15_low is None)
+            )
+        if wall_conq:
+            conquest_tag = "Pack L · Wall-Break"
+        elif pd_conq:
+            conquest_tag = "Pack L · PDH" if direction == "LONG_CALL" else "Pack L · PDL"
+        elif orb30_conq:
+            conquest_tag = "Pack L · Coiled-ORB30"
+        else:
+            return None
+
+        mom_atr = context.momentum / context.atr14
+    elif context is not None:
         if context.bar_count < min_warmup_bars or context.atr14 <= 0.0:
             return None
 
@@ -717,10 +1015,34 @@ def select_long_otm_option(
 
         strike = round(float(row["strike"]), 2)
         delta_val = round(float(row["delta"]), 3)
+        gamma_val = abs(float(row.get("gamma") or 0.0))
         iv_val = float(row.get("iv") or 0.15)
         spread_ratio = (float(row["ask"]) - float(row["bid"])) / float(row["calc_mid"])
 
-        if context is not None:
+        if context is not None and require_level_conquest:
+            if ticker.upper() == "SPX" and min_norm_gamma_per_dollar > 0.0:
+                norm_gpd = (gamma_val * (spot * spot)) / debit if debit > 0.0 else 0.0
+                if norm_gpd < min_norm_gamma_per_dollar:
+                    continue
+
+            ker_val = float(context.ker15 or 0.0)
+            score = 80
+            if conquest_tag == "Pack L · Wall-Break":
+                score += 6
+            if ker_val >= 0.50:
+                score += 5
+            if close_str_val >= 0.85:
+                score += 4
+            if spread_ratio <= 0.05:
+                score += 5
+            final_score = min(100, score)
+            reasons = [
+                conquest_tag or "Pack L · Level-Conquest",
+                f"KER15 {ker_val:.2f}",
+                f"Close {round(close_str_val * 100)}%",
+            ]
+            rank_score = (0, abs(abs(delta_val) - target_delta), spread_ratio)
+        elif context is not None:
             theta_min = bs_theta_per_min(spot, strike, t_yr, iv_val, target_right)
             theta_15m_pct = (theta_min * 15.0) / debit if debit > 0.0 else 1.0
             if theta_15m_pct > max_theta_15m_pct:
@@ -830,6 +1152,8 @@ def evaluate_mechanical_exit(
     trailing_arm_multiplier: float = 1.45,
     trailing_pullback_pct: float = 0.20,
     trailing_floor_multiplier: float = 1.20,
+    trailing_stage2_arm_multiplier: float = 0.0,
+    trailing_stage2_pullback_pct: float = 0.20,
     time_stop_minutes: int = 30,
 ) -> tuple[
     float,
@@ -840,11 +1164,12 @@ def evaluate_mechanical_exit(
     - Credit Spreads (BULL_PUT_SPREAD / BEAR_CALL_SPREAD):
         TP when debit-to-close <= take_profit (50% max profit)
         SL when debit-to-close >= stop_loss (2x credit)
-    - Long OTM Options (LONG_CALL / LONG_PUT — C6-SL30):
+    - Long OTM Options (LONG_CALL / LONG_PUT — Pack L-Balanced):
         TP when take_profit > 0 and option mid >= take_profit (0.0 = Uncapped runner)
-        SL when option mid <= stop_loss (-30% / 0.70x entry debit)
-        Trailing Lock when peak >= 1.45x entry and mid drops to <= max(1.20x entry, 0.80x peak)
-        Time Stop when held >= 30m and still underwater (< entry debit)
+        SL when option mid <= stop_loss (-48% / 0.52x entry debit in Pack L-Balanced)
+        Stage-1 Trailing Lock when peak >= 1.30x entry -> max(1.10x entry, (1 - 0.24) * peak)
+        Stage-2 Runner Trail when peak >= 1.75x entry -> tightens pullback to 20%
+        Time Stop when time_stop_minutes > 0, held >= time_stop_minutes, and mid < entry debit
     """
     if chain.is_empty():
         return position.current_mark, None
@@ -877,10 +1202,18 @@ def evaluate_mechanical_exit(
         if peak_mark is not None and position.entry_credit > 0.0:
             effective_peak = max(peak_mark, current_mark)
             if effective_peak >= position.entry_credit * trailing_arm_multiplier:
+                eff_pullback = (
+                    trailing_stage2_pullback_pct
+                    if (
+                        trailing_stage2_arm_multiplier > 1.0
+                        and effective_peak >= position.entry_credit * trailing_stage2_arm_multiplier
+                    )
+                    else trailing_pullback_pct
+                )
                 trail_stop = round(
                     max(
                         position.entry_credit * trailing_floor_multiplier,
-                        effective_peak * (1.0 - trailing_pullback_pct),
+                        effective_peak * (1.0 - eff_pullback),
                     ),
                     2,
                 )
@@ -1040,7 +1373,11 @@ def format_exit_alert_copy(
         )
         pnl_str = f"${pnl:.2f} ({pnl_pct:.1f}%)"
     else:
-        title = "-30% Stop-Loss Triggered" if is_long else "2x Credit Stop-Loss Triggered"
+        if is_long and pos.entry_credit > 0.0:
+            sl_drop_pct = round((1.0 - (pos.stop_loss / pos.entry_credit)) * 100.0)
+            title = f"-{sl_drop_pct}% Stop-Loss Triggered"
+        else:
+            title = "2x Credit Stop-Loss Triggered"
         message = (
             f"STOP OUT {leg_desc} @ ${current_mark:.2f} "
             f"(Entry ${pos.entry_credit:.2f}, P&L ${pnl:.2f})"

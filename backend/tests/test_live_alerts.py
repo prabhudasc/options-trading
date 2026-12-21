@@ -40,6 +40,17 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "discord_webhook_url": "",
         "telegram_bot_token": "",
         "telegram_chat_id": "",
+        "long_otm_require_level_conquest": False,
+        "long_otm_default_regime_mode": "POS_GEX_ONLY",
+        "long_otm_max_twap_em_ratio": 0.25,
+        "long_otm_max_daily_trades": 6,
+        "long_otm_stop_loss_multiplier": 0.70,
+        "long_otm_panic_stop_loss_multiplier": 0.70,
+        "long_otm_trailing_arm_multiplier": 1.45,
+        "long_otm_trailing_floor_multiplier": 1.20,
+        "long_otm_trailing_pullback_pct": 0.20,
+        "long_otm_trailing_stage2_arm_multiplier": 0.0,
+        "long_otm_time_stop_minutes": 30,
         "long_otm_min_warmup_bars": 20,
         "long_otm_min_conviction_score": 70,
         "live_alert_strategy_mode": "LONG_OTM",
@@ -1470,6 +1481,7 @@ def test_live_alert_engine_both_mode_fires_iron_condor_and_long_otm_simultaneous
             tmp_path,
             live_alert_strategy_mode="BOTH",
             long_otm_entry_start_et="10:05",
+            ic_max_morning_eff_ratio=0.0,
         )
         db = Database(settings.resolved_database_path)
         await db.init()

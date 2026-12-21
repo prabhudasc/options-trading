@@ -139,6 +139,24 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-cyan-400",
     Icon: Crosshair,
   },
+  MIDDAY_DIAGONAL: {
+    shortLabel: "Midday Diag",
+    badgeCls: "border-orange-500/40 bg-orange-500/15 text-orange-300",
+    accentBorder: "border-l-orange-400",
+    Icon: Layers,
+  },
+  BWB_DESK: {
+    shortLabel: "BWB Desk",
+    badgeCls: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+    accentBorder: "border-l-rose-400",
+    Icon: Crosshair,
+  },
+  NON_ME_STRANGLE: {
+    shortLabel: "Strangle Non-ME",
+    badgeCls: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
+    accentBorder: "border-l-fuchsia-400",
+    Icon: Zap,
+  },
   WALL_BREAK: {
     shortLabel: "Wall-Break",
     badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",

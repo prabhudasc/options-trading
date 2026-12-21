@@ -18,6 +18,8 @@ StrategyType = Literal[
     "IRON_CONDOR",
     "IRON_BUTTERFLY",
     "LONG_STRANGLE",
+    "DIAGONAL_SPREAD",
+    "BROKEN_WING_BUTTERFLY",
 ]
 AlertStrategyMode = Literal["IRON_CONDOR", "LONG_OTM"]
 LiveStrategyMode = Literal["BOTH", "IRON_CONDOR", "LONG_OTM"]
@@ -1908,12 +1910,15 @@ ConsolidatedStrategyId = Literal[
     "IRON_CONDOR",
     "GAMMA_FLIP",
     "MIDDAY_BUTTERFLY",
+    "MIDDAY_DIAGONAL",
+    "BWB_DESK",
     "WALL_BREAK",
     "LAST_30_MINS",
     "POST_MOC",
     "CROWDED_FLOW",
     "LAST_5_MINS",
     "LONG_STRANGLE_ME",
+    "NON_ME_STRANGLE",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -3694,4 +3699,729 @@ class ConsolidatedSimResponse(BaseModel):
     desk_summaries: list[ConsolidatedSimDeskSummary] = Field(default_factory=list)
     bars: list[ConsolidatedSimBar] = Field(default_factory=list)
     alerts: list[ConsolidatedHistoricalTrade] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Midday Diagonal (0DTE / 1DTE) — SF-2b (Pos GEX) & PT-1b (Neg GEX) Models
+# ---------------------------------------------------------------------------
+
+MiddayDiagonalRegime = Literal["SF_2B_POS_GEX", "PT_1B_NEG_GEX"]
+MiddayDiagonalMode = Literal["BOTH", "SF_2B_ONLY", "PT_1B_ONLY"]
+MiddayDiagonalExitReason = Literal["TAKE_PROFIT", "STOP_LOSS", "EOD_CLOSE"]
+
+
+class MiddayDiagonalCandidate(BaseModel):
+    regime: MiddayDiagonalRegime
+    regime_label: str
+    direction: Literal["BULLISH", "BEARISH", "NEUTRAL"]
+    option_type: Literal["CALL", "PUT"]
+    short_expiration: str
+    long_expiration: str
+    short_strike: float
+    long_strike: float
+    strike_offset_pts: float
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    short_delta: float
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    long_delta: float
+    debit_mid: float
+    debit_cob: float
+    debit_harsh: float
+    debit_contract: float
+    risk_basis_contract: float
+    tp_pct: float
+    sl_pct: float
+    tp_target_value: float
+    sl_stop_value: float
+    order_ticket_text: str
+
+
+class MiddayDiagonalTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    twap_at_trigger: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    candidate: MiddayDiagonalCandidate
+    webhook_dispatched: bool = False
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[MiddayDiagonalExitReason] = None
+    exit_spot: Optional[float] = None
+    exit_value_mid: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class MiddayDiagonalLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    readiness: Last30mReadinessState
+    headline: str
+    subheadline: str
+    entry_time_cst: str
+    exit_time_cst: str
+    minutes_to_entry: Optional[int] = None
+    active_regime: Optional[MiddayDiagonalRegime] = None
+    spot: float
+    open_price: float
+    twap: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    is_pos_gex: bool
+    is_neg_gex: bool
+    is_above_twap: bool
+    same_dir_as_open: bool
+    has_1dte_chain: bool = False
+    short_expiration: Optional[str] = None
+    long_expiration: Optional[str] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[MiddayDiagonalCandidate] = None
+    triggered_alert: Optional[MiddayDiagonalTriggeredAlert] = None
+    webhooks_configured: bool = False
+
+
+class MiddayDiagonalBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    mode: MiddayDiagonalMode = "BOTH"
+    entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
+    exit_time_cst: str = Field(default="14:50", pattern=r"^\d{2}:\d{2}$")
+    sf_offset_pts: float = Field(default=15.0, ge=5.0, le=25.0)
+    sf_min_vix: float = Field(default=15.0, ge=0.0, le=50.0)
+    sf_max_dvix_am: float = Field(default=1.0, ge=-5.0, le=10.0)
+    sf_tp_pct: float = Field(default=0.25, ge=0.05, le=1.0)
+    sf_sl_pct: float = Field(default=0.45, ge=0.05, le=1.0)
+    pt_min_vix: float = Field(default=20.0, ge=0.0, le=50.0)
+    pt_require_same_dir_open: bool = True
+    pt_long_delta: float = Field(default=0.60, ge=0.50, le=0.75)
+    pt_short_delta: float = Field(default=0.30, ge=0.15, le=0.45)
+    pt_tp_pct: float = Field(default=0.30, ge=0.05, le=1.0)
+    pt_sl_pct: float = Field(default=0.30, ge=0.05, le=1.0)
+    cob_slippage_per_side: float = Field(default=0.05, ge=0.0, le=1.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class MiddayDiagonalTradeRecord(BaseModel):
+    date: str
+    regime: MiddayDiagonalRegime
+    regime_label: str
+    option_type: Literal["CALL", "PUT"]
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: MiddayDiagonalExitReason
+    spot_entry: float
+    spot_exit: float
+    move_pts: float
+    twap_entry: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    short_expiration: str
+    long_expiration: str
+    short_strike: float
+    long_strike: float
+    debit_mid_contract: float
+    risk_basis_contract: float
+    mid_pnl: float
+    cob_pnl: float
+    harsh_pnl: float
+    roi_cob_pct: float
+    win: bool
+
+
+class MiddayDiagonalBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    multi_exp_sessions: int
+    total_trades: int
+    sf_trades: int
+    pt_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_mid_pnl: float
+    total_cob_pnl: float
+    total_harsh_pnl: float
+    avg_cob_pnl: float
+    avg_debit_contract: float
+    roi_cob_pct: float
+    profit_factor_cob: float
+    profit_factor_harsh: float
+    t_stat_cob: float
+    t_stat_harsh: float
+    max_drawdown_cob: float
+    max_drawdown_harsh: float
+    sf_cob_pnl: float
+    sf_win_rate_pct: float
+    pt_cob_pnl: float
+    pt_win_rate_pct: float
+
+
+class MiddayDiagonalBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    mode: MiddayDiagonalMode
+    entry_time_cst: str
+    exit_time_cst: str
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: MiddayDiagonalBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[MiddayDiagonalTradeRecord] = Field(default_factory=list)
+
+
+class MiddayDiagonalSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    mode: MiddayDiagonalMode = "BOTH"
+    entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
+    exit_time_cst: str = Field(default="14:50", pattern=r"^\d{2}:\d{2}$")
+    sf_offset_pts: float = Field(default=15.0, ge=5.0, le=25.0)
+    fetch_if_missing: bool = True
+
+
+class MiddayDiagonalSimPositionState(BaseModel):
+    status: Literal["NONE", "OPEN", "CLOSED"] = "NONE"
+    regime: Optional[MiddayDiagonalRegime] = None
+    regime_label: Optional[str] = None
+    option_type: Optional[Literal["CALL", "PUT"]] = None
+    short_expiration: Optional[str] = None
+    long_expiration: Optional[str] = None
+    short_strike: Optional[float] = None
+    long_strike: Optional[float] = None
+    entry_time_cst: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[MiddayDiagonalExitReason] = None
+    debit_mid_contract: float = 0.0
+    risk_basis_contract: float = 0.0
+    current_value_mid: float = 0.0
+    tp_target_value: float = 0.0
+    sl_stop_value: float = 0.0
+    unrealized_cob_pnl: float = 0.0
+    realized_cob_pnl: Optional[float] = None
+    realized_harsh_pnl: Optional[float] = None
+
+
+class MiddayDiagonalSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    open: float
+    high: float
+    low: float
+    close: float
+    twap: float
+    spot: float
+    net_gex: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    readiness: Last30mReadinessState
+    headline: str
+    active_regime: Optional[MiddayDiagonalRegime] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[MiddayDiagonalCandidate] = None
+    position: MiddayDiagonalSimPositionState = Field(default_factory=MiddayDiagonalSimPositionState)
+    event_note: Optional[str] = None
+
+
+class MiddayDiagonalSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    mode: MiddayDiagonalMode
+    entry_time_cst: str
+    exit_time_cst: str
+    total_bars: int
+    entry_bar_index: Optional[int] = None
+    exit_bar_index: Optional[int] = None
+    final_position: MiddayDiagonalSimPositionState = Field(default_factory=MiddayDiagonalSimPositionState)
+    frames: list[MiddayDiagonalSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Broken-Wing Butterfly (BWB) Desk B-OPT-HOLD (09:00 / 12:00 / 13:00 CST)
+# ---------------------------------------------------------------------------
+
+BwbTrancheId = Literal["B1_0900_PUT_BWB", "B2_1200_PUT_BWB_25D", "B3_1300_CALL_BWB"]
+BwbTrancheMode = Literal["ALL", "B1_ONLY", "B2_ONLY", "B3_ONLY"]
+
+
+class BwbCandidate(BaseModel):
+    tranche: BwbTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    option_type: Literal["CALL", "PUT"]
+    direction: Literal["BULLISH", "BEARISH", "NEUTRAL"]
+    expiration: str
+    long_inner_strike: float
+    short_center_strike: float
+    long_outer_strike: float
+    inner_width: float
+    outer_width: float
+    long_inner_mid: float
+    short_center_mid: float
+    long_outer_mid: float
+    net_debit_mid: float            # negative = Net Credit (zero risk on narrow side!)
+    net_debit_cob: float
+    max_risk_contract: float
+    max_reward_contract: float
+    zero_risk_side: Literal["UPSIDE", "DOWNSIDE", "NONE"]
+    order_ticket_text: str
+
+
+class BwbTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    tranche: BwbTrancheId
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    put_skew_slope: float
+    smile_bfly: float
+    rv_intra: float
+    candidate: BwbCandidate
+    webhook_dispatched: bool = False
+    settled_spot: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class BwbTrancheReadiness(BaseModel):
+    tranche: BwbTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    minutes_to_entry: Optional[int] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[BwbCandidate] = None
+    triggered_alert: Optional[BwbTriggeredAlert] = None
+
+
+class BwbLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    overall_readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    open_price: float
+    vix: float
+    vix1d: float
+    dvix_am: float
+    iv_atm: float
+    put_skew_slope: float
+    smile_bfly: float
+    rv_intra: float
+    net_gex: float
+    tranches: list[BwbTrancheReadiness] = Field(default_factory=list)
+    triggered_alerts: list[BwbTriggeredAlert] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class BwbBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    tranche_mode: BwbTrancheMode = "ALL"
+    b1_min_put_slope: float = Field(default=1.5, ge=0.0, le=10.0)
+    b2_min_put_slope: float = Field(default=2.0, ge=0.0, le=10.0)
+    b2_max_vix: float = Field(default=25.0, ge=10.0, le=60.0)
+    b3_max_smile_bfly: float = Field(default=1.0, ge=-5.0, le=10.0)
+    b3_max_rv_intra: float = Field(default=15.0, ge=5.0, le=60.0)
+    max_risk_cap: float = Field(default=1050.0, ge=200.0, le=2000.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class BwbTradeRecord(BaseModel):
+    date: str
+    tranche: BwbTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    option_type: Literal["CALL", "PUT"]
+    spot_entry: float
+    settle_spot: float
+    move_pts: float
+    vix: float
+    dvix_am: float
+    put_skew_slope: float
+    smile_bfly: float
+    rv_intra: float
+    long_inner_strike: float
+    short_center_strike: float
+    long_outer_strike: float
+    net_debit_usd: float
+    max_risk_contract: float
+    max_reward_contract: float
+    mid_pnl: float
+    cob_pnl: float
+    harsh_pnl: float
+    roi_cob_pct: float
+    win: bool
+
+
+class BwbBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    total_trades: int
+    b1_trades: int
+    b2_trades: int
+    b3_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_mid_pnl: float
+    total_cob_pnl: float
+    total_harsh_pnl: float
+    avg_cob_pnl: float
+    avg_max_risk: float
+    roi_cob_pct: float
+    profit_factor_cob: float
+    profit_factor_harsh: float
+    t_stat_cob: float
+    t_stat_harsh: float
+    max_drawdown_cob: float
+    max_drawdown_harsh: float
+    b1_cob_pnl: float
+    b1_win_rate_pct: float
+    b2_cob_pnl: float
+    b2_win_rate_pct: float
+    b3_cob_pnl: float
+    b3_win_rate_pct: float
+
+
+class BwbBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: BwbTrancheMode
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: BwbBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[BwbTradeRecord] = Field(default_factory=list)
+
+
+class BwbSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    tranche_mode: BwbTrancheMode = "ALL"
+
+
+class BwbSimPosition(BaseModel):
+    tranche: BwbTrancheId
+    tranche_label: str
+    status: Literal["OPEN", "SETTLED"]
+    option_type: Literal["CALL", "PUT"]
+    entry_time_cst: str
+    long_inner_strike: float
+    short_center_strike: float
+    long_outer_strike: float
+    net_debit_usd: float
+    max_risk_contract: float
+    current_value_usd: float
+    unrealized_cob_pnl: float
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class BwbSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    dvix_am: float
+    put_skew_slope: float
+    smile_bfly: float
+    rv_intra: float
+    positions: list[BwbSimPosition] = Field(default_factory=list)
+    event_note: Optional[str] = None
+
+
+class BwbSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: BwbTrancheMode
+    total_bars: int
+    settle_spot: float
+    total_settled_cob_pnl: float
+    total_settled_harsh_pnl: float
+    final_positions: list[BwbSimPosition] = Field(default_factory=list)
+    frames: list[BwbSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Non-Month-End Long Strangles (Sniper Retail-Cap & Sniper Apex)
+# ---------------------------------------------------------------------------
+
+NonMeStranglePreset = Literal["RETAIL_CAP", "APEX"]
+NonMeStrangleTrancheId = Literal["E1_0900_PW_BREAK", "E2_1430_TERM_DISC"]
+NonMeStrangleTrancheMode = Literal["ALL", "E1_0900_PW_BREAK", "E2_1430_TERM_DISC"]
+NonMeStrangleE2Structure = Literal["STRANGLE_30D", "STRANGLE_35D", "STRADDLE_ATM"]
+
+
+class NonMeStrangleCandidate(BaseModel):
+    tranche: NonMeStrangleTrancheId
+    tranche_label: str
+    preset: NonMeStranglePreset
+    structure_label: str            # e.g. "20Δ Strangle", "15Δ Strangle (Stepped)", "30Δ Strangle", "ATM Straddle"
+    put_strike: float
+    call_strike: float
+    put_ask: float
+    call_ask: float
+    put_mid: float
+    call_mid: float
+    debit_nat_usd: float
+    debit_cob_usd: float
+    spread_pct: float
+    exit_rule_label: str
+    order_ticket_text: str
+
+
+class NonMeStrangleTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    tranche: NonMeStrangleTrancheId
+    preset: NonMeStranglePreset
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    hv5: float
+    hv20: float
+    hv5_hv20_ratio: float
+    put_wall: float
+    iv_atm: float
+    iv_1dte: float
+    term_slope: float
+    pre30m_range_pts: float
+    candidate: NonMeStrangleCandidate
+    webhook_dispatched: bool = False
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    settled_spot: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+
+
+class NonMeStrangleTrancheReadiness(BaseModel):
+    tranche: NonMeStrangleTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    minutes_to_entry: Optional[int] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[NonMeStrangleCandidate] = None
+    triggered_alert: Optional[NonMeStrangleTriggeredAlert] = None
+
+
+class NonMeStrangleLiveResponse(BaseModel):
+    ticker: str
+    preset: NonMeStranglePreset
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    overall_readiness: Last30mReadinessState
+    headline: str
+    is_month_end: bool
+    is_fomc: bool
+    spot: float
+    open_price: float
+    vix: float
+    hv5: float
+    hv20: float
+    hv5_hv20_ratio: float
+    put_wall: float
+    call_wall: float
+    net_gex: float
+    iv_atm: float
+    iv_1dte: float
+    term_slope: float
+    pre30m_range_pts: float
+    tranches: list[NonMeStrangleTrancheReadiness] = Field(default_factory=list)
+    triggered_alerts: list[NonMeStrangleTriggeredAlert] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class NonMeStrangleBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    preset: NonMeStranglePreset = "RETAIL_CAP"
+    tranche_mode: NonMeStrangleTrancheMode = "ALL"
+    e2_structure_override: Optional[NonMeStrangleE2Structure] = None
+    e1_min_hv_ratio: float = Field(default=1.25, ge=0.80, le=2.50)
+    e1_step_cap_usd: float = Field(default=1200.0, ge=400.0, le=5000.0)
+    e2_max_term_slope: float = Field(default=-2.0, ge=-10.0, le=2.0)
+    e2_min_pre30m_range: float = Field(default=8.0, ge=0.0, le=40.0)
+    e2_min_iv_atm: float = Field(default=13.0, ge=0.0, le=40.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class NonMeStrangleTradeRecord(BaseModel):
+    date: str
+    tranche: NonMeStrangleTrancheId
+    tranche_label: str
+    preset: NonMeStranglePreset
+    structure_label: str
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_entry: float
+    settle_spot: float
+    move_pts: float
+    vix: float
+    hv5_hv20_ratio: float
+    put_wall: float
+    iv_atm: float
+    term_slope: float
+    pre30m_range_pts: float
+    put_strike: float
+    call_strike: float
+    debit_nat_usd: float
+    debit_cob_usd: float
+    nat_pnl: float
+    cob_pnl: float
+    roi_nat_pct: float
+    mfe_nat_pct: float
+    win: bool
+
+
+class NonMeStrangleBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    total_trades: int
+    e1_trades: int
+    e2_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_nat_pnl: float
+    total_cob_pnl: float
+    avg_nat_pnl: float
+    avg_debit_nat: float
+    max_debit_nat: float
+    roi_nat_pct: float
+    profit_factor_nat: float
+    profit_factor_cob: float
+    t_stat_nat: float
+    t_stat_cob: float
+    max_drawdown_nat: float
+    max_drawdown_cob: float
+    max_losing_streak: int
+    green_months: int
+    total_months: int
+    e1_nat_pnl: float
+    e1_win_rate_pct: float
+    e2_nat_pnl: float
+    e2_win_rate_pct: float
+
+
+class NonMeStrangleBacktestResponse(BaseModel):
+    ticker: str
+    preset: NonMeStranglePreset
+    start_date: str
+    end_date: str
+    tranche_mode: NonMeStrangleTrancheMode
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: NonMeStrangleBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[NonMeStrangleTradeRecord] = Field(default_factory=list)
+
+
+class NonMeStrangleSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    preset: NonMeStranglePreset = "RETAIL_CAP"
+    tranche_mode: NonMeStrangleTrancheMode = "ALL"
+    e2_structure_override: Optional[NonMeStrangleE2Structure] = None
+
+
+class NonMeStrangleSimPosition(BaseModel):
+    tranche: NonMeStrangleTrancheId
+    tranche_label: str
+    structure_label: str
+    status: Literal["OPEN", "CLOSED", "SETTLED"]
+    entry_time_cst: str
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    put_strike: float
+    call_strike: float
+    debit_nat_usd: float
+    current_value_usd: float
+    unrealized_nat_pnl: float
+    be_ratchet_armed: bool = False
+    settled_nat_pnl: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+
+
+class NonMeStrangleSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    put_wall: float
+    iv_atm: float
+    term_slope: float
+    pre30m_range_pts: float
+    positions: list[NonMeStrangleSimPosition] = Field(default_factory=list)
+    event_note: Optional[str] = None
+
+
+class NonMeStrangleSimResponse(BaseModel):
+    ticker: str
+    date: str
+    preset: NonMeStranglePreset
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: NonMeStrangleTrancheMode
+    is_month_end: bool
+    is_fomc: bool
+    hv5: float
+    hv20: float
+    hv5_hv20_ratio: float
+    total_bars: int
+    settle_spot: float
+    total_settled_nat_pnl: float
+    total_settled_cob_pnl: float
+    final_positions: list[NonMeStrangleSimPosition] = Field(default_factory=list)
+    frames: list[NonMeStrangleSimFrame] = Field(default_factory=list)
+
 

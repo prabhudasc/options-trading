@@ -217,7 +217,7 @@ export default function OtmBacktestPage() {
           <p className="text-xs text-slate-400">
             {strategyMode === "IRON_CONDOR"
               ? "2-Tranche 10-Wide Cash-Settled Iron Condor (Morning 09:45 CST · 10–15Δ + Afternoon 12:45 CST · 12–18Δ · Hold to 15:00 CST · FOMC Blackout)"
-              : "C6-SL30 25–35Δ Long Calls & Long Puts (09:05–11:00 CST · TWAP ≤ 0.25 EM · Mom ≤ 2.2 ATR · POS_GEX · Uncapped Trail +45%/+20% Floor · -30% SL)"}
+              : "Pack L-Balanced 25–35Δ Long OTM Level-Conquest (09:00–11:00 CST · Calm Contango · PDH/PDL, Wall, or Coiled ORB30 · 2-Stage Trail +30%/+75% · -48% SL)"}
           </p>
         </div>
       </div>

@@ -48,6 +48,7 @@ from app.strategy import (
     is_nfp_friday_date,
     is_panic_volatility,
     is_thursday_date,
+    load_prior_day_high_low,
     parse_hhmm_minutes,
     parse_iron_condor_strikes,
     select_iron_condor,
@@ -756,6 +757,9 @@ class LiveAlertEngine:
                         fallback_candles = self._candle_store.get_candles(t_upper, interval="1m")
                         completed = next((c for c in reversed(fallback_candles) if c.time == target_bucket), None)
                     if completed is not None and self._last_bar_minute.get(t_upper) != prev_forming:
+                        pdh_live, pdl_live = load_prior_day_high_low(
+                            self._settings.resolved_cache_dir, t_upper, trade_date_cst
+                        )
                         ctx = tracker.update(
                             timestamp_utc=snap_utc,
                             open_px=completed.open,
@@ -764,6 +768,8 @@ class LiveAlertEngine:
                             close_px=completed.close,
                             vix1d=snapshot.vix1d,
                             chain=snapshot.chain,
+                            prev_day_high=pdh_live,
+                            prev_day_low=pdl_live,
                         )
                         self._last_ctx[t_upper] = ctx
                         self._last_bar_minute[t_upper] = prev_forming
@@ -777,7 +783,11 @@ class LiveAlertEngine:
             self._forming_ts[t_upper] = snap_utc
 
         allow_mechanical_exits = True if mode in ("HYBRID", "LIVE_5S") else bar_closed
-        allow_entry_scan = True if mode == "LIVE_5S" else bar_closed
+        allow_entry_scan = (
+            bar_closed
+            if self._settings.long_otm_require_level_conquest
+            else (True if mode == "LIVE_5S" else bar_closed)
+        )
 
         warmup_bars = tracker._bar_count
         gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
@@ -857,6 +867,8 @@ class LiveAlertEngine:
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
                 trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
+                trailing_stage2_arm_multiplier=self._settings.long_otm_trailing_stage2_arm_multiplier,
+                trailing_stage2_pullback_pct=self._settings.long_otm_trailing_stage2_pullback_pct,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
             meta["peak_mark"] = max(float(meta["peak_mark"]), current_mark)
@@ -1121,6 +1133,9 @@ class LiveAlertEngine:
                     self._settings.long_otm_panic_vix1d_threshold,
                 )
             ):
+                prev_day_high, prev_day_low = load_prior_day_high_low(
+                    self._settings.resolved_cache_dir, t_upper, trade_date_cst
+                )
                 ticket = select_long_otm_option(
                     chain=snapshot.chain,
                     spot=entry_spot,
@@ -1146,6 +1161,13 @@ class LiveAlertEngine:
                     panic_vix1d_threshold=self._settings.long_otm_panic_vix1d_threshold,
                     panic_min_conviction_score=self._settings.long_otm_panic_min_conviction_score,
                     panic_stop_loss_multiplier=self._settings.long_otm_panic_stop_loss_multiplier,
+                    require_level_conquest=self._settings.long_otm_require_level_conquest,
+                    prev_day_high=prev_day_high,
+                    prev_day_low=prev_day_low,
+                    min_close_strength=self._settings.long_otm_min_close_strength,
+                    min_ker15=self._settings.long_otm_min_ker15,
+                    max_vix1d=self._settings.long_otm_max_vix1d,
+                    min_norm_gamma_per_dollar=self._settings.long_otm_min_norm_gamma_per_dollar,
                 )
                 if ticket is not None and ticket.strategy in ("LONG_CALL", "LONG_PUT"):
                     opt_letter = "C" if ticket.strategy == "LONG_CALL" else "P"
@@ -1179,7 +1201,10 @@ class LiveAlertEngine:
                     self._daily_counts[daily_key] = daily_count + 1
 
                     if self._alerts is not None:
-                        alert_title, alert_msg, alert_details = format_ticket_alert_copy(ticket)
+                        alert_title, alert_msg, alert_details = format_ticket_alert_copy(
+                            ticket,
+                            trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
+                        )
                         alert_details["live_alert_id"] = created.id
                         await self._alerts.emit(
                             AlertEvent(

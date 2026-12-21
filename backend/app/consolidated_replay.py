@@ -2,7 +2,7 @@
 
 Aggregates all 10 live strategy desks using each desk's locked Live production rules (1:1 parity):
   1. GAMMA_FLIP       (08:55-11:00 CST — 45Δ Core Scalp)
-  2. LIVE_ALERTS      (09:05-11:00 CST — Long OTM C6-SL30, cached per-day index)
+  2. LIVE_ALERTS      (09:00-11:00 CST — Long OTM Pack L-Balanced, cached per-day index)
   3. IRON_CONDOR      (09:45 & 12:45 CST — G3+ 7 Guards)
   4. LONG_STRANGLE_ME (10:30 & 14:45 CST — Month-End Plan 2B)
   5. MIDDAY_BUTTERFLY (12:00-12:15 CST — Pack M3)
@@ -39,6 +39,9 @@ from app.last10m import run_last10m_backtest
 from app.last30m import run_last30m_backtest
 from app.long_strangle import run_long_strangle_backtest
 from app.midday_butterfly import run_midday_butterfly_backtest
+from app.midday_diagonal import run_midday_diagonal_backtest
+from app.bwb_desk import run_bwb_backtest
+from app.non_me_strangle import run_non_me_strangle_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
     ConsolidatedBacktestResponse,
@@ -61,6 +64,9 @@ from app.models import (
     Last30mPeriodPnl,
     LongStrangleBacktestRequest,
     MiddayButterflyBacktestRequest,
+    MiddayDiagonalBacktestRequest,
+    BwbBacktestRequest,
+    NonMeStrangleBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -73,6 +79,9 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "IRON_CONDOR",
     "LONG_STRANGLE_ME",
     "MIDDAY_BUTTERFLY",
+    "MIDDAY_DIAGONAL",
+    "BWB_DESK",
+    "NON_ME_STRANGLE",
     "WALL_BREAK",
     "CROWDED_FLOW",
     "LAST_30_MINS",
@@ -82,10 +91,13 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
 
 STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
-    "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:05–11:00 CST"),
+    "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
     "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST"),
     "LONG_STRANGLE_ME": ("Long Strangles (ME)", "10:30 & 14:45 CST"),
     "MIDDAY_BUTTERFLY": ("Midday Butterfly", "12:00–12:15 CST"),
+    "MIDDAY_DIAGONAL": ("Midday Diagonal", "12:00–12:15 CST"),
+    "BWB_DESK": ("Broken-Wing Fly (BWB)", "09:00 / 12:00 / 13:00 CST"),
+    "NON_ME_STRANGLE": ("Long Strangles (Non-ME)", "09:00 & 14:30 CST"),
     "WALL_BREAK": ("Wall-Break Debit", "12:30–14:30 CST"),
     "CROWDED_FLOW": ("Crowded-Flow Fade", "11:30–14:15 CST"),
     "LAST_30_MINS": ("Last 30 Mins", "14:30–14:35 CST"),
@@ -205,12 +217,12 @@ async def _load_or_build_long_otm_trades(
     cache_dir: Path,
     sim_manager: Any,
 ) -> list[ConsolidatedHistoricalTrade]:
-    """Load cached Long OTM C6-SL30 trades for target_dates, computing & persisting missing days."""
+    """Load cached Long OTM Pack L-Balanced trades for target_dates, computing & persisting missing days."""
     if not target_dates:
         return []
     t_upper = ticker.strip().upper() or "SPX"
-    index_dir = cache_dir / ".consolidated_long_otm_index_v1"
-    bundle_path = index_dir / f"_long_otm_{t_upper}_v1.pkl"
+    index_dir = cache_dir / ".consolidated_long_otm_index_v2"
+    bundle_path = index_dir / f"_long_otm_{t_upper}_v2.pkl"
 
     mtimes: dict[str, tuple[int, int]] = {}
     missing_dates: list[str] = []
@@ -231,7 +243,7 @@ async def _load_or_build_long_otm_trades(
     if missing_dates and bundle_path.exists():
         try:
             raw_b = pickle.loads(bundle_path.read_bytes())
-            if isinstance(raw_b, dict) and raw_b.get("v") == 1 and isinstance(raw_b.get("days"), dict):
+            if isinstance(raw_b, dict) and raw_b.get("v") == 2 and isinstance(raw_b.get("days"), dict):
                 existing_disk = raw_b["days"]
                 still_missing: list[str] = []
                 hydrated: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
@@ -283,7 +295,8 @@ async def _load_or_build_long_otm_trades(
                                 "limit_pnl": round(float(tr.profit_loss_contract), 2),
                                 "natural_pnl": round(float(tr.estimated_net_pnl_contract), 2),
                                 "exit_reason": str(tr.exit_reason),
-                                "conviction_score": int(tr.conviction_score),
+                                "conviction_score": int(tr.conviction_score or 0),
+                                "signal_reasons": list(tr.signal_reasons or []),
                             }
                         )
                     return ds, rows
@@ -302,7 +315,7 @@ async def _load_or_build_long_otm_trades(
         try:
             index_dir.mkdir(parents=True, exist_ok=True)
             tmp_b = index_dir / f"._long_otm_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 1, "days": existing_disk}, protocol=pickle.HIGHEST_PROTOCOL))
+            tmp_b.write_bytes(pickle.dumps({"v": 2, "days": existing_disk}, protocol=pickle.HIGHEST_PROTOCOL))
             tmp_b.replace(bundle_path)
         except Exception:
             pass
@@ -339,7 +352,11 @@ async def _load_or_build_long_otm_trades(
                     natural_pnl=float(r["natural_pnl"]),
                     exit_reason=str(r["exit_reason"]),
                     is_win=lim > 0.0,
-                    detail_note=f"C6-SL30 · Conv {r.get('conviction_score', 0)}",
+                    detail_note=(
+                        f"{r['signal_reasons'][0]} · Conv {r.get('conviction_score', 0)}"
+                        if r.get("signal_reasons")
+                        else f"Pack L-Balanced · Conv {r.get('conviction_score', 0)}"
+                    ),
                 )
             )
     return out
@@ -505,6 +522,128 @@ def _run_sync_desk_backtest(
                     exit_reason="CASH_SETTLED",
                     is_win=tr.is_win,
                     detail_note=smile_txt,
+                )
+            )
+        return out
+
+    if strategy_id == "MIDDAY_DIAGONAL":
+        res = run_midday_diagonal_backtest(
+            MiddayDiagonalBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 720)
+            ex_m = _parse_cst_time_to_mins(tr.exit_time_cst, 890)
+            opt_c = tr.option_type[0]
+            contract = (
+                f"STO {_fk(tr.short_strike)}{opt_c} (0DTE) / "
+                f"BTO {_fk(tr.long_strike)}{opt_c} (1DTE)"
+            )
+            dir_lbl: Literal["BULLISH", "BEARISH", "NEUTRAL"] = (
+                "NEUTRAL"
+                if tr.regime == "SF_2B_POS_GEX"
+                else ("BULLISH" if tr.option_type == "CALL" else "BEARISH")
+            )
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:MIDDAY_DIAGONAL:{idx}",
+                    date=tr.date,
+                    strategy_id="MIDDAY_DIAGONAL",
+                    strategy_label="Midday Diagonal",
+                    direction=dir_lbl,
+                    order_side="DEBIT",
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=_fmt_mins_cst(ex_m),
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=ex_m,
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.spot_exit, 2),
+                    entry_price=round(tr.debit_mid_contract / 100.0, 2),
+                    exit_value=round((tr.debit_mid_contract + tr.mid_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.risk_basis_contract), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.harsh_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.win,
+                    detail_note=f"{tr.regime_label} · VIX {tr.vix:.1f}",
+                )
+            )
+        return out
+
+    if strategy_id == "BWB_DESK":
+        res = run_bwb_backtest(
+            BwbBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 540)
+            opt_c = tr.option_type[0]
+            contract = (
+                f"Buy {_fk(tr.long_inner_strike)}{opt_c} / Sell 2x {_fk(tr.short_center_strike)}{opt_c} / "
+                f"Buy {_fk(tr.long_outer_strike)}{opt_c}"
+            )
+            dir_lbl: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "BULLISH" if tr.option_type == "PUT" else "BEARISH"
+            side_lbl: Literal["CREDIT", "DEBIT"] = "CREDIT" if tr.net_debit_usd <= 0.0 else "DEBIT"
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:BWB_DESK:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="BWB_DESK",
+                    strategy_label="Broken-Wing Fly (BWB)",
+                    direction=dir_lbl,
+                    order_side=side_lbl,
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst="15:00 CST",
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=900,
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.settle_spot, 2),
+                    entry_price=round(abs(tr.net_debit_usd) / 100.0, 2),
+                    exit_value=round((tr.net_debit_usd + tr.mid_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_contract), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.harsh_pnl, 2),
+                    exit_reason="CASH_SETTLED",
+                    is_win=tr.win,
+                    detail_note=f"{tr.tranche_label} · Slope {tr.put_skew_slope:+.1f}v",
+                )
+            )
+        return out
+
+    if strategy_id == "NON_ME_STRANGLE":
+        res = run_non_me_strangle_backtest(
+            NonMeStrangleBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date, preset="RETAIL_CAP"),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 540)
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
+            contract = f"Buy {_fk(tr.put_strike)}P / Buy {_fk(tr.call_strike)}C ({tr.structure_label})"
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:NON_ME_STRANGLE:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="NON_ME_STRANGLE",
+                    strategy_label="Long Strangles (Non-ME)",
+                    direction="NEUTRAL",
+                    order_side="DEBIT",
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=_fmt_mins_cst(ext_m),
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=max(ent_m, ext_m),
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.settle_spot, 2),
+                    entry_price=round(tr.debit_nat_usd / 100.0, 2),
+                    exit_value=round((tr.debit_nat_usd + tr.nat_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.debit_nat_usd), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.nat_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.win,
+                    detail_note=f"{tr.tranche_label} · HV {tr.hv5_hv20_ratio:.2f}x",
                 )
             )
         return out
@@ -1212,6 +1351,9 @@ async def _load_recorded_live_sqlite_alerts(
     valid_tags: dict[str, ConsolidatedStrategyId] = {
         "GAMMA_FLIP": "GAMMA_FLIP",
         "MIDDAY_BUTTERFLY": "MIDDAY_BUTTERFLY",
+        "MIDDAY_DIAGONAL": "MIDDAY_DIAGONAL",
+        "BWB_DESK": "BWB_DESK",
+        "NON_ME_STRANGLE": "NON_ME_STRANGLE",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

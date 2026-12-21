@@ -1715,6 +1715,9 @@ export type ConsolidatedStrategyId =
   | "IRON_CONDOR"
   | "GAMMA_FLIP"
   | "MIDDAY_BUTTERFLY"
+  | "MIDDAY_DIAGONAL"
+  | "BWB_DESK"
+  | "NON_ME_STRANGLE"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
@@ -3219,4 +3222,650 @@ export interface ConsolidatedSimResponse {
   desk_summaries: ConsolidatedSimDeskSummary[];
   bars: ConsolidatedSimBar[];
   alerts: ConsolidatedHistoricalTrade[];
+}
+
+// ---------------------------------------------------------------------------
+// Midday Diagonal (0DTE / 1DTE) — SF-2b (Pos GEX) & PT-1b (Neg GEX)
+// ---------------------------------------------------------------------------
+
+export type MiddayDiagonalRegime = "SF_2B_POS_GEX" | "PT_1B_NEG_GEX";
+export type MiddayDiagonalMode = "BOTH" | "SF_2B_ONLY" | "PT_1B_ONLY";
+export type MiddayDiagonalExitReason = "TAKE_PROFIT" | "STOP_LOSS" | "EOD_CLOSE";
+
+export interface MiddayDiagonalCandidate {
+  regime: MiddayDiagonalRegime;
+  regime_label: string;
+  direction: "BULLISH" | "BEARISH" | "NEUTRAL";
+  option_type: "CALL" | "PUT";
+  short_expiration: string;
+  long_expiration: string;
+  short_strike: number;
+  long_strike: number;
+  strike_offset_pts: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  short_delta: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  long_delta: number;
+  debit_mid: number;
+  debit_cob: number;
+  debit_harsh: number;
+  debit_contract: number;
+  risk_basis_contract: number;
+  tp_pct: number;
+  sl_pct: number;
+  tp_target_value: number;
+  sl_stop_value: number;
+  order_ticket_text: string;
+}
+
+export interface MiddayDiagonalTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  twap_at_trigger: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  candidate: MiddayDiagonalCandidate;
+  webhook_dispatched: boolean;
+  exit_time_cst: string | null;
+  exit_reason: MiddayDiagonalExitReason | null;
+  exit_spot: number | null;
+  exit_value_mid: number | null;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface MiddayDiagonalLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  readiness: Last30mReadinessState;
+  headline: string;
+  subheadline: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  minutes_to_entry: number | null;
+  active_regime: MiddayDiagonalRegime | null;
+  spot: number;
+  open_price: number;
+  twap: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  is_pos_gex: boolean;
+  is_neg_gex: boolean;
+  is_above_twap: boolean;
+  same_dir_as_open: boolean;
+  has_1dte_chain: boolean;
+  short_expiration: string | null;
+  long_expiration: string | null;
+  gates: Last30mGateItem[];
+  recommendation: MiddayDiagonalCandidate | null;
+  triggered_alert: MiddayDiagonalTriggeredAlert | null;
+  webhooks_configured: boolean;
+}
+
+export interface MiddayDiagonalTradeRecord {
+  date: string;
+  regime: MiddayDiagonalRegime;
+  regime_label: string;
+  option_type: "CALL" | "PUT";
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: MiddayDiagonalExitReason;
+  spot_entry: number;
+  spot_exit: number;
+  move_pts: number;
+  twap_entry: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  short_expiration: string;
+  long_expiration: string;
+  short_strike: number;
+  long_strike: number;
+  debit_mid_contract: number;
+  risk_basis_contract: number;
+  mid_pnl: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  roi_cob_pct: number;
+  win: boolean;
+}
+
+export interface MiddayDiagonalBacktestSummary {
+  total_sessions_scanned: number;
+  multi_exp_sessions: number;
+  total_trades: number;
+  sf_trades: number;
+  pt_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_mid_pnl: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  avg_cob_pnl: number;
+  avg_debit_contract: number;
+  roi_cob_pct: number;
+  profit_factor_cob: number;
+  profit_factor_harsh: number;
+  t_stat_cob: number;
+  t_stat_harsh: number;
+  max_drawdown_cob: number;
+  max_drawdown_harsh: number;
+  sf_cob_pnl: number;
+  sf_win_rate_pct: number;
+  pt_cob_pnl: number;
+  pt_win_rate_pct: number;
+}
+
+export interface MiddayDiagonalBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  mode: MiddayDiagonalMode;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: MiddayDiagonalBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: MiddayDiagonalTradeRecord[];
+}
+
+export interface MiddayDiagonalSimPositionState {
+  status: "NONE" | "OPEN" | "CLOSED";
+  regime: MiddayDiagonalRegime | null;
+  regime_label: string | null;
+  option_type: "CALL" | "PUT" | null;
+  short_expiration: string | null;
+  long_expiration: string | null;
+  short_strike: number | null;
+  long_strike: number | null;
+  entry_time_cst: string | null;
+  exit_time_cst: string | null;
+  exit_reason: MiddayDiagonalExitReason | null;
+  debit_mid_contract: number;
+  risk_basis_contract: number;
+  current_value_mid: number;
+  tp_target_value: number;
+  sl_stop_value: number;
+  unrealized_cob_pnl: number;
+  realized_cob_pnl: number | null;
+  realized_harsh_pnl: number | null;
+}
+
+export interface MiddayDiagonalSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  twap: number;
+  spot: number;
+  net_gex: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  readiness: Last30mReadinessState;
+  headline: string;
+  active_regime: MiddayDiagonalRegime | null;
+  gates: Last30mGateItem[];
+  recommendation: MiddayDiagonalCandidate | null;
+  position: MiddayDiagonalSimPositionState;
+  event_note: string | null;
+}
+
+export interface MiddayDiagonalSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  mode: MiddayDiagonalMode;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  total_bars: number;
+  entry_bar_index: number | null;
+  exit_bar_index: number | null;
+  final_position: MiddayDiagonalSimPositionState;
+  frames: MiddayDiagonalSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Broken-Wing Butterfly (BWB) Desk B-OPT-HOLD (09:00 / 12:00 / 13:00 CST)
+// ---------------------------------------------------------------------------
+
+export type BwbTrancheId = "B1_0900_PUT_BWB" | "B2_1200_PUT_BWB_25D" | "B3_1300_CALL_BWB";
+export type BwbTrancheMode = "ALL" | "B1_ONLY" | "B2_ONLY" | "B3_ONLY";
+
+export interface BwbCandidate {
+  tranche: BwbTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  option_type: "CALL" | "PUT";
+  direction: "BULLISH" | "BEARISH" | "NEUTRAL";
+  expiration: string;
+  long_inner_strike: number;
+  short_center_strike: number;
+  long_outer_strike: number;
+  inner_width: number;
+  outer_width: number;
+  long_inner_mid: number;
+  short_center_mid: number;
+  long_outer_mid: number;
+  net_debit_mid: number;
+  net_debit_cob: number;
+  max_risk_contract: number;
+  max_reward_contract: number;
+  zero_risk_side: "UPSIDE" | "DOWNSIDE" | "NONE";
+  order_ticket_text: string;
+}
+
+export interface BwbTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  tranche: BwbTrancheId;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  put_skew_slope: number;
+  smile_bfly: number;
+  rv_intra: number;
+  candidate: BwbCandidate;
+  webhook_dispatched: boolean;
+  settled_spot: number | null;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface BwbTrancheReadiness {
+  tranche: BwbTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  minutes_to_entry: number | null;
+  gates: Last30mGateItem[];
+  recommendation: BwbCandidate | null;
+  triggered_alert: BwbTriggeredAlert | null;
+}
+
+export interface BwbLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  overall_readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  open_price: number;
+  vix: number;
+  vix1d: number;
+  dvix_am: number;
+  iv_atm: number;
+  put_skew_slope: number;
+  smile_bfly: number;
+  rv_intra: number;
+  net_gex: number;
+  tranches: BwbTrancheReadiness[];
+  triggered_alerts: BwbTriggeredAlert[];
+  webhooks_configured: boolean;
+}
+
+export interface BwbTradeRecord {
+  date: string;
+  tranche: BwbTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  option_type: "CALL" | "PUT";
+  spot_entry: number;
+  settle_spot: number;
+  move_pts: number;
+  vix: number;
+  dvix_am: number;
+  put_skew_slope: number;
+  smile_bfly: number;
+  rv_intra: number;
+  long_inner_strike: number;
+  short_center_strike: number;
+  long_outer_strike: number;
+  net_debit_usd: number;
+  max_risk_contract: number;
+  max_reward_contract: number;
+  mid_pnl: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  roi_cob_pct: number;
+  win: boolean;
+}
+
+export interface BwbBacktestSummary {
+  total_sessions_scanned: number;
+  total_trades: number;
+  b1_trades: number;
+  b2_trades: number;
+  b3_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_mid_pnl: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  avg_cob_pnl: number;
+  avg_max_risk: number;
+  roi_cob_pct: number;
+  profit_factor_cob: number;
+  profit_factor_harsh: number;
+  t_stat_cob: number;
+  t_stat_harsh: number;
+  max_drawdown_cob: number;
+  max_drawdown_harsh: number;
+  b1_cob_pnl: number;
+  b1_win_rate_pct: number;
+  b2_cob_pnl: number;
+  b2_win_rate_pct: number;
+  b3_cob_pnl: number;
+  b3_win_rate_pct: number;
+}
+
+export interface BwbBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: BwbTrancheMode;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: BwbBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: BwbTradeRecord[];
+}
+
+export interface BwbSimPosition {
+  tranche: BwbTrancheId;
+  tranche_label: string;
+  status: "OPEN" | "SETTLED";
+  option_type: "CALL" | "PUT";
+  entry_time_cst: string;
+  long_inner_strike: number;
+  short_center_strike: number;
+  long_outer_strike: number;
+  net_debit_usd: number;
+  max_risk_contract: number;
+  current_value_usd: number;
+  unrealized_cob_pnl: number;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface BwbSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  dvix_am: number;
+  put_skew_slope: number;
+  smile_bfly: number;
+  rv_intra: number;
+  positions: BwbSimPosition[];
+  event_note: string | null;
+}
+
+export interface BwbSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: BwbTrancheMode;
+  total_bars: number;
+  settle_spot: number;
+  total_settled_cob_pnl: number;
+  total_settled_harsh_pnl: number;
+  final_positions: BwbSimPosition[];
+  frames: BwbSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Non-Month-End Long Strangles (Sniper Retail-Cap & Sniper Apex)
+// ---------------------------------------------------------------------------
+
+export type NonMeStranglePreset = "RETAIL_CAP" | "APEX";
+export type NonMeStrangleTrancheId = "E1_0900_PW_BREAK" | "E2_1430_TERM_DISC";
+export type NonMeStrangleTrancheMode = "ALL" | "E1_0900_PW_BREAK" | "E2_1430_TERM_DISC";
+export type NonMeStrangleE2Structure = "STRANGLE_30D" | "STRANGLE_35D" | "STRADDLE_ATM";
+
+export interface NonMeStrangleCandidate {
+  tranche: NonMeStrangleTrancheId;
+  tranche_label: string;
+  preset: NonMeStranglePreset;
+  structure_label: string;
+  put_strike: number;
+  call_strike: number;
+  put_ask: number;
+  call_ask: number;
+  put_mid: number;
+  call_mid: number;
+  debit_nat_usd: number;
+  debit_cob_usd: number;
+  spread_pct: number;
+  exit_rule_label: string;
+  order_ticket_text: string;
+}
+
+export interface NonMeStrangleTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  tranche: NonMeStrangleTrancheId;
+  preset: NonMeStranglePreset;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  hv5: number;
+  hv20: number;
+  hv5_hv20_ratio: number;
+  put_wall: number;
+  iv_atm: number;
+  iv_1dte: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  candidate: NonMeStrangleCandidate;
+  webhook_dispatched: boolean;
+  exit_reason: string | null;
+  exit_time_cst: string | null;
+  settled_spot: number | null;
+  settled_nat_pnl: number | null;
+  settled_cob_pnl: number | null;
+}
+
+export interface NonMeStrangleTrancheReadiness {
+  tranche: NonMeStrangleTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  minutes_to_entry: number | null;
+  gates: Last30mGateItem[];
+  recommendation: NonMeStrangleCandidate | null;
+  triggered_alert: NonMeStrangleTriggeredAlert | null;
+}
+
+export interface NonMeStrangleLiveResponse {
+  ticker: string;
+  preset: NonMeStranglePreset;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  overall_readiness: Last30mReadinessState;
+  headline: string;
+  is_month_end: boolean;
+  is_fomc: boolean;
+  spot: number;
+  open_price: number;
+  vix: number;
+  hv5: number;
+  hv20: number;
+  hv5_hv20_ratio: number;
+  put_wall: number;
+  call_wall: number;
+  net_gex: number;
+  iv_atm: number;
+  iv_1dte: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  tranches: NonMeStrangleTrancheReadiness[];
+  triggered_alerts: NonMeStrangleTriggeredAlert[];
+  webhooks_configured: boolean;
+}
+
+export interface NonMeStrangleTradeRecord {
+  date: string;
+  tranche: NonMeStrangleTrancheId;
+  tranche_label: string;
+  preset: NonMeStranglePreset;
+  structure_label: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_entry: number;
+  settle_spot: number;
+  move_pts: number;
+  vix: number;
+  hv5_hv20_ratio: number;
+  put_wall: number;
+  iv_atm: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  put_strike: number;
+  call_strike: number;
+  debit_nat_usd: number;
+  debit_cob_usd: number;
+  nat_pnl: number;
+  cob_pnl: number;
+  roi_nat_pct: number;
+  mfe_nat_pct: number;
+  win: boolean;
+}
+
+export interface NonMeStrangleBacktestSummary {
+  total_sessions_scanned: number;
+  total_trades: number;
+  e1_trades: number;
+  e2_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_nat_pnl: number;
+  total_cob_pnl: number;
+  avg_nat_pnl: number;
+  avg_debit_nat: number;
+  max_debit_nat: number;
+  roi_nat_pct: number;
+  profit_factor_nat: number;
+  profit_factor_cob: number;
+  t_stat_nat: number;
+  t_stat_cob: number;
+  max_drawdown_nat: number;
+  max_drawdown_cob: number;
+  max_losing_streak: number;
+  green_months: number;
+  total_months: number;
+  e1_nat_pnl: number;
+  e1_win_rate_pct: number;
+  e2_nat_pnl: number;
+  e2_win_rate_pct: number;
+}
+
+export interface NonMeStrangleBacktestResponse {
+  ticker: string;
+  preset: NonMeStranglePreset;
+  start_date: string;
+  end_date: string;
+  tranche_mode: NonMeStrangleTrancheMode;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: NonMeStrangleBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: NonMeStrangleTradeRecord[];
+}
+
+export interface NonMeStrangleSimPosition {
+  tranche: NonMeStrangleTrancheId;
+  tranche_label: string;
+  structure_label: string;
+  status: "OPEN" | "CLOSED" | "SETTLED";
+  entry_time_cst: string;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  put_strike: number;
+  call_strike: number;
+  debit_nat_usd: number;
+  current_value_usd: number;
+  unrealized_nat_pnl: number;
+  be_ratchet_armed: boolean;
+  settled_nat_pnl: number | null;
+  settled_cob_pnl: number | null;
+}
+
+export interface NonMeStrangleSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  put_wall: number;
+  iv_atm: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  positions: NonMeStrangleSimPosition[];
+  event_note: string | null;
+}
+
+export interface NonMeStrangleSimResponse {
+  ticker: string;
+  date: string;
+  preset: NonMeStranglePreset;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: NonMeStrangleTrancheMode;
+  is_month_end: boolean;
+  is_fomc: boolean;
+  hv5: number;
+  hv20: number;
+  hv5_hv20_ratio: number;
+  total_bars: number;
+  settle_spot: number;
+  total_settled_nat_pnl: number;
+  total_settled_cob_pnl: number;
+  final_positions: NonMeStrangleSimPosition[];
+  frames: NonMeStrangleSimFrame[];
 }
