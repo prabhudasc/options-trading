@@ -234,8 +234,8 @@ def build_midday_diagonal_candidate(
     opt_word: Literal["CALL", "PUT"] = "CALL" if right == "C" else "PUT"
 
     ticket = (
-        f"STO 1 {exp0} {_fk(k_short)}{right} @ ${m0:.2f} / "
-        f"BTO 1 {exp1} {_fk(k_long)}{right} @ ${m1:.2f} "
+        f"Sell 1 {exp0} {_fk(k_short)}{right} @ ${m0:.2f} / "
+        f"Buy 1 {exp1} {_fk(k_long)}{right} @ ${m1:.2f} "
         f"| Limit Debit ${debit_cob:.2f} (Mid ${debit_mid:.2f}) "
         f"| TP +{int(round(tp_pct * 100))}% (${tp_target_val:.2f}) / SL -{int(round(sl_pct * 100))}% (${sl_stop_val:.2f}) or 14:50 CST"
     )

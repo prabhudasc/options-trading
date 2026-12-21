@@ -230,7 +230,7 @@ export default function MiddayDiagonalLivePage() {
                     <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
                       <div className="text-slate-400">Short 0DTE Leg</div>
                       <div className="font-semibold text-rose-300 mt-0.5">
-                        STO {data.recommendation.short_expiration} {data.recommendation.short_strike}{data.recommendation.option_type[0]}
+                        Sell {data.recommendation.short_expiration} {data.recommendation.short_strike}{data.recommendation.option_type[0]}
                       </div>
                       <div className="text-[11px] text-slate-500">
                         Bid ${data.recommendation.short_bid.toFixed(2)} / Ask ${data.recommendation.short_ask.toFixed(2)} (&Delta; {data.recommendation.short_delta.toFixed(2)})
@@ -239,7 +239,7 @@ export default function MiddayDiagonalLivePage() {
                     <div className="p-2.5 rounded-lg bg-slate-950/70 border border-slate-800">
                       <div className="text-slate-400">Long 1DTE Leg</div>
                       <div className="font-semibold text-emerald-300 mt-0.5">
-                        BTO {data.recommendation.long_expiration} {data.recommendation.long_strike}{data.recommendation.option_type[0]}
+                        Buy {data.recommendation.long_expiration} {data.recommendation.long_strike}{data.recommendation.option_type[0]}
                       </div>
                       <div className="text-[11px] text-slate-500">
                         Bid ${data.recommendation.long_bid.toFixed(2)} / Ask ${data.recommendation.long_ask.toFixed(2)} (&Delta; {data.recommendation.long_delta.toFixed(2)})

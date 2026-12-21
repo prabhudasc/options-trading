@@ -259,7 +259,7 @@ export default function SimulatedMiddayDiagonalPage() {
                 <div className="space-y-2 text-xs">
                   <div className="font-semibold text-orange-300">{cur.position.regime_label}</div>
                   <div className="font-mono text-slate-200">
-                    STO {cur.position.short_expiration} {cur.position.short_strike}{cur.position.option_type?.[0]} / BTO {cur.position.long_expiration} {cur.position.long_strike}{cur.position.option_type?.[0]}
+                    Sell {cur.position.short_expiration} {cur.position.short_strike}{cur.position.option_type?.[0]} / Buy {cur.position.long_expiration} {cur.position.long_strike}{cur.position.option_type?.[0]}
                   </div>
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <div className="p-2 rounded bg-slate-950 border border-slate-800">

@@ -39,7 +39,7 @@ export function TradeTicketAndAlerts({
   const handleCopyTicket = () => {
     if (!ticket || !marketState) return;
     const summary = isLongOption(ticket.strategy)
-      ? `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | BTO ${ticket.long_strike} ${ticket.strategy === "LONG_CALL" ? "CALL" : "PUT"} (Δ ${ticket.short_delta}) | Debit $${ticket.max_risk.toFixed(2)} | +50% TP $${ticket.take_profit.toFixed(2)} | -35% SL $${ticket.stop_loss.toFixed(2)}`
+      ? `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | Buy ${ticket.long_strike} ${ticket.strategy === "LONG_CALL" ? "CALL" : "PUT"} (Δ ${ticket.short_delta}) | Debit $${ticket.max_risk.toFixed(2)} | +50% TP $${ticket.take_profit.toFixed(2)} | -35% SL $${ticket.stop_loss.toFixed(2)}`
       : `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | Short ${ticket.short_strike} / Long ${ticket.long_strike} (Δ ${ticket.short_delta}) | Credit $${ticket.credit.toFixed(2)} | Max Risk $${ticket.max_risk.toFixed(2)} | 50% TP $${ticket.take_profit.toFixed(2)} | 2x SL $${ticket.stop_loss.toFixed(2)}`;
     navigator.clipboard?.writeText(summary).then(() => {
       setCopied(true);
@@ -131,7 +131,7 @@ export function TradeTicketAndAlerts({
                 <div className="grid grid-cols-3 gap-2.5 rounded-md border border-slate-800 bg-[#070b11] p-3">
                   <div>
                     <div className="text-[10px] font-medium tracking-wider text-slate-500 uppercase">
-                      Action (BTO)
+                      Action (Buy)
                     </div>
                     <div className="font-mono-num mt-0.5 text-lg font-bold text-white">
                       {ticket.strategy === "LONG_CALL" ? "CALL" : "PUT"}
@@ -158,7 +158,7 @@ export function TradeTicketAndAlerts({
                 <div className="grid grid-cols-3 gap-2.5 rounded-md border border-slate-800 bg-[#070b11] p-3">
                   <div>
                     <div className="text-[10px] font-medium tracking-wider text-slate-500 uppercase">
-                      Short Leg (STO)
+                      Short Leg (Sell)
                     </div>
                     <div className="font-mono-num mt-0.5 text-lg font-bold text-white">
                       {ticket.short_strike.toFixed(1)}
@@ -166,7 +166,7 @@ export function TradeTicketAndAlerts({
                   </div>
                   <div>
                     <div className="text-[10px] font-medium tracking-wider text-slate-500 uppercase">
-                      Long Leg (BTO)
+                      Long Leg (Buy)
                     </div>
                     <div className="font-mono-num mt-0.5 text-lg font-bold text-slate-300">
                       {ticket.long_strike.toFixed(1)}

@@ -536,8 +536,8 @@ def _run_sync_desk_backtest(
             ex_m = _parse_cst_time_to_mins(tr.exit_time_cst, 890)
             opt_c = tr.option_type[0]
             contract = (
-                f"STO {_fk(tr.short_strike)}{opt_c} (0DTE) / "
-                f"BTO {_fk(tr.long_strike)}{opt_c} (1DTE)"
+                f"Sell {_fk(tr.short_strike)}{opt_c} (0DTE) / "
+                f"Buy {_fk(tr.long_strike)}{opt_c} (1DTE)"
             )
             dir_lbl: Literal["BULLISH", "BEARISH", "NEUTRAL"] = (
                 "NEUTRAL"

@@ -416,7 +416,7 @@ def normalize_midday_diagonal_alert(tr: MiddayDiagonalTriggeredAlert) -> Consoli
         status=status,
         status_detail=status_detail,
         spot_at_trigger=tr.spot_at_trigger,
-        headline=f"{c.regime_label} · STO {_fk(c.short_strike)}{opt_c} / BTO {_fk(c.long_strike)}{opt_c}",
+        headline=f"{c.regime_label} · Sell {_fk(c.short_strike)}{opt_c} / Buy {_fk(c.long_strike)}{opt_c}",
         order_ticket_text=c.order_ticket_text,
         order_side="DEBIT",
         robinhood_strategy_name=f"0DTE/1DTE {c.option_type.title()} Diagonal Spread",
