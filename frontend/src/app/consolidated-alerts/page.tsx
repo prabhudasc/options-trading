@@ -170,6 +170,12 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-cyan-400",
     Icon: Clock,
   },
+  VERTICAL_DESK: {
+    shortLabel: "Vertical Desk",
+    badgeCls: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    accentBorder: "border-l-emerald-400",
+    Icon: Layers,
+  },
   WALL_BREAK: {
     shortLabel: "Wall-Break",
     badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",

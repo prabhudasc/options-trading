@@ -1921,6 +1921,7 @@ ConsolidatedStrategyId = Literal[
     "NON_ME_STRANGLE",
     "CALL_CONDOR_PIN",
     "CALENDAR_DESK",
+    "VERTICAL_DESK",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -4859,5 +4860,247 @@ class CalendarDeskSimResponse(BaseModel):
     total_settled_harsh_pnl: float
     final_positions: list[CalendarDeskSimPosition] = Field(default_factory=list)
     frames: list[CalendarDeskSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Vertical Spread Desk — Clean All-4 Verticals (V1 + V2 + V3 + V4)
+# ---------------------------------------------------------------------------
+
+VerticalDeskTrancheId = Literal[
+    "V1_0930_CALL_DEBIT",
+    "V2_1200_CALL_CREDIT",
+    "V3_1330_PUT_DEBIT",
+    "V4_1330_PUT_CREDIT",
+]
+VerticalDeskTrancheMode = Literal[
+    "ALL",
+    "V1_0930_CALL_DEBIT",
+    "V2_1200_CALL_CREDIT",
+    "V3_1330_PUT_DEBIT",
+    "V4_1330_PUT_CREDIT",
+]
+VerticalDeskOrderSide = Literal["DEBIT", "CREDIT"]
+
+
+class VerticalDeskCandidate(BaseModel):
+    tranche: VerticalDeskTrancheId
+    tranche_label: str
+    family: Literal["CALL_DEBIT", "CALL_CREDIT", "PUT_DEBIT", "PUT_CREDIT"]
+    option_type: Literal["CALL", "PUT"]
+    order_side: VerticalDeskOrderSide
+    long_strike: float
+    short_strike: float
+    width: float = 10.0
+    expiration: str
+    entry_mid_usd: float
+    entry_cob_usd: float
+    entry_nat_usd: float
+    max_risk_cob_usd: float
+    max_risk_nat_usd: float
+    max_reward_cob_usd: float
+    max_reward_nat_usd: float
+    exit_rule_label: str
+    order_ticket_text: str
+
+
+class VerticalDeskTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    tranche: VerticalDeskTrancheId
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    dvix_am: float
+    prev_day_ret_pct: float
+    pc_oi_ratio: float
+    put_skew_slope: float
+    call_wall: float
+    candidate: VerticalDeskCandidate
+    webhook_dispatched: bool = False
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+
+
+class VerticalDeskTrancheReadiness(BaseModel):
+    tranche: VerticalDeskTrancheId
+    tranche_label: str
+    family: Literal["CALL_DEBIT", "CALL_CREDIT", "PUT_DEBIT", "PUT_CREDIT"]
+    entry_time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    minutes_to_entry: Optional[int] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[VerticalDeskCandidate] = None
+    triggered_alert: Optional[VerticalDeskTriggeredAlert] = None
+
+
+class VerticalDeskLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    overall_readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    open_price: float
+    vix: float
+    dvix_am: float
+    prev_day_ret_pct: float
+    pc_oi_ratio: float
+    put_skew_slope: float
+    call_wall: float
+    above_call_wall: bool
+    quad: str
+    tranches: list[VerticalDeskTrancheReadiness] = Field(default_factory=list)
+    triggered_alerts: list[VerticalDeskTriggeredAlert] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class VerticalDeskBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    tranche_mode: VerticalDeskTrancheMode = "ALL"
+    v1_min_prev_ret: float = Field(default=0.50, ge=0.0, le=3.0)
+    v2_max_pc_oi: float = Field(default=0.85, ge=0.3, le=2.0)
+    v2_max_put_slope: float = Field(default=1.0, ge=-2.0, le=5.0)
+    v3_min_pc_oi: float = Field(default=1.20, ge=0.8, le=3.0)
+    v4_max_pc_oi: float = Field(default=0.95, ge=0.3, le=2.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class VerticalDeskTradeRecord(BaseModel):
+    date: str
+    tranche: VerticalDeskTrancheId
+    tranche_label: str
+    family: Literal["CALL_DEBIT", "CALL_CREDIT", "PUT_DEBIT", "PUT_CREDIT"]
+    option_type: Literal["CALL", "PUT"]
+    order_side: VerticalDeskOrderSide
+    long_strike: float
+    short_strike: float
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_entry: float
+    settle_spot: float
+    vix: float
+    prev_day_ret_pct: float
+    pc_oi_ratio: float
+    put_skew_slope: float
+    call_wall: float
+    max_risk_nat_usd: float
+    cob_pnl: float
+    nat_pnl: float
+    roi_nat_pct: float
+    win: bool
+
+
+class VerticalDeskBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    total_trades: int
+    v1_trades: int
+    v2_trades: int
+    v3_trades: int
+    v4_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_cob_pnl: float
+    total_nat_pnl: float
+    avg_cob_pnl: float
+    avg_nat_pnl: float
+    avg_risk_nat_usd: float
+    roi_cob_pct: float
+    roi_nat_pct: float
+    profit_factor_cob: float
+    profit_factor_nat: float
+    t_stat_cob: float
+    t_stat_nat: float
+    max_drawdown_cob: float
+    max_drawdown_nat: float
+    max_losing_streak: int
+    green_months: int
+    total_months: int
+    v1_nat_pnl: float
+    v1_win_rate_pct: float
+    v2_nat_pnl: float
+    v2_win_rate_pct: float
+    v3_nat_pnl: float
+    v3_win_rate_pct: float
+    v4_nat_pnl: float
+    v4_win_rate_pct: float
+
+
+class VerticalDeskBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: VerticalDeskTrancheMode
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: VerticalDeskBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[VerticalDeskTradeRecord] = Field(default_factory=list)
+
+
+class VerticalDeskSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    tranche_mode: VerticalDeskTrancheMode = "ALL"
+
+
+class VerticalDeskSimPosition(BaseModel):
+    tranche: VerticalDeskTrancheId
+    tranche_label: str
+    family: Literal["CALL_DEBIT", "CALL_CREDIT", "PUT_DEBIT", "PUT_CREDIT"]
+    option_type: Literal["CALL", "PUT"]
+    order_side: VerticalDeskOrderSide
+    status: Literal["OPEN", "CLOSED"]
+    entry_time_cst: str
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    long_strike: float
+    short_strike: float
+    max_risk_nat_usd: float
+    entry_cob_usd: float
+    current_value_usd: float
+    unrealized_cob_pnl: float
+    settled_cob_pnl: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+
+
+class VerticalDeskSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    dvix_am: float
+    prev_day_ret_pct: float
+    pc_oi_ratio: float
+    put_skew_slope: float
+    call_wall: float
+    positions: list[VerticalDeskSimPosition] = Field(default_factory=list)
+    event_note: Optional[str] = None
+
+
+class VerticalDeskSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: VerticalDeskTrancheMode
+    total_bars: int
+    total_settled_cob_pnl: float
+    total_settled_nat_pnl: float
+    final_positions: list[VerticalDeskSimPosition] = Field(default_factory=list)
+    frames: list[VerticalDeskSimFrame] = Field(default_factory=list)
 
 

@@ -36,6 +36,7 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "NON_ME_STRANGLE",
   "CALL_CONDOR_PIN",
   "CALENDAR_DESK",
+  "VERTICAL_DESK",
   "WALL_BREAK",
   "CROWDED_FLOW",
   "LAST_30_MINS",
@@ -86,6 +87,10 @@ const STRATEGY_STYLE: Record<
   CALENDAR_DESK: {
     short: "Calendar",
     badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+  },
+  VERTICAL_DESK: {
+    short: "Vertical Desk",
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
   },
   WALL_BREAK: {
     short: "Wall-Break",

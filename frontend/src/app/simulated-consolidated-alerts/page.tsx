@@ -93,6 +93,11 @@ const STRATEGY_STYLE: Record<
     badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
     dotColor: "#22d3ee",
   },
+  VERTICAL_DESK: {
+    short: "Vertical Desk",
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    dotColor: "#10b981",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

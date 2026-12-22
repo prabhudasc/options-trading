@@ -1720,6 +1720,7 @@ export type ConsolidatedStrategyId =
   | "NON_ME_STRANGLE"
   | "CALL_CONDOR_PIN"
   | "CALENDAR_DESK"
+  | "VERTICAL_DESK"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
@@ -4263,4 +4264,216 @@ export interface CalendarDeskSimResponse {
   total_settled_harsh_pnl: number;
   final_positions: CalendarDeskSimPosition[];
   frames: CalendarDeskSimFrame[];
+}
+
+export type VerticalDeskTrancheId =
+  | "V1_0930_CALL_DEBIT"
+  | "V2_1200_CALL_CREDIT"
+  | "V3_1330_PUT_DEBIT"
+  | "V4_1330_PUT_CREDIT";
+export type VerticalDeskTrancheMode = "ALL" | VerticalDeskTrancheId;
+export type VerticalDeskFamily = "CALL_DEBIT" | "CALL_CREDIT" | "PUT_DEBIT" | "PUT_CREDIT";
+export type VerticalDeskOrderSide = "DEBIT" | "CREDIT";
+
+export interface VerticalDeskCandidate {
+  tranche: VerticalDeskTrancheId;
+  tranche_label: string;
+  family: VerticalDeskFamily;
+  option_type: "CALL" | "PUT";
+  order_side: VerticalDeskOrderSide;
+  long_strike: number;
+  short_strike: number;
+  width: number;
+  expiration: string;
+  entry_mid_usd: number;
+  entry_cob_usd: number;
+  entry_nat_usd: number;
+  max_risk_cob_usd: number;
+  max_risk_nat_usd: number;
+  max_reward_cob_usd: number;
+  max_reward_nat_usd: number;
+  exit_rule_label: string;
+  order_ticket_text: string;
+}
+
+export interface VerticalDeskTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  tranche: VerticalDeskTrancheId;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  dvix_am: number;
+  prev_day_ret_pct: number;
+  pc_oi_ratio: number;
+  put_skew_slope: number;
+  call_wall: number;
+  candidate: VerticalDeskCandidate;
+  webhook_dispatched: boolean;
+  exit_reason: string | null;
+  exit_time_cst: string | null;
+  settled_cob_pnl: number | null;
+  settled_nat_pnl: number | null;
+}
+
+export interface VerticalDeskTrancheReadiness {
+  tranche: VerticalDeskTrancheId;
+  tranche_label: string;
+  family: VerticalDeskFamily;
+  entry_time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  minutes_to_entry: number | null;
+  gates: Last30mGateItem[];
+  recommendation: VerticalDeskCandidate | null;
+  triggered_alert: VerticalDeskTriggeredAlert | null;
+}
+
+export interface VerticalDeskLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  overall_readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  open_price: number;
+  vix: number;
+  dvix_am: number;
+  prev_day_ret_pct: number;
+  pc_oi_ratio: number;
+  put_skew_slope: number;
+  call_wall: number;
+  above_call_wall: boolean;
+  quad: string;
+  tranches: VerticalDeskTrancheReadiness[];
+  triggered_alerts: VerticalDeskTriggeredAlert[];
+  webhooks_configured: boolean;
+}
+
+export interface VerticalDeskTradeRecord {
+  date: string;
+  tranche: VerticalDeskTrancheId;
+  tranche_label: string;
+  family: VerticalDeskFamily;
+  option_type: "CALL" | "PUT";
+  order_side: VerticalDeskOrderSide;
+  long_strike: number;
+  short_strike: number;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_entry: number;
+  settle_spot: number;
+  vix: number;
+  prev_day_ret_pct: number;
+  pc_oi_ratio: number;
+  put_skew_slope: number;
+  call_wall: number;
+  max_risk_nat_usd: number;
+  cob_pnl: number;
+  nat_pnl: number;
+  roi_nat_pct: number;
+  win: boolean;
+}
+
+export interface VerticalDeskBacktestSummary {
+  total_sessions_scanned: number;
+  total_trades: number;
+  v1_trades: number;
+  v2_trades: number;
+  v3_trades: number;
+  v4_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_cob_pnl: number;
+  total_nat_pnl: number;
+  avg_cob_pnl: number;
+  avg_nat_pnl: number;
+  avg_risk_nat_usd: number;
+  roi_cob_pct: number;
+  roi_nat_pct: number;
+  profit_factor_cob: number;
+  profit_factor_nat: number;
+  t_stat_cob: number;
+  t_stat_nat: number;
+  max_drawdown_cob: number;
+  max_drawdown_nat: number;
+  max_losing_streak: number;
+  green_months: number;
+  total_months: number;
+  v1_nat_pnl: number;
+  v1_win_rate_pct: number;
+  v2_nat_pnl: number;
+  v2_win_rate_pct: number;
+  v3_nat_pnl: number;
+  v3_win_rate_pct: number;
+  v4_nat_pnl: number;
+  v4_win_rate_pct: number;
+}
+
+export interface VerticalDeskBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: VerticalDeskTrancheMode;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: VerticalDeskBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: VerticalDeskTradeRecord[];
+}
+
+export interface VerticalDeskSimPosition {
+  tranche: VerticalDeskTrancheId;
+  tranche_label: string;
+  family: VerticalDeskFamily;
+  option_type: "CALL" | "PUT";
+  order_side: VerticalDeskOrderSide;
+  status: "OPEN" | "CLOSED";
+  entry_time_cst: string;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  long_strike: number;
+  short_strike: number;
+  max_risk_nat_usd: number;
+  entry_cob_usd: number;
+  current_value_usd: number;
+  unrealized_cob_pnl: number;
+  settled_cob_pnl: number | null;
+  settled_nat_pnl: number | null;
+}
+
+export interface VerticalDeskSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  dvix_am: number;
+  prev_day_ret_pct: number;
+  pc_oi_ratio: number;
+  put_skew_slope: number;
+  call_wall: number;
+  positions: VerticalDeskSimPosition[];
+  event_note: string | null;
+}
+
+export interface VerticalDeskSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: VerticalDeskTrancheMode;
+  total_bars: number;
+  total_settled_cob_pnl: number;
+  total_settled_nat_pnl: number;
+  final_positions: VerticalDeskSimPosition[];
+  frames: VerticalDeskSimFrame[];
 }

@@ -140,6 +140,13 @@ from app.calendar_desk import (
     run_calendar_desk_backtest,
     run_calendar_desk_simulation,
 )
+from app.vertical_desk import (
+    VerticalDeskLiveAlertTracker,
+    evaluate_vertical_desk_live,
+    list_vertical_desk_dates,
+    run_vertical_desk_backtest,
+    run_vertical_desk_simulation,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipLiveBarTracker,
@@ -290,6 +297,12 @@ from app.models import (
     CalendarDeskSimRequest,
     CalendarDeskSimResponse,
     CalendarDeskTriggeredAlert,
+    VerticalDeskBacktestRequest,
+    VerticalDeskBacktestResponse,
+    VerticalDeskLiveResponse,
+    VerticalDeskSimRequest,
+    VerticalDeskSimResponse,
+    VerticalDeskTriggeredAlert,
     GammaFlipBacktestRequest,
     GammaFlipBacktestResponse,
     GammaFlipConfig,
@@ -448,6 +461,8 @@ class EngineRuntime:
         self._call_condor_fired_by_date: dict[str, list[CallCondorTriggeredAlert]] = {}
         self._calendar_desk_tracker = CalendarDeskLiveAlertTracker()
         self._calendar_desk_fired_by_date: dict[str, list[CalendarDeskTriggeredAlert]] = {}
+        self._vertical_desk_tracker = VerticalDeskLiveAlertTracker(self.settings.resolved_cache_dir)
+        self._vertical_desk_fired_by_date: dict[str, list[VerticalDeskTriggeredAlert]] = {}
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_bar_tracker = WallBreakLiveBarTracker()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
@@ -528,6 +543,10 @@ class EngineRuntime:
                 tr_k = str(ev.details.get("tranche") or "").strip()
                 if tr_k:
                     self._calendar_desk_tracker.mark_fired_from_db(s_date, tr_k)
+            elif tag == "VERTICAL_DESK" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._vertical_desk_tracker.mark_fired_from_db(s_date, tr_k)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -783,6 +802,7 @@ class EngineRuntime:
             await self._evaluate_non_me_strangle_auto_alert(snapshot, snap_utc)
             await self._evaluate_call_condor_auto_alert(snapshot, snap_utc)
             await self._evaluate_calendar_desk_auto_alert(snapshot, snap_utc)
+            await self._evaluate_vertical_desk_auto_alert(snapshot, snap_utc)
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
@@ -865,6 +885,7 @@ class EngineRuntime:
                 self._non_me_strangle_tracker.seed_intraday_context(session_date, open_px, hi_1400, lo_1400)
                 self._call_condor_tracker.seed_intraday_context(session_date, hi_1400, lo_1400)
                 self._calendar_desk_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
+                self._vertical_desk_tracker.seed_intraday_context(session_date, open_px, open_vix)
         except Exception as exc:
             logger.info("Intraday context seed skipped for %s: %s", session_date, exc)
 
@@ -961,6 +982,30 @@ class EngineRuntime:
         fired_map = self._calendar_desk_tracker.get_triggered_map(resp.session_date)
         if fired_map:
             self._calendar_desk_fired_by_date[resp.session_date] = list(fired_map.values())
+
+    async def _evaluate_vertical_desk_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, events = await asyncio.to_thread(
+            self._vertical_desk_tracker.process_snapshot,
+            snapshot,
+            None,
+            self.alerts.webhooks_configured,
+        )
+        for tid, ev in events:
+            persisted = await self.alerts.emit(ev)
+            self._vertical_desk_tracker.mark_dispatched(
+                tid,
+                persisted.id or 0,
+                bool(persisted.webhook_sent or self.alerts.webhooks_configured),
+            )
+        fired_map = self._vertical_desk_tracker.get_triggered_map(resp.session_date)
+        if fired_map:
+            self._vertical_desk_fired_by_date[resp.session_date] = list(fired_map.values())
 
     async def _resolve_session_morning_range(
         self,
@@ -3006,6 +3051,57 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/vertical-desk/live", response_model=VerticalDeskLiveResponse)
+    async def get_vertical_desk_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> VerticalDeskLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE chain for {t_upper}.")
+        open_px, open_vix = rt._vertical_desk_tracker.get_context()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        return await asyncio.to_thread(
+            evaluate_vertical_desk_live,
+            snap,
+            open_price=open_px,
+            open_vix=open_vix,
+            cache_dir=rt.settings.resolved_cache_dir,
+            triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
+            webhooks_configured=rt.alerts.webhooks_configured,
+        )
+
+    @app.post("/api/vertical-desk/backtest", response_model=VerticalDeskBacktestResponse)
+    async def post_vertical_desk_backtest(req: VerticalDeskBacktestRequest) -> VerticalDeskBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_vertical_desk_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/vertical-desk/simulate/dates")
+    async def get_vertical_desk_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_vertical_desk_dates, t_upper, rt.settings.resolved_cache_dir)
+        return {"ticker": t_upper, "available_dates": dates, "latest_date": dates[0] if dates else None}
+
+    @app.post("/api/vertical-desk/simulate", response_model=VerticalDeskSimResponse)
+    async def post_vertical_desk_simulate(req: VerticalDeskSimRequest) -> VerticalDeskSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_vertical_desk_simulation, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/wall-break/live", response_model=WallBreakLiveResponse)
     async def get_wall_break_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
@@ -3933,6 +4029,22 @@ def create_app(
             except Exception:
                 cal_live = None
 
+        vert_live: Optional[VerticalDeskLiveResponse] = None
+        if snap is not None:
+            v_open, v_ovix = rt._vertical_desk_tracker.get_context()
+            try:
+                vert_live = await asyncio.to_thread(
+                    evaluate_vertical_desk_live,
+                    snap,
+                    open_price=v_open,
+                    open_vix=v_ovix,
+                    cache_dir=rt.settings.resolved_cache_dir,
+                    triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                )
+            except Exception:
+                vert_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -3970,6 +4082,8 @@ def create_app(
             call_condor_fired=rt._call_condor_fired_by_date.get(today_cst, []),
             calendar_desk_live=cal_live,
             calendar_desk_fired=rt._calendar_desk_fired_by_date.get(today_cst, []),
+            vertical_desk_live=vert_live,
+            vertical_desk_fired=rt._vertical_desk_fired_by_date.get(today_cst, []),
             recent_db_alerts=recent_db_alerts,
         )
 

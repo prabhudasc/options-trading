@@ -44,6 +44,7 @@ from app.bwb_desk import run_bwb_backtest
 from app.non_me_strangle import run_non_me_strangle_backtest
 from app.call_condor import run_call_condor_backtest
 from app.calendar_desk import run_calendar_desk_backtest
+from app.vertical_desk import run_vertical_desk_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
     ConsolidatedBacktestResponse,
@@ -71,6 +72,7 @@ from app.models import (
     NonMeStrangleBacktestRequest,
     CallCondorBacktestRequest,
     CalendarDeskBacktestRequest,
+    VerticalDeskBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -88,6 +90,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "NON_ME_STRANGLE",
     "CALL_CONDOR_PIN",
     "CALENDAR_DESK",
+    "VERTICAL_DESK",
     "WALL_BREAK",
     "CROWDED_FLOW",
     "LAST_30_MINS",
@@ -106,6 +109,7 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "NON_ME_STRANGLE": ("Long Strangles (Non-ME)", "09:00 & 14:30 CST"),
     "CALL_CONDOR_PIN": ("Call Condor Pin", "11:00 / 13:00 / 14:30 CST"),
     "CALENDAR_DESK": ("Horizontal Calendar", "09:00 / 11:00 / 13:00 CST"),
+    "VERTICAL_DESK": ("Vertical Spread Desk", "09:30 / 12:00 / 13:30 CST"),
     "WALL_BREAK": ("Wall-Break Debit", "12:30–14:30 CST"),
     "CROWDED_FLOW": ("Crowded-Flow Fade", "11:30–14:15 CST"),
     "LAST_30_MINS": ("Last 30 Mins", "14:30–14:35 CST"),
@@ -727,6 +731,47 @@ def _run_sync_desk_backtest(
                     exit_reason=tr.exit_reason,
                     is_win=tr.win,
                     detail_note=f"{tr.tranche_label} · RV {tr.rv_intra:.1f}%",
+                )
+            )
+        return out
+
+    if strategy_id == "VERTICAL_DESK":
+        res = run_vertical_desk_backtest(
+            VerticalDeskBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 570)
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
+            r_ch = tr.option_type[0]
+            if tr.order_side == "CREDIT":
+                contract = f"Sell {_fk(tr.short_strike)}{r_ch} / Buy {_fk(tr.long_strike)}{r_ch} (10w)"
+            else:
+                contract = f"Buy {_fk(tr.long_strike)}{r_ch} / Sell {_fk(tr.short_strike)}{r_ch} (10w)"
+            direction = "BULLISH" if tr.family in ("CALL_DEBIT", "PUT_CREDIT") else "BEARISH"
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:VERTICAL_DESK:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="VERTICAL_DESK",
+                    strategy_label="Vertical Spread Desk",
+                    direction=direction,
+                    order_side=tr.order_side,
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=_fmt_mins_cst(ext_m),
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=max(ent_m, ext_m),
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.settle_spot, 2),
+                    entry_price=round(tr.max_risk_nat_usd / 100.0, 2),
+                    exit_value=round((tr.max_risk_nat_usd + tr.cob_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_nat_usd), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.nat_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.win,
+                    detail_note=f"{tr.tranche_label} · P/C OI {tr.pc_oi_ratio:.2f}",
                 )
             )
         return out
@@ -1439,6 +1484,7 @@ async def _load_recorded_live_sqlite_alerts(
         "NON_ME_STRANGLE": "NON_ME_STRANGLE",
         "CALL_CONDOR_PIN": "CALL_CONDOR_PIN",
         "CALENDAR_DESK": "CALENDAR_DESK",
+        "VERTICAL_DESK": "VERTICAL_DESK",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",
