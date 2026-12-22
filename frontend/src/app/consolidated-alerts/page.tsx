@@ -19,6 +19,7 @@ import {
   ListChecks,
   Radio,
   RefreshCw,
+  Target,
   Timer,
   Volume2,
   VolumeX,
@@ -156,6 +157,18 @@ const STRATEGY_META: Record<
     badgeCls: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
     accentBorder: "border-l-fuchsia-400",
     Icon: Zap,
+  },
+  CALL_CONDOR_PIN: {
+    shortLabel: "Call Condor",
+    badgeCls: "border-lime-500/40 bg-lime-500/15 text-lime-300",
+    accentBorder: "border-l-lime-400",
+    Icon: Target,
+  },
+  CALENDAR_DESK: {
+    shortLabel: "Calendar",
+    badgeCls: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+    accentBorder: "border-l-cyan-400",
+    Icon: Clock,
   },
   WALL_BREAK: {
     shortLabel: "Wall-Break",

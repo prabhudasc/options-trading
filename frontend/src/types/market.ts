@@ -1718,6 +1718,8 @@ export type ConsolidatedStrategyId =
   | "MIDDAY_DIAGONAL"
   | "BWB_DESK"
   | "NON_ME_STRANGLE"
+  | "CALL_CONDOR_PIN"
+  | "CALENDAR_DESK"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
@@ -3868,4 +3870,397 @@ export interface NonMeStrangleSimResponse {
   total_settled_cob_pnl: number;
   final_positions: NonMeStrangleSimPosition[];
   frames: NonMeStrangleSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Call Condor Pin Desk (3-Tranche Cash-Settled All-Call Condor: C2 / C3 / C1)
+// ---------------------------------------------------------------------------
+
+export type CallCondorTrancheId = "C2_1100_VOL_COMP" | "C3_1300_FLAT_SMILE" | "C1_1430_TERM_SPIKE";
+export type CallCondorTrancheMode = "ALL" | CallCondorTrancheId;
+
+export interface CallCondorCandidate {
+  tranche: CallCondorTrancheId;
+  tranche_label: string;
+  k1_long_low: number;
+  k2_short_low: number;
+  k3_short_high: number;
+  k4_long_high: number;
+  debit_mid_usd: number;
+  debit_cob_usd: number;
+  debit_harsh_usd: number;
+  max_risk_contract: number;
+  max_reward_contract: number;
+  order_ticket_text: string;
+}
+
+export interface CallCondorTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  tranche: CallCondorTrancheId;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  hv5_hv20_ratio: number;
+  skew_25d: number;
+  smile_bfly: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  candidate: CallCondorCandidate;
+  webhook_dispatched: boolean;
+  settled_spot: number | null;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface CallCondorTrancheReadiness {
+  tranche: CallCondorTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  minutes_to_entry: number | null;
+  gates: Last30mGateItem[];
+  recommendation: CallCondorCandidate | null;
+  triggered_alert: CallCondorTriggeredAlert | null;
+}
+
+export interface CallCondorLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  overall_readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  vix: number;
+  hv5: number;
+  hv20: number;
+  hv5_hv20_ratio: number;
+  iv_atm: number;
+  iv_1dte: number;
+  term_slope: number;
+  skew_25d: number;
+  smile_bfly: number;
+  pre30m_range_pts: number;
+  tranches: CallCondorTrancheReadiness[];
+  triggered_alerts: CallCondorTriggeredAlert[];
+  webhooks_configured: boolean;
+}
+
+export interface CallCondorTradeRecord {
+  date: string;
+  tranche: CallCondorTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  spot_entry: number;
+  settle_spot: number;
+  move_pts: number;
+  vix: number;
+  hv5_hv20_ratio: number;
+  skew_25d: number;
+  smile_bfly: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  k1_long_low: number;
+  k2_short_low: number;
+  k3_short_high: number;
+  k4_long_high: number;
+  debit_mid_usd: number;
+  max_risk_contract: number;
+  max_reward_contract: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  roi_cob_pct: number;
+  win: boolean;
+}
+
+export interface CallCondorBacktestSummary {
+  total_sessions_scanned: number;
+  total_trades: number;
+  c2_trades: number;
+  c3_trades: number;
+  c1_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  avg_cob_pnl: number;
+  avg_max_risk: number;
+  roi_cob_pct: number;
+  profit_factor_cob: number;
+  profit_factor_harsh: number;
+  t_stat_cob: number;
+  t_stat_harsh: number;
+  max_drawdown_cob: number;
+  max_drawdown_harsh: number;
+  max_losing_streak: number;
+  green_months: number;
+  total_months: number;
+  c2_cob_pnl: number;
+  c2_win_rate_pct: number;
+  c3_cob_pnl: number;
+  c3_win_rate_pct: number;
+  c1_cob_pnl: number;
+  c1_win_rate_pct: number;
+}
+
+export interface CallCondorBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: CallCondorTrancheMode;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: CallCondorBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: CallCondorTradeRecord[];
+}
+
+export interface CallCondorSimPosition {
+  tranche: CallCondorTrancheId;
+  tranche_label: string;
+  status: "OPEN" | "SETTLED";
+  entry_time_cst: string;
+  k1_long_low: number;
+  k2_short_low: number;
+  k3_short_high: number;
+  k4_long_high: number;
+  debit_mid_usd: number;
+  max_risk_contract: number;
+  current_value_usd: number;
+  unrealized_cob_pnl: number;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface CallCondorSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  skew_25d: number;
+  smile_bfly: number;
+  term_slope: number;
+  pre30m_range_pts: number;
+  positions: CallCondorSimPosition[];
+  event_note: string | null;
+}
+
+export interface CallCondorSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: CallCondorTrancheMode;
+  hv5: number;
+  hv20: number;
+  hv5_hv20_ratio: number;
+  total_bars: number;
+  settle_spot: number;
+  total_settled_cob_pnl: number;
+  total_settled_harsh_pnl: number;
+  final_positions: CallCondorSimPosition[];
+  frames: CallCondorSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Horizontal Calendar Desk — Desk M-FULL (H3 09:00 / H4 11:00 / H1 13:00 CST)
+// ---------------------------------------------------------------------------
+
+export type CalendarDeskTrancheId = "H3_0900_OTM_PUT" | "H4_1100_OTM_CALL" | "H1_1300_ATM_CALL";
+export type CalendarDeskTrancheMode = "ALL" | CalendarDeskTrancheId;
+
+export interface CalendarDeskCandidate {
+  tranche: CalendarDeskTrancheId;
+  tranche_label: string;
+  option_type: "CALL" | "PUT";
+  strike: number;
+  short_expiration: string;
+  long_expiration: string;
+  debit_mid_usd: number;
+  debit_cob_usd: number;
+  debit_harsh_usd: number;
+  tp_pct: number;
+  sl_pct: number;
+  exit_rule_label: string;
+  order_ticket_text: string;
+}
+
+export interface CalendarDeskTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  tranche: CalendarDeskTrancheId;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  dvix_am: number;
+  rv_intra: number;
+  put_skew_slope: number;
+  skew_25d: number;
+  smile_bfly: number;
+  candidate: CalendarDeskCandidate;
+  webhook_dispatched: boolean;
+  exit_reason: string | null;
+  exit_time_cst: string | null;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface CalendarDeskTrancheReadiness {
+  tranche: CalendarDeskTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  readiness: Last30mReadinessState;
+  headline: string;
+  minutes_to_entry: number | null;
+  gates: Last30mGateItem[];
+  recommendation: CalendarDeskCandidate | null;
+  triggered_alert: CalendarDeskTriggeredAlert | null;
+}
+
+export interface CalendarDeskLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  source: Last30mDataSource;
+  overall_readiness: Last30mReadinessState;
+  headline: string;
+  spot: number;
+  open_price: number;
+  vix: number;
+  dvix_am: number;
+  rv_intra: number;
+  put_skew_slope: number;
+  skew_25d: number;
+  smile_bfly: number;
+  has_1dte_chain: boolean;
+  tranches: CalendarDeskTrancheReadiness[];
+  triggered_alerts: CalendarDeskTriggeredAlert[];
+  webhooks_configured: boolean;
+}
+
+export interface CalendarDeskTradeRecord {
+  date: string;
+  tranche: CalendarDeskTrancheId;
+  tranche_label: string;
+  option_type: "CALL" | "PUT";
+  strike: number;
+  short_expiration: string;
+  long_expiration: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_entry: number;
+  vix: number;
+  rv_intra: number;
+  put_skew_slope: number;
+  skew_25d: number;
+  smile_bfly: number;
+  debit_mid_usd: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  roi_cob_pct: number;
+  win: boolean;
+}
+
+export interface CalendarDeskBacktestSummary {
+  total_sessions_scanned: number;
+  total_trades: number;
+  h3_trades: number;
+  h4_trades: number;
+  h1_trades: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  avg_cob_pnl: number;
+  avg_debit_usd: number;
+  roi_cob_pct: number;
+  profit_factor_cob: number;
+  profit_factor_harsh: number;
+  t_stat_cob: number;
+  t_stat_harsh: number;
+  max_drawdown_cob: number;
+  max_drawdown_harsh: number;
+  max_losing_streak: number;
+  green_months: number;
+  total_months: number;
+  h3_cob_pnl: number;
+  h3_win_rate_pct: number;
+  h4_cob_pnl: number;
+  h4_win_rate_pct: number;
+  h1_cob_pnl: number;
+  h1_win_rate_pct: number;
+}
+
+export interface CalendarDeskBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: CalendarDeskTrancheMode;
+  available_start_date: string | null;
+  available_end_date: string | null;
+  summary: CalendarDeskBacktestSummary;
+  yearly_pnl: Last30mPeriodPnl[];
+  monthly_pnl: Last30mPeriodPnl[];
+  equity_curve: Last30mEquityPoint[];
+  trades: CalendarDeskTradeRecord[];
+}
+
+export interface CalendarDeskSimPosition {
+  tranche: CalendarDeskTrancheId;
+  tranche_label: string;
+  option_type: "CALL" | "PUT";
+  status: "OPEN" | "CLOSED";
+  entry_time_cst: string;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  strike: number;
+  short_expiration: string;
+  long_expiration: string;
+  debit_mid_usd: number;
+  current_value_usd: number;
+  unrealized_cob_pnl: number;
+  settled_cob_pnl: number | null;
+  settled_harsh_pnl: number | null;
+}
+
+export interface CalendarDeskSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  dvix_am: number;
+  rv_intra: number;
+  put_skew_slope: number;
+  skew_25d: number;
+  smile_bfly: number;
+  positions: CalendarDeskSimPosition[];
+  event_note: string | null;
+}
+
+export interface CalendarDeskSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: CalendarDeskTrancheMode;
+  total_bars: number;
+  total_settled_cob_pnl: number;
+  total_settled_harsh_pnl: number;
+  final_positions: CalendarDeskSimPosition[];
+  frames: CalendarDeskSimFrame[];
 }

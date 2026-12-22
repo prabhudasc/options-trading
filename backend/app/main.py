@@ -126,6 +126,20 @@ from app.non_me_strangle import (
     run_non_me_strangle_backtest,
     run_non_me_strangle_simulation,
 )
+from app.call_condor import (
+    CallCondorLiveAlertTracker,
+    evaluate_call_condor_live,
+    list_call_condor_dates,
+    run_call_condor_backtest,
+    run_call_condor_simulation,
+)
+from app.calendar_desk import (
+    CalendarDeskLiveAlertTracker,
+    evaluate_calendar_desk_live,
+    list_calendar_desk_dates,
+    run_calendar_desk_backtest,
+    run_calendar_desk_simulation,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipLiveBarTracker,
@@ -264,6 +278,18 @@ from app.models import (
     NonMeStrangleSimRequest,
     NonMeStrangleSimResponse,
     NonMeStrangleTriggeredAlert,
+    CallCondorBacktestRequest,
+    CallCondorBacktestResponse,
+    CallCondorLiveResponse,
+    CallCondorSimRequest,
+    CallCondorSimResponse,
+    CallCondorTriggeredAlert,
+    CalendarDeskBacktestRequest,
+    CalendarDeskBacktestResponse,
+    CalendarDeskLiveResponse,
+    CalendarDeskSimRequest,
+    CalendarDeskSimResponse,
+    CalendarDeskTriggeredAlert,
     GammaFlipBacktestRequest,
     GammaFlipBacktestResponse,
     GammaFlipConfig,
@@ -418,6 +444,10 @@ class EngineRuntime:
         self._bwb_fired_by_date: dict[str, list[BwbTriggeredAlert]] = {}
         self._non_me_strangle_tracker = NonMeStrangleLiveAlertTracker("RETAIL_CAP")
         self._non_me_strangle_fired_by_date: dict[str, list[NonMeStrangleTriggeredAlert]] = {}
+        self._call_condor_tracker = CallCondorLiveAlertTracker()
+        self._call_condor_fired_by_date: dict[str, list[CallCondorTriggeredAlert]] = {}
+        self._calendar_desk_tracker = CalendarDeskLiveAlertTracker()
+        self._calendar_desk_fired_by_date: dict[str, list[CalendarDeskTriggeredAlert]] = {}
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_bar_tracker = WallBreakLiveBarTracker()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
@@ -490,6 +520,14 @@ class EngineRuntime:
                 tr_k = str(ev.details.get("tranche") or "").strip()
                 if tr_k:
                     self._non_me_strangle_tracker.mark_fired_from_db(s_date, tr_k)
+            elif tag == "CALL_CONDOR_PIN" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._call_condor_tracker.mark_fired_from_db(s_date, tr_k)
+            elif tag == "CALENDAR_DESK" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._calendar_desk_tracker.mark_fired_from_db(s_date, tr_k)
 
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
@@ -743,6 +781,8 @@ class EngineRuntime:
             await self._seed_new_desk_trackers_if_needed(snapshot, snap_utc)
             await self._evaluate_bwb_auto_alert(snapshot, snap_utc)
             await self._evaluate_non_me_strangle_auto_alert(snapshot, snap_utc)
+            await self._evaluate_call_condor_auto_alert(snapshot, snap_utc)
+            await self._evaluate_calendar_desk_auto_alert(snapshot, snap_utc)
             await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
             await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
             await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
@@ -823,6 +863,8 @@ class EngineRuntime:
                 self._diagonal_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._bwb_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._non_me_strangle_tracker.seed_intraday_context(session_date, open_px, hi_1400, lo_1400)
+                self._call_condor_tracker.seed_intraday_context(session_date, hi_1400, lo_1400)
+                self._calendar_desk_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
         except Exception as exc:
             logger.info("Intraday context seed skipped for %s: %s", session_date, exc)
 
@@ -870,6 +912,55 @@ class EngineRuntime:
         fired_map = self._non_me_strangle_tracker.get_triggered_map(resp.session_date)
         if fired_map:
             self._non_me_strangle_fired_by_date[resp.session_date] = list(fired_map.values())
+
+    async def _evaluate_call_condor_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, events = await asyncio.to_thread(
+            self._call_condor_tracker.process_snapshot,
+            snapshot,
+            self.settings.resolved_cache_dir,
+            "LIVE_FEED",
+            self.alerts.webhooks_configured,
+        )
+        for tid, ev in events:
+            persisted = await self.alerts.emit(ev)
+            self._call_condor_tracker.mark_dispatched(
+                tid,
+                persisted.id or 0,
+                bool(persisted.webhook_sent or self.alerts.webhooks_configured),
+            )
+        fired_map = self._call_condor_tracker.get_triggered_map(resp.session_date)
+        if fired_map:
+            self._call_condor_fired_by_date[resp.session_date] = list(fired_map.values())
+
+    async def _evaluate_calendar_desk_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        resp, events = await asyncio.to_thread(
+            self._calendar_desk_tracker.process_snapshot,
+            snapshot,
+            "LIVE_FEED",
+            self.alerts.webhooks_configured,
+        )
+        for tid, ev in events:
+            persisted = await self.alerts.emit(ev)
+            self._calendar_desk_tracker.mark_dispatched(
+                tid,
+                persisted.id or 0,
+                bool(persisted.webhook_sent or self.alerts.webhooks_configured),
+            )
+        fired_map = self._calendar_desk_tracker.get_triggered_map(resp.session_date)
+        if fired_map:
+            self._calendar_desk_fired_by_date[resp.session_date] = list(fired_map.values())
 
     async def _resolve_session_morning_range(
         self,
@@ -2810,6 +2901,111 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/call-condor/live", response_model=CallCondorLiveResponse)
+    async def get_call_condor_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> CallCondorLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE/1DTE chain for {t_upper}.")
+        pre30 = rt._call_condor_tracker.get_pre30m_range()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        return await asyncio.to_thread(
+            evaluate_call_condor_live,
+            snap,
+            rt.settings.resolved_cache_dir,
+            pre30m_range_pts=pre30,
+            triggered_by_tranche=rt._call_condor_tracker.get_triggered_map(today_cst),
+            webhooks_configured=rt.alerts.webhooks_configured,
+            source="LIVE_FEED",
+        )
+
+    @app.post("/api/call-condor/backtest", response_model=CallCondorBacktestResponse)
+    async def post_call_condor_backtest(req: CallCondorBacktestRequest) -> CallCondorBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_call_condor_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/call-condor/simulate/dates")
+    async def get_call_condor_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_call_condor_dates, rt.settings.resolved_cache_dir, t_upper)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/call-condor/simulate", response_model=CallCondorSimResponse)
+    async def post_call_condor_simulate(req: CallCondorSimRequest) -> CallCondorSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_call_condor_simulation, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/calendar-desk/live", response_model=CalendarDeskLiveResponse)
+    async def get_calendar_desk_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> CalendarDeskLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE/1DTE chain for {t_upper}.")
+        open_px, open_vix, rv_intra = rt._calendar_desk_tracker.get_context()
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        return await asyncio.to_thread(
+            evaluate_calendar_desk_live,
+            snap,
+            open_price=open_px,
+            open_vix=open_vix,
+            rv_intra=rv_intra,
+            triggered_by_tranche=rt._calendar_desk_tracker.get_triggered_map(today_cst),
+            webhooks_configured=rt.alerts.webhooks_configured,
+            source="LIVE_FEED",
+        )
+
+    @app.post("/api/calendar-desk/backtest", response_model=CalendarDeskBacktestResponse)
+    async def post_calendar_desk_backtest(req: CalendarDeskBacktestRequest) -> CalendarDeskBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_calendar_desk_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/calendar-desk/simulate/dates")
+    async def get_calendar_desk_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_calendar_desk_dates, rt.settings.resolved_cache_dir, t_upper)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/calendar-desk/simulate", response_model=CalendarDeskSimResponse)
+    async def post_calendar_desk_simulate(req: CalendarDeskSimRequest) -> CalendarDeskSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_calendar_desk_simulation, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/wall-break/live", response_model=WallBreakLiveResponse)
     async def get_wall_break_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
@@ -3705,6 +3901,38 @@ def create_app(
             except Exception:
                 nms_live = None
 
+        cc_live: Optional[CallCondorLiveResponse] = None
+        if snap is not None:
+            try:
+                cc_live = await asyncio.to_thread(
+                    evaluate_call_condor_live,
+                    snap,
+                    rt.settings.resolved_cache_dir,
+                    pre30m_range_pts=rt._call_condor_tracker.get_pre30m_range(),
+                    triggered_by_tranche=rt._call_condor_tracker.get_triggered_map(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                    source="LIVE_FEED",
+                )
+            except Exception:
+                cc_live = None
+
+        cal_live: Optional[CalendarDeskLiveResponse] = None
+        if snap is not None:
+            c_open, c_ovix, c_rv = rt._calendar_desk_tracker.get_context()
+            try:
+                cal_live = await asyncio.to_thread(
+                    evaluate_calendar_desk_live,
+                    snap,
+                    open_price=c_open,
+                    open_vix=c_ovix,
+                    rv_intra=c_rv,
+                    triggered_by_tranche=rt._calendar_desk_tracker.get_triggered_map(today_cst),
+                    webhooks_configured=rt.alerts.webhooks_configured,
+                    source="LIVE_FEED",
+                )
+            except Exception:
+                cal_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -3738,6 +3966,10 @@ def create_app(
             long_strangle_fired=ls_fired_today,
             non_me_strangle_live=nms_live,
             non_me_strangle_fired=rt._non_me_strangle_fired_by_date.get(today_cst, []),
+            call_condor_live=cc_live,
+            call_condor_fired=rt._call_condor_fired_by_date.get(today_cst, []),
+            calendar_desk_live=cal_live,
+            calendar_desk_fired=rt._calendar_desk_fired_by_date.get(today_cst, []),
             recent_db_alerts=recent_db_alerts,
         )
 

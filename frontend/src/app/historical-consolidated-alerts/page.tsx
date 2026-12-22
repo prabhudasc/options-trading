@@ -34,6 +34,8 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "MIDDAY_DIAGONAL",
   "BWB_DESK",
   "NON_ME_STRANGLE",
+  "CALL_CONDOR_PIN",
+  "CALENDAR_DESK",
   "WALL_BREAK",
   "CROWDED_FLOW",
   "LAST_30_MINS",
@@ -76,6 +78,14 @@ const STRATEGY_STYLE: Record<
   NON_ME_STRANGLE: {
     short: "Strangle Non-ME",
     badge: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
+  },
+  CALL_CONDOR_PIN: {
+    short: "Call Condor",
+    badge: "border-lime-500/40 bg-lime-500/15 text-lime-300",
+  },
+  CALENDAR_DESK: {
+    short: "Calendar",
+    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
   },
   WALL_BREAK: {
     short: "Wall-Break",

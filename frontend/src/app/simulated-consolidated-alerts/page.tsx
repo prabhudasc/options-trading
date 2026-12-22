@@ -83,6 +83,16 @@ const STRATEGY_STYLE: Record<
     badge: "border-fuchsia-500/40 bg-fuchsia-500/15 text-fuchsia-300",
     dotColor: "#e879f9",
   },
+  CALL_CONDOR_PIN: {
+    short: "Call Condor",
+    badge: "border-lime-500/40 bg-lime-500/15 text-lime-300",
+    dotColor: "#a3e635",
+  },
+  CALENDAR_DESK: {
+    short: "Calendar",
+    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+    dotColor: "#22d3ee",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

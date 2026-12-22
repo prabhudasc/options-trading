@@ -1919,6 +1919,8 @@ ConsolidatedStrategyId = Literal[
     "LAST_5_MINS",
     "LONG_STRANGLE_ME",
     "NON_ME_STRANGLE",
+    "CALL_CONDOR_PIN",
+    "CALENDAR_DESK",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -4423,5 +4425,439 @@ class NonMeStrangleSimResponse(BaseModel):
     total_settled_cob_pnl: float
     final_positions: list[NonMeStrangleSimPosition] = Field(default_factory=list)
     frames: list[NonMeStrangleSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Call Condor Pin Desk (3-Tranche Cash-Settled All-Call Condor: C2 / C3 / C1)
+# ---------------------------------------------------------------------------
+
+CallCondorTrancheId = Literal["C2_1100_VOL_COMP", "C3_1300_FLAT_SMILE", "C1_1430_TERM_SPIKE"]
+CallCondorTrancheMode = Literal["ALL", "C2_1100_VOL_COMP", "C3_1300_FLAT_SMILE", "C1_1430_TERM_SPIKE"]
+
+
+class CallCondorCandidate(BaseModel):
+    tranche: CallCondorTrancheId
+    tranche_label: str
+    k1_long_low: float
+    k2_short_low: float
+    k3_short_high: float
+    k4_long_high: float
+    debit_mid_usd: float
+    debit_cob_usd: float
+    debit_harsh_usd: float
+    max_risk_contract: float
+    max_reward_contract: float
+    order_ticket_text: str
+
+
+class CallCondorTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    tranche: CallCondorTrancheId
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    hv5_hv20_ratio: float
+    skew_25d: float
+    smile_bfly: float
+    term_slope: float
+    pre30m_range_pts: float
+    candidate: CallCondorCandidate
+    webhook_dispatched: bool = False
+    settled_spot: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class CallCondorTrancheReadiness(BaseModel):
+    tranche: CallCondorTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    minutes_to_entry: Optional[int] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[CallCondorCandidate] = None
+    triggered_alert: Optional[CallCondorTriggeredAlert] = None
+
+
+class CallCondorLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    overall_readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    vix: float
+    hv5: float
+    hv20: float
+    hv5_hv20_ratio: float
+    iv_atm: float
+    iv_1dte: float
+    term_slope: float
+    skew_25d: float
+    smile_bfly: float
+    pre30m_range_pts: float
+    tranches: list[CallCondorTrancheReadiness] = Field(default_factory=list)
+    triggered_alerts: list[CallCondorTriggeredAlert] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class CallCondorBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    tranche_mode: CallCondorTrancheMode = "ALL"
+    c2_max_hv_ratio: float = Field(default=0.85, ge=0.40, le=1.50)
+    c2_min_skew: float = Field(default=3.0, ge=0.0, le=10.0)
+    c3_max_smile_bfly: float = Field(default=0.5, ge=-5.0, le=5.0)
+    c3_min_skew: float = Field(default=3.0, ge=0.0, le=10.0)
+    c1_max_pre30m_range: float = Field(default=8.0, ge=2.0, le=30.0)
+    c1_min_term_slope: float = Field(default=2.0, ge=-5.0, le=15.0)
+    max_risk_cap: float = Field(default=1050.0, ge=200.0, le=2000.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class CallCondorTradeRecord(BaseModel):
+    date: str
+    tranche: CallCondorTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    spot_entry: float
+    settle_spot: float
+    move_pts: float
+    vix: float
+    hv5_hv20_ratio: float
+    skew_25d: float
+    smile_bfly: float
+    term_slope: float
+    pre30m_range_pts: float
+    k1_long_low: float
+    k2_short_low: float
+    k3_short_high: float
+    k4_long_high: float
+    debit_mid_usd: float
+    max_risk_contract: float
+    max_reward_contract: float
+    cob_pnl: float
+    harsh_pnl: float
+    roi_cob_pct: float
+    win: bool
+
+
+class CallCondorBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    total_trades: int
+    c2_trades: int
+    c3_trades: int
+    c1_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_cob_pnl: float
+    total_harsh_pnl: float
+    avg_cob_pnl: float
+    avg_max_risk: float
+    roi_cob_pct: float
+    profit_factor_cob: float
+    profit_factor_harsh: float
+    t_stat_cob: float
+    t_stat_harsh: float
+    max_drawdown_cob: float
+    max_drawdown_harsh: float
+    max_losing_streak: int
+    green_months: int
+    total_months: int
+    c2_cob_pnl: float
+    c2_win_rate_pct: float
+    c3_cob_pnl: float
+    c3_win_rate_pct: float
+    c1_cob_pnl: float
+    c1_win_rate_pct: float
+
+
+class CallCondorBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: CallCondorTrancheMode
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: CallCondorBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[CallCondorTradeRecord] = Field(default_factory=list)
+
+
+class CallCondorSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    tranche_mode: CallCondorTrancheMode = "ALL"
+
+
+class CallCondorSimPosition(BaseModel):
+    tranche: CallCondorTrancheId
+    tranche_label: str
+    status: Literal["OPEN", "SETTLED"]
+    entry_time_cst: str
+    k1_long_low: float
+    k2_short_low: float
+    k3_short_high: float
+    k4_long_high: float
+    debit_mid_usd: float
+    max_risk_contract: float
+    current_value_usd: float
+    unrealized_cob_pnl: float
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class CallCondorSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    skew_25d: float
+    smile_bfly: float
+    term_slope: float
+    pre30m_range_pts: float
+    positions: list[CallCondorSimPosition] = Field(default_factory=list)
+    event_note: Optional[str] = None
+
+
+class CallCondorSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: CallCondorTrancheMode
+    hv5: float
+    hv20: float
+    hv5_hv20_ratio: float
+    total_bars: int
+    settle_spot: float
+    total_settled_cob_pnl: float
+    total_settled_harsh_pnl: float
+    final_positions: list[CallCondorSimPosition] = Field(default_factory=list)
+    frames: list[CallCondorSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Horizontal Calendar Desk — Desk M-FULL (H3 09:00 / H4 11:00 / H1 13:00 CST)
+# ---------------------------------------------------------------------------
+
+CalendarDeskTrancheId = Literal["H3_0900_OTM_PUT", "H4_1100_OTM_CALL", "H1_1300_ATM_CALL"]
+CalendarDeskTrancheMode = Literal["ALL", "H3_0900_OTM_PUT", "H4_1100_OTM_CALL", "H1_1300_ATM_CALL"]
+
+
+class CalendarDeskCandidate(BaseModel):
+    tranche: CalendarDeskTrancheId
+    tranche_label: str
+    option_type: Literal["CALL", "PUT"]
+    strike: float
+    short_expiration: str
+    long_expiration: str
+    debit_mid_usd: float
+    debit_cob_usd: float
+    debit_harsh_usd: float
+    tp_pct: float
+    sl_pct: float
+    exit_rule_label: str
+    order_ticket_text: str
+
+
+class CalendarDeskTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    tranche: CalendarDeskTrancheId
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    dvix_am: float
+    rv_intra: float
+    put_skew_slope: float
+    skew_25d: float
+    smile_bfly: float
+    candidate: CalendarDeskCandidate
+    webhook_dispatched: bool = False
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class CalendarDeskTrancheReadiness(BaseModel):
+    tranche: CalendarDeskTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    readiness: Last30mReadinessState
+    headline: str
+    minutes_to_entry: Optional[int] = None
+    gates: list[Last30mGateItem] = Field(default_factory=list)
+    recommendation: Optional[CalendarDeskCandidate] = None
+    triggered_alert: Optional[CalendarDeskTriggeredAlert] = None
+
+
+class CalendarDeskLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    source: Last30mDataSource
+    overall_readiness: Last30mReadinessState
+    headline: str
+    spot: float
+    open_price: float
+    vix: float
+    dvix_am: float
+    rv_intra: float
+    put_skew_slope: float
+    skew_25d: float
+    smile_bfly: float
+    has_1dte_chain: bool
+    tranches: list[CalendarDeskTrancheReadiness] = Field(default_factory=list)
+    triggered_alerts: list[CalendarDeskTriggeredAlert] = Field(default_factory=list)
+    webhooks_configured: bool = False
+
+
+class CalendarDeskBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = Field(default=None)
+    end_date: Optional[str] = Field(default=None)
+    tranche_mode: CalendarDeskTrancheMode = "ALL"
+    h3_max_rv: float = Field(default=12.0, ge=5.0, le=30.0)
+    h4_min_put_slope: float = Field(default=1.5, ge=0.0, le=10.0)
+    h1_min_skew: float = Field(default=3.0, ge=0.0, le=10.0)
+    h1_max_smile: float = Field(default=0.5, ge=-5.0, le=5.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class CalendarDeskTradeRecord(BaseModel):
+    date: str
+    tranche: CalendarDeskTrancheId
+    tranche_label: str
+    option_type: Literal["CALL", "PUT"]
+    strike: float
+    short_expiration: str
+    long_expiration: str
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_entry: float
+    vix: float
+    rv_intra: float
+    put_skew_slope: float
+    skew_25d: float
+    smile_bfly: float
+    debit_mid_usd: float
+    cob_pnl: float
+    harsh_pnl: float
+    roi_cob_pct: float
+    win: bool
+
+
+class CalendarDeskBacktestSummary(BaseModel):
+    total_sessions_scanned: int
+    total_trades: int
+    h3_trades: int
+    h4_trades: int
+    h1_trades: int
+    wins: int
+    losses: int
+    win_rate_pct: float
+    total_cob_pnl: float
+    total_harsh_pnl: float
+    avg_cob_pnl: float
+    avg_debit_usd: float
+    roi_cob_pct: float
+    profit_factor_cob: float
+    profit_factor_harsh: float
+    t_stat_cob: float
+    t_stat_harsh: float
+    max_drawdown_cob: float
+    max_drawdown_harsh: float
+    max_losing_streak: int
+    green_months: int
+    total_months: int
+    h3_cob_pnl: float
+    h3_win_rate_pct: float
+    h4_cob_pnl: float
+    h4_win_rate_pct: float
+    h1_cob_pnl: float
+    h1_win_rate_pct: float
+
+
+class CalendarDeskBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: CalendarDeskTrancheMode
+    available_start_date: Optional[str] = None
+    available_end_date: Optional[str] = None
+    summary: CalendarDeskBacktestSummary
+    yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    trades: list[CalendarDeskTradeRecord] = Field(default_factory=list)
+
+
+class CalendarDeskSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    tranche_mode: CalendarDeskTrancheMode = "ALL"
+
+
+class CalendarDeskSimPosition(BaseModel):
+    tranche: CalendarDeskTrancheId
+    tranche_label: str
+    option_type: Literal["CALL", "PUT"]
+    status: Literal["OPEN", "CLOSED"]
+    entry_time_cst: str
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    strike: float
+    short_expiration: str
+    long_expiration: str
+    debit_mid_usd: float
+    current_value_usd: float
+    unrealized_cob_pnl: float
+    settled_cob_pnl: Optional[float] = None
+    settled_harsh_pnl: Optional[float] = None
+
+
+class CalendarDeskSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    dvix_am: float
+    rv_intra: float
+    put_skew_slope: float
+    skew_25d: float
+    smile_bfly: float
+    positions: list[CalendarDeskSimPosition] = Field(default_factory=list)
+    event_note: Optional[str] = None
+
+
+class CalendarDeskSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: CalendarDeskTrancheMode
+    total_bars: int
+    total_settled_cob_pnl: float
+    total_settled_harsh_pnl: float
+    final_positions: list[CalendarDeskSimPosition] = Field(default_factory=list)
+    frames: list[CalendarDeskSimFrame] = Field(default_factory=list)
 
 
