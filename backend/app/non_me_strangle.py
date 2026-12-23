@@ -794,6 +794,7 @@ class NonMeStrangleLiveAlertTracker:
         self._high_1400: float = 0.0
         self._low_1400: float = 0.0
         self._triggered: dict[NonMeStrangleTrancheId, NonMeStrangleTriggeredAlert] = {}
+        self._e1_be_armed: bool = False
         self._fired_keys_from_db: set[tuple[str, str]] = set()
 
     def mark_fired_from_db(self, session_date: str, tranche: str) -> None:
@@ -824,6 +825,7 @@ class NonMeStrangleLiveAlertTracker:
         self._high_1400 = 0.0
         self._low_1400 = 0.0
         self._triggered = {}
+        self._e1_be_armed = False
 
     def get_context(self) -> tuple[float, float]:
         with self._lock:
@@ -924,6 +926,69 @@ class NonMeStrangleLiveAlertTracker:
                     tr.triggered_alert = trig.model_copy(deep=True)
                     ev = build_non_me_strangle_alert_event(trig, resp)
                     events.append((tr.tranche, ev))
+
+            # Live intraday exit monitoring for E1_0900_PW_BREAK (TP +100% / BE Ratchet +50% -> +10%)
+            e1_trig = self._triggered.get("E1_0900_PW_BREAK")
+            if e1_trig is not None and e1_trig.exit_reason is None and snapshot.chain is not None:
+                c0_live, _ = _extract_0dte_and_1dte_iv(snapshot.chain, session_date)
+                c = e1_trig.candidate
+                qp = c0_live.get((c.put_strike, "P"))
+                qc = c0_live.get((c.call_strike, "C"))
+                if qp and qc and qp[0] >= 0.0 and qc[0] >= 0.0 and qp[1] >= qp[0] and qc[1] >= qc[0]:
+                    val_bid_usd = (qp[0] + qc[0]) * 100.0
+                    val_mid_usd = (qp[2] + qc[2]) * 100.0
+                    sp_pts = (qp[1] - qp[0]) + (qc[1] - qc[0])
+                    val_cob_usd = val_mid_usd - min(0.10 * sp_pts, 0.15) * 100.0
+                    debit_nat = max(1.0, c.debit_nat_usd)
+                    r_nat = val_bid_usd / debit_nat
+                    if r_nat >= E1_BE_ARM_MULT:
+                        self._e1_be_armed = True
+                    exit_rsn: Optional[str] = None
+                    if r_nat >= E1_TP_MULT:
+                        exit_rsn = "TAKE_PROFIT"
+                    elif self._e1_be_armed and r_nat <= E1_BE_FLOOR_MULT:
+                        exit_rsn = "BE_RATCHET"
+                    if exit_rsn is not None:
+                        rt_fee = 4.0 * DEFAULT_FEE_PER_LEG
+                        pnl_nat = round(val_bid_usd - c.debit_nat_usd - rt_fee, 2)
+                        pnl_cob = round(val_cob_usd - c.debit_cob_usd - rt_fee, 2)
+                        ex_t_cst = dt_cst.strftime("%H:%M:%S CST")
+                        e1_trig.exit_reason = exit_rsn
+                        e1_trig.exit_time_cst = ex_t_cst
+                        e1_trig.settled_nat_pnl = pnl_nat
+                        e1_trig.settled_cob_pnl = pnl_cob
+                        for tr in resp.tranches:
+                            if tr.tranche == "E1_0900_PW_BREAK":
+                                tr.triggered_alert = e1_trig.model_copy(deep=True)
+                        ev_type = "EXIT_TAKE_PROFIT" if exit_rsn == "TAKE_PROFIT" else "EXIT_STOP_LOSS"
+                        ex_lbl = "TAKE PROFIT (+100%)" if exit_rsn == "TAKE_PROFIT" else "BE RATCHET (+10% Floor)"
+                        events.append(
+                            (
+                                "E1_0900_PW_BREAK",
+                                AlertEvent(
+                                    timestamp=ts_utc.isoformat(),
+                                    ticker=e1_trig.ticker,
+                                    event_type=ev_type,
+                                    strategy="LONG_STRANGLE",
+                                    title=f"NON-ME STRANGLE EXIT · {ex_lbl} ({_fk(c.put_strike)}P / {_fk(c.call_strike)}C)",
+                                    message=(
+                                        f"Close {_fk(c.put_strike)}P / {_fk(c.call_strike)}C @ ${val_bid_usd / 100.0:.2f} Bid "
+                                        f"| Realized Nat P&L ${pnl_nat:+,.0f} (COB ${pnl_cob:+,.0f}) @ {ex_t_cst}"
+                                    ),
+                                    details={
+                                        "source_tag": "NON_ME_STRANGLE",
+                                        "session_date": session_date,
+                                        "tranche": "E1_0900_PW_BREAK",
+                                        "exit_reason": exit_rsn,
+                                        "exit_time_cst": ex_t_cst,
+                                        "settled_nat_pnl": pnl_nat,
+                                        "settled_cob_pnl": pnl_cob,
+                                        "spot": resp.spot,
+                                    },
+                                ),
+                            )
+                        )
+
             resp.triggered_alerts = [v.model_copy(deep=True) for v in self._triggered.values()]
 
         return resp, events

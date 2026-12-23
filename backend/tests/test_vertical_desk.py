@@ -169,3 +169,44 @@ def test_3yr_vertical_desk_backtest_parity() -> None:
     assert res.summary.total_nat_pnl > 36000.0
     assert res.summary.profit_factor_nat >= 3.0
     assert res.summary.max_drawdown_nat > -1500.0
+
+
+def test_v1_live_intraday_tp100_exit_monitoring() -> None:
+    dt_ent = datetime(2026, 4, 14, 9, 31, 0, tzinfo=CENTRAL_TZ)
+    snap_ent = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=dt_ent.astimezone(timezone.utc),
+        spot=6000.0,
+        vix=16.0,
+        vix1d=15.0,
+        chain=_make_mock_chain(6000.0),
+    )
+    tracker = VerticalDeskLiveAlertTracker()
+    tracker.seed_intraday_context("2026-04-14", open_price=5995.0, open_vix=16.5)
+    _, ev_open = tracker.process_snapshot(snap_ent, prev_day_ret_override=0.80)
+    assert len(ev_open) == 1
+    assert ev_open[0][1].event_type == "NEW_TICKET"
+
+    # Price rallies strongly -> 6000C/6010C spread doubles (+100% TP)
+    dt_tp = datetime(2026, 4, 14, 10, 45, 0, tzinfo=CENTRAL_TZ)
+    chain_tp = pl.DataFrame(
+        [
+            {"expiration": "2026-04-14", "strike": 6000.0, "right": "C", "bid": 15.0, "ask": 15.2, "mid": 15.1, "delta": 0.90, "gamma": 0.01, "iv": 16.0, "open_interest": 1000.0},
+            {"expiration": "2026-04-14", "strike": 6010.0, "right": "C", "bid": 6.4, "ask": 6.6, "mid": 6.5, "delta": 0.60, "gamma": 0.01, "iv": 16.0, "open_interest": 1000.0},
+        ]
+    )
+    snap_tp = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=dt_tp.astimezone(timezone.utc),
+        spot=6014.0,
+        vix=15.2,
+        vix1d=14.2,
+        chain=chain_tp,
+    )
+    resp_tp, ev_exit = tracker.process_snapshot(snap_tp, prev_day_ret_override=0.80)
+    assert len(ev_exit) == 1
+    assert ev_exit[0][1].event_type == "EXIT_TAKE_PROFIT"
+    v1_alert = next(a for a in resp_tp.triggered_alerts if a.tranche == "V1_0930_CALL_DEBIT")
+    assert v1_alert.exit_reason == "TP_100"
+    assert v1_alert.settled_cob_pnl is not None and v1_alert.settled_cob_pnl > 0.0
+

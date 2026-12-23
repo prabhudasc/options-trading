@@ -1182,6 +1182,65 @@ class VerticalDeskLiveAlertTracker:
                     self._triggered[tr.tranche] = trig
                     tr.triggered_alert = trig.model_copy(deep=True)
                     newly_fired.append((tr.tranche, build_vertical_desk_alert_event(trig, live_res)))
+
+            # Live intraday exit monitoring for V1_0930_CALL_DEBIT (TP +100% / SL -50%)
+            v1_trig = self._triggered.get("V1_0930_CALL_DEBIT")
+            if v1_trig is not None and v1_trig.exit_reason is None and snapshot.chain is not None:
+                c0_live = _extract_0dte_chain_from_df(snapshot.chain, ds)
+                c = v1_trig.candidate
+                qln = c0_live.get((c.long_strike, "C"))
+                qsn = c0_live.get((c.short_strike, "C"))
+                if qln and qsn and qln[1] >= qln[0] and qsn[1] >= qsn[0] and qln[1] > 0.0 and qsn[1] > 0.0:
+                    val_mid = qln[2] - qsn[2]
+                    mid_deb = c.entry_mid_usd / 100.0
+                    pnl_mid = (val_mid - mid_deb) * 100.0
+                    if abs(pnl_mid) <= c.width * 100.0 + 50.0 and c.entry_mid_usd > 0.0:
+                        pct = pnl_mid / c.entry_mid_usd
+                        if pct >= 1.00 or pct <= -0.50:
+                            sp_n = (qln[1] - qln[0]) + (qsn[1] - qsn[0])
+                            val_cob = val_mid - min(0.10 * sp_n, 0.15)
+                            val_nat = qln[0] - qsn[1]
+                            rt_fee = 4.0 * DEFAULT_FEE_PER_LEG
+                            pnl_cob = round((val_cob - c.entry_cob_usd / 100.0) * 100.0 - rt_fee, 2)
+                            pnl_nat = round((val_nat - c.entry_nat_usd / 100.0) * 100.0 - rt_fee, 2)
+                            ex_rsn = "TP_100" if pct >= 1.00 else "SL_50"
+                            ex_t_cst = dt_cst.strftime("%H:%M:%S CST")
+                            v1_trig.exit_reason = ex_rsn
+                            v1_trig.exit_time_cst = ex_t_cst
+                            v1_trig.settled_cob_pnl = pnl_cob
+                            v1_trig.settled_nat_pnl = pnl_nat
+                            for tr in live_res.tranches:
+                                if tr.tranche == "V1_0930_CALL_DEBIT":
+                                    tr.triggered_alert = v1_trig.model_copy(deep=True)
+                            ev_type = "EXIT_TAKE_PROFIT" if ex_rsn == "TP_100" else "EXIT_STOP_LOSS"
+                            ex_lbl = "TAKE PROFIT (+100%)" if ex_rsn == "TP_100" else "STOP LOSS (-50%)"
+                            newly_fired.append(
+                                (
+                                    "V1_0930_CALL_DEBIT",
+                                    AlertEvent(
+                                        timestamp=now.isoformat(),
+                                        ticker=v1_trig.ticker,
+                                        event_type=ev_type,
+                                        strategy="BULL_CALL_DEBIT",
+                                        title=f"VERTICAL DESK V1 EXIT · {ex_lbl} ({_fk(c.long_strike)}/{_fk(c.short_strike)}C)",
+                                        message=(
+                                            f"Close Buy {_fk(c.long_strike)}C / Sell {_fk(c.short_strike)}C @ ${val_cob:.2f} COB "
+                                            f"| Realized COB P&L ${pnl_cob:+,.0f} (Nat ${pnl_nat:+,.0f}) @ {ex_t_cst}"
+                                        ),
+                                        details={
+                                            "source_tag": "VERTICAL_DESK",
+                                            "session_date": ds,
+                                            "tranche": "V1_0930_CALL_DEBIT",
+                                            "exit_reason": ex_rsn,
+                                            "exit_time_cst": ex_t_cst,
+                                            "settled_cob_pnl": pnl_cob,
+                                            "settled_nat_pnl": pnl_nat,
+                                            "spot": live_res.spot,
+                                        },
+                                    ),
+                                )
+                            )
+
             live_res.triggered_alerts = [v.model_copy(deep=True) for v in self._triggered.values()]
 
         return live_res, newly_fired
