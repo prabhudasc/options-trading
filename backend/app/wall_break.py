@@ -63,8 +63,9 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 _WB_CACHE_LOCK = threading.Lock()
 _WB_DAY_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 
-# Pack S — Ultra-Sniper Stand-Down constants (5-year walk-forward verified 2022-2026)
+# Pack S+ — Ultra-Sniper Stand-Down + Dead-Tape Floor constants (5-year walk-forward verified 2022-2026)
 SNIPER_MIN_NORM_GEX = 60.0            # -Net_GEX / Spot^2 >= 60 (~-$3.0B @ SPX 7070, ~-$1.5B @ SPX 5000)
+SNIPER_MIN_VIX1D = 12.50              # Dead/holiday tape floor: VIX1D >= 12.50 (blocks <12.50 low-vol chop; +8.5% WR, PF 2.85)
 SNIPER_MAX_EM1130_USED = 1.10         # Directional move from 08:30 open <= 1.10x 11:30 Expected Move
 SNIPER_MIN_CALL_ALIGNED_RP = 0.55     # Bull Call in NEG_GEX requires spot >= day_open or upper 45% of day range
 SNIPER_V_SQUEEZE_MIN_REBOUND_EM = 0.30
@@ -254,7 +255,7 @@ class WallBreakLiveBarTracker:
         cw = float(bar["cw"])
         if ng >= 0.0 or compute_spot_norm_gex(ng, sp) < SNIPER_MIN_NORM_GEX:
             return
-        if vx <= 0.0 or vx1 >= vx:
+        if vx <= 0.0 or vx1 >= vx or vx1 < SNIPER_MIN_VIX1D:
             return
         direction: Optional[Literal["P", "C"]] = None
         if pw > 0.0 and sp <= pw:
@@ -669,25 +670,34 @@ def _evaluate_wall_break_gates(
             ),
         )
 
-    # Gate 3: Contango Term Structure (VIX1D < VIX) + Pack S EM Exhaustion Stand-Down
+    # Gate 3: Contango Term Structure (VIX1D < VIX) + Pack S+ Dead-Tape Floor (VIX1D >= 12.50) & EM Exhaustion
     exhaust_ok = (not require_sniper_pack) or (not exhaust_stood_down)
-    cont_ok = (is_cont or (not require_contango)) and exhaust_ok
+    vix1d_floor_ok = (not require_sniper_pack) or (vix1d >= SNIPER_MIN_VIX1D)
+    cont_ok = (is_cont or (not require_contango)) and exhaust_ok and vix1d_floor_ok
     if not exhaust_ok:
         g_vol = Last30mGateItem(
             key="volatility",
-            label="Contango & EM Fuel (Pack S)",
+            label="Contango & EM Fuel (Pack S+)",
             status="FAIL",
             value="EM Exhaustion Stand-Down (>1.10× EM)",
             detail="SPX already spent > 1.10× 11:30 Expected Move from open before break — full-day stand-down latched.",
         )
+    elif not vix1d_floor_ok:
+        g_vol = Last30mGateItem(
+            key="volatility",
+            label="Contango & EM Fuel (Pack S+)",
+            status="FAIL",
+            value=f"VIX1D {vix1d:.2f} < {SNIPER_MIN_VIX1D:.2f} (Dead Tape)",
+            detail=f"Dead/holiday volatility regime (VIX1D < {SNIPER_MIN_VIX1D:.2f}): 15-wide ATM debits lack afternoon expansion fuel — stand down.",
+        )
     else:
         g_vol = Last30mGateItem(
             key="volatility",
-            label="Contango & EM Fuel (Pack S)" if require_sniper_pack else "Contango (VIX1D < VIX)",
+            label="Contango & EM Fuel (Pack S+)" if require_sniper_pack else "Contango (VIX1D < VIX)",
             status="PASS" if cont_ok else "FAIL",
             value=f"VIX1D {vix1d:.2f} vs VIX {vix:.2f}",
             detail=(
-                "0DTE debits are reasonably priced with intact ≤ 1.10× Expected-Move tank capacity."
+                f"0DTE debits are reasonably priced (VIX1D ≥ {SNIPER_MIN_VIX1D:.2f}) with intact ≤ 1.10× Expected-Move tank capacity."
                 if is_cont
                 else "Backwardation panic (VIX1D ≥ VIX): 0DTE debits are overpriced with high snapback risk — stand down."
             ),
@@ -1832,6 +1842,10 @@ def run_wall_break_backtest(
                 consec = 0
                 last_dir = None
                 continue
+            if req.require_sniper_pack and s["vix1d"] < SNIPER_MIN_VIX1D:
+                consec = 0
+                last_dir = None
+                continue
 
             direction: Optional[Literal["P", "C"]] = None
             wall_lvl = s["pw"]
@@ -2448,7 +2462,9 @@ def simulate_wall_break_day(
             gex_pass = (not req.require_neg_gex) or (
                 rec["net_gex"] < 0.0 and compute_spot_norm_gex(rec["net_gex"], spot) >= SNIPER_MIN_NORM_GEX
             )
-            cont_pass = (not req.require_contango) or (rec["vix1d"] < rec["vix"])
+            cont_pass = ((not req.require_contango) or (rec["vix1d"] < rec["vix"])) and (
+                rec["vix1d"] >= SNIPER_MIN_VIX1D
+            )
             if gex_pass and cont_pass:
                 cand_dir: Optional[Literal["P", "C"]] = None
                 if rec["pw"] > 0.0 and spot <= rec["pw"]:

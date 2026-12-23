@@ -172,6 +172,14 @@ def test_live_wall_break_five_protective_gates(tmp_path: Path) -> None:
     res_backw = evaluate_wall_break_live(ticker="SPX", latest_snapshot=snap_backw, live_ticks_dir=tmp_path, cache_dir=tmp_path)
     assert res_backw.readiness == "STAND_DOWN"
 
+    # 3b. Dead-Tape Floor (VIX1D < 12.50, e.g. Dec 22 holiday tape 10.93) -> STAND_DOWN
+    snap_dead = replace(snap_ok, vix1d=10.93)
+    res_dead = evaluate_wall_break_live(ticker="SPX", latest_snapshot=snap_dead, live_ticks_dir=tmp_path, cache_dir=tmp_path)
+    assert res_dead.readiness == "STAND_DOWN"
+    vol_gate = next(g for g in res_dead.gates if g.key == "volatility")
+    assert vol_gate.status == "FAIL"
+    assert "Dead Tape" in vol_gate.value
+
     # 4. Wide spread (> $0.60) -> STAND_DOWN via Liquidity Guard
     snap_wide = replace(snap_ok, chain=_build_wall_break_chain(5998.0, neg_gex=True, wide_spread=True))
     res_wide = evaluate_wall_break_live(ticker="SPX", latest_snapshot=snap_wide, live_ticks_dir=tmp_path, cache_dir=tmp_path)
