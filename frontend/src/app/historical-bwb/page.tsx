@@ -13,9 +13,9 @@ function fmtUsd(v: number): string {
 }
 
 export default function HistoricalBwbPage() {
-  const [startDate, setStartDate] = useState("2024-01-01");
+  const [startDate, setStartDate] = useState("2022-01-01");
   const [endDate, setEndDate] = useState("2026-12-31");
-  const [mode, setMode] = useState<BwbTrancheMode>("ALL");
+  const [mode, setMode] = useState<BwbTrancheMode>("B3_ONLY");
   const [data, setData] = useState<BwbBacktestResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +97,7 @@ export default function HistoricalBwbPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold">Historical Broken-Wing Fly (Desk B-OPT-HOLD)</h1>
-            <p className="text-xs text-slate-400">3-Year 100% Cash-Settled Backtest &bull; B1 09:00 Put BWB &bull; B2 12:00 25&Delta; Put BWB &bull; B3 13:00 Call BWB</p>
+            <p className="text-xs text-slate-400">5-Year Cash-Settled Backtest &bull; B3 13:00 Call BWB Live Default &bull; B1 &amp; B2 Paper/Shadow Only</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -114,10 +114,10 @@ export default function HistoricalBwbPage() {
         <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs" />
         <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs" />
         <select value={mode} onChange={(e) => setMode(e.target.value as BwbTrancheMode)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs">
-          <option value="ALL">All 3 Tranches (B1 + B2 + B3)</option>
-          <option value="B1_ONLY">B1 Only (09:00 Put BWB)</option>
-          <option value="B2_ONLY">B2 Only (12:00 25Δ Put BWB)</option>
-          <option value="B3_ONLY">B3 Only (13:00 Call BWB)</option>
+          <option value="B3_ONLY">B3 Only — 13:00 Call BWB (Live Default)</option>
+          <option value="ALL">All 3 Tranches (Includes B1/B2 Paper/Shadow)</option>
+          <option value="B1_ONLY">B1 Only — 09:00 Put BWB (Paper/Shadow Only)</option>
+          <option value="B2_ONLY">B2 Only — 12:00 25Δ Put BWB (Paper/Shadow Only)</option>
         </select>
         <button onClick={() => void runBacktest()} disabled={loading} className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold flex items-center gap-1.5">
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} /> Run Backtest

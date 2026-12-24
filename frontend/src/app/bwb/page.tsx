@@ -66,14 +66,14 @@ export default function BwbLivePage() {
             <Flame className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold tracking-tight">Broken-Wing Fly (BWB) — Live Desk</h1>
               <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300">
-                Desk B-OPT-HOLD · Level 3 · Cash-Settled
+                B3 Live Only · B1/B2 Shadow · Level 3 · Cash-Settled
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              3 Zero-One-Side-Risk BWBs (09:00 Put, 12:00 25&Delta; Put, 13:00 Call) &bull; Driven by Spot–IV, Put Skew, Smile &amp; Intraday RV &bull; Hold to 15:00 CST
+              B3 13:00 Call BWB Live (5Y: 116t &bull; 57.8% WR &bull; +$14,441 COB / +$10,422 Harsh &bull; PF 2.13 &bull; t = +2.86 &bull; DD -$2,040) &bull; B1 &amp; B2 Demoted to Paper/Shadow Only
             </p>
           </div>
         </div>
@@ -134,23 +134,42 @@ export default function BwbLivePage() {
 
           {/* 3 Tranche Cards */}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-            {data.tranches.map((t) => (
-              <div key={t.tranche} className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 flex flex-col justify-between space-y-3">
+            {data.tranches.map((t) => {
+              const isShadow = Boolean(t.is_shadow_only);
+              return (
+              <div
+                key={t.tranche}
+                className={`rounded-xl border p-4 flex flex-col justify-between space-y-3 ${
+                  isShadow
+                    ? "bg-slate-900/40 border-slate-800/80 opacity-65"
+                    : "bg-slate-900/80 border-slate-800"
+                }`}
+              >
                 <div className="space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="text-sm font-bold text-slate-100">{t.tranche_label}</div>
-                      <div className="text-[11px] text-slate-400">Entry {t.entry_time_cst} CST · Cash Settle 15:00 CST</div>
+                      <div className="text-[11px] text-slate-400">
+                        {isShadow
+                          ? "Paper / Shadow Only · Live Alerts & Webhooks Disabled"
+                          : `Entry ${t.entry_time_cst} CST · Cash Settle 15:00 CST`}
+                      </div>
                     </div>
-                    <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${
-                      t.readiness === "ACTIONABLE"
-                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
-                        : t.readiness === "READY_BEFORE_WINDOW"
-                        ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                        : "bg-slate-800 text-slate-400 border border-slate-700"
-                    }`}>
-                      {t.triggered_alert ? "FIRED" : t.readiness.replace(/_/g, " ")}
-                    </span>
+                    {isShadow ? (
+                      <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-500/15 text-amber-300 border border-amber-500/40 shrink-0">
+                        PAPER / SHADOW
+                      </span>
+                    ) : (
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
+                        t.readiness === "ACTIONABLE"
+                          ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                          : t.readiness === "READY_BEFORE_WINDOW"
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                          : "bg-slate-800 text-slate-400 border border-slate-700"
+                      }`}>
+                        {t.triggered_alert ? "FIRED" : t.readiness.replace(/_/g, " ")}
+                      </span>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">
@@ -212,7 +231,8 @@ export default function BwbLivePage() {
                   </div>
                 )}
               </div>
-            ))}
+              );
+            })}
           </div>
         </>
       )}

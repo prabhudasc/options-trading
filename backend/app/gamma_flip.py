@@ -48,6 +48,7 @@ from app.models import (
     GammaFlipDeltaTier,
     GammaFlipDirection,
     GammaFlipExitReason,
+    GammaFlipKillSwitchState,
     GammaFlipLiveResponse,
     GammaFlipSideMode,
     GammaFlipSideStats,
@@ -94,6 +95,178 @@ SNIPER_POS_GEX_MAX_IV_VIX = 1.35     # When Net GEX > 0, reject overpriced 0DTE 
 SNIPER_MIN_RANGE_EXTREME_POS = 0.90  # Sniper Pack v3: trigger bar must close in top/bottom 10% of session range (reject mid-range chop)
 SNIPER_DEFAULT_MAX_SPREAD_PCT = 0.05 # Tight 5% spread liquidity guard
 SNIPER_PRE_ARM_PTS = 5.0             # Live Pre-Armed UI staging when SPX approaches within 5 pts of Gamma Flip
+
+# Locked $1,500 Cash-Outlay Cap ($15.00 Ask) for $3,000 Account Survival (12x lower lockout: 13.4% -> 1.09%)
+GAMMA_FLIP_DEFAULT_MAX_ASK = 15.0
+
+# Exact Calibrated Rolling 10-Trade Edge-Decay Kill Switch (< -$500 OR < 40% WR, min 4 trades)
+GF_KS_WINDOW_SIZE = 10
+GF_KS_MIN_TRADES = 4
+GF_KS_MIN_PNL = -500.0
+GF_KS_MIN_WR = 40.0
+
+
+def _evaluate_gf_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> GammaFlipKillSwitchState:
+    win_recs = records[-GF_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("natural_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= GF_KS_MIN_TRADES:
+        if roll_pnl < GF_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t PnL ${roll_pnl:+,.0f} < -${abs(GF_KS_MIN_PNL):,.0f}")
+        if roll_wr < GF_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {GF_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return GammaFlipKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=GF_KS_WINDOW_SIZE,
+        min_trades_to_trip=GF_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_natural_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=GF_KS_MIN_PNL,
+        min_wr_threshold_pct=GF_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class GammaFlipKillSwitchManager:
+    """Thread-safe persisted Rolling 10-Trade Edge-Decay Kill Switch for Gamma-Flip Cross."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched: bool = False
+        self._reason: Optional[str] = None
+        self._tripped_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if self._path.exists():
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    recs = raw.get("records")
+                    if isinstance(recs, list):
+                        self._records = recs
+                    self._latched = bool(raw.get("latched", False))
+                    self._reason = raw.get("reason")
+                    self._tripped_at = raw.get("tripped_at")
+                    self._updated_at = raw.get("updated_at")
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records,
+                "latched": self._latched,
+                "reason": self._reason,
+                "tripped_at": self._tripped_at,
+                "updated_at": self._updated_at,
+            }
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def seed_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> None:
+        try:
+            res = run_gamma_flip_backtest(
+                GammaFlipBacktestRequest(
+                    ticker=ticker,
+                    max_entry_ask=GAMMA_FLIP_DEFAULT_MAX_ASK,
+                    enforce_kill_switch=False,
+                ),
+                cache_dir,
+            )
+        except Exception:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            existing_dates = {str(r.get("date")) for r in self._records}
+            added = False
+            for t in reversed(res.trades):
+                if t.date not in existing_dates:
+                    self._records.append({"date": t.date, "natural_pnl": round(t.natural_pnl, 2), "is_win": bool(t.is_win)})
+                    existing_dates.add(t.date)
+                    added = True
+            if added:
+                self._records.sort(key=lambda r: str(r.get("date", "")))
+                self._records = self._records[-25:]
+                st = _evaluate_gf_kill_switch(self._records)
+                if st.status == "STAND_DOWN" and not self._latched:
+                    self._latched = True
+                    self._reason = st.tripped_reason
+                    self._tripped_at = now_iso
+                self._updated_at = now_iso
+                self._save()
+
+    def get_state(self) -> GammaFlipKillSwitchState:
+        with self._lock:
+            return _evaluate_gf_kill_switch(
+                self._records,
+                latched_tripped=self._latched,
+                latched_reason=self._reason,
+                latched_at=self._tripped_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN", st.tripped_reason)
+
+    def record_settled_trade(
+        self,
+        session_date: str,
+        natural_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> GammaFlipKillSwitchState:
+        w = (natural_pnl > 0.0) if is_win is None else bool(is_win)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            recs = [r for r in self._records if str(r.get("date")) != session_date]
+            recs.append({"date": session_date, "natural_pnl": round(float(natural_pnl), 2), "is_win": w})
+            recs.sort(key=lambda r: str(r.get("date", "")))
+            self._records = recs[-25:]
+            st = _evaluate_gf_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._latched = True
+                self._reason = st.tripped_reason
+                self._tripped_at = self._tripped_at or now_iso
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
+
+    def rearm(self) -> GammaFlipKillSwitchState:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._latched = False
+            self._reason = None
+            self._tripped_at = None
+            st = _evaluate_gf_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._records = []
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
 
 
 def _fmt_strike(k: float) -> str:
@@ -1917,7 +2090,7 @@ def evaluate_gamma_flip_live(
     window_end_cst: str = "11:00",
     min_vix: float = 18.0,
     delta_tier: GammaFlipDeltaTier = "45D_OTM",
-    max_entry_ask: Optional[float] = None,
+    max_entry_ask: Optional[float] = GAMMA_FLIP_DEFAULT_MAX_ASK,
     side_mode: GammaFlipSideMode = "BOTH",
     max_spread_pct: float = SNIPER_DEFAULT_MAX_SPREAD_PCT,
     require_vix_gate: bool = True,
@@ -1931,6 +2104,7 @@ def evaluate_gamma_flip_live(
     require_range_extreme: bool = True,
     fee_per_leg: float = 1.30,
     auto_alert_enabled: bool = True,
+    kill_switch_state: Optional[GammaFlipKillSwitchState] = None,
 ) -> GammaFlipLiveResponse:
     """Evaluate live Dealer Gamma-Flip Cross Core Scalp readiness, Sniper Pack v2 guards & completed-bar entry parity."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -2213,11 +2387,35 @@ def evaluate_gamma_flip_live(
                 bar_tracker.mark_pos_gex_iv_stood_down(session_date)
                 pos_gex_iv_stood_down = True
 
+    ks_tripped = bool(kill_switch_state and kill_switch_state.status == "STAND_DOWN")
+    g_ks = Last30mGateItem(
+        key="kill_switch",
+        label="Rolling 10t Kill Switch",
+        status="FAIL" if ks_tripped else "PASS",
+        value=(
+            f"STAND-DOWN ({kill_switch_state.tripped_reason})"
+            if (ks_tripped and kill_switch_state)
+            else (
+                f"ARMED ({kill_switch_state.trades_in_window}/10t · ${kill_switch_state.rolling_natural_pnl:+,.0f} · {kill_switch_state.rolling_win_rate_pct:.0f}% WR)"
+                if kill_switch_state
+                else "ARMED"
+            )
+        ),
+        detail="Halts Gamma-Flip Cross if rolling 10t PnL < -$500 OR WR < 40% (min 4 trades).",
+    )
+    gates = [g_ks, *gates]
+
     display_spot = spot if trigger_ready else (live_spot_tick if live_spot_tick is not None else spot)
     display_gf = gamma_flip if trigger_ready else (live_gf_tick if live_gf_tick is not None else gamma_flip)
     dist_gf = round(display_spot - display_gf, 2)
     readiness: Last30mReadinessState
-    if cur_mins > end_mins:
+    if ks_tripped:
+        readiness = "STAND_DOWN"
+        headline = "KILL SWITCH STAND-DOWN — Gamma-Flip Cross Halted"
+        subheadline = f"Blocked by Rolling 10t Kill Switch: {kill_switch_state.tripped_reason if kill_switch_state else 'Edge-decay breach'}. Click Re-Arm after review."
+        cand = None
+        alt_cand = None
+    elif cur_mins > end_mins:
         readiness = "POST_WINDOW"
         headline = f"POST-WINDOW — Cutoff ({window_end_cst} CST) Passed"
         subheadline = "No new Gamma-Flip scalp entries after cutoff; active scalps manage exits via -35% SL / Trail / +150% TP / 45m."
@@ -2317,6 +2515,7 @@ def evaluate_gamma_flip_live(
         recommendation=cand,
         alt_tier_recommendation=alt_cand,
         auto_alert_enabled=auto_alert_enabled,
+        kill_switch=kill_switch_state,
     )
 
 
@@ -2534,6 +2733,10 @@ def run_gamma_flip_backtest(
     cum_nat = 0.0
     cum_lim = 0.0
     daily_pnls: list[float] = []
+    shadow_hist: list[dict[str, Any]] = []
+    ks_blocked_trades = 0
+    ks_trips = 0
+    ks_was_tripped = False
 
     for day in valid_days:
         candidates = day["candidates"]
@@ -2683,6 +2886,19 @@ def run_gamma_flip_backtest(
             lim_pnl = round((exit_bid - cand.limit_entry) * 100.0 - rt_fee, 2)
             roi_pct = round((nat_pnl / (cand.ask * 100.0)) * 100.0, 2) if cand.ask > 0 else 0.0
             eq_1k = round((nat_pnl / (cand.ask * 100.0)) * 1000.0, 2) if cand.ask > 0 else 0.0
+
+            ks_st = _evaluate_gf_kill_switch(shadow_hist)
+            tripped_now = ks_st.status == "STAND_DOWN"
+            if tripped_now and not ks_was_tripped:
+                ks_trips += 1
+            ks_was_tripped = tripped_now
+
+            # Always shadow-track settled outcome so rolling 10t window auto-rearms on recovery
+            shadow_hist.append({"date": day["date"], "natural_pnl": nat_pnl, "is_win": nat_pnl > 0.0})
+
+            if req.enforce_kill_switch and tripped_now:
+                ks_blocked_trades += 1
+                break  # Skip live entry for this session; day_pnl remains 0.0
 
             cum_nat = round(cum_nat + nat_pnl, 2)
             cum_lim = round(cum_lim + lim_pnl, 2)
@@ -2852,7 +3068,11 @@ def run_gamma_flip_backtest(
         max_consecutive_losses=max_consec_l,
         long_call=_side_stats([t for t in trades if t.right == "C"]),
         long_put=_side_stats([t for t in trades if t.right == "P"]),
+        kill_switch_blocked_trades=ks_blocked_trades,
+        kill_switch_trips=ks_trips,
     )
+
+    final_ks = _evaluate_gf_kill_switch(shadow_hist)
 
     return GammaFlipBacktestResponse(
         ticker=t_upper,
@@ -2876,6 +3096,8 @@ def run_gamma_flip_backtest(
         require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
         require_range_extreme=req.require_range_extreme,
         fill_delay_minutes=req.fill_delay_minutes,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         yearly=yearly,
         quarterly=quarterly,
@@ -2980,6 +3202,44 @@ def simulate_gamma_flip_day(
     prior_crosses_before_window = count_prior_crosses_before_window(enriched, win_start_mins)
     full_opening_range_pts = compute_opening_range_width(enriched, win_start_mins)
     is_fomc_day = is_fomc_month_end_date(target_date)
+
+    # Strictly causal pre-session rolling 10-trade kill switch state (dates strictly < target_date)
+    prior_dates = sorted(d for d in available if d < target_date)
+    if prior_dates:
+        try:
+            prior_bt = run_gamma_flip_backtest(
+                GammaFlipBacktestRequest(
+                    ticker=t_upper,
+                    start_date=prior_dates[0],
+                    end_date=prior_dates[-1],
+                    window_start_cst=req.window_start_cst,
+                    window_end_cst=req.window_end_cst,
+                    min_vix=req.min_vix,
+                    delta_tier=req.delta_tier,
+                    max_entry_ask=req.max_entry_ask,
+                    side_mode=req.side_mode,
+                    max_spread_pct=req.max_spread_pct,
+                    require_vix_gate=req.require_vix_gate,
+                    require_liquidity_guard=req.require_liquidity_guard,
+                    require_fresh_flip=req.require_fresh_flip,
+                    require_strong_close=req.require_strong_close,
+                    require_wall_room=req.require_wall_room,
+                    skip_fomc=req.skip_fomc,
+                    require_active_open=req.require_active_open,
+                    require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
+                    require_range_extreme=req.require_range_extreme,
+                    fill_delay_minutes=req.fill_delay_minutes,
+                    fee_per_leg=req.fee_per_leg,
+                    enforce_kill_switch=False,
+                ),
+                cache_dir,
+            )
+            sim_ks = prior_bt.kill_switch or _evaluate_gf_kill_switch([])
+        except Exception:
+            sim_ks = _evaluate_gf_kill_switch([])
+    else:
+        sim_ks = _evaluate_gf_kill_switch([])
+    sim_ks_blocked = bool(req.enforce_kill_switch and sim_ks.status == "STAND_DOWN")
 
     alt_tier: GammaFlipDeltaTier = "60D_ITM" if req.delta_tier == "45D_OTM" else "45D_OTM"
 
@@ -3171,7 +3431,8 @@ def simulate_gamma_flip_day(
         )
         wall_ok = (not req.require_wall_room) or (wall_em_now >= SNIPER_MIN_WALL_ROOM_EM)
         if (
-            active_ticket is None
+            not sim_ks_blocked
+            and active_ticket is None
             and pending_fill is None
             and not active_open_stood_down
             and not pos_gex_iv_stood_down
@@ -3407,5 +3668,7 @@ def simulate_gamma_flip_day(
         hold_minutes=hold_mins_actual,
         final_natural_pnl=final_nat_pnl,
         final_limit_pnl=final_lim_pnl,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=sim_ks,
         frames=frames,
     )

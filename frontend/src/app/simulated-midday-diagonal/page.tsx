@@ -33,7 +33,7 @@ function fmtGex(v: number): string {
 export default function SimulatedMiddayDiagonalPage() {
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>("");
-  const [mode, setMode] = useState<MiddayDiagonalMode>("BOTH");
+  const [mode, setMode] = useState<MiddayDiagonalMode>("SF_2B_ONLY");
   const [sim, setSim] = useState<MiddayDiagonalSimResponse | null>(null);
   const [frameIdx, setFrameIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -152,7 +152,7 @@ export default function SimulatedMiddayDiagonalPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold">Simulated Midday Diagonal (11:30–14:55 CST)</h1>
-            <p className="text-xs text-slate-400">Minute-by-minute 0DTE/1DTE replay with 1:1 parity to SF-2b &amp; PT-1b Live rules</p>
+            <p className="text-xs text-slate-400">Minute-by-minute 0DTE/1DTE replay &bull; SF-2b Live Default ($10k+) &bull; PT-1b Paper/Shadow Only</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -163,6 +163,12 @@ export default function SimulatedMiddayDiagonalPage() {
             <LineChart className="w-3.5 h-3.5 text-sky-400" /> Historical
           </Link>
         </div>
+      </div>
+
+      {/* $10k+ Capital & Spread-Margin Broker Warning Banner */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-100/90">
+        <strong className="text-amber-200">$10,000+ Capital &amp; Spread-Margin Broker Required · PT-1b Demoted to Paper/Shadow Only:</strong>{" "}
+        PT-1b failed 2022–2023 blind OOS (-$17,065 Harsh). SF-2b Pos-GEX survived 5/5 years (+$21,232 Harsh, DD -$2,284) but averages $2,243 risk/contract (untradable on $3,000; requires spread-margin broker).
       </div>
 
       {/* Controls */}
@@ -181,9 +187,9 @@ export default function SimulatedMiddayDiagonalPage() {
           onChange={(e) => setMode(e.target.value as MiddayDiagonalMode)}
           className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs"
         >
-          <option value="BOTH">Both Regimes (SF-2b + PT-1b)</option>
-          <option value="SF_2B_ONLY">SF-2b Only (Pos GEX Put)</option>
-          <option value="PT_1B_ONLY">PT-1b Only (Neg GEX Trend)</option>
+          <option value="SF_2B_ONLY">SF-2b Only — Pos GEX Put (Live Default · $10k+)</option>
+          <option value="BOTH">Both Regimes (Includes PT-1b Paper/Shadow)</option>
+          <option value="PT_1B_ONLY">PT-1b Only — Neg GEX Trend (Paper/Shadow Only)</option>
         </select>
 
         <div className="flex items-center gap-1.5">

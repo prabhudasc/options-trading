@@ -73,7 +73,8 @@ export default function HistoricalLast10MinsPage() {
   const [requireContango, setRequireContango] = useState<boolean>(true);
   const [requireCounterDay, setRequireCounterDay] = useState<boolean>(true);
   const [minMocBar, setMinMocBar] = useState<number>(1.5);
-  const [sideMode, setSideMode] = useState<Last10mSideMode>("BOTH");
+  const [sideMode, setSideMode] = useState<Last10mSideMode>("BEAR_CALL_ONLY");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
 
   const [rangePreset, setRangePreset] = useState<RangePreset>("ALL");
   const [startDate, setStartDate] = useState<string>("");
@@ -105,7 +106,8 @@ export default function HistoricalLast10MinsPage() {
             require_contango: researchMode ? requireContango : true,
             require_counter_day_trend: researchMode ? requireCounterDay : true,
             min_moc_bar_pts: researchMode ? minMocBar : 1.5,
-            side_mode: researchMode ? sideMode : "BOTH",
+            side_mode: researchMode ? sideMode : "BEAR_CALL_ONLY",
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -119,13 +121,13 @@ export default function HistoricalLast10MinsPage() {
         setLoading(false);
       }
     },
-    [startDate, endDate, researchMode, wingWidth, shockThresh, otmCushion, skipMonthEnd, requireContango, requireCounterDay, minMocBar, sideMode]
+    [startDate, endDate, researchMode, wingWidth, shockThresh, otmCushion, skipMonthEnd, requireContango, requireCounterDay, minMocBar, sideMode, enforceKillSwitch]
   );
 
   useEffect(() => {
     void runBacktest();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [researchMode, wingWidth, shockThresh, otmCushion, skipMonthEnd, requireContango, requireCounterDay, minMocBar, sideMode]);
+  }, [researchMode, wingWidth, shockThresh, otmCushion, skipMonthEnd, requireContango, requireCounterDay, minMocBar, sideMode, enforceKillSwitch]);
 
   const selectRange = (preset: RangePreset) => {
     setRangePreset(preset);
@@ -164,8 +166,8 @@ export default function HistoricalLast10MinsPage() {
             </h1>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            5-year (2022–2026) historical backtest of the 14:51 CST Post-MOC Imbalance Follow 10-Wide Credit Spread. Defaults to{" "}
-            <strong className="text-fuchsia-300">Live Parity (Option A+: Skip Month-End + Contango + Counter-Day Surprise + 14:50 Bar ≥ 1.5p)</strong>.
+            5-year (2022–2026) historical backtest of the 14:51 CST Post-MOC 10-Wide Credit Spread. Defaults to{" "}
+            <strong className="text-fuchsia-300">Live Parity (Bear Call Only · 89.7% WR · PF 4.37 · t = +4.83 · Bull Put Paper/Shadow Only)</strong>.
           </p>
         </div>
 
@@ -201,8 +203,32 @@ export default function HistoricalLast10MinsPage() {
               }`}
             >
               {researchMode ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
-              {researchMode ? "Research Mode (Unlocked)" : "Live Parity Lock (Option A+)"}
+              {researchMode ? "Research Mode (Unlocked)" : "Live Parity Lock (Bear Call Only)"}
             </button>
+
+            <label className="inline-flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-950/20 px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enforceKillSwitch}
+                onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+                className="rounded border-slate-600 bg-slate-950 text-emerald-500"
+              />
+              <span>10t Kill Switch (&lt; -$600 / &lt; 50% WR)</span>
+              {data?.kill_switch && (
+                <span
+                  className={`rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+                    data.kill_switch.status === "STAND_DOWN"
+                      ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                      : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                  }`}
+                >
+                  {data.kill_switch.status}
+                  {(data.summary.kill_switch_skipped ?? 0) > 0
+                    ? ` · ${data.summary.kill_switch_skipped} skipped`
+                    : ""}
+                </span>
+              )}
+            </label>
 
             <div className="inline-flex rounded border border-slate-800 bg-[#060a10] p-0.5 text-[11px]">
               {(["1M", "3M", "6M", "1Y", "ALL"] as RangePreset[]).map((p) => (

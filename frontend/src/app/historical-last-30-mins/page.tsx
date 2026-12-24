@@ -50,6 +50,7 @@ export default function HistoricalLast30MinsPage() {
   const [tradeFilter, setTradeFilter] = useState<TradeFilter>("ALL");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [showAllTrades, setShowAllTrades] = useState<boolean>(false);
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
 
   const runBacktest = useCallback(
@@ -86,6 +87,7 @@ export default function HistoricalLast30MinsPage() {
             require_vix_surge_guard: activeConfig.requireVixSurgeGuard,
             require_bc_midday_trend: activeConfig.requireBcMiddayTrend,
             require_bc_vol_guard: activeConfig.requireBcVolGuard,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) {
@@ -109,7 +111,7 @@ export default function HistoricalLast30MinsPage() {
         }
       }
     },
-    [startDate, endDate, activeConfig]
+    [startDate, endDate, activeConfig, enforceKillSwitch]
   );
 
   // Auto-run on page open (strict Live Parity) and whenever mode or Research config changes
@@ -230,6 +232,29 @@ export default function HistoricalLast30MinsPage() {
                 <span className="text-slate-400">Exit:</span>{" "}
                 <strong className="text-emerald-300">Hold to 15:00 CST Cash Settle</strong>
               </span>
+              <label className="inline-flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-950/20 px-2.5 py-1 text-slate-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={enforceKillSwitch}
+                  onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-950 text-emerald-500"
+                />
+                <span>10t Kill Switch (&lt; -$1k / &lt; 50% WR)</span>
+                {btData?.kill_switch && (
+                  <span
+                    className={`rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+                      btData.kill_switch.status === "STAND_DOWN"
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                        : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                    }`}
+                  >
+                    {btData.kill_switch.status}
+                    {(btData.summary.kill_switch_skipped ?? 0) > 0
+                      ? ` · ${btData.summary.kill_switch_skipped} skipped`
+                      : ""}
+                  </span>
+                )}
+              </label>
             </div>
           )}
         </div>

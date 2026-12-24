@@ -376,6 +376,9 @@ export default function LiveCrowdedFlowPage() {
             <h1 className="text-base font-bold uppercase tracking-wider text-white">
               Crowded-Flow Fade — Live OPRA Microstructure Desk
             </h1>
+            <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+              PAPER / INCUBATION ONLY
+            </span>
             {data && (
               <span
                 data-testid="crowded-flow-readiness-badge"
@@ -393,8 +396,11 @@ export default function LiveCrowdedFlowPage() {
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
             Fades extreme 15m single-leg aggressive SPXW sweeps (<strong className="text-slate-200">|Aggr Δ OFI| ≥ 2,500</strong>, COB spreads filtered) during{" "}
-            <strong className="text-slate-200">11:30–14:15 CST</strong> with a <strong className="text-teal-300">15pt OTM 10-Wide Credit Spread</strong> (Blind-OOS 60d: 91.7% WR vs. Placebo Follow 68.6%).
+            <strong className="text-slate-200">11:30–14:15 CST</strong> with a <strong className="text-teal-300">15pt OTM 10-Wide Credit Spread</strong> (76d OPRA: 46t, 91.3% WR, t = +1.83).
           </p>
+          <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-100/90">
+            <strong className="text-amber-200">Paper / Incubation Warning (Do Not Trade Live on $3,000):</strong> Underpowered sample (76 OPRA sessions / 46 trades, 6.3% of 5Y history, zero 2022–2025 bear-market data), extreme <span className="font-mono font-semibold text-amber-200">-3.01</span> negative skew (82.7% breakeven WR inside 95% Wilson CI → 82.7% lockout at lower bound), and sharp OFI 2,000→2,500 cliff. Hold in Paper/Incubation until 150+ sessions confirm t ≥ +2.5.
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

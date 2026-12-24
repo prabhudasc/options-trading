@@ -19,11 +19,13 @@ from app.config import Settings, get_settings
 from app.db import Database
 from app.ingestion import CandleStore, IngestionWorker
 from app.iron_condor import (
+    IronCondorKillSwitchManager,
     evaluate_iron_condor_readiness,
     list_iron_condor_dates,
     run_iron_condor_backtest,
 )
 from app.last10m import (
+    Last10mKillSwitchManager,
     evaluate_last10m_live,
     list_predicted_close_dates,
     run_last10m_backtest,
@@ -36,6 +38,7 @@ from app.last5m import (
     LAST5M_PRE_DQUOTE_MINS,
     LAST5M_TRIGGER_MINS,
     LAST5M_TRIGGER_SECS,
+    Last5mKillSwitchManager,
     build_last5m_signal,
     evaluate_last5m_live,
     format_last5m_alert_event,
@@ -81,6 +84,7 @@ from app.last30m import (
     LAST30M_STRICT_DELTA_MIN,
     LAST30M_STRICT_ENTRY_TIME_CST,
     LAST30M_STRICT_WING_WIDTH,
+    Last30mKillSwitchManager,
     _compute_min_limit_credit,
     _extract_0dte_chain_dict,
     compute_last30m_settled_pnl,
@@ -98,6 +102,7 @@ from app.midday_butterfly import (
     BUTTERFLY_STRICT_ENTRY_TIME_CST,
     BUTTERFLY_STRICT_WING_WIDTH,
     BUTTERFLY_WINDOW_START_SECS,
+    MiddayButterflyKillSwitchManager,
     compute_butterfly_settled_pnl,
     compute_morning_range_metrics,
     evaluate_midday_butterfly_live,
@@ -121,6 +126,7 @@ from app.bwb_desk import (
     run_bwb_simulation,
 )
 from app.non_me_strangle import (
+    NonMeStrangleKillSwitchManager,
     NonMeStrangleLiveAlertTracker,
     evaluate_non_me_strangle_live,
     list_non_me_strangle_dates,
@@ -151,6 +157,7 @@ from app.vertical_desk import (
 )
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
+    GammaFlipKillSwitchManager,
     GammaFlipLiveBarTracker,
     _extract_0dte_chain_full,
     _mark_option_bid,
@@ -165,6 +172,7 @@ from app.gamma_flip import (
     simulate_gamma_flip_day,
 )
 from app.wall_break import (
+    WallBreakKillSwitchManager,
     WallBreakLiveBarTracker,
     evaluate_wall_break_live,
     format_wall_break_alert_event,
@@ -232,6 +240,7 @@ from app.models import (
     CrowdedFlowSyncRequest,
     CrowdedFlowSyncResponse,
     CrowdedFlowTriggeredAlert,
+    GammaFlipKillSwitchState,
     GexHistoryResponse,
     PostMocSignal,
     PostMocTriggeredAlert,
@@ -241,7 +250,9 @@ from app.models import (
     Last5mBacktestResponse,
     IronCondorBacktestRequest,
     IronCondorBacktestResponse,
+    IronCondorKillSwitchState,
     IronCondorLiveReadiness,
+    Last5mKillSwitchState,
     Last5mLiveResponse,
     Last5mSimRequest,
     Last5mSimResponse,
@@ -256,17 +267,20 @@ from app.models import (
     LongStrangleTriggeredAlert,
     Last10mBacktestRequest,
     Last10mBacktestResponse,
+    Last10mKillSwitchState,
     Last10mLiveResponse,
     Last10mSimRequest,
     Last10mSimResponse,
     Last30mBacktestRequest,
     Last30mBacktestResponse,
+    Last30mKillSwitchState,
     Last30mLiveResponse,
     Last30mSimRequest,
     Last30mSimResponse,
     Last30mTriggeredAlert,
     MiddayButterflyBacktestRequest,
     MiddayButterflyBacktestResponse,
+    MiddayButterflyKillSwitchState,
     MiddayButterflyLiveResponse,
     MiddayButterflySimRequest,
     MiddayButterflySimResponse,
@@ -285,6 +299,8 @@ from app.models import (
     BwbTriggeredAlert,
     NonMeStrangleBacktestRequest,
     NonMeStrangleBacktestResponse,
+    NonMeStrangleKillSwitchRearmRequest,
+    NonMeStrangleKillSwitchState,
     NonMeStrangleLiveResponse,
     NonMeStranglePreset,
     NonMeStrangleSimRequest,
@@ -321,6 +337,7 @@ from app.models import (
     GammaFlipTriggeredAlert,
     WallBreakBacktestRequest,
     WallBreakBacktestResponse,
+    WallBreakKillSwitchState,
     WallBreakLiveResponse,
     WallBreakSideMode,
     WallBreakSimRequest,
@@ -434,12 +451,16 @@ class EngineRuntime:
         self.blackouts = BlackoutConfigLoader(settings.resolved_blackouts_path)
         self.candle_store = CandleStore()
         self.ws_hub = WebSocketHub()
+        self._iron_condor_ks = IronCondorKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "iron_condor_kill_switch_state.json",
+        )
         self.live_alerts = LiveAlertEngine(
             settings=settings,
             db=self.db,
             blackouts=self.blackouts,
             candle_store=self.candle_store,
             alert_dispatcher=self.alerts,
+            ic_kill_switch=self._iron_condor_ks,
         )
         self.simulation = SimulationManager(
             settings=settings,
@@ -454,14 +475,23 @@ class EngineRuntime:
         self.latest_states: dict[str, MarketStatePayload] = {}
         self.latest_snapshots: dict[str, RawMarketSnapshot] = {}
         self._session_day_opens: dict[tuple[str, str], float] = {}
+        self._last30m_ks = Last30mKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "last30m_kill_switch_state.json",
+        )
         self._last30m_fired_by_date: dict[str, Last30mTriggeredAlert] = {}
         self._last30m_fired_dates_from_db: set[str] = set()
+        self._midday_butterfly_ks = MiddayButterflyKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "midday_butterfly_kill_switch_state.json",
+        )
         self._butterfly_fired_by_date: dict[str, MiddayButterflyTriggeredAlert] = {}
         self._butterfly_fired_dates_from_db: set[str] = set()
         self._diagonal_tracker = MiddayDiagonalLiveAlertTracker()
         self._diagonal_fired_by_date: dict[str, MiddayDiagonalTriggeredAlert] = {}
         self._bwb_tracker = BwbLiveAlertTracker()
         self._bwb_fired_by_date: dict[str, list[BwbTriggeredAlert]] = {}
+        self._non_me_strangle_ks = NonMeStrangleKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "non_me_strangle_kill_switch_state.json",
+        )
         self._non_me_strangle_tracker = NonMeStrangleLiveAlertTracker("RETAIL_CAP")
         self._non_me_strangle_fired_by_date: dict[str, list[NonMeStrangleTriggeredAlert]] = {}
         self._call_condor_tracker = CallCondorLiveAlertTracker()
@@ -478,16 +508,25 @@ class EngineRuntime:
         )
         self._vertical_desk_fired_by_date: dict[str, list[VerticalDeskTriggeredAlert]] = {}
         self._seeded_intraday_dates: set[str] = set()
+        self._wall_break_ks = WallBreakKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
+        )
         self._wall_break_bar_tracker = WallBreakLiveBarTracker()
         self._wall_break_fired_by_date: dict[str, WallBreakTriggeredAlert] = {}
         self._wall_break_fired_dates_from_db: set[str] = set()
         self._gamma_flip_config_path = self.settings.resolved_database_path.parent / "gamma_flip_config.json"
         self._gamma_flip_config: GammaFlipConfig = load_gamma_flip_config(self._gamma_flip_config_path)
+        self._gamma_flip_ks = GammaFlipKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "gamma_flip_kill_switch_state.json",
+        )
         self._gamma_flip_bar_tracker = GammaFlipLiveBarTracker()
         self._gamma_flip_fired_by_date: dict[str, GammaFlipTriggeredAlert] = {}
         self._gamma_flip_fired_dates_from_db: set[str] = set()
         self._post_moc_1449_spot: dict[tuple[str, str], float] = {}
         self._post_moc_1450_spot: dict[tuple[str, str], float] = {}
+        self._post_moc_ks = Last10mKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "last10m_kill_switch_state.json",
+        )
         self._post_moc_fired_by_date: dict[str, PostMocTriggeredAlert] = {}
         self._post_moc_fired_dates_from_db: set[str] = set()
         self._crowded_flow_tracker = CrowdedFlowLiveTracker(self.settings.resolved_live_ticks_dir)
@@ -495,6 +534,9 @@ class EngineRuntime:
         self._crowded_flow_fired_dates_from_db: set[str] = set()
         self._last5m_1454_spot: dict[tuple[str, str], float] = {}
         self._last5m_1455_close_spot: dict[tuple[str, str], float] = {}
+        self._last5m_ks = Last5mKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "last5m_kill_switch_state.json",
+        )
         self._last5m_fired_by_date: dict[str, Last5mTriggeredAlert] = {}
         self._last5m_fired_dates_from_db: set[str] = set()
         self._long_strangle_fired_by_key: dict[tuple[str, str], LongStrangleTriggeredAlert] = {}
@@ -574,6 +616,22 @@ class EngineRuntime:
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
         self.ingestion.start()
         self.eod_backfill.start()
+        asyncio.create_task(
+            asyncio.to_thread(self._non_me_strangle_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
+            name="seed-non-me-ks",
+        )
+        asyncio.create_task(
+            asyncio.to_thread(self._midday_butterfly_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
+            name="seed-midday-butterfly-ks",
+        )
+        asyncio.create_task(
+            asyncio.to_thread(self._gamma_flip_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
+            name="seed-gamma-flip-ks",
+        )
+        asyncio.create_task(
+            asyncio.to_thread(self._wall_break_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
+            name="seed-wall-break-ks",
+        )
         logger.info("EngineRuntime started (mock_mode=%s)", self.settings.mock_mode)
 
     async def stop(self) -> None:
@@ -946,6 +1004,7 @@ class EngineRuntime:
             self.settings.resolved_cache_dir,
             "LIVE_FEED",
             self.alerts.webhooks_configured,
+            self._non_me_strangle_ks,
         )
         for tid, ev in events:
             persisted = await self.alerts.emit(ev)
@@ -1247,6 +1306,11 @@ class EngineRuntime:
                 settle_px = round(float(snapshot.spot), 2)
                 existing.settled_spot = settle_px
                 existing.settled_limit_pnl = compute_last30m_settled_pnl(existing.primary_10w, settle_px)
+                self._last30m_ks.record_settled_trade(
+                    trade_date=cst_date_str,
+                    natural_pnl=float(existing.settled_limit_pnl or 0.0),
+                    is_win=float(existing.settled_limit_pnl or 0.0) > 0.0,
+                )
             return
 
         if cst_date_str in self._last30m_fired_dates_from_db:
@@ -1303,6 +1367,7 @@ class EngineRuntime:
             vix_chg_30m_override=vix_chg_30m,
             spot_1130_override=spot_1130,
             include_alt_width=False,
+            kill_switch_state=self._last30m_ks.get_state(),
         )
         rec = live_res.recommendation
         min_cr_req = _compute_min_limit_credit(LAST30M_STRICT_WING_WIDTH, rec.right if rec is not None else "C")
@@ -1391,9 +1456,21 @@ class EngineRuntime:
         if existing is not None:
             if cur_secs >= LAST30M_SETTLE_SECS and existing.signal.settled_limit_pnl is None:
                 existing.signal = settle_post_moc_signal(existing.signal, float(snapshot.spot))
+                nat_p = (
+                    existing.signal.settled_natural_pnl
+                    if existing.signal.settled_natural_pnl is not None
+                    else (existing.signal.settled_limit_pnl or 0.0)
+                )
+                self._post_moc_ks.record_settled_trade(
+                    trade_date=cst_date_str,
+                    natural_pnl=float(nat_p),
+                    is_win=float(nat_p) > 0.0,
+                )
             return
 
         if cst_date_str in self._post_moc_fired_dates_from_db:
+            return
+        if self._post_moc_ks.is_blocked()[0]:
             return
 
         # Strict 14:51:00–14:53:59 CST trigger window (hard cutoff 14:54:00 CST)
@@ -1465,6 +1542,9 @@ class EngineRuntime:
         )
         if sig.status != "SIGNAL_FIRED":
             return
+        # Bull Put demoted to Paper/Shadow Only — only Bear Call (89.7% WR, PF 4.37, t=+4.83) fires live
+        if sig.direction == "BULL_PUT_SPREAD":
+            return
 
         event = format_post_moc_alert_event(
             sig,
@@ -1535,6 +1615,16 @@ class EngineRuntime:
         if existing is not None:
             if cur_secs >= LAST30M_SETTLE_SECS and existing.signal.settled_limit_pnl is None:
                 existing.signal = settle_last5m_signal(existing.signal, float(snapshot.spot))
+                nat_p = (
+                    existing.signal.settled_natural_pnl
+                    if existing.signal.settled_natural_pnl is not None
+                    else (existing.signal.settled_limit_pnl or 0.0)
+                )
+                self._last5m_ks.record_settled_trade(
+                    trade_date=cst_date_str,
+                    natural_pnl=float(nat_p),
+                    is_win=float(nat_p) > 0.0,
+                )
                 await self.live_alerts.ws_hub.broadcast_json(
                     {
                         "type": "desk_alert_settled",
@@ -1548,6 +1638,8 @@ class EngineRuntime:
             return
 
         if cst_date_str in self._last5m_fired_dates_from_db:
+            return
+        if self._last5m_ks.is_blocked()[0]:
             return
 
         # Strict 14:56:00–14:57:59 CST trigger window (hard cutoff 14:58:00 CST)
@@ -1626,6 +1718,9 @@ class EngineRuntime:
             vix1d=float(snapshot.vix1d),
         )
         if sig.status != "SIGNAL_FIRED":
+            return
+        # Bull Put demoted to Paper/Shadow Only — only Bear Call (89.7% WR, PF 4.37, t=+4.83) fires live
+        if sig.direction == "BULL_PUT_SPREAD":
             return
 
         event = format_last5m_alert_event(
@@ -2059,6 +2154,7 @@ class EngineRuntime:
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
+            kill_switch_state=self._midday_butterfly_ks.get_state(),
         )
         rec = live_res.recommendation
         if (
@@ -2141,6 +2237,8 @@ class EngineRuntime:
                     (pay - existing.primary_15w.debit_limit) * 100.0 - 2.60,
                     2,
                 )
+                wb_nat_pnl = round((pay - existing.primary_15w.debit_natural) * 100.0 - 2.60, 2)
+                self._wall_break_ks.record_settled_trade(cst_date_str, wb_nat_pnl, wb_nat_pnl > 0.0)
             return
 
         if cst_date_str in self._wall_break_fired_dates_from_db:
@@ -2166,6 +2264,7 @@ class EngineRuntime:
             require_sniper_pack=True,
             max_debit_pct=0.50,
             bar_tracker=self._wall_break_bar_tracker,
+            kill_switch_state=self._wall_break_ks.get_state(),
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
             return
@@ -2273,6 +2372,7 @@ class EngineRuntime:
                     existing.exit_natural_pnl = nat_pnl
                     existing.exit_limit_pnl = lim_pnl
                     existing.exit_roi_pct = roi_pct
+                    self._gamma_flip_ks.record_settled_trade(cst_date_str, nat_pnl, nat_pnl > 0.0)
 
                     exit_event = format_gamma_flip_exit_alert_event(
                         existing,
@@ -2331,6 +2431,7 @@ class EngineRuntime:
             require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
             require_range_extreme=cfg.require_range_extreme,
             auto_alert_enabled=cfg.auto_alert_enabled,
+            kill_switch_state=self._gamma_flip_ks.get_state(),
         )
         if live_res.readiness != "ACTIONABLE" or live_res.recommendation is None:
             return
@@ -2652,6 +2753,7 @@ def create_app(
             vix_chg_30m_override=vix_chg_30m_override,
             spot_1130_override=spot_1130_override,
             include_alt_width=False,
+            kill_switch_state=rt._last30m_ks.get_state(),
         )
         triggered = rt._last30m_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -2659,6 +2761,30 @@ def create_app(
                 "triggered_alert": triggered,
                 "webhooks_configured": rt.alerts.webhooks_configured,
             }
+        )
+
+    @app.get("/api/last30m/kill-switch", response_model=Last30mKillSwitchState)
+    async def get_last30m_kill_switch() -> Last30mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return rt._last30m_ks.get_state()
+
+    @app.post("/api/last30m/kill-switch/rearm", response_model=Last30mKillSwitchState)
+    async def post_last30m_kill_switch_rearm() -> Last30mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._last30m_ks.rearm)
+
+    @app.post("/api/last30m/kill-switch/stand-down", response_model=Last30mKillSwitchState)
+    async def post_last30m_kill_switch_stand_down() -> Last30mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._last30m_ks.set_manual_override, True, "Manual operator STAND_DOWN")
+
+    @app.post("/api/last30m/kill-switch/rehydrate", response_model=Last30mKillSwitchState)
+    async def post_last30m_kill_switch_rehydrate() -> Last30mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            rt._last30m_ks.rehydrate_from_backtest,
+            rt.settings.resolved_cache_dir,
+            "SPX",
         )
 
     @app.post("/api/last30m/backtest", response_model=Last30mBacktestResponse)
@@ -2722,6 +2848,10 @@ def create_app(
                 else snap.timestamp.astimezone(timezone.utc)
             )
             morn_rng_pct, pos_in_rng = await rt._resolve_session_morning_range(t_upper, snap_utc, snap.spot)
+        ks_state = rt._midday_butterfly_ks.get_state()
+        if ks_state.trades_in_window == 0:
+            await asyncio.to_thread(rt._midday_butterfly_ks.seed_from_backtest, rt.settings.resolved_cache_dir, t_upper)
+            ks_state = rt._midday_butterfly_ks.get_state()
         res = await asyncio.to_thread(
             evaluate_midday_butterfly_live,
             ticker=t_upper,
@@ -2742,6 +2872,7 @@ def create_app(
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
+            kill_switch_state=ks_state,
         )
         triggered = rt._butterfly_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -2750,6 +2881,11 @@ def create_app(
                 "webhooks_configured": rt.alerts.webhooks_configured,
             }
         )
+
+    @app.post("/api/midday-butterfly/kill-switch/rearm", response_model=MiddayButterflyKillSwitchState)
+    async def post_midday_butterfly_kill_switch_rearm() -> MiddayButterflyKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._midday_butterfly_ks.rearm)
 
     @app.post("/api/midday-butterfly/backtest", response_model=MiddayButterflyBacktestResponse)
     async def post_midday_butterfly_backtest(
@@ -2955,6 +3091,10 @@ def create_app(
         ).astimezone(CENTRAL_TZ)
         today_cst = dt_cst.strftime("%Y-%m-%d")
         fired_map = rt._non_me_strangle_tracker.get_triggered_map(today_cst) if preset == "RETAIL_CAP" else {}
+        ks_state = rt._non_me_strangle_ks.get_state(preset)
+        if all(tr.trades_in_window == 0 for tr in ks_state.tranches):
+            await asyncio.to_thread(rt._non_me_strangle_ks.seed_from_backtest, rt.settings.resolved_cache_dir, t_upper)
+            ks_state = rt._non_me_strangle_ks.get_state(preset)
         return await asyncio.to_thread(
             evaluate_non_me_strangle_live,
             snap,
@@ -2965,7 +3105,15 @@ def create_app(
             triggered_by_tranche=fired_map,
             webhooks_configured=rt.alerts.webhooks_configured,
             source="LIVE_FEED",
+            kill_switch_state=ks_state,
         )
+
+    @app.post("/api/non-me-strangle/kill-switch/rearm", response_model=NonMeStrangleKillSwitchState)
+    async def post_non_me_strangle_kill_switch_rearm(
+        req: NonMeStrangleKillSwitchRearmRequest,
+    ) -> NonMeStrangleKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._non_me_strangle_ks.rearm, req.preset, req.tranche)
 
     @app.post("/api/non-me-strangle/backtest", response_model=NonMeStrangleBacktestResponse)
     async def post_non_me_strangle_backtest(req: NonMeStrangleBacktestRequest) -> NonMeStrangleBacktestResponse:
@@ -3177,6 +3325,10 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
+        ks_state = rt._wall_break_ks.get_state()
+        if ks_state.trades_in_window == 0:
+            await asyncio.to_thread(rt._wall_break_ks.seed_from_backtest, rt.settings.resolved_cache_dir, t_upper)
+            ks_state = rt._wall_break_ks.get_state()
         res = await asyncio.to_thread(
             evaluate_wall_break_live,
             ticker=t_upper,
@@ -3195,6 +3347,7 @@ def create_app(
             max_debit_pct=max_debit_pct,
             max_spread_cost=max_spread_cost,
             bar_tracker=rt._wall_break_bar_tracker,
+            kill_switch_state=ks_state,
         )
         triggered = rt._wall_break_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -3203,6 +3356,11 @@ def create_app(
                 "webhooks_configured": rt.alerts.webhooks_configured,
             }
         )
+
+    @app.post("/api/wall-break/kill-switch/rearm", response_model=WallBreakKillSwitchState)
+    async def post_wall_break_kill_switch_rearm() -> WallBreakKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._wall_break_ks.rearm)
 
     @app.post("/api/wall-break/backtest", response_model=WallBreakBacktestResponse)
     async def post_wall_break_backtest(req: WallBreakBacktestRequest) -> WallBreakBacktestResponse:
@@ -3286,6 +3444,10 @@ def create_app(
         t_upper = ticker.strip().upper()
         snap = rt.latest_snapshots.get(t_upper)
         eff_cap = cfg.max_entry_ask if (max_entry_ask is None and use_saved_cap) else max_entry_ask
+        ks_state = rt._gamma_flip_ks.get_state()
+        if ks_state.trades_in_window == 0:
+            await asyncio.to_thread(rt._gamma_flip_ks.seed_from_backtest, rt.settings.resolved_cache_dir, t_upper)
+            ks_state = rt._gamma_flip_ks.get_state()
         res = await asyncio.to_thread(
             evaluate_gamma_flip_live,
             ticker=t_upper,
@@ -3316,6 +3478,7 @@ def create_app(
                 cfg.require_range_extreme if require_range_extreme is None else require_range_extreme
             ),
             auto_alert_enabled=cfg.auto_alert_enabled,
+            kill_switch_state=ks_state,
         )
         triggered = rt._gamma_flip_fired_by_date.get(res.session_date)
         return res.model_copy(
@@ -3325,6 +3488,11 @@ def create_app(
                 "auto_alert_enabled": cfg.auto_alert_enabled,
             }
         )
+
+    @app.post("/api/gamma-flip/kill-switch/rearm", response_model=GammaFlipKillSwitchState)
+    async def post_gamma_flip_kill_switch_rearm() -> GammaFlipKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._gamma_flip_ks.rearm)
 
     @app.post("/api/gamma-flip/backtest", response_model=GammaFlipBacktestResponse)
     async def post_gamma_flip_backtest(req: GammaFlipBacktestRequest) -> GammaFlipBacktestResponse:
@@ -3539,6 +3707,31 @@ def create_app(
             triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
             webhooks_configured=rt.alerts.webhooks_configured,
             now_utc=now_utc,
+            kill_switch_state=rt._post_moc_ks.get_state(),
+        )
+
+    @app.get("/api/last10m/kill-switch", response_model=Last10mKillSwitchState)
+    async def get_last10m_kill_switch() -> Last10mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return rt._post_moc_ks.get_state()
+
+    @app.post("/api/last10m/kill-switch/rearm", response_model=Last10mKillSwitchState)
+    async def post_last10m_kill_switch_rearm() -> Last10mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._post_moc_ks.rearm)
+
+    @app.post("/api/last10m/kill-switch/stand-down", response_model=Last10mKillSwitchState)
+    async def post_last10m_kill_switch_stand_down() -> Last10mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._post_moc_ks.set_manual_override, True, "Manual operator STAND_DOWN")
+
+    @app.post("/api/last10m/kill-switch/rehydrate", response_model=Last10mKillSwitchState)
+    async def post_last10m_kill_switch_rehydrate() -> Last10mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            rt._post_moc_ks.rehydrate_from_backtest,
+            rt.settings.resolved_cache_dir,
+            "SPX",
         )
 
     @app.get("/api/last10m/simulate/dates")
@@ -3627,6 +3820,31 @@ def create_app(
             triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
             webhooks_configured=rt.alerts.webhooks_configured,
             now_utc=now_utc,
+            kill_switch_state=rt._last5m_ks.get_state(),
+        )
+
+    @app.get("/api/last5m/kill-switch", response_model=Last5mKillSwitchState)
+    async def get_last5m_kill_switch() -> Last5mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return rt._last5m_ks.get_state()
+
+    @app.post("/api/last5m/kill-switch/rearm", response_model=Last5mKillSwitchState)
+    async def post_last5m_kill_switch_rearm() -> Last5mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._last5m_ks.rearm)
+
+    @app.post("/api/last5m/kill-switch/stand-down", response_model=Last5mKillSwitchState)
+    async def post_last5m_kill_switch_stand_down() -> Last5mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._last5m_ks.set_manual_override, True, "Manual operator STAND_DOWN")
+
+    @app.post("/api/last5m/kill-switch/rehydrate", response_model=Last5mKillSwitchState)
+    async def post_last5m_kill_switch_rehydrate() -> Last5mKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            rt._last5m_ks.rehydrate_from_backtest,
+            rt.settings.resolved_cache_dir,
+            "SPX",
         )
 
     @app.get("/api/last5m/simulate/dates")
@@ -3792,6 +4010,31 @@ def create_app(
             settings=rt.settings,
             morning_ref_range=morning_ref_range,
             open_vix=open_vix,
+            kill_switch=rt._iron_condor_ks.get_state(),
+        )
+
+    @app.get("/api/iron-condor/kill-switch", response_model=IronCondorKillSwitchState)
+    async def get_iron_condor_kill_switch() -> IronCondorKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return rt._iron_condor_ks.get_state()
+
+    @app.post("/api/iron-condor/kill-switch/rearm", response_model=IronCondorKillSwitchState)
+    async def post_iron_condor_kill_switch_rearm() -> IronCondorKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._iron_condor_ks.set_manual_override, False, None)
+
+    @app.post("/api/iron-condor/kill-switch/stand-down", response_model=IronCondorKillSwitchState)
+    async def post_iron_condor_kill_switch_stand_down() -> IronCondorKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._iron_condor_ks.set_manual_override, True, "Manual operator STAND_DOWN")
+
+    @app.post("/api/iron-condor/kill-switch/rehydrate", response_model=IronCondorKillSwitchState)
+    async def post_iron_condor_kill_switch_rehydrate() -> IronCondorKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(
+            rt._iron_condor_ks.rehydrate_from_backtest,
+            rt.settings.resolved_cache_dir,
+            "SPX",
         )
 
     @app.get("/api/iron-condor/dates")
@@ -3909,6 +4152,7 @@ def create_app(
                     vix_chg_30m_override=l30_vix_chg_30m,
                     spot_1130_override=l30_spot_1130,
                     include_alt_width=False,
+                    kill_switch_state=rt._last30m_ks.get_state(),
                 ),
                 asyncio.to_thread(
                     evaluate_midday_butterfly_live,
@@ -3930,6 +4174,7 @@ def create_app(
                     morning_range_pct=bfly_morn_rng_pct,
                     pos_in_morning_range=bfly_pos_in_rng,
                     include_alt_width=False,
+                    kill_switch_state=rt._midday_butterfly_ks.get_state(),
                 ),
                 asyncio.to_thread(
                     evaluate_wall_break_live,
@@ -3938,6 +4183,7 @@ def create_app(
                     live_ticks_dir=rt.settings.resolved_live_ticks_dir,
                     cache_dir=rt.settings.resolved_cache_dir,
                     bar_tracker=rt._wall_break_bar_tracker,
+                    kill_switch_state=rt._wall_break_ks.get_state(),
                 ),
                 asyncio.to_thread(
                     evaluate_gamma_flip_live,
@@ -3963,6 +4209,7 @@ def create_app(
                     require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
                     require_range_extreme=cfg.require_range_extreme,
                     auto_alert_enabled=cfg.auto_alert_enabled,
+                    kill_switch_state=rt._gamma_flip_ks.get_state(),
                 ),
                 return_exceptions=True,
             )
@@ -4002,6 +4249,7 @@ def create_app(
                 triggered_last5m=rt._last5m_fired_by_date.get(today_cst),
                 webhooks_configured=rt.alerts.webhooks_configured,
                 now_utc=snap_utc,
+                kill_switch_state=rt._last5m_ks.get_state(),
             )
 
         # Derive top-level market telemetry from latest live state / desk evaluation
@@ -4048,6 +4296,7 @@ def create_app(
         nms_live: Optional[NonMeStrangleLiveResponse] = None
         if snap is not None:
             nms_open, nms_pre30 = rt._non_me_strangle_tracker.get_context()
+            nms_ks = rt._non_me_strangle_ks.get_state("RETAIL_CAP")
             try:
                 nms_live = await asyncio.to_thread(
                     evaluate_non_me_strangle_live,
@@ -4059,6 +4308,7 @@ def create_app(
                     triggered_by_tranche=rt._non_me_strangle_tracker.get_triggered_map(today_cst),
                     webhooks_configured=rt.alerts.webhooks_configured,
                     source="LIVE_FEED",
+                    kill_switch_state=nms_ks,
                 )
             except Exception:
                 nms_live = None
@@ -4137,6 +4387,7 @@ def create_app(
             gamma_flip_fired=rt._gamma_flip_fired_by_date.get(today_cst),
             post_moc_live=pm_live,
             post_moc_fired=rt._post_moc_fired_by_date.get(today_cst),
+            post_moc_kill_switch=rt._post_moc_ks.get_state(),
             crowded_flow_live=cf_live,
             crowded_flow_fired=rt._crowded_flow_fired_by_date.get(today_cst),
             last5m_live=l5_live,
@@ -4151,6 +4402,7 @@ def create_app(
             calendar_desk_fired=rt._calendar_desk_fired_by_date.get(today_cst, []),
             vertical_desk_live=vert_live,
             vertical_desk_fired=rt._vertical_desk_fired_by_date.get(today_cst, []),
+            ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )
 

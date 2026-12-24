@@ -29,6 +29,7 @@ export default function SimulatedNonMeStranglePage() {
   const [preset, setPreset] = useState<NonMeStranglePreset>("RETAIL_CAP");
   const [trancheMode, setTrancheMode] = useState<NonMeStrangleTrancheMode>("ALL");
   const [e2Override, setE2Override] = useState<"DEFAULT" | NonMeStrangleE2Structure>("DEFAULT");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState(true);
   const [sim, setSim] = useState<NonMeStrangleSimResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,6 +65,7 @@ export default function SimulatedNonMeStranglePage() {
           preset,
           tranche_mode: trancheMode,
           e2_structure_override: e2Override === "DEFAULT" ? null : e2Override,
+          enforce_kill_switch: enforceKillSwitch,
         }),
       });
       if (!res.ok) {
@@ -78,7 +80,7 @@ export default function SimulatedNonMeStranglePage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, preset, trancheMode, e2Override]);
+  }, [selectedDate, preset, trancheMode, e2Override, enforceKillSwitch]);
 
   useEffect(() => {
     if (playing && sim && sim.frames.length > 0) {
@@ -197,6 +199,15 @@ export default function SimulatedNonMeStranglePage() {
             <option value="STRADDLE_ATM">ATM Straddle</option>
           </select>
         </div>
+        <label className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={enforceKillSwitch}
+            onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+            className="accent-fuchsia-500"
+          />
+          <span>Enforce Rolling 10t Kill Switch</span>
+        </label>
         <button
           onClick={runSim}
           disabled={loading || !selectedDate}
@@ -214,6 +225,26 @@ export default function SimulatedNonMeStranglePage() {
 
       {sim && curFrame && (
         <>
+          {/* Causal Pre-Session Kill Switch Strip */}
+          {sim.kill_switch && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-zinc-200">
+                Pre-Session Causal Kill Switch ({sim.enforce_kill_switch ? "ENFORCED" : "OFF"}):
+              </span>
+              <div className="flex flex-wrap items-center gap-4 font-mono text-zinc-300">
+                {sim.kill_switch.tranches.map((kt) => (
+                  <span key={kt.tranche}>
+                    {kt.tranche === "E1_0900_PW_BREAK" ? "E1" : "E2"}{" "}
+                    <span className={kt.status === "ARMED" ? "text-emerald-400" : "text-rose-400"}>
+                      {kt.status}
+                    </span>{" "}
+                    ({kt.trades_in_window}/10t · {fmtUsd(kt.rolling_nat_pnl)} · {kt.rolling_win_rate_pct.toFixed(0)}%)
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Summary Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">

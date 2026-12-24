@@ -254,15 +254,21 @@ export default function SimulatedCrowdedFlowPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <FastForward className="h-5 w-5 text-sky-400" />
             <h1 className="text-base font-bold uppercase tracking-wider text-white">
               Simulated Crowded-Flow Fade — Minute-by-Minute OPRA Replay
             </h1>
+            <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+              PAPER / INCUBATION ONLY
+            </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
             Replays real OPRA single-leg 15m aggressive delta sweeps, Kyle&apos;s Lambda (λ), and live spread mark-to-market from 11:00 to 15:00 CST across {cachedDates.length} pre-cached 2026 sessions.
           </p>
+          <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-100/90">
+            <strong className="text-amber-200">Paper / Incubation Warning:</strong> Only 76 OPRA micro sessions (46 trades, t = +1.83, 6.3% of 5Y history, zero 2022–2025 bear-market data) with -3.01 negative skew and an OFI 2,000→2,500 cliff. Do not allocate live $3,000 core capital until 150+ sessions confirm t ≥ +2.5.
+          </div>
         </div>
 
         <div className="flex items-center gap-2">

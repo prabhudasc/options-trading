@@ -101,19 +101,19 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
 STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
-    "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST"),
+    "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST ($10k+ Cap)"),
     "LONG_STRANGLE_ME": ("Long Strangles (ME)", "10:30 & 14:45 CST"),
     "MIDDAY_BUTTERFLY": ("Midday Butterfly", "12:00–12:15 CST"),
-    "MIDDAY_DIAGONAL": ("Midday Diagonal", "12:00–12:15 CST"),
-    "BWB_DESK": ("Broken-Wing Fly (BWB)", "09:00 / 12:00 / 13:00 CST"),
+    "MIDDAY_DIAGONAL": ("Midday Diagonal", "12:00–12:15 CST (SF-2b · $10k+)"),
+    "BWB_DESK": ("Broken-Wing Fly (BWB)", "13:00 CST (B3 Only · B1/B2 Shadow)"),
     "NON_ME_STRANGLE": ("Long Strangles (Non-ME)", "09:00 & 14:30 CST"),
-    "CALL_CONDOR_PIN": ("Call Condor Pin", "11:00 / 13:00 / 14:30 CST"),
+    "CALL_CONDOR_PIN": ("Call Condor Pin", "14:30 CST (C1 Only · C2/C3 Shadow)"),
     "CALENDAR_DESK": ("Horizontal Calendar", "09:00 / 11:00 / 13:00 CST"),
     "VERTICAL_DESK": ("Vertical Spread Desk", "09:30 (Bull 200-DMA) / 13:30 CST"),
     "WALL_BREAK": ("Wall-Break Debit", "12:30–14:30 CST"),
-    "CROWDED_FLOW": ("Crowded-Flow Fade", "11:30–14:15 CST"),
+    "CROWDED_FLOW": ("Crowded-Flow Fade (Paper/Incubation)", "11:30–14:15 CST (Incubation)"),
     "LAST_30_MINS": ("Last 30 Mins", "14:30–14:35 CST"),
-    "POST_MOC": ("Last 10 Mins (Post-MOC)", "14:51 CST"),
+    "POST_MOC": ("Last 10 Mins (Post-MOC)", "14:51 CST (Bear Call Only · Bull Put Shadow)"),
     "LAST_5_MINS": ("Last 5 Mins (d-Quote)", "14:56 CST"),
 }
 
@@ -540,7 +540,12 @@ def _run_sync_desk_backtest(
 
     if strategy_id == "MIDDAY_DIAGONAL":
         res = run_midday_diagonal_backtest(
-            MiddayDiagonalBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            MiddayDiagonalBacktestRequest(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                mode="SF_2B_ONLY",
+            ),
             cache_dir=cache_dir,
         )
         for idx, tr in enumerate(res.trades):
@@ -585,7 +590,12 @@ def _run_sync_desk_backtest(
 
     if strategy_id == "BWB_DESK":
         res = run_bwb_backtest(
-            BwbBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            BwbBacktestRequest(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                tranche_mode="B3_ONLY",
+            ),
             cache_dir=cache_dir,
         )
         for idx, tr in enumerate(res.trades):
@@ -662,7 +672,12 @@ def _run_sync_desk_backtest(
 
     if strategy_id == "CALL_CONDOR_PIN":
         res = run_call_condor_backtest(
-            CallCondorBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            CallCondorBacktestRequest(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                tranche_mode="C1_1430_TERM_SPIKE",
+            ),
             cache_dir=cache_dir,
         )
         for idx, tr in enumerate(res.trades):
@@ -885,7 +900,12 @@ def _run_sync_desk_backtest(
 
     if strategy_id == "POST_MOC":
         res = run_last10m_backtest(
-            Last10mBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            Last10mBacktestRequest(
+                ticker=ticker,
+                start_date=start_date,
+                end_date=end_date,
+                side_mode="BEAR_CALL_ONLY",
+            ),
             cache_dir=cache_dir,
         )
         for idx, tr in enumerate(res.trades):

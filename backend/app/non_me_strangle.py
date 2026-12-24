@@ -23,6 +23,7 @@ Two uncorrelated, 100% Options Level 3 defined-risk tranches strictly on Non-Mon
 
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import threading
@@ -50,6 +51,8 @@ from app.models import (
     NonMeStrangleBacktestSummary,
     NonMeStrangleCandidate,
     NonMeStrangleE2Structure,
+    NonMeStrangleKillSwitchState,
+    NonMeStrangleKillSwitchTrancheStatus,
     NonMeStrangleLiveResponse,
     NonMeStranglePreset,
     NonMeStrangleSimFrame,
@@ -83,6 +86,234 @@ E1_BE_FLOOR_MULT = 1.10
 E2_DEFAULT_MAX_TERM_SLOPE = -2.0
 E2_DEFAULT_MIN_PRE30M_RANGE = 8.0
 E2_DEFAULT_MIN_IV_ATM = 13.0
+
+# Exact Calibrated Rolling 10-Trade Edge-Decay Kill Switch
+KS_WINDOW_SIZE = 10
+KS_MIN_TRADES = 4
+KS_E1_MIN_PNL = -1000.0
+KS_E1_MIN_WR = 40.0
+KS_E2_MIN_PNL = 0.0
+KS_E2_MIN_WR = 40.0
+
+_TRANCHE_META: dict[NonMeStrangleTrancheId, tuple[str, float, float]] = {
+    "E1_0900_PW_BREAK": ("E1 · 09:00 Put-Wall Breakdown", KS_E1_MIN_PNL, KS_E1_MIN_WR),
+    "E2_1430_TERM_DISC": ("E2 · 14:30 Term-Discount Close", KS_E2_MIN_PNL, KS_E2_MIN_WR),
+}
+
+
+def _evaluate_ks_tranche(
+    tranche: NonMeStrangleTrancheId,
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+) -> NonMeStrangleKillSwitchTrancheStatus:
+    label, min_pnl, min_wr = _TRANCHE_META[tranche]
+    win_recs = records[-KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("nat_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= KS_MIN_TRADES:
+        if roll_pnl < min_pnl:
+            breaches.append(f"Rolling {n}t PnL ${roll_pnl:+,.0f} < ${min_pnl:+,.0f}")
+        if roll_wr < min_wr:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {min_wr:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return NonMeStrangleKillSwitchTrancheStatus(
+        tranche=tranche,
+        tranche_label=label,
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=KS_WINDOW_SIZE,
+        min_trades_to_trip=KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_nat_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=min_pnl,
+        min_wr_threshold_pct=min_wr,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+    )
+
+
+def _build_ks_state(
+    preset: NonMeStranglePreset,
+    tranche_statuses: list[NonMeStrangleKillSwitchTrancheStatus],
+    updated_at: Optional[str] = None,
+) -> NonMeStrangleKillSwitchState:
+    tripped_cnt = sum(1 for t in tranche_statuses if t.status == "STAND_DOWN")
+    if tripped_cnt == 0:
+        overall: Any = "ARMED"
+    elif tripped_cnt == len(tranche_statuses):
+        overall = "STAND_DOWN"
+    else:
+        overall = "PARTIAL_STAND_DOWN"
+    return NonMeStrangleKillSwitchState(
+        preset=preset,
+        overall_status=overall,
+        window_size=KS_WINDOW_SIZE,
+        min_trades_to_trip=KS_MIN_TRADES,
+        tranches=tranche_statuses,
+        updated_at=updated_at,
+    )
+
+
+class NonMeStrangleKillSwitchManager:
+    """Thread-safe persisted Rolling 10-Trade Edge-Decay Kill Switch (independent per preset)."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._data: dict[str, dict[str, Any]] = {}
+        self._load()
+
+    def _default_preset_bucket(self) -> dict[str, Any]:
+        return {
+            "E1_0900_PW_BREAK": {"records": [], "latched": False, "reason": None, "tripped_at": None},
+            "E2_1430_TERM_DISC": {"records": [], "latched": False, "reason": None, "tripped_at": None},
+            "updated_at": None,
+        }
+
+    def _load(self) -> None:
+        if self._path.exists():
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data = raw
+            except Exception:
+                self._data = {}
+        for p in ("RETAIL_CAP", "APEX"):
+            if p not in self._data or not isinstance(self._data[p], dict):
+                self._data[p] = self._default_preset_bucket()
+            for tid in ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC"):
+                if tid not in self._data[p] or not isinstance(self._data[p][tid], dict):
+                    self._data[p][tid] = {"records": [], "latched": False, "reason": None, "tripped_at": None}
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def seed_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> None:
+        """Seed rolling 10-trade history per preset from historical trades if empty or behind."""
+        for preset in ("RETAIL_CAP", "APEX"):
+            try:
+                res = run_non_me_strangle_backtest(
+                    NonMeStrangleBacktestRequest(
+                        ticker=ticker,
+                        preset=preset,
+                        tranche_mode="ALL",
+                        enforce_kill_switch=False,
+                    ),
+                    cache_dir,
+                )
+            except Exception:
+                continue
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with self._lock:
+                bucket = self._data.setdefault(preset, self._default_preset_bucket())
+                changed = False
+                for tid in ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC"):
+                    tb = bucket.setdefault(tid, {"records": [], "latched": False, "reason": None, "tripped_at": None})
+                    existing_dates = {str(r.get("date")) for r in tb["records"]}
+                    hist_t = [t for t in res.trades if t.tranche == tid]
+                    added = False
+                    for t in hist_t:
+                        if t.date not in existing_dates:
+                            tb["records"].append({"date": t.date, "nat_pnl": round(t.nat_pnl, 2), "win": bool(t.win)})
+                            existing_dates.add(t.date)
+                            added = True
+                    if added:
+                        tb["records"].sort(key=lambda r: str(r.get("date", "")))
+                        tb["records"] = tb["records"][-25:]
+                        st = _evaluate_ks_tranche(tid, tb["records"])
+                        if st.status == "STAND_DOWN" and not tb["latched"]:
+                            tb["latched"] = True
+                            tb["reason"] = st.tripped_reason
+                            tb["tripped_at"] = now_iso
+                        changed = True
+                if changed:
+                    bucket["updated_at"] = now_iso
+                    self._save()
+
+    def get_state(self, preset: NonMeStranglePreset = "RETAIL_CAP") -> NonMeStrangleKillSwitchState:
+        with self._lock:
+            bucket = self._data.get(preset) or self._default_preset_bucket()
+            statuses = [
+                _evaluate_ks_tranche(
+                    tid,
+                    bucket[tid]["records"],
+                    latched_tripped=bool(bucket[tid].get("latched", False)),
+                    latched_reason=bucket[tid].get("reason"),
+                    latched_at=bucket[tid].get("tripped_at"),
+                )
+                for tid in ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC")
+            ]
+            return _build_ks_state(preset, statuses, updated_at=bucket.get("updated_at"))
+
+    def is_tranche_blocked(self, preset: NonMeStranglePreset, tranche: NonMeStrangleTrancheId) -> tuple[bool, Optional[str]]:
+        st = self.get_state(preset)
+        for tr in st.tranches:
+            if tr.tranche == tranche:
+                return (tr.status == "STAND_DOWN", tr.tripped_reason)
+        return (False, None)
+
+    def record_settled_trade(
+        self,
+        preset: NonMeStranglePreset,
+        tranche: NonMeStrangleTrancheId,
+        session_date: str,
+        nat_pnl: float,
+        win: Optional[bool] = None,
+    ) -> NonMeStrangleKillSwitchState:
+        is_w = (nat_pnl > 0.0) if win is None else bool(win)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            bucket = self._data.setdefault(preset, self._default_preset_bucket())
+            tb = bucket.setdefault(tranche, {"records": [], "latched": False, "reason": None, "tripped_at": None})
+            # Replace same-date entry if already recorded, else append
+            recs = [r for r in tb["records"] if str(r.get("date")) != session_date]
+            recs.append({"date": session_date, "nat_pnl": round(float(nat_pnl), 2), "win": is_w})
+            recs.sort(key=lambda r: str(r.get("date", "")))
+            tb["records"] = recs[-25:]
+            st = _evaluate_ks_tranche(tranche, tb["records"])
+            if st.status == "STAND_DOWN":
+                tb["latched"] = True
+                tb["reason"] = st.tripped_reason
+                tb["tripped_at"] = tb.get("tripped_at") or now_iso
+            bucket["updated_at"] = now_iso
+            self._save()
+        return self.get_state(preset)
+
+    def rearm(
+        self,
+        preset: NonMeStranglePreset = "RETAIL_CAP",
+        tranche: str = "ALL",
+    ) -> NonMeStrangleKillSwitchState:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        targets = ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC") if tranche == "ALL" else (tranche,)
+        with self._lock:
+            bucket = self._data.setdefault(preset, self._default_preset_bucket())
+            for tid in targets:
+                if tid in bucket and isinstance(bucket[tid], dict):
+                    bucket[tid]["latched"] = False
+                    bucket[tid]["reason"] = None
+                    bucket[tid]["tripped_at"] = None
+                    # Clear rolling breach window on manual rearm so it starts fresh instead of re-tripping immediately
+                    st = _evaluate_ks_tranche(tid, bucket[tid]["records"])
+                    if st.status == "STAND_DOWN":
+                        bucket[tid]["records"] = []
+            bucket["updated_at"] = now_iso
+            self._save()
+        return self.get_state(preset)
 
 _INDEX_LOCK = threading.Lock()
 _INDEX_MEM_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
@@ -500,6 +731,7 @@ def evaluate_non_me_strangle_live(
     webhooks_configured: bool = False,
     now_utc: Optional[datetime] = None,
     source: Last30mDataSource = "LIVE_FEED",
+    kill_switch_state: Optional[NonMeStrangleKillSwitchState] = None,
 ) -> NonMeStrangleLiveResponse:
     now_dt = now_utc or datetime.now(timezone.utc)
     dt_cst = now_dt.astimezone(CENTRAL_TZ)
@@ -524,11 +756,31 @@ def evaluate_non_me_strangle_live(
     term_slope = round(iv_atm - iv_1dte, 2) if (iv_atm > 0.0 and iv_1dte > 0.0) else 0.0
 
     trig_map = triggered_by_tranche or {}
+    ks_by_tranche: dict[NonMeStrangleTrancheId, NonMeStrangleKillSwitchTrancheStatus] = {
+        t.tranche: t for t in (kill_switch_state.tranches if kill_switch_state else [])
+    }
     tranches: list[NonMeStrangleTrancheReadiness] = []
 
     # --- Tranche 1: E1_0900_PW_BREAK (09:00–09:10 CST) ---
+    e1_ks = ks_by_tranche.get("E1_0900_PW_BREAK")
+    e1_ks_tripped = bool(e1_ks and e1_ks.status == "STAND_DOWN")
     e1_cand, e1_exceeded_cap = _select_e1_candidate(c0, spot, preset, E1_DEFAULT_STEP_CAP)
     e1_gates: list[Last30mGateItem] = [
+        Last30mGateItem(
+            key="kill_switch",
+            label="Rolling 10t Kill Switch",
+            status="FAIL" if e1_ks_tripped else "PASS",
+            value=(
+                f"STAND-DOWN ({e1_ks.tripped_reason})"
+                if (e1_ks_tripped and e1_ks)
+                else (
+                    f"ARMED ({e1_ks.trades_in_window}/10t · ${e1_ks.rolling_nat_pnl:+,.0f} · {e1_ks.rolling_win_rate_pct:.0f}% WR)"
+                    if e1_ks
+                    else "ARMED"
+                )
+            ),
+            detail="Halts E1 if rolling 10t PnL < -$1,000 OR WR < 40% (min 4 trades)",
+        ),
         Last30mGateItem(
             key="non_month_end",
             label="Non-Month-End",
@@ -576,6 +828,10 @@ def evaluate_non_me_strangle_live(
         e1_state: Last30mReadinessState = "ACTIONABLE"
         e1_hl = f"FIRED · {e1_trig.candidate.order_ticket_text}"
         e1_mins = 0
+    elif e1_ks_tripped:
+        e1_state = "STAND_DOWN"
+        e1_hl = f"KILL SWITCH STAND-DOWN: {e1_ks.tripped_reason if e1_ks else 'Rolling 10t breach'}"
+        e1_mins = None
     elif is_me:
         e1_state = "STAND_DOWN"
         e1_hl = "Stand-down: Month-End session (use Month-End Long Strangles desk)"
@@ -613,9 +869,26 @@ def evaluate_non_me_strangle_live(
     )
 
     # --- Tranche 2: E2_1430_TERM_DISC (14:30–14:35 CST) ---
+    e2_ks = ks_by_tranche.get("E2_1430_TERM_DISC")
+    e2_ks_tripped = bool(e2_ks and e2_ks.status == "STAND_DOWN")
     e2_cand = _select_e2_candidate(c0, spot, preset)
     in_e2_eval = cur_secs >= 14 * 3600
     e2_gates: list[Last30mGateItem] = [
+        Last30mGateItem(
+            key="kill_switch",
+            label="Rolling 10t Kill Switch",
+            status="FAIL" if e2_ks_tripped else "PASS",
+            value=(
+                f"STAND-DOWN ({e2_ks.tripped_reason})"
+                if (e2_ks_tripped and e2_ks)
+                else (
+                    f"ARMED ({e2_ks.trades_in_window}/10t · ${e2_ks.rolling_nat_pnl:+,.0f} · {e2_ks.rolling_win_rate_pct:.0f}% WR)"
+                    if e2_ks
+                    else "ARMED"
+                )
+            ),
+            detail="Halts E2 if rolling 10t PnL < $0 OR WR < 40% (min 4 trades)",
+        ),
         Last30mGateItem(
             key="non_me_non_fomc",
             label="Non-ME & Non-FOMC",
@@ -662,6 +935,10 @@ def evaluate_non_me_strangle_live(
         e2_state: Last30mReadinessState = "ACTIONABLE"
         e2_hl = f"FIRED · {e2_trig.candidate.order_ticket_text}"
         e2_mins = 0
+    elif e2_ks_tripped:
+        e2_state = "STAND_DOWN"
+        e2_hl = f"KILL SWITCH STAND-DOWN: {e2_ks.tripped_reason if e2_ks else 'Rolling 10t breach'}"
+        e2_mins = None
     elif is_me or is_fomc:
         e2_state = "STAND_DOWN"
         e2_hl = "Stand-down: Month-End / FOMC session"
@@ -747,6 +1024,7 @@ def evaluate_non_me_strangle_live(
         tranches=tranches,
         triggered_alerts=list(trig_map.values()),
         webhooks_configured=webhooks_configured,
+        kill_switch=kill_switch_state,
     )
 
 
@@ -855,6 +1133,7 @@ class NonMeStrangleLiveAlertTracker:
         cache_dir: Path,
         source: Last30mDataSource = "LIVE_FEED",
         webhooks_configured: bool = False,
+        kill_switch: Optional[NonMeStrangleKillSwitchManager] = None,
     ) -> tuple[NonMeStrangleLiveResponse, list[tuple[NonMeStrangleTrancheId, AlertEvent]]]:
         ts_utc = snapshot.timestamp
         if ts_utc.tzinfo is None:
@@ -882,6 +1161,7 @@ class NonMeStrangleLiveAlertTracker:
             )
             fired_copy = {k: v.model_copy(deep=True) for k, v in self._triggered.items()}
 
+        ks_state = kill_switch.get_state(self._preset) if kill_switch is not None else None
         resp = evaluate_non_me_strangle_live(
             snapshot=snapshot,
             cache_dir=cache_dir,
@@ -892,6 +1172,7 @@ class NonMeStrangleLiveAlertTracker:
             webhooks_configured=webhooks_configured,
             now_utc=ts_utc,
             source=source,
+            kill_switch_state=ks_state,
         )
 
         events: list[tuple[NonMeStrangleTrancheId, AlertEvent]] = []
@@ -957,6 +1238,14 @@ class NonMeStrangleLiveAlertTracker:
                         e1_trig.exit_time_cst = ex_t_cst
                         e1_trig.settled_nat_pnl = pnl_nat
                         e1_trig.settled_cob_pnl = pnl_cob
+                        if kill_switch is not None:
+                            resp.kill_switch = kill_switch.record_settled_trade(
+                                self._preset,
+                                "E1_0900_PW_BREAK",
+                                session_date,
+                                pnl_nat,
+                                pnl_nat > 0.0,
+                            )
                         for tr in resp.tranches:
                             if tr.tranche == "E1_0900_PW_BREAK":
                                 tr.triggered_alert = e1_trig.model_copy(deep=True)
@@ -1324,7 +1613,22 @@ def run_non_me_strangle_backtest(
     }[e2_struct]
 
     trades: list[NonMeStrangleTradeRecord] = []
-    for ds in dates:
+    # Strictly causal shadow rolling 10-trade history per tranche (seeded from all dates < start_d too!)
+    shadow_hist: dict[NonMeStrangleTrancheId, list[dict[str, Any]]] = {
+        "E1_0900_PW_BREAK": [],
+        "E2_1430_TERM_DISC": [],
+    }
+    ks_blocked_trades = 0
+    ks_trips = 0
+    ks_was_tripped: dict[NonMeStrangleTrancheId, bool] = {
+        "E1_0900_PW_BREAK": False,
+        "E2_1430_TERM_DISC": False,
+    }
+
+    for ds in all_dates:
+        if ds > end_d:
+            break
+        in_window = ds >= start_d
         s = idx[ds]
         if s["is_me"]:
             continue
@@ -1347,37 +1651,48 @@ def run_non_me_strangle_backtest(
                         f_adj = fee_delta_ent if td["exit_reason"] == "CASH_SETTLED" else fee_delta_rt
                         nat_p = round(td["nat_pnl"] - f_adj, 2)
                         cob_p = round(td["cob_pnl"] - f_adj, 2)
-                        s_lbl = "20Δ Strangle" if picked_key == "20D" else f"{picked_key[:-1]}Δ Strangle (Stepped)"
-                        trades.append(
-                            NonMeStrangleTradeRecord(
-                                date=ds,
-                                tranche="E1_0900_PW_BREAK",
-                                tranche_label="E1 · 09:00 Put-Wall Breakdown",
-                                preset=req.preset,
-                                structure_label=s_lbl,
-                                entry_time_cst="09:00 CST",
-                                exit_time_cst=td["exit_time_cst"],
-                                exit_reason=td["exit_reason"],
-                                spot_entry=round(e1["spot"], 2),
-                                settle_spot=round(s["settle_spot"], 2),
-                                move_pts=round(s["settle_spot"] - e1["spot"], 2),
-                                vix=round(e1["vix"], 2),
-                                hv5_hv20_ratio=s["hv_ratio"],
-                                put_wall=round(e1["put_wall"], 1),
-                                iv_atm=round(e1["iv_atm"], 2),
-                                term_slope=0.0,
-                                pre30m_range_pts=0.0,
-                                put_strike=td["put_k"],
-                                call_strike=td["call_k"],
-                                debit_nat_usd=td["debit_nat"],
-                                debit_cob_usd=td["debit_cob"],
-                                nat_pnl=nat_p,
-                                cob_pnl=cob_p,
-                                roi_nat_pct=round((nat_p / td["debit_nat"]) * 100.0, 1) if td["debit_nat"] > 0 else 0.0,
-                                mfe_nat_pct=td["mfe_nat_pct"],
-                                win=nat_p > 0.0,
-                            )
-                        )
+                        ks_st_e1 = _evaluate_ks_tranche("E1_0900_PW_BREAK", shadow_hist["E1_0900_PW_BREAK"])
+                        e1_tripped = ks_st_e1.status == "STAND_DOWN"
+                        if in_window:
+                            if e1_tripped and not ks_was_tripped["E1_0900_PW_BREAK"]:
+                                ks_trips += 1
+                            ks_was_tripped["E1_0900_PW_BREAK"] = e1_tripped
+                            if req.enforce_kill_switch and e1_tripped:
+                                ks_blocked_trades += 1
+                            else:
+                                s_lbl = "20Δ Strangle" if picked_key == "20D" else f"{picked_key[:-1]}Δ Strangle (Stepped)"
+                                trades.append(
+                                    NonMeStrangleTradeRecord(
+                                        date=ds,
+                                        tranche="E1_0900_PW_BREAK",
+                                        tranche_label="E1 · 09:00 Put-Wall Breakdown",
+                                        preset=req.preset,
+                                        structure_label=s_lbl,
+                                        entry_time_cst="09:00 CST",
+                                        exit_time_cst=td["exit_time_cst"],
+                                        exit_reason=td["exit_reason"],
+                                        spot_entry=round(e1["spot"], 2),
+                                        settle_spot=round(s["settle_spot"], 2),
+                                        move_pts=round(s["settle_spot"] - e1["spot"], 2),
+                                        vix=round(e1["vix"], 2),
+                                        hv5_hv20_ratio=s["hv_ratio"],
+                                        put_wall=round(e1["put_wall"], 1),
+                                        iv_atm=round(e1["iv_atm"], 2),
+                                        term_slope=0.0,
+                                        pre30m_range_pts=0.0,
+                                        put_strike=td["put_k"],
+                                        call_strike=td["call_k"],
+                                        debit_nat_usd=td["debit_nat"],
+                                        debit_cob_usd=td["debit_cob"],
+                                        nat_pnl=nat_p,
+                                        cob_pnl=cob_p,
+                                        roi_nat_pct=round((nat_p / td["debit_nat"]) * 100.0, 1) if td["debit_nat"] > 0 else 0.0,
+                                        mfe_nat_pct=td["mfe_nat_pct"],
+                                        win=nat_p > 0.0,
+                                    )
+                                )
+                        # Always shadow-track outcome for causal auto-rearm
+                        shadow_hist["E1_0900_PW_BREAK"].append({"date": ds, "nat_pnl": nat_p, "win": nat_p > 0.0})
 
         # --- E2: 14:30 Term-Discount Close ---
         if req.tranche_mode in ("ALL", "E2_1430_TERM_DISC") and s["e2"] is not None and not s["is_fomc"]:
@@ -1393,36 +1708,47 @@ def run_non_me_strangle_backtest(
                 td = e2["structs"][e2_struct]
                 nat_p = round(td["nat_pnl"] - fee_delta_ent, 2)
                 cob_p = round(td["cob_pnl"] - fee_delta_ent, 2)
-                trades.append(
-                    NonMeStrangleTradeRecord(
-                        date=ds,
-                        tranche="E2_1430_TERM_DISC",
-                        tranche_label="E2 · 14:30 Term-Discount Close",
-                        preset=req.preset,
-                        structure_label=e2_struct_lbl,
-                        entry_time_cst="14:30 CST",
-                        exit_time_cst="15:00 CST",
-                        exit_reason="CASH_SETTLED",
-                        spot_entry=round(e2["spot"], 2),
-                        settle_spot=round(s["settle_spot"], 2),
-                        move_pts=round(s["settle_spot"] - e2["spot"], 2),
-                        vix=round(e2["vix"], 2),
-                        hv5_hv20_ratio=s["hv_ratio"],
-                        put_wall=round(e2["put_wall"], 1),
-                        iv_atm=round(e2["iv_atm"], 2),
-                        term_slope=round(e2["term_slope"], 2),
-                        pre30m_range_pts=round(e2["pre30m_range_pts"], 2),
-                        put_strike=td["put_k"],
-                        call_strike=td["call_k"],
-                        debit_nat_usd=td["debit_nat"],
-                        debit_cob_usd=td["debit_cob"],
-                        nat_pnl=nat_p,
-                        cob_pnl=cob_p,
-                        roi_nat_pct=round((nat_p / td["debit_nat"]) * 100.0, 1) if td["debit_nat"] > 0 else 0.0,
-                        mfe_nat_pct=td["mfe_nat_pct"],
-                        win=nat_p > 0.0,
-                    )
-                )
+                ks_st_e2 = _evaluate_ks_tranche("E2_1430_TERM_DISC", shadow_hist["E2_1430_TERM_DISC"])
+                e2_tripped = ks_st_e2.status == "STAND_DOWN"
+                if in_window:
+                    if e2_tripped and not ks_was_tripped["E2_1430_TERM_DISC"]:
+                        ks_trips += 1
+                    ks_was_tripped["E2_1430_TERM_DISC"] = e2_tripped
+                    if req.enforce_kill_switch and e2_tripped:
+                        ks_blocked_trades += 1
+                    else:
+                        trades.append(
+                            NonMeStrangleTradeRecord(
+                                date=ds,
+                                tranche="E2_1430_TERM_DISC",
+                                tranche_label="E2 · 14:30 Term-Discount Close",
+                                preset=req.preset,
+                                structure_label=e2_struct_lbl,
+                                entry_time_cst="14:30 CST",
+                                exit_time_cst="15:00 CST",
+                                exit_reason="CASH_SETTLED",
+                                spot_entry=round(e2["spot"], 2),
+                                settle_spot=round(s["settle_spot"], 2),
+                                move_pts=round(s["settle_spot"] - e2["spot"], 2),
+                                vix=round(e2["vix"], 2),
+                                hv5_hv20_ratio=s["hv_ratio"],
+                                put_wall=round(e2["put_wall"], 1),
+                                iv_atm=round(e2["iv_atm"], 2),
+                                term_slope=round(e2["term_slope"], 2),
+                                pre30m_range_pts=round(e2["pre30m_range_pts"], 2),
+                                put_strike=td["put_k"],
+                                call_strike=td["call_k"],
+                                debit_nat_usd=td["debit_nat"],
+                                debit_cob_usd=td["debit_cob"],
+                                nat_pnl=nat_p,
+                                cob_pnl=cob_p,
+                                roi_nat_pct=round((nat_p / td["debit_nat"]) * 100.0, 1) if td["debit_nat"] > 0 else 0.0,
+                                mfe_nat_pct=td["mfe_nat_pct"],
+                                win=nat_p > 0.0,
+                            )
+                        )
+                # Always shadow-track outcome for causal auto-rearm
+                shadow_hist["E2_1430_TERM_DISC"].append({"date": ds, "nat_pnl": nat_p, "win": nat_p > 0.0})
 
     nat_pnls = [t.nat_pnl for t in trades]
     cob_pnls = [t.cob_pnl for t in trades]
@@ -1518,6 +1844,16 @@ def run_non_me_strangle_backtest(
         e1_win_rate_pct=round((sum(1 for x in e1_list if x.win) / len(e1_list)) * 100.0, 1) if e1_list else 0.0,
         e2_nat_pnl=round(sum(x.nat_pnl for x in e2_list), 2),
         e2_win_rate_pct=round((sum(1 for x in e2_list if x.win) / len(e2_list)) * 100.0, 1) if e2_list else 0.0,
+        kill_switch_blocked_trades=ks_blocked_trades,
+        kill_switch_trips=ks_trips,
+    )
+
+    final_ks = _build_ks_state(
+        req.preset,
+        [
+            _evaluate_ks_tranche("E1_0900_PW_BREAK", shadow_hist["E1_0900_PW_BREAK"]),
+            _evaluate_ks_tranche("E2_1430_TERM_DISC", shadow_hist["E2_1430_TERM_DISC"]),
+        ],
     )
 
     return NonMeStrangleBacktestResponse(
@@ -1528,6 +1864,8 @@ def run_non_me_strangle_backtest(
         tranche_mode=req.tranche_mode,
         available_start_date=avail_start,
         available_end_date=avail_end,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         yearly_pnl=yearly_pnl,
         monthly_pnl=monthly_pnl,
@@ -1564,6 +1902,34 @@ def run_non_me_strangle_simulation(
     idx_map = load_or_build_non_me_strangle_index(cache_dir, t_up)
     is_me = bool(idx_map[req.date]["is_me"]) if req.date in idx_map else _is_month_end_date(req.date)
     is_fomc = _is_fomc_date(req.date)
+
+    # Strictly causal pre-session rolling 10-trade kill switch state (strictly < req.date)
+    prior_dates = [d for d in avail_dates if d < req.date]
+    if prior_dates:
+        prior_bt = run_non_me_strangle_backtest(
+            NonMeStrangleBacktestRequest(
+                ticker=t_up,
+                start_date=prior_dates[0],
+                end_date=prior_dates[-1],
+                preset=req.preset,
+                tranche_mode="ALL",
+                e2_structure_override=req.e2_structure_override,
+                enforce_kill_switch=False,
+            ),
+            cache_dir,
+        )
+        sim_ks = prior_bt.kill_switch
+    else:
+        sim_ks = _build_ks_state(
+            req.preset,
+            [
+                _evaluate_ks_tranche("E1_0900_PW_BREAK", []),
+                _evaluate_ks_tranche("E2_1430_TERM_DISC", []),
+            ],
+        )
+    ks_map = {t.tranche: t for t in (sim_ks.tranches if sim_ks else [])}
+    e1_ks_blocked = bool(req.enforce_kill_switch and ks_map.get("E1_0900_PW_BREAK") and ks_map["E1_0900_PW_BREAK"].status == "STAND_DOWN")
+    e2_ks_blocked = bool(req.enforce_kill_switch and ks_map.get("E2_1430_TERM_DISC") and ks_map["E2_1430_TERM_DISC"].status == "STAND_DOWN")
 
     c0_df = c_df.filter(pl.col("expiration") == exp0)
     cols = ["bar_epoch", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv", "open_interest"]
@@ -1627,18 +1993,22 @@ def run_non_me_strangle_simulation(
             and hv_ratio > E1_DEFAULT_HV_RATIO
             and spot < wm["put_wall"]
         ):
-            cand, exceeded = _select_e1_candidate(c_now, spot, req.preset, E1_DEFAULT_STEP_CAP)
-            if cand is not None and not (req.preset == "RETAIL_CAP" and exceeded):
-                open_pos["E1_0900_PW_BREAK"] = {
-                    "cand": cand,
-                    "status": "OPEN",
-                    "be_armed": False,
-                    "exit_time": None,
-                    "exit_reason": None,
-                    "settled_nat": None,
-                    "settled_cob": None,
-                }
-                note = f"OPEN {cand.tranche_label}: {cand.order_ticket_text}"
+            if e1_ks_blocked:
+                rsn = ks_map["E1_0900_PW_BREAK"].tripped_reason or "Rolling 10t breach"
+                note = f"KILL SWITCH STAND-DOWN · E1 blocked ({rsn})"
+            else:
+                cand, exceeded = _select_e1_candidate(c_now, spot, req.preset, E1_DEFAULT_STEP_CAP)
+                if cand is not None and not (req.preset == "RETAIL_CAP" and exceeded):
+                    open_pos["E1_0900_PW_BREAK"] = {
+                        "cand": cand,
+                        "status": "OPEN",
+                        "be_armed": False,
+                        "exit_time": None,
+                        "exit_reason": None,
+                        "settled_nat": None,
+                        "settled_cob": None,
+                    }
+                    note = f"OPEN {cand.tranche_label}: {cand.order_ticket_text}"
 
         # Check E2 entry at 14:30 CST
         if (
@@ -1653,18 +2023,22 @@ def run_non_me_strangle_simulation(
             and pre30_rng >= E2_DEFAULT_MIN_PRE30M_RANGE
             and wm["iv_atm"] >= E2_DEFAULT_MIN_IV_ATM
         ):
-            cand = _select_e2_candidate(c_now, spot, req.preset, req.e2_structure_override)
-            if cand is not None:
-                open_pos["E2_1430_TERM_DISC"] = {
-                    "cand": cand,
-                    "status": "OPEN",
-                    "be_armed": False,
-                    "exit_time": None,
-                    "exit_reason": None,
-                    "settled_nat": None,
-                    "settled_cob": None,
-                }
-                note = f"OPEN {cand.tranche_label}: {cand.order_ticket_text}"
+            if e2_ks_blocked:
+                rsn = ks_map["E2_1430_TERM_DISC"].tripped_reason or "Rolling 10t breach"
+                note = f"KILL SWITCH STAND-DOWN · E2 blocked ({rsn})"
+            else:
+                cand = _select_e2_candidate(c_now, spot, req.preset, req.e2_structure_override)
+                if cand is not None:
+                    open_pos["E2_1430_TERM_DISC"] = {
+                        "cand": cand,
+                        "status": "OPEN",
+                        "be_armed": False,
+                        "exit_time": None,
+                        "exit_reason": None,
+                        "settled_nat": None,
+                        "settled_cob": None,
+                    }
+                    note = f"OPEN {cand.tranche_label}: {cand.order_ticket_text}"
 
         # Mark-to-market & exit checks
         is_last = i_b == len(b_df) - 1
@@ -1770,6 +2144,8 @@ def run_non_me_strangle_simulation(
         settle_spot=round(settle_spot, 2),
         total_settled_nat_pnl=tot_nat,
         total_settled_cob_pnl=tot_cob,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=sim_ks,
         final_positions=final_pos,
         frames=frames,
     )

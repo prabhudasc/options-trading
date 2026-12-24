@@ -96,7 +96,23 @@ export default function LiveMiddayButterflyPage() {
 
   const [liveData, setLiveData] = useState<MiddayButterflyLiveResponse | null>(null);
   const [liveLoading, setLiveLoading] = useState<boolean>(true);
+  const [rearming, setRearming] = useState<boolean>(false);
   const [liveError, setLiveError] = useState<string | null>(null);
+
+  const handleRearm = useCallback(async () => {
+    setRearming(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/midday-butterfly/kill-switch/rearm`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const ks = await res.json();
+        setLiveData((prev) => (prev ? { ...prev, kill_switch: ks } : prev));
+      }
+    } finally {
+      setRearming(false);
+    }
+  }, []);
   const [copiedTicket, setCopiedTicket] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const chimedSessionRef = useRef<string | null>(null);
@@ -283,6 +299,71 @@ export default function LiveMiddayButterflyPage() {
           </span>
         </div>
       </section>
+
+      {/* Rolling 10-Trade Edge-Decay Kill Switch */}
+      {liveData?.kill_switch && (
+        <section
+          aria-label="Midday Butterfly Rolling 10-Trade Kill Switch"
+          className={`rounded-lg border p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+            liveData.kill_switch.status === "STAND_DOWN"
+              ? "border-rose-500/50 bg-rose-500/10"
+              : "border-slate-800/90 bg-[#0b111b]"
+          }`}
+        >
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 ${
+                  liveData.kill_switch.status === "ARMED" ? "text-emerald-400" : "text-rose-400"
+                }`}
+              />
+              <span className="text-xs font-bold tracking-wider uppercase text-slate-100">
+                Edge-Decay Kill Switch · Rolling {liveData.kill_switch.window_size}-Trade Window
+              </span>
+              <span
+                className={`rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase ${
+                  liveData.kill_switch.status === "ARMED"
+                    ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    : "border-rose-500/40 bg-rose-500/20 text-rose-300"
+                }`}
+              >
+                {liveData.kill_switch.status.replace(/_/g, " ")}
+              </span>
+            </div>
+            <div className="font-mono-num text-xs text-slate-300">
+              Window: {liveData.kill_switch.trades_in_window}/{liveData.kill_switch.window_size}t · Rolling PnL{" "}
+              <strong
+                className={
+                  liveData.kill_switch.rolling_limit_pnl >= 0 ? "text-emerald-400" : "text-rose-400"
+                }
+              >
+                {liveData.kill_switch.rolling_limit_pnl >= 0 ? "+" : "-"}$
+                {Math.abs(liveData.kill_switch.rolling_limit_pnl).toLocaleString(undefined, {
+                  maximumFractionDigits: 0,
+                })}
+              </strong>{" "}
+              · WR <strong>{liveData.kill_switch.rolling_win_rate_pct.toFixed(0)}%</strong>
+              <span className="ml-2 text-[11px] text-slate-500">
+                (Halts if PnL &lt; -$1,800 OR WR &lt; 40%, min {liveData.kill_switch.min_trades_to_trip}t)
+              </span>
+              {liveData.kill_switch.tripped_reason && (
+                <span className="ml-2 text-rose-300">· {liveData.kill_switch.tripped_reason}</span>
+              )}
+            </div>
+          </div>
+
+          {liveData.kill_switch.status === "STAND_DOWN" && (
+            <button
+              type="button"
+              onClick={() => void handleRearm()}
+              disabled={rearming}
+              className="rounded-md border border-rose-500/45 bg-rose-500/20 hover:bg-rose-500/30 px-3 py-1.5 text-xs font-bold text-rose-200 disabled:opacity-50"
+            >
+              {rearming ? "Re-Arming..." : "Re-Arm Kill Switch"}
+            </button>
+          )}
+        </section>
+      )}
 
       {/* Today's Fired 20-Wide Midday Butterfly Automatic Alert Card */}
       {liveData?.triggered_alert && (

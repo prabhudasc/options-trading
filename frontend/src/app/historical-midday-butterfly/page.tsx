@@ -44,6 +44,7 @@ export default function HistoricalMiddayButterflyPage() {
   const [rangePreset, setRangePreset] = useState<RangePreset>("ALL");
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
   const [btData, setBtData] = useState<MiddayButterflyBacktestResponse | null>(null);
   const [btLoading, setBtLoading] = useState<boolean>(true);
   const [btError, setBtError] = useState<string | null>(null);
@@ -82,6 +83,7 @@ export default function HistoricalMiddayButterflyPage() {
             require_inside_0dte_walls: activeConfig.requireInside0dteWalls,
             skip_steep_wing_smile: activeConfig.skipSteepWingSmile,
             skip_low_vix_hod_creep: activeConfig.skipLowVixHodCreep,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) {
@@ -105,7 +107,7 @@ export default function HistoricalMiddayButterflyPage() {
         }
       }
     },
-    [startDate, endDate, activeConfig]
+    [startDate, endDate, activeConfig, enforceKillSwitch]
   );
 
   useEffect(() => {
@@ -114,7 +116,7 @@ export default function HistoricalMiddayButterflyPage() {
       abortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeConfig]);
+  }, [activeConfig, enforceKillSwitch]);
 
   const handleSelectRangePreset = (preset: RangePreset) => {
     setRangePreset(preset);
@@ -303,6 +305,15 @@ export default function HistoricalMiddayButterflyPage() {
               }}
               className="rounded border border-slate-800 bg-[#070b11] px-2 py-1 font-mono-num text-xs text-slate-200"
             />
+            <label className="inline-flex items-center gap-1.5 rounded border border-slate-800 bg-[#070b11] px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enforceKillSwitch}
+                onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+                className="accent-emerald-500"
+              />
+              <span>Rolling 10t Kill Switch</span>
+            </label>
             <button
               type="button"
               onClick={() => void runBacktest()}
@@ -314,6 +325,30 @@ export default function HistoricalMiddayButterflyPage() {
             </button>
           </div>
         </div>
+
+        {btData?.kill_switch && (
+          <div className="rounded border border-slate-800 bg-[#070b11] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 font-mono-num text-slate-300">
+              <span className="font-semibold text-slate-200">
+                Rolling 10t Kill Switch ({btData.enforce_kill_switch ? "ENFORCED" : "OFF · SHADOW"}):
+              </span>
+              <span
+                className={
+                  btData.kill_switch.status === "ARMED" ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"
+                }
+              >
+                {btData.kill_switch.status}
+              </span>
+              <span>
+                ({btData.kill_switch.trades_in_window}/10t · {fmtUsd(btData.kill_switch.rolling_limit_pnl)} ·{" "}
+                {btData.kill_switch.rolling_win_rate_pct.toFixed(0)}% WR)
+              </span>
+            </div>
+            <span className="font-mono-num text-slate-400">
+              Trips: {btData.summary.kill_switch_trips ?? 0} · Blocked: {btData.summary.kill_switch_blocked_trades ?? 0}t
+            </span>
+          </div>
+        )}
 
         {btError && (
           <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">

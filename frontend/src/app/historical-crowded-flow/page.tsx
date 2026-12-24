@@ -363,16 +363,22 @@ export default function HistoricalCrowdedFlowPage() {
     <div className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <LineChart className="h-5 w-5 text-amber-400" />
             <h1 className="text-base font-bold uppercase tracking-wider text-white">
               Historical Crowded-Flow Fade — OPRA Microstructure Backtest
             </h1>
+            <span className="rounded-full border border-amber-500/45 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-200">
+              PAPER / INCUBATION ONLY
+            </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
             Audits 10-Wide OTM Credit Spreads fading extreme 15m single-leg aggressive sweeps across{" "}
             <strong className="text-slate-200">{data?.cached_days_count ?? "—"}</strong> cached OPRA tick sessions (with live FADE vs. Placebo FOLLOW verification).
           </p>
+          <div className="mt-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-2 text-xs text-amber-100/90">
+            <strong className="text-amber-200">Paper / Incubation Warning:</strong> Only 76 OPRA sessions (46 trades, t = +1.83, 6.3% of 5Y history, zero 2022–2025 data) with -3.01 negative skew and an OFI 2,000→2,500 cliff. Promotion gate: 150+ sessions across multi-year regimes with t ≥ +2.5.
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

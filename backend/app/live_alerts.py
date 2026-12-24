@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TYPE_CHECKING
 from zoneinfo import ZoneInfo
+
+if TYPE_CHECKING:
+    from app.iron_condor import IronCondorKillSwitchManager
 
 import polars as pl
 from fastapi import WebSocket
@@ -155,6 +158,7 @@ class LiveAlertEngine:
         candle_store: CandleStore,
         alert_dispatcher: Optional[AlertDispatcher] = None,
         on_demand_feed_factory: Optional[Callable[[], ThetaDataFeed]] = None,
+        ic_kill_switch: Optional["IronCondorKillSwitchManager"] = None,
     ) -> None:
         self._settings = settings
         self._db = db
@@ -162,6 +166,7 @@ class LiveAlertEngine:
         self._candle_store = candle_store
         self._alerts = alert_dispatcher
         self._on_demand_feed_factory = on_demand_feed_factory
+        self._ic_kill_switch = ic_kill_switch
 
         self.ws_hub = LiveAlertWebSocketHub()
 
@@ -558,7 +563,15 @@ class LiveAlertEngine:
         self._open_alerts.pop(alert.id, None)
         self._open_meta.pop(alert.id, None)
 
-        if alert.strategy != "IRON_CONDOR":
+        if alert.strategy == "IRON_CONDOR":
+            if self._ic_kill_switch is not None:
+                self._ic_kill_switch.record_settled_trade(
+                    trade_date=alert.trade_date,
+                    tranche=self._infer_ic_tranche(alert),
+                    natural_pnl=pnl_contract,
+                    is_win=(pnl_contract > 0.0),
+                )
+        else:
             cd_mins = (
                 self._settings.long_otm_cooldown_tp_minutes
                 if pnl >= 0.0
@@ -944,7 +957,12 @@ class LiveAlertEngine:
                 or (self._settings.ic_skip_thursday and is_thursday_date(trade_date_cst))
                 or (self._settings.ic_skip_month_end and is_month_end_trading_date(trade_date_cst))
             )
-            if (in_morning or in_afternoon) and not calendar_blocked:
+            ks_blocked = (
+                self._ic_kill_switch.is_blocked()[0]
+                if self._ic_kill_switch is not None
+                else False
+            )
+            if (in_morning or in_afternoon) and not calendar_blocked and not ks_blocked:
                 windows = blackout_windows if blackout_windows is not None else await self._blackouts.get_windows()
                 time_cb = check_time_blackout_breakers(
                     timestamp_utc=snap_utc,

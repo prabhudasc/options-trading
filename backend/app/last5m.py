@@ -15,6 +15,7 @@ Strictly Polars + Python stdlib (zero pandas).
 
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import threading
@@ -35,6 +36,7 @@ from app.models import (
     Last5mBacktestResponse,
     Last5mBacktestSummary,
     Last5mDquoteType,
+    Last5mKillSwitchState,
     Last5mLiveResponse,
     Last5mSignal,
     Last5mSimFrame,
@@ -83,6 +85,208 @@ LAST5M_MOC_CLASSIFY_PTS = 2.5
 LAST5M_INDEX_DIRNAME = ".last5m_index_v2"
 _L5_CACHE_LOCK = threading.Lock()
 _L5_DAY_INDEX_MEM: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
+
+# Tight Rolling 10-Trade Edge-Decay Kill Switch (< -$500 Natural OR < 70% WR, min 4 trades)
+LAST5M_KS_WINDOW_SIZE = 10
+LAST5M_KS_MIN_TRADES = 4
+LAST5M_KS_MIN_PNL = -500.0
+LAST5M_KS_MIN_WR = 70.0
+
+
+def _evaluate_last5m_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> Last5mKillSwitchState:
+    win_recs = records[-LAST5M_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("natural_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= LAST5M_KS_MIN_TRADES:
+        if roll_pnl < LAST5M_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t Nat PnL ${roll_pnl:+,.0f} < -${abs(LAST5M_KS_MIN_PNL):,.0f}")
+        if roll_wr < LAST5M_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {LAST5M_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return Last5mKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=LAST5M_KS_WINDOW_SIZE,
+        min_trades_to_trip=LAST5M_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_natural_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=LAST5M_KS_MIN_PNL,
+        min_wr_threshold_pct=LAST5M_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class Last5mKillSwitchManager:
+    """Thread-safe, JSON-persisted Rolling 10-Trade Edge-Decay Kill Switch for Last 5 Mins d-Quote."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched_tripped: bool = False
+        self._latched_reason: Optional[str] = None
+        self._latched_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                recs = raw.get("records")
+                if isinstance(recs, list):
+                    self._records = recs[-LAST5M_KS_WINDOW_SIZE:]
+                self._latched_tripped = bool(raw.get("latched_tripped", False))
+                self._latched_reason = raw.get("latched_reason")
+                self._latched_at = raw.get("latched_at")
+                self._updated_at = raw.get("updated_at")
+        except Exception:
+            pass
+
+    def _save_locked(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records[-LAST5M_KS_WINDOW_SIZE:],
+                "latched_tripped": self._latched_tripped,
+                "latched_reason": self._latched_reason,
+                "latched_at": self._latched_at,
+                "updated_at": self._updated_at,
+            }
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except Exception:
+            pass
+
+    def get_state(self) -> Last5mKillSwitchState:
+        with self._lock:
+            return _evaluate_last5m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN"), st.tripped_reason
+
+    def record_settled_trade(
+        self,
+        *,
+        trade_date: str,
+        natural_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> Last5mKillSwitchState:
+        with self._lock:
+            self._records = [r for r in self._records if r.get("date") != trade_date]
+            self._records.append(
+                {
+                    "date": trade_date,
+                    "natural_pnl": round(float(natural_pnl), 2),
+                    "is_win": bool(natural_pnl > 0.0) if is_win is None else bool(is_win),
+                }
+            )
+            self._records = self._records[-LAST5M_KS_WINDOW_SIZE:]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_last5m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+            if st.status == "STAND_DOWN" and not self._latched_tripped:
+                self._latched_tripped = True
+                self._latched_reason = st.tripped_reason
+                self._latched_at = now_iso
+            self._save_locked()
+            return _evaluate_last5m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def rehydrate_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> Last5mKillSwitchState:
+        try:
+            bt = run_last5m_backtest(
+                Last5mBacktestRequest(ticker=ticker, enforce_kill_switch=False),
+                cache_dir=cache_dir,
+            )
+        except Exception:
+            return self.get_state()
+        chrono = list(reversed(bt.trades))[-LAST5M_KS_WINDOW_SIZE:]
+        with self._lock:
+            self._records = [
+                {
+                    "date": t.date,
+                    "natural_pnl": round(float(t.natural_pnl), 2),
+                    "is_win": bool(t.natural_pnl > 0.0),
+                }
+                for t in chrono
+            ]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_last5m_kill_switch(self._records, latched_tripped=False, updated_at=now_iso)
+            self._latched_tripped = st.status == "STAND_DOWN"
+            self._latched_reason = st.tripped_reason
+            self._latched_at = now_iso if self._latched_tripped else None
+            self._save_locked()
+            return _evaluate_last5m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def rearm(self) -> Last5mKillSwitchState:
+        with self._lock:
+            self._latched_tripped = False
+            self._latched_reason = None
+            self._latched_at = None
+            self._updated_at = datetime.now(timezone.utc).isoformat()
+            self._save_locked()
+            return _evaluate_last5m_kill_switch(self._records, updated_at=self._updated_at)
+
+    def set_manual_override(self, stand_down: bool, reason: Optional[str] = None) -> Last5mKillSwitchState:
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._latched_tripped = bool(stand_down)
+            self._latched_reason = (reason or "Manual operator STAND_DOWN") if stand_down else None
+            self._latched_at = now_iso if stand_down else None
+            self._updated_at = now_iso
+            self._save_locked()
+            return _evaluate_last5m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
 
 
 def classify_dquote_type(moc_pre_pts: Optional[float], bar55_pts: float) -> Last5mDquoteType:
@@ -656,6 +860,7 @@ def evaluate_last5m_live(
     triggered_last5m: Optional[Last5mTriggeredAlert] = None,
     webhooks_configured: bool = False,
     now_utc: Optional[datetime] = None,
+    kill_switch_state: Optional[Last5mKillSwitchState] = None,
 ) -> Last5mLiveResponse:
     """Dedicated Live Last 5 Mins (14:56 CST d-Quote Follow · Option A +10pt TC Guard) evaluation."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -895,8 +1100,37 @@ def evaluate_last5m_live(
     )
     gates = [g_clock, g_anchor, g_bar55, g_credit, g_type, g_tc]
 
-    if sig.status in ("SIGNAL_FIRED", "SETTLED"):
-        readiness: Last30mReadinessState = "ACTIONABLE"
+    ks_tripped = kill_switch_state is not None and kill_switch_state.status == "STAND_DOWN"
+    if kill_switch_state is not None:
+        ks_ok = not ks_tripped
+        gates.insert(
+            0,
+            Last30mGateItem(
+                key="kill_switch",
+                label="Edge-Decay Kill Switch (10t)",
+                status="PASS" if ks_ok else "FAIL",
+                value=kill_switch_state.status,
+                detail=(
+                    f"Rolling {kill_switch_state.trades_in_window}/{kill_switch_state.window_size}t Nat "
+                    f"${kill_switch_state.rolling_natural_pnl:+,.0f} · {kill_switch_state.rolling_win_rate_pct:.0f}% WR"
+                    if ks_ok
+                    else (kill_switch_state.tripped_reason or "Edge-Decay Kill Switch STAND_DOWN")
+                ),
+            ),
+        )
+
+    headline = sig.headline
+    subheadline = sig.detail
+    if ks_tripped:
+        readiness: Last30mReadinessState = "STAND_DOWN"
+        headline = "STAND DOWN — Edge-Decay Kill Switch Tripped"
+        subheadline = (
+            kill_switch_state.tripped_reason
+            if (kill_switch_state and kill_switch_state.tripped_reason)
+            else "Rolling 10-trade Natural PnL < -$500 or WR < 70%."
+        )
+    elif sig.status in ("SIGNAL_FIRED", "SETTLED"):
+        readiness = "ACTIONABLE"
     elif sig.status in ("WAITING_1455", "WATCHING_DQUOTE"):
         readiness = "READY_BEFORE_WINDOW"
     elif sig.status == "NO_DATA":
@@ -913,8 +1147,8 @@ def evaluate_last5m_live(
         session_date=s_date,
         source=source,
         readiness=readiness,
-        headline=sig.headline,
-        subheadline=sig.detail,
+        headline=headline,
+        subheadline=subheadline,
         minutes_to_trigger=mins_to_trig if cur_mins < LAST5M_TRIGGER_MINS else 0,
         spot=spot,
         vix=vix,
@@ -933,6 +1167,7 @@ def evaluate_last5m_live(
         net_gex=eff_net_gex,
         triple_conflict=eff_tc,
         triple_conflict_mode=triple_conflict_mode,
+        kill_switch=kill_switch_state,
         gates=gates,
         signal=sig,
         triggered_alert=triggered_last5m if (triggered_last5m and triggered_last5m.session_date == s_date) else None,
@@ -1553,9 +1788,17 @@ def run_last5m_backtest(
 
     cum_lim = cum_nat = peak_eq = max_dd = 0.0
     cur_consec = max_consec = 0
+    ks_records: list[dict[str, Any]] = []
+    ks_latched = False
+    ks_reason: Optional[str] = None
+    ks_at: Optional[str] = None
+    ks_skipped = 0
 
     for d in target:
         ds = d["date"]
+        if req.enforce_kill_switch and ks_latched:
+            ks_skipped += 1
+            continue
         is_me = bool(d["is_month_end"])
         vix_v = float(d["vix"])
         vix1d_v = float(d["vix1d"])
@@ -1691,6 +1934,20 @@ def run_last5m_backtest(
                 is_win=is_win,
             )
         )
+        ks_records.append(
+            {
+                "date": ds,
+                "natural_pnl": nat_p,
+                "is_win": nat_p > 0.0,
+            }
+        )
+        ks_records = ks_records[-LAST5M_KS_WINDOW_SIZE:]
+        if req.enforce_kill_switch and not ks_latched:
+            ks_eval = _evaluate_last5m_kill_switch(ks_records)
+            if ks_eval.status == "STAND_DOWN":
+                ks_latched = True
+                ks_reason = ks_eval.tripped_reason
+                ks_at = ds
 
     n = len(trades)
     wins = sum(1 for t in trades if t.is_win)
@@ -1740,11 +1997,19 @@ def run_last5m_backtest(
         green_months=sum(1 for m in monthly if m.limit_pnl > 0),
         total_months=len(monthly),
         max_consecutive_losses=max_consec,
+        kill_switch_skipped=ks_skipped,
         bull_put=_side_stats([t for t in trades if t.direction == "BULL_PUT_SPREAD"]),
         bear_call=_side_stats([t for t in trades if t.direction == "BEAR_CALL_SPREAD"]),
         accel=_side_stats([t for t in trades if t.dquote_type == "ACCEL"]),
         reversal=_side_stats([t for t in trades if t.dquote_type == "REVERSAL"]),
         fresh=_side_stats([t for t in trades if t.dquote_type == "FRESH"]),
+    )
+
+    final_ks = _evaluate_last5m_kill_switch(
+        ks_records,
+        latched_tripped=ks_latched if req.enforce_kill_switch else False,
+        latched_reason=ks_reason if req.enforce_kill_switch else None,
+        latched_at=ks_at if req.enforce_kill_switch else None,
     )
 
     return Last5mBacktestResponse(
@@ -1762,6 +2027,8 @@ def run_last5m_backtest(
         triple_conflict_mode=req.triple_conflict_mode,
         skip_month_end=req.skip_month_end,
         require_contango=req.require_contango,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         yearly=yearly,
         monthly=monthly,

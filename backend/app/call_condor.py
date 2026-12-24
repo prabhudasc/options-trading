@@ -59,7 +59,11 @@ from app.non_me_strangle import (
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
+CALL_CONDOR_SHADOW_TRANCHES: set[CallCondorTrancheId] = {
+    "C2_1100_VOL_COMP",
+    "C3_1300_FLAT_SMILE",
+}
 MAX_RISK_CAP_DEFAULT = 1050.0
 
 C2_ENTRY_SECS = 11 * 3600
@@ -291,7 +295,19 @@ def evaluate_call_condor_live(
     ]
 
     for tid, t_lbl, t_str, start_s, end_s, gates in specs:
+        is_shadow = tid in CALL_CONDOR_SHADOW_TRANCHES
         cand = _build_condor_candidate(c0, spot, tid, MAX_RISK_CAP_DEFAULT) if spot > 0.0 else None
+        if is_shadow:
+            gates.insert(
+                0,
+                Last30mGateItem(
+                    key="shadow_only",
+                    label="Live Desk Status",
+                    status="FAIL",
+                    value="PAPER / SHADOW ONLY",
+                    detail="Demoted after failing 2022–2023 blind OOS (-$7,074 COB / -$12,319 Harsh). Live alerts & webhooks disabled.",
+                ),
+            )
         gates.append(
             Last30mGateItem(
                 key="risk_cap",
@@ -301,10 +317,14 @@ def evaluate_call_condor_live(
                 detail="Options Level 3 defined-risk 10w/20b Call Condor",
             )
         )
-        all_ok = all(g.status == "PASS" for g in gates)
-        trig = trig_map.get(tid)
-        if trig is not None:
-            st_r: Last30mReadinessState = "ACTIONABLE"
+        all_ok = (not is_shadow) and all(g.status == "PASS" for g in gates)
+        trig = None if is_shadow else trig_map.get(tid)
+        if is_shadow:
+            st_r: Last30mReadinessState = "STAND_DOWN"
+            hl = "PAPER / SHADOW ONLY · Demoted (Failed 2022–2023 Blind OOS)"
+            mins = None
+        elif trig is not None:
+            st_r = "ACTIONABLE"
             hl = f"FIRED · {trig.candidate.order_ticket_text}"
             mins = 0
         elif cur_secs < start_s:
@@ -332,26 +352,27 @@ def evaluate_call_condor_live(
                 readiness=st_r,
                 headline=hl,
                 minutes_to_entry=mins,
+                is_shadow_only=is_shadow,
                 gates=gates,
                 recommendation=cand if all_ok else None,
                 triggered_alert=trig,
             )
         )
 
-    states = [t.readiness for t in tranches]
-    if "ACTIONABLE" in states:
+    active_states = [t.readiness for t in tranches if not t.is_shadow_only]
+    if "ACTIONABLE" in active_states:
         overall: Last30mReadinessState = "ACTIONABLE"
-    elif "READY_BEFORE_WINDOW" in states:
+    elif "READY_BEFORE_WINDOW" in active_states:
         overall = "READY_BEFORE_WINDOW"
-    elif all(s == "POST_WINDOW" for s in states):
+    elif active_states and all(s == "POST_WINDOW" for s in active_states):
         overall = "POST_WINDOW"
     else:
         overall = "STAND_DOWN"
 
     overall_hl = (
-        f"Call Condor Pin Desk · {len(trig_map)} tranche(s) fired today"
+        f"Call Condor Pin (C1 14:30 Live) · {len(trig_map)} tranche(s) fired today"
         if trig_map
-        else f"Call Condor Pin Desk (C2 11:00 · C3 13:00 · C1 14:30) · {overall.replace('_', ' ')}"
+        else f"Call Condor Pin (C1 14:30 Live · C2/C3 Paper/Shadow Only) · {overall.replace('_', ' ')}"
     )
 
     return CallCondorLiveResponse(
@@ -501,6 +522,8 @@ class CallCondorLiveAlertTracker:
         events: list[tuple[CallCondorTrancheId, AlertEvent]] = []
         with self._lock:
             for tr in resp.tranches:
+                if tr.tranche in CALL_CONDOR_SHADOW_TRANCHES or tr.is_shadow_only:
+                    continue
                 if (
                     tr.tranche not in self._triggered
                     and (session_date, tr.tranche) not in self._fired_keys_from_db
@@ -670,7 +693,7 @@ def load_or_build_call_condor_index(cache_dir: Path, ticker: str = "SPX") -> dic
         except Exception:
             data = {}
 
-    folders = sorted(cache_dir.glob(f"{t_up}_202[4567]-*_1m"))
+    folders = sorted(cache_dir.glob(f"{t_up}_202[2-9]-*_1m"))
     missing = [f for f in folders if len(f.name.split("_")) >= 3 and f.name.split("_")[1] not in data]
     if missing:
         hv_map, _ = _compute_prior_hv_map(cache_dir, t_up)

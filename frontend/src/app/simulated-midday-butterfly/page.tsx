@@ -95,6 +95,7 @@ export default function SimulatedMiddayButterflyPage() {
   const [selectedDate, setSelectedDate] = useState<string>(() => getLastTradingDayBefore(todayCst));
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [startTime, setStartTime] = useState<string>("11:30");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
 
   const [simData, setSimData] = useState<MiddayButterflySimResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -164,6 +165,7 @@ export default function SimulatedMiddayButterflyPage() {
         require_inside_0dte_walls: true,
         skip_steep_wing_smile: true,
         skip_low_vix_hod_creep: true,
+        enforce_kill_switch: enforceKillSwitch,
       };
 
       try {
@@ -195,7 +197,7 @@ export default function SimulatedMiddayButterflyPage() {
         setLoading(false);
       }
     },
-    [selectedDate, startTime]
+    [selectedDate, startTime, enforceKillSwitch]
   );
 
   // Playback interval loop
@@ -424,6 +426,16 @@ export default function SimulatedMiddayButterflyPage() {
               ))}
             </div>
           </div>
+
+          <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={enforceKillSwitch}
+              onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            <span>Rolling 10t Kill Switch</span>
+          </label>
 
           {availableDates.length > 0 && (
             <span className="font-mono-num text-[10px] text-slate-500">

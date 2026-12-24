@@ -28,6 +28,8 @@ from app.models import (
     CrowdedFlowTriggeredAlert,
     GammaFlipLiveResponse,
     GammaFlipTriggeredAlert,
+    IronCondorKillSwitchState,
+    Last10mKillSwitchState,
     Last5mLiveResponse,
     Last5mTriggeredAlert,
     Last30mLiveResponse,
@@ -923,7 +925,7 @@ def normalize_crowded_flow_alert(tr: CrowdedFlowTriggeredAlert) -> ConsolidatedA
     return ConsolidatedAlertItem(
         uid=f"crowded_flow:{tr.session_date}",
         strategy_id="CROWDED_FLOW",
-        strategy_label="Crowded-Flow Fade",
+        strategy_label="Crowded-Flow Fade (Paper/Incubation)",
         strategy_href="/crowded-flow",
         session_date=tr.session_date,
         triggered_at=tr.triggered_at,
@@ -1550,6 +1552,7 @@ def build_consolidated_live_alerts(
     gamma_flip_fired: Optional[GammaFlipTriggeredAlert] = None,
     post_moc_live: Optional[PostMocSignal] = None,
     post_moc_fired: Optional[PostMocTriggeredAlert] = None,
+    post_moc_kill_switch: Optional[Last10mKillSwitchState] = None,
     crowded_flow_live: Optional[CrowdedFlowLiveResponse] = None,
     crowded_flow_fired: Optional[CrowdedFlowTriggeredAlert] = None,
     last5m_live: Optional[Last5mLiveResponse] = None,
@@ -1564,6 +1567,7 @@ def build_consolidated_live_alerts(
     calendar_desk_fired: list[CalendarDeskTriggeredAlert] = (),  # type: ignore[assignment]
     vertical_desk_live: Optional[VerticalDeskLiveResponse] = None,
     vertical_desk_fired: list[VerticalDeskTriggeredAlert] = (),  # type: ignore[assignment]
+    ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
     tf = (ticker_filter or "ALL").strip().upper()
@@ -1718,30 +1722,39 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Desk 2: Iron Condor (09:45 & 12:45 CST 2-Tranche Cash-Settled)
+    # Desk 2: Iron Condor (09:45 & 12:45 CST 2-Tranche Cash-Settled · $10k+ Capital)
     ic_fired = counts_by_strat["IRON_CONDOR"]
     ic_active = active_by_strat["IRON_CONDOR"]
+    ic_ks_tripped = ic_kill_switch is not None and ic_kill_switch.status == "STAND_DOWN"
     if ic_active > 0:
         ic_state: ConsolidatedDeskState = "FIRED"
         ic_text = f"OPEN ({ic_active})"
-        ic_detail = f"{ic_active} open · {ic_fired} total today"
+        ic_detail = f"{ic_active} open · {ic_fired} total today ($10k+ Capital)"
     elif ic_fired > 0:
         ic_state = "FIRED"
         ic_text = f"FIRED ({ic_fired})"
-        ic_detail = f"{ic_fired} settled Iron Condor(s) today"
+        ic_detail = f"{ic_fired} settled Iron Condor(s) today ($10k+ Capital)"
+    elif ic_ks_tripped:
+        ic_state = "STAND_DOWN"
+        ic_text = "KILL SWITCH"
+        ic_detail = (
+            f"$10k+ Capital · {ic_kill_switch.tripped_reason}"
+            if ic_kill_switch and ic_kill_switch.tripped_reason
+            else "$10k+ Capital · Edge-Decay Kill Switch STAND_DOWN"
+        )
     elif live_session_status is not None and live_session_status.active:
         ic_state = "WAIT" if live_session_status.feed_active else "OFFLINE"
         ic_text = "SCANNING" if live_session_status.feed_active else "FEED PAUSED"
-        ic_detail = "2-Tranche 10w IC · 09:45 & 12:45 CST"
+        ic_detail = "$10k+ Capital · 2-Tranche 10w IC · 09:45 & 12:45 CST"
     else:
         ic_state = "CLOSED"
         ic_text = "SESSION CLOSED"
-        ic_detail = "2-Tranche windows 09:45 & 12:45 CST"
+        ic_detail = "$10k+ Capital · 2-Tranche windows 09:45 & 12:45 CST"
     desks.append(
         ConsolidatedDeskStatus(
             strategy_id="IRON_CONDOR",
             label="Iron Condor",
-            window_label="09:45 & 12:45 CST",
+            window_label="09:45 & 12:45 CST ($10k+ Cap)",
             href="/iron-condor",
             status=ic_state,
             status_text=ic_text,
@@ -1768,7 +1781,12 @@ def build_consolidated_live_alerts(
             else "1x/day Core Scalp completed"
         )
     elif gamma_flip_live is not None:
-        if gamma_flip_live.pre_armed:
+        gf_ks = gamma_flip_live.kill_switch
+        if gf_ks is not None and gf_ks.status == "STAND_DOWN":
+            gf_state = "STAND_DOWN"
+            gf_text = "KILL SWITCH"
+            gf_detail = f"Rolling 10t Kill Switch halted ({gf_ks.tripped_reason or 'edge-decay breach'})"
+        elif gamma_flip_live.pre_armed:
             gf_state = "PRE_ARMED"
             gf_text = f"PRE-ARMED ({gamma_flip_live.dist_to_gflip_pts:.1f} pts)"
             gf_detail = f"Approaching Flip {gamma_flip_live.gamma_flip:.0f} ({gamma_flip_live.pre_armed_direction or 'WATCH'})"
@@ -1810,12 +1828,18 @@ def build_consolidated_live_alerts(
             else "1x/day Iron Butterfly fired"
         )
     elif butterfly_live is not None:
-        mb_state = _map_readiness(butterfly_live.readiness)
-        if butterfly_live.minutes_to_entry is not None and butterfly_live.minutes_to_entry > 0:
-            mb_text = f"T-{butterfly_live.minutes_to_entry}m"
+        mb_ks = butterfly_live.kill_switch
+        if mb_ks is not None and mb_ks.status == "STAND_DOWN":
+            mb_state = "STAND_DOWN"
+            mb_text = "KILL SWITCH"
+            mb_detail = f"Rolling 10t Kill Switch halted ({mb_ks.tripped_reason or 'edge-decay breach'})"
         else:
-            mb_text = butterfly_live.readiness.replace("_", " ")
-        mb_detail = f"GEX {_fmt_gex(butterfly_live.net_gex)} · VIX1D {butterfly_live.vix1d:.1f}/{butterfly_live.vix:.1f}"
+            mb_state = _map_readiness(butterfly_live.readiness)
+            if butterfly_live.minutes_to_entry is not None and butterfly_live.minutes_to_entry > 0:
+                mb_text = f"T-{butterfly_live.minutes_to_entry}m"
+            else:
+                mb_text = butterfly_live.readiness.replace("_", " ")
+            mb_detail = f"GEX {_fmt_gex(butterfly_live.net_gex)} · VIX1D {butterfly_live.vix1d:.1f}/{butterfly_live.vix:.1f}"
     else:
         mb_state = "OFFLINE"
         mb_text = "OFFLINE"
@@ -1851,16 +1875,16 @@ def build_consolidated_live_alerts(
             md_text = f"T-{diagonal_live.minutes_to_entry}m"
         else:
             md_text = diagonal_live.readiness.replace("_", " ")
-        md_detail = f"GEX {_fmt_gex(diagonal_live.net_gex)} · VIX {diagonal_live.vix:.1f} · ΔVIX {diagonal_live.dvix_am:+.1f}"
+        md_detail = f"SF-2b Only (PT-1b Shadow · $10k+) · GEX {_fmt_gex(diagonal_live.net_gex)} · VIX {diagonal_live.vix:.1f} · ΔVIX {diagonal_live.dvix_am:+.1f}"
     else:
         md_state = "OFFLINE"
         md_text = "OFFLINE"
-        md_detail = "Awaiting 0DTE+1DTE snapshot"
+        md_detail = "SF-2b Only (PT-1b Shadow · $10k+) · Awaiting 0DTE+1DTE snapshot"
     desks.append(
         ConsolidatedDeskStatus(
             strategy_id="MIDDAY_DIAGONAL",
             label="Midday Diagonal",
-            window_label="12:00–12:15 CST",
+            window_label="12:00–12:15 CST (SF-2b · $10k+)",
             href="/midday-diagonal",
             status=md_state,
             status_text=md_text,
@@ -1880,7 +1904,9 @@ def build_consolidated_live_alerts(
     elif bwb_live is not None:
         bwb_state = _map_readiness(bwb_live.overall_readiness)
         bwb_text = bwb_live.overall_readiness.replace("_", " ")
-        bwb_detail = f"PutSlope {bwb_live.put_skew_slope:+.1f}v · Smile {bwb_live.smile_bfly:+.1f}v · RV {bwb_live.rv_intra:.0f}%"
+        bwb_detail = (
+            f"B3 13:00 Live (B1/B2 Shadow) · Smile {bwb_live.smile_bfly:+.1f}v · RV {bwb_live.rv_intra:.0f}%"
+        )
     else:
         bwb_state = "OFFLINE"
         bwb_text = "OFFLINE"
@@ -1889,7 +1915,7 @@ def build_consolidated_live_alerts(
         ConsolidatedDeskStatus(
             strategy_id="BWB_DESK",
             label="Broken-Wing Fly (BWB)",
-            window_label="09:00 / 12:00 / 13:00 CST",
+            window_label="13:00 CST (B3 Only · B1/B2 Shadow)",
             href="/bwb",
             status=bwb_state,
             status_text=bwb_text,
@@ -1911,12 +1937,18 @@ def build_consolidated_live_alerts(
             else "1x/day Wall-Break fired"
         )
     elif wall_break_live is not None:
-        wb_state = _map_readiness(wall_break_live.readiness)
-        if wall_break_live.minutes_to_window is not None and wall_break_live.minutes_to_window > 0:
-            wb_text = f"T-{wall_break_live.minutes_to_window}m"
+        wb_ks = wall_break_live.kill_switch
+        if wb_ks is not None and wb_ks.status == "STAND_DOWN":
+            wb_state = "STAND_DOWN"
+            wb_text = "KILL SWITCH"
+            wb_detail = f"Rolling 10t Kill Switch halted ({wb_ks.tripped_reason or 'edge-decay breach'})"
         else:
-            wb_text = wall_break_live.readiness.replace("_", " ")
-        wb_detail = f"GEX {_fmt_gex(wall_break_live.net_gex)} · CW {wall_break_live.call_wall:.0f} / PW {wall_break_live.put_wall:.0f}"
+            wb_state = _map_readiness(wall_break_live.readiness)
+            if wall_break_live.minutes_to_window is not None and wall_break_live.minutes_to_window > 0:
+                wb_text = f"T-{wall_break_live.minutes_to_window}m"
+            else:
+                wb_text = wall_break_live.readiness.replace("_", " ")
+            wb_detail = f"GEX {_fmt_gex(wall_break_live.net_gex)} · CW {wall_break_live.call_wall:.0f} / PW {wall_break_live.put_wall:.0f}"
     else:
         wb_state = "OFFLINE"
         wb_text = "OFFLINE"
@@ -1947,12 +1979,18 @@ def build_consolidated_live_alerts(
             else "1x/day Strategy H fired"
         )
     elif last30m_live is not None:
-        l30_state = _map_readiness(last30m_live.readiness)
-        if last30m_live.minutes_to_entry is not None and last30m_live.minutes_to_entry > 0:
-            l30_text = f"T-{last30m_live.minutes_to_entry}m"
+        l30_ks = last30m_live.kill_switch
+        if l30_ks is not None and l30_ks.status == "STAND_DOWN":
+            l30_state = "STAND_DOWN"
+            l30_text = "KILL SWITCH"
+            l30_detail = l30_ks.tripped_reason or "Edge-Decay Kill Switch STAND_DOWN"
         else:
-            l30_text = last30m_live.readiness.replace("_", " ")
-        l30_detail = f"GEX {_fmt_gex(last30m_live.net_gex)} · Wall {'INTACT' if last30m_live.active_wall_intact else 'BREACHED'}"
+            l30_state = _map_readiness(last30m_live.readiness)
+            if last30m_live.minutes_to_entry is not None and last30m_live.minutes_to_entry > 0:
+                l30_text = f"T-{last30m_live.minutes_to_entry}m"
+            else:
+                l30_text = last30m_live.readiness.replace("_", " ")
+            l30_detail = f"GEX {_fmt_gex(last30m_live.net_gex)} · Wall {'INTACT' if last30m_live.active_wall_intact else 'BREACHED'}"
     else:
         l30_state = "OFFLINE"
         l30_text = "OFFLINE"
@@ -1982,9 +2020,21 @@ def build_consolidated_live_alerts(
             pm_detail = f"{dir_s} · MOC {post_moc_fired.signal.moc_shock_pts:+.1f} pts · {post_moc_fired.triggered_time_cst}"
         else:
             pm_detail = "1x/day 14:51 Post-MOC fired"
+    elif post_moc_kill_switch is not None and post_moc_kill_switch.status == "STAND_DOWN":
+        pm_state = "STAND_DOWN"
+        pm_text = "KILL SWITCH"
+        pm_detail = (
+            f"Bear Call Only · {post_moc_kill_switch.tripped_reason}"
+            if post_moc_kill_switch.tripped_reason
+            else "Bear Call Only · Edge-Decay Kill Switch STAND_DOWN"
+        )
     elif post_moc_live is not None:
         st_pm = post_moc_live.status
-        if st_pm == "SIGNAL_FIRED":
+        if st_pm == "SIGNAL_FIRED" and post_moc_live.direction == "BULL_PUT_SPREAD":
+            pm_state = "STAND_DOWN"
+            pm_text = "BULL PUT SHADOW"
+            pm_detail = "Bull Put demoted to Paper/Shadow Only · Bear Call Only Live"
+        elif st_pm == "SIGNAL_FIRED":
             pm_state = "ACTIONABLE"
             pm_text = "ACTIONABLE"
             pm_detail = post_moc_live.headline
@@ -2032,7 +2082,7 @@ def build_consolidated_live_alerts(
         ConsolidatedDeskStatus(
             strategy_id="POST_MOC",
             label="Post-MOC 14:51",
-            window_label="14:51–14:53 CST",
+            window_label="14:51–14:53 CST (Bear Call Only)",
             href="/predicted-close",
             status=pm_state,
             status_text=pm_text,
@@ -2067,16 +2117,16 @@ def build_consolidated_live_alerts(
         else:
             cf_state = _map_readiness(crowded_flow_live.readiness)
             cf_text = crowded_flow_live.readiness.replace("_", " ")
-        cf_detail = f"15m OFI {crowded_flow_live.aggr_ofi_15m:+,.0f} · λ {crowded_flow_live.kyles_lambda:.1f}"
+        cf_detail = f"Paper/Incubation (46t · Needs 150+) · 15m OFI {crowded_flow_live.aggr_ofi_15m:+,.0f} · λ {crowded_flow_live.kyles_lambda:.1f}"
     else:
         cf_state = "OFFLINE"
         cf_text = "OFFLINE"
-        cf_detail = "Awaiting SPX snapshot"
+        cf_detail = "Paper/Incubation (46t · Needs 150+) · Awaiting SPX snapshot"
     desks.append(
         ConsolidatedDeskStatus(
             strategy_id="CROWDED_FLOW",
-            label="Crowded-Flow",
-            window_label="11:30–14:15 CST",
+            label="Crowded-Flow (Paper/Incubation)",
+            window_label="11:30–14:15 CST (Incubation)",
             href="/crowded-flow",
             status=cf_state,
             status_text=cf_text,
@@ -2100,7 +2150,12 @@ def build_consolidated_live_alerts(
         else:
             l5_detail = "1x/day 14:56 d-Quote Follow fired"
     elif last5m_live is not None:
-        if last5m_live.readiness == "READY_BEFORE_WINDOW":
+        l5_ks = last5m_live.kill_switch
+        if l5_ks is not None and l5_ks.status == "STAND_DOWN":
+            l5_state = "STAND_DOWN"
+            l5_text = "KILL SWITCH"
+            l5_detail = l5_ks.tripped_reason or "Edge-Decay Kill Switch STAND_DOWN"
+        elif last5m_live.readiness == "READY_BEFORE_WINDOW":
             if (last5m_live.minutes_to_trigger or 0) > 1:
                 l5_state = "WAIT"
                 l5_text = f"T-{last5m_live.minutes_to_trigger}m"
@@ -2111,13 +2166,15 @@ def build_consolidated_live_alerts(
                     if last5m_live.bar55_pts is not None
                     else "14:55 LIVE"
                 )
+            l5_detail = last5m_live.headline
         elif last5m_live.readiness == "POST_WINDOW":
             l5_state = "CLOSED"
             l5_text = "CLOSED"
+            l5_detail = last5m_live.headline
         else:
             l5_state = _map_readiness(last5m_live.readiness)
             l5_text = last5m_live.readiness.replace("_", " ")
-        l5_detail = last5m_live.headline
+            l5_detail = last5m_live.headline
     else:
         l5_state = "OFFLINE"
         l5_text = "OFFLINE"
@@ -2186,9 +2243,16 @@ def build_consolidated_live_alerts(
         nms_text = f"{nms_fired_cnt} FIRED" if nms_active_cnt > 0 else "SETTLED"
         nms_detail = f"{nms_fired_cnt} Non-ME Sniper tranche(s) fired today"
     elif non_me_strangle_live is not None:
-        nms_state = _map_readiness(non_me_strangle_live.overall_readiness)
-        nms_text = non_me_strangle_live.overall_readiness.replace("_", " ")
-        nms_detail = f"HV {non_me_strangle_live.hv5_hv20_ratio:.2f}x · PW {_fk(non_me_strangle_live.put_wall)} · Term {non_me_strangle_live.term_slope:+.1f}v"
+        nms_ks = non_me_strangle_live.kill_switch
+        if nms_ks is not None and nms_ks.overall_status == "STAND_DOWN":
+            nms_state = "STAND_DOWN"
+            nms_text = "KILL SWITCH"
+            nms_detail = "Rolling 10t Kill Switch: E1 & E2 halted (re-arm on desk)"
+        else:
+            nms_state = _map_readiness(non_me_strangle_live.overall_readiness)
+            nms_text = non_me_strangle_live.overall_readiness.replace("_", " ")
+            ks_tag = " · KS 1/2 HALTED" if (nms_ks is not None and nms_ks.overall_status == "PARTIAL_STAND_DOWN") else ""
+            nms_detail = f"HV {non_me_strangle_live.hv5_hv20_ratio:.2f}x · PW {_fk(non_me_strangle_live.put_wall)} · Term {non_me_strangle_live.term_slope:+.1f}v{ks_tag}"
     else:
         nms_state = "OFFLINE"
         nms_text = "OFFLINE"
@@ -2207,17 +2271,17 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Desk 14: Call Condor Pin Desk (11:00 / 13:00 / 14:30 CST)
+    # Desk 14: Call Condor Pin Desk (C1 14:30 CST Live · C2/C3 Paper/Shadow Only)
     cc_fired_cnt = counts_by_strat["CALL_CONDOR_PIN"]
     cc_active_cnt = active_by_strat["CALL_CONDOR_PIN"]
     if cc_fired_cnt > 0:
         cc_state: ConsolidatedDeskState = "FIRED"
         cc_text = f"{cc_fired_cnt} FIRED" if cc_active_cnt > 0 else "SETTLED"
-        cc_detail = f"{cc_fired_cnt} Call Condor Pin tranche(s) active · Hold to 15:00 CST"
+        cc_detail = f"{cc_fired_cnt} Call Condor Pin (C1) tranche active · Hold to 15:00 CST"
     elif call_condor_live is not None:
         cc_state = _map_readiness(call_condor_live.overall_readiness)
         cc_text = call_condor_live.overall_readiness.replace("_", " ")
-        cc_detail = f"HV {call_condor_live.hv5_hv20_ratio:.2f}x · Skew {call_condor_live.skew_25d:+.1f}v · Term {call_condor_live.term_slope:+.1f}v"
+        cc_detail = f"C1 14:30 Live (C2/C3 Shadow) · Term {call_condor_live.term_slope:+.1f}v · Pre30 {call_condor_live.pre30m_range_pts:.1f}p"
     else:
         cc_state = "OFFLINE"
         cc_text = "OFFLINE"
@@ -2226,7 +2290,7 @@ def build_consolidated_live_alerts(
         ConsolidatedDeskStatus(
             strategy_id="CALL_CONDOR_PIN",
             label="Call Condor Pin",
-            window_label="11:00 / 13:00 / 14:30 CST",
+            window_label="14:30 CST (C1 Only · C2/C3 Shadow)",
             href="/call-condor",
             status=cc_state,
             status_text=cc_text,

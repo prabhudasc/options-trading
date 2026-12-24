@@ -12,9 +12,9 @@ function fmtUsd(v: number): string {
 }
 
 export default function HistoricalCallCondorPage() {
-  const [startDate, setStartDate] = useState("2024-01-01");
+  const [startDate, setStartDate] = useState("2022-01-01");
   const [endDate, setEndDate] = useState("2026-12-31");
-  const [trancheMode, setTrancheMode] = useState<CallCondorTrancheMode>("ALL");
+  const [trancheMode, setTrancheMode] = useState<CallCondorTrancheMode>("C1_1430_TERM_SPIKE");
   const [outcomeFilter, setOutcomeFilter] = useState<"ALL" | "WIN" | "LOSS">("ALL");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [data, setData] = useState<CallCondorBacktestResponse | null>(null);
@@ -74,7 +74,7 @@ export default function HistoricalCallCondorPage() {
             <h1 className="text-xl md:text-2xl font-bold tracking-tight">Historical Call Condor Pin Desk</h1>
           </div>
           <p className="text-xs md:text-sm text-zinc-400 mt-1">
-            3-Year Forensic Backtest · C2 (11:00) + C3 (13:00) + C1 (14:30) · 100% Cash-Settled at 15:00 CST (COB Limit &amp; Harsh 25%-Spread)
+            5-Year Forensic Backtest (2022–2026) · C1 (14:30 Live) · C2 (11:00) &amp; C3 (13:00) Demoted to Paper/Shadow Only · 100% Cash-Settled at 15:00 CST
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -99,10 +99,10 @@ export default function HistoricalCallCondorPage() {
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">Tranche</label>
           <select value={trancheMode} onChange={(e) => setTrancheMode(e.target.value as CallCondorTrancheMode)} className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs">
-            <option value="ALL">All (C2 + C3 + C1)</option>
-            <option value="C2_1100_VOL_COMP">C2 · 11:00 Vol-Compression</option>
-            <option value="C3_1300_FLAT_SMILE">C3 · 13:00 Flat-Smile Skew</option>
-            <option value="C1_1430_TERM_SPIKE">C1 · 14:30 Term-Spike Close</option>
+            <option value="C1_1430_TERM_SPIKE">C1 · 14:30 Term-Spike Close (Live Production)</option>
+            <option value="ALL">All (C1 + Shadow C2 &amp; C3)</option>
+            <option value="C2_1100_VOL_COMP">C2 · 11:00 Vol-Compression (Paper/Shadow Only)</option>
+            <option value="C3_1300_FLAT_SMILE">C3 · 13:00 Flat-Smile Skew (Paper/Shadow Only)</option>
           </select>
         </div>
         <button onClick={runBacktest} disabled={loading} className="rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-4 py-1.5 text-xs font-semibold text-white">

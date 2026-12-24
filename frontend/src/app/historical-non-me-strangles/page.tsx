@@ -22,6 +22,7 @@ export default function HistoricalNonMeStranglePage() {
   const [preset, setPreset] = useState<NonMeStranglePreset>("RETAIL_CAP");
   const [trancheMode, setTrancheMode] = useState<NonMeStrangleTrancheMode>("ALL");
   const [e2Override, setE2Override] = useState<"DEFAULT" | NonMeStrangleE2Structure>("DEFAULT");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState(true);
   const [outcomeFilter, setOutcomeFilter] = useState<"ALL" | "WIN" | "LOSS">("ALL");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
 
@@ -44,6 +45,7 @@ export default function HistoricalNonMeStranglePage() {
           preset,
           tranche_mode: trancheMode,
           e2_structure_override: e2Override === "DEFAULT" ? null : e2Override,
+          enforce_kill_switch: enforceKillSwitch,
         }),
       });
       if (!res.ok) {
@@ -57,7 +59,7 @@ export default function HistoricalNonMeStranglePage() {
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, preset, trancheMode, e2Override]);
+  }, [startDate, endDate, preset, trancheMode, e2Override, enforceKillSwitch]);
 
   useEffect(() => {
     runBacktest();
@@ -180,6 +182,15 @@ export default function HistoricalNonMeStranglePage() {
             <option value="STRADDLE_ATM">ATM Straddle</option>
           </select>
         </div>
+        <label className="inline-flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={enforceKillSwitch}
+            onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+            className="accent-emerald-500"
+          />
+          <span>Enforce Rolling 10t Kill Switch</span>
+        </label>
         <button
           onClick={runBacktest}
           disabled={loading}
@@ -195,6 +206,29 @@ export default function HistoricalNonMeStranglePage() {
 
       {data && (
         <>
+          {/* Rolling 10t Kill Switch Status Strip */}
+          {data.kill_switch && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="font-semibold text-zinc-200">
+                  Rolling 10t Kill Switch ({data.enforce_kill_switch ? "ENFORCED" : "OFF · SHADOW ONLY"}):
+                </span>
+                {data.kill_switch.tranches.map((kt) => (
+                  <span key={kt.tranche} className="font-mono text-zinc-300">
+                    {kt.tranche === "E1_0900_PW_BREAK" ? "E1" : "E2"}{" "}
+                    <span className={kt.status === "ARMED" ? "text-emerald-400" : "text-rose-400"}>
+                      {kt.status}
+                    </span>{" "}
+                    ({kt.trades_in_window}/10t · {fmtUsd(kt.rolling_nat_pnl)} · {kt.rolling_win_rate_pct.toFixed(0)}%)
+                  </span>
+                ))}
+              </div>
+              <span className="font-mono text-zinc-400">
+                Trips: {data.summary.kill_switch_trips ?? 0} · Blocked: {data.summary.kill_switch_blocked_trades ?? 0}t
+              </span>
+            </div>
+          )}
+
           {/* KPI Strip */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">

@@ -36,7 +36,7 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   windowEnd: "11:00",
   minVix: 18,
   deltaTier: "45D_OTM",
-  maxEntryAsk: null,
+  maxEntryAsk: 15,
   sideMode: "BOTH",
   maxSpreadPct: 0.05,
   requireVixGate: true,
@@ -52,7 +52,7 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   fillDelayMinutes: 0,
 };
 
-export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v4";
+export const GAMMA_FLIP_STORAGE_KEY = "zero_dte_gamma_flip_config_v5";
 
 export const GAMMA_FLIP_WINDOWS = [
   {
@@ -86,10 +86,10 @@ export const GAMMA_FLIP_WINDOWS = [
 ];
 
 export const GAMMA_FLIP_RISK_CAPS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: "Uncapped (Core)" },
-  { value: 15, label: "$15 Cap (~$525 SL Risk)" },
+  { value: 15, label: "$15 Cap (Locked $3k Safe)" },
   { value: 20, label: "$20 Cap" },
   { value: 25, label: "$25 Cap" },
+  { value: null, label: "Uncapped ($10k+)" },
 ];
 
 export const GAMMA_FLIP_DELTA_TIERS: Array<{ value: GammaFlipDeltaTier; label: string }> = [

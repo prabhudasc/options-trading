@@ -621,6 +621,21 @@ export interface Last30mTriggeredAlert {
   settled_limit_pnl: number | null;
 }
 
+export interface Last30mKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason?: string | null;
+  tripped_at?: string | null;
+  last_trade_date?: string | null;
+  updated_at?: string | null;
+}
+
 export interface Last30mLiveResponse {
   ticker: string;
   timestamp: string;
@@ -654,6 +669,7 @@ export interface Last30mLiveResponse {
   vix_chg_30m?: number | null;
   bc_midday_ret_pct?: number | null;
   vix_ratio?: number | null;
+  kill_switch?: Last30mKillSwitchState | null;
   gates: Last30mGateItem[];
   recommendation: Last30mSpreadCandidate | null;
   alt_width_recommendation: Last30mSpreadCandidate | null;
@@ -739,6 +755,7 @@ export interface Last30mBacktestSummary {
   green_months: number;
   total_months: number;
   max_consecutive_losses: number;
+  kill_switch_skipped?: number;
   bear_call: Last30mSideStats;
   bull_put: Last30mSideStats;
 }
@@ -764,6 +781,8 @@ export interface Last30mBacktestResponse {
   require_vix_surge_guard?: boolean;
   require_bc_midday_trend?: boolean;
   require_bc_vol_guard?: boolean;
+  enforce_kill_switch?: boolean;
+  kill_switch?: Last30mKillSwitchState | null;
   summary: Last30mBacktestSummary;
   quarterly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -819,6 +838,21 @@ export interface MiddayButterflyTriggeredAlert {
   settled_limit_pnl: number | null;
 }
 
+export interface MiddayButterflyKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_limit_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason: string | null;
+  tripped_at: string | null;
+  last_trade_date: string | null;
+  updated_at: string | null;
+}
+
 export interface MiddayButterflyLiveResponse {
   ticker: string;
   timestamp: string;
@@ -858,6 +892,7 @@ export interface MiddayButterflyLiveResponse {
   alt_width_recommendation: MiddayButterflyCandidate | null;
   triggered_alert?: MiddayButterflyTriggeredAlert | null;
   webhooks_configured?: boolean;
+  kill_switch?: MiddayButterflyKillSwitchState | null;
 }
 
 export interface MiddayButterflyTradeRecord {
@@ -908,6 +943,8 @@ export interface MiddayButterflyBacktestSummary {
   green_months: number;
   total_months: number;
   max_consecutive_losses: number;
+  kill_switch_blocked_trades?: number;
+  kill_switch_trips?: number;
 }
 
 export interface MiddayButterflyBacktestResponse {
@@ -927,6 +964,8 @@ export interface MiddayButterflyBacktestResponse {
   require_inside_0dte_walls?: boolean;
   skip_steep_wing_smile?: boolean;
   skip_low_vix_hod_creep?: boolean;
+  enforce_kill_switch?: boolean;
+  kill_switch?: MiddayButterflyKillSwitchState | null;
   summary: MiddayButterflyBacktestSummary;
   quarterly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -1012,6 +1051,8 @@ export interface MiddayButterflySimResponse {
   settle_spot: number;
   final_limit_pnl: number | null;
   final_natural_pnl: number | null;
+  enforce_kill_switch?: boolean;
+  kill_switch?: MiddayButterflyKillSwitchState | null;
   frames: MiddayButterflySimFrame[];
 }
 
@@ -1068,6 +1109,21 @@ export interface WallBreakTriggeredAlert {
   settled_limit_pnl: number | null;
 }
 
+export interface WallBreakKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason: string | null;
+  tripped_at: string | null;
+  last_trade_date: string | null;
+  updated_at: string | null;
+}
+
 export interface WallBreakLiveResponse {
   ticker: string;
   timestamp: string;
@@ -1096,6 +1152,7 @@ export interface WallBreakLiveResponse {
   alt_width_recommendation: WallBreakCandidate | null;
   triggered_alert?: WallBreakTriggeredAlert | null;
   webhooks_configured?: boolean;
+  kill_switch?: WallBreakKillSwitchState | null;
 }
 
 export interface WallBreakTradeRecord {
@@ -1160,6 +1217,8 @@ export interface WallBreakBacktestSummary {
   max_consecutive_losses: number;
   bear_put: WallBreakSideStats;
   bull_call: WallBreakSideStats;
+  kill_switch_blocked_trades?: number;
+  kill_switch_trips?: number;
 }
 
 export interface WallBreakBacktestResponse {
@@ -1179,6 +1238,8 @@ export interface WallBreakBacktestResponse {
   require_fresh_break: boolean;
   confirm_bars: number;
   fill_delay_minutes: number;
+  enforce_kill_switch?: boolean;
+  kill_switch?: WallBreakKillSwitchState | null;
   summary: WallBreakBacktestSummary;
   quarterly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -1253,6 +1314,8 @@ export interface WallBreakSimResponse {
   settle_spot: number;
   final_limit_pnl: number | null;
   final_natural_pnl: number | null;
+  enforce_kill_switch?: boolean;
+  kill_switch?: WallBreakKillSwitchState | null;
   frames: WallBreakSimFrame[];
 }
 
@@ -1306,6 +1369,7 @@ export interface Last30mSimFrame {
   vix_chg_30m?: number | null;
   bc_midday_ret_pct?: number | null;
   vix_ratio?: number | null;
+  kill_switch?: Last30mKillSwitchState | null;
   gates: Last30mGateItem[];
   recommendation: Last30mSpreadCandidate | null;
   alt_width_recommendation: Last30mSpreadCandidate | null;
@@ -1445,6 +1509,21 @@ export interface GammaFlipTriggeredAlert {
   exit_webhook_dispatched: boolean;
 }
 
+export interface GammaFlipKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason: string | null;
+  tripped_at: string | null;
+  last_trade_date: string | null;
+  updated_at: string | null;
+}
+
 export interface GammaFlipLiveResponse {
   ticker: string;
   timestamp: string;
@@ -1495,6 +1574,7 @@ export interface GammaFlipLiveResponse {
   triggered_alert: GammaFlipTriggeredAlert | null;
   webhooks_configured: boolean;
   auto_alert_enabled: boolean;
+  kill_switch?: GammaFlipKillSwitchState | null;
 }
 
 export interface GammaFlipTradeRecord {
@@ -1581,6 +1661,8 @@ export interface GammaFlipBacktestSummary {
   max_consecutive_losses: number;
   long_call: GammaFlipSideStats;
   long_put: GammaFlipSideStats;
+  kill_switch_blocked_trades?: number;
+  kill_switch_trips?: number;
 }
 
 export interface GammaFlipBacktestResponse {
@@ -1605,6 +1687,8 @@ export interface GammaFlipBacktestResponse {
   require_pos_gex_iv_guard?: boolean;
   require_range_extreme?: boolean;
   fill_delay_minutes: number;
+  enforce_kill_switch?: boolean;
+  kill_switch?: GammaFlipKillSwitchState | null;
   summary: GammaFlipBacktestSummary;
   yearly: Last30mPeriodPnl[];
   quarterly: Last30mPeriodPnl[];
@@ -1703,6 +1787,8 @@ export interface GammaFlipSimResponse {
   hold_minutes: number | null;
   final_natural_pnl: number | null;
   final_limit_pnl: number | null;
+  enforce_kill_switch?: boolean;
+  kill_switch?: GammaFlipKillSwitchState | null;
   frames: GammaFlipSimFrame[];
 }
 
@@ -2247,6 +2333,21 @@ export interface PostMocTriggeredAlert {
 
 export type Last10mSideMode = "BOTH" | "BULL_PUT_ONLY" | "BEAR_CALL_ONLY";
 
+export interface Last10mKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason?: string | null;
+  tripped_at?: string | null;
+  last_trade_date?: string | null;
+  updated_at?: string | null;
+}
+
 export interface Last10mLiveResponse {
   ticker: string;
   timestamp: string;
@@ -2271,6 +2372,7 @@ export interface Last10mLiveResponse {
   moc_bar_pts?: number | null;
   shock_threshold_pts: number;
   min_moc_bar_pts?: number;
+  kill_switch?: Last10mKillSwitchState | null;
   gates: Last30mGateItem[];
   signal: PostMocSignal;
   triggered_alert: PostMocTriggeredAlert | null;
@@ -2405,6 +2507,7 @@ export interface Last10mBacktestSummary {
   green_months: number;
   total_months: number;
   max_consecutive_losses: number;
+  kill_switch_skipped?: number;
   bull_put: Last30mSideStats;
   bear_call: Last30mSideStats;
 }
@@ -2423,6 +2526,8 @@ export interface Last10mBacktestResponse {
   require_counter_day_trend?: boolean;
   min_moc_bar_pts?: number;
   side_mode: Last10mSideMode;
+  enforce_kill_switch?: boolean;
+  kill_switch?: Last10mKillSwitchState | null;
   summary: Last10mBacktestSummary;
   yearly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -2510,6 +2615,21 @@ export interface Last5mTriggeredAlert {
   webhook_dispatched: boolean;
 }
 
+export interface Last5mKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason?: string | null;
+  tripped_at?: string | null;
+  last_trade_date?: string | null;
+  updated_at?: string | null;
+}
+
 export interface Last5mLiveResponse {
   ticker: string;
   timestamp: string;
@@ -2537,6 +2657,7 @@ export interface Last5mLiveResponse {
   net_gex?: number | null;
   triple_conflict?: boolean;
   triple_conflict_mode?: Last5mTripleConflictMode;
+  kill_switch?: Last5mKillSwitchState | null;
   gates: Last30mGateItem[];
   signal: Last5mSignal;
   triggered_alert: Last5mTriggeredAlert | null;
@@ -2685,6 +2806,7 @@ export interface Last5mBacktestSummary {
   green_months: number;
   total_months: number;
   max_consecutive_losses: number;
+  kill_switch_skipped?: number;
   bull_put: Last30mSideStats;
   bear_call: Last30mSideStats;
   accel: Last30mSideStats;
@@ -2707,6 +2829,8 @@ export interface Last5mBacktestResponse {
   triple_conflict_mode?: Last5mTripleConflictMode;
   skip_month_end: boolean;
   require_contango: boolean;
+  enforce_kill_switch?: boolean;
+  kill_switch?: Last5mKillSwitchState | null;
   summary: Last5mBacktestSummary;
   yearly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -2722,6 +2846,21 @@ export type IronCondorTrancheMode = "BOTH" | "MORNING" | "AFTERNOON";
 export type IronCondorExitMode = "HOLD_TO_CLOSE" | "TP50_SL2X" | "SPOT_TOUCH_TESTED";
 export type IronCondorRegimeFilter = "ALL" | "POS_GEX" | "CONTANGO";
 
+export interface IronCondorKillSwitchState {
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_natural_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason?: string | null;
+  tripped_at?: string | null;
+  last_trade_date?: string | null;
+  updated_at?: string | null;
+}
+
 export interface IronCondorLiveReadiness {
   session_date: string;
   time_cst: string;
@@ -2735,6 +2874,7 @@ export interface IronCondorLiveReadiness {
   morning_ref_put_short?: number | null;
   morning_ref_call_short?: number | null;
   g3_all_clear: boolean;
+  kill_switch?: IronCondorKillSwitchState | null;
   gates: Last30mGateItem[];
 }
 
@@ -2804,6 +2944,7 @@ export interface IronCondorBacktestSummary {
   green_months: number;
   total_months: number;
   max_consecutive_losses: number;
+  kill_switch_skipped?: number;
   morning: IronCondorTrancheStats;
   afternoon: IronCondorTrancheStats;
 }
@@ -2826,6 +2967,8 @@ export interface IronCondorBacktestResponse {
   min_short_dist_pct: number;
   afternoon_skip_morning_breach: boolean;
   afternoon_max_vix_chg: number;
+  enforce_kill_switch?: boolean;
+  kill_switch?: IronCondorKillSwitchState | null;
   summary: IronCondorBacktestSummary;
   yearly: Last30mPeriodPnl[];
   monthly: Last30mPeriodPnl[];
@@ -3533,6 +3676,7 @@ export interface BwbTrancheReadiness {
   readiness: Last30mReadinessState;
   headline: string;
   minutes_to_entry: number | null;
+  is_shadow_only?: boolean;
   gates: Last30mGateItem[];
   recommendation: BwbCandidate | null;
   triggered_alert: BwbTriggeredAlert | null;
@@ -3737,9 +3881,35 @@ export interface NonMeStrangleTrancheReadiness {
   readiness: Last30mReadinessState;
   headline: string;
   minutes_to_entry: number | null;
+  is_shadow_only?: boolean;
   gates: Last30mGateItem[];
   recommendation: NonMeStrangleCandidate | null;
   triggered_alert: NonMeStrangleTriggeredAlert | null;
+}
+
+export interface NonMeStrangleKillSwitchTrancheStatus {
+  tranche: NonMeStrangleTrancheId;
+  tranche_label: string;
+  status: "ARMED" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  trades_in_window: number;
+  rolling_nat_pnl: number;
+  rolling_win_rate_pct: number;
+  min_pnl_threshold_usd: number;
+  min_wr_threshold_pct: number;
+  tripped_reason: string | null;
+  tripped_at: string | null;
+  last_trade_date: string | null;
+}
+
+export interface NonMeStrangleKillSwitchState {
+  preset: NonMeStranglePreset;
+  overall_status: "ARMED" | "PARTIAL_STAND_DOWN" | "STAND_DOWN";
+  window_size: number;
+  min_trades_to_trip: number;
+  tranches: NonMeStrangleKillSwitchTrancheStatus[];
+  updated_at: string | null;
 }
 
 export interface NonMeStrangleLiveResponse {
@@ -3769,6 +3939,7 @@ export interface NonMeStrangleLiveResponse {
   tranches: NonMeStrangleTrancheReadiness[];
   triggered_alerts: NonMeStrangleTriggeredAlert[];
   webhooks_configured: boolean;
+  kill_switch?: NonMeStrangleKillSwitchState | null;
 }
 
 export interface NonMeStrangleTradeRecord {
@@ -3827,6 +3998,8 @@ export interface NonMeStrangleBacktestSummary {
   e1_win_rate_pct: number;
   e2_nat_pnl: number;
   e2_win_rate_pct: number;
+  kill_switch_blocked_trades?: number;
+  kill_switch_trips?: number;
 }
 
 export interface NonMeStrangleBacktestResponse {
@@ -3837,6 +4010,8 @@ export interface NonMeStrangleBacktestResponse {
   tranche_mode: NonMeStrangleTrancheMode;
   available_start_date: string | null;
   available_end_date: string | null;
+  enforce_kill_switch?: boolean;
+  kill_switch?: NonMeStrangleKillSwitchState | null;
   summary: NonMeStrangleBacktestSummary;
   yearly_pnl: Last30mPeriodPnl[];
   monthly_pnl: Last30mPeriodPnl[];
@@ -3892,6 +4067,8 @@ export interface NonMeStrangleSimResponse {
   settle_spot: number;
   total_settled_nat_pnl: number;
   total_settled_cob_pnl: number;
+  enforce_kill_switch?: boolean;
+  kill_switch?: NonMeStrangleKillSwitchState | null;
   final_positions: NonMeStrangleSimPosition[];
   frames: NonMeStrangleSimFrame[];
 }
@@ -3946,6 +4123,7 @@ export interface CallCondorTrancheReadiness {
   readiness: Last30mReadinessState;
   headline: string;
   minutes_to_entry: number | null;
+  is_shadow_only?: boolean;
   gates: Last30mGateItem[];
   recommendation: CallCondorCandidate | null;
   triggered_alert: CallCondorTriggeredAlert | null;
@@ -4147,6 +4325,7 @@ export interface CalendarDeskTrancheReadiness {
   readiness: Last30mReadinessState;
   headline: string;
   minutes_to_entry: number | null;
+  is_shadow_only?: boolean;
   gates: Last30mGateItem[];
   recommendation: CalendarDeskCandidate | null;
   triggered_alert: CalendarDeskTriggeredAlert | null;
@@ -4349,6 +4528,7 @@ export interface VerticalDeskTrancheReadiness {
   readiness: Last30mReadinessState;
   headline: string;
   minutes_to_entry: number | null;
+  is_shadow_only?: boolean;
   gates: Last30mGateItem[];
   recommendation: VerticalDeskCandidate | null;
   triggered_alert: VerticalDeskTriggeredAlert | null;

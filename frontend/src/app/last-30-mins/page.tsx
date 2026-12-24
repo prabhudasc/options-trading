@@ -102,7 +102,21 @@ export default function LiveLast30MinsPage() {
   const [liveError, setLiveError] = useState<string | null>(null);
   const [copiedTicket, setCopiedTicket] = useState<boolean>(false);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [ksBusy, setKsBusy] = useState<boolean>(false);
   const chimedSessionRef = useRef<string | null>(null);
+
+  const handleKillSwitchAction = async (action: "rearm" | "stand-down" | "rehydrate") => {
+    setKsBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/last30m/kill-switch/${action}`, { method: "POST" });
+      if (res.ok) {
+        const ks = await res.json();
+        setLiveData((prev) => (prev ? { ...prev, kill_switch: ks } : prev));
+      }
+    } finally {
+      setKsBusy(false);
+    }
+  };
 
   const fetchLive = useCallback(async () => {
     setLiveError(null);
@@ -252,6 +266,73 @@ export default function LiveLast30MinsPage() {
           </button>
         </div>
       </div>
+
+      {/* Rolling 10-Trade Edge-Decay Kill Switch Strip */}
+      {liveData?.kill_switch && (
+        <section
+          aria-label="Last 30 Mins Rolling 10-Trade Kill Switch"
+          className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-3 ${
+            liveData.kill_switch.status === "STAND_DOWN"
+              ? "border-rose-500/50 bg-rose-950/35"
+              : "border-emerald-500/35 bg-emerald-950/20"
+          }`}
+        >
+          <div className="space-y-0.5 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-white">Rolling 10-Trade Edge-Decay Kill Switch</span>
+              <span
+                className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                  liveData.kill_switch.status === "STAND_DOWN"
+                    ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                    : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                }`}
+              >
+                {liveData.kill_switch.status}
+              </span>
+              <span className="font-mono text-slate-300">
+                {liveData.kill_switch.trades_in_window}/{liveData.kill_switch.window_size}t · Nat{" "}
+                {liveData.kill_switch.rolling_natural_pnl >= 0 ? "+" : "-"}$
+                {Math.abs(liveData.kill_switch.rolling_natural_pnl).toLocaleString("en-US", { maximumFractionDigits: 0 })} ·{" "}
+                {liveData.kill_switch.rolling_win_rate_pct.toFixed(1)}% WR
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {liveData.kill_switch.status === "STAND_DOWN"
+                ? `HALTED: ${liveData.kill_switch.tripped_reason || "Threshold breached"}`
+                : `Auto-halts live alerts if rolling ${liveData.kill_switch.window_size}t Natural P&L < -$1,000 OR WR < 50% (min ${liveData.kill_switch.min_trades_to_trip} trades).`}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {liveData.kill_switch.status === "STAND_DOWN" ? (
+              <button
+                type="button"
+                disabled={ksBusy}
+                onClick={() => void handleKillSwitchAction("rearm")}
+                className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+              >
+                Re-Arm
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={ksBusy}
+                onClick={() => void handleKillSwitchAction("stand-down")}
+                className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+              >
+                Manual Stand-Down
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={ksBusy}
+              onClick={() => void handleKillSwitchAction("rehydrate")}
+              className="rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+            >
+              Rehydrate 10t
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Locked Production Alert Criteria Strip (Decoupled from Historical & Simulated) */}
       <section

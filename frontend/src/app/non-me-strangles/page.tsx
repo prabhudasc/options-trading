@@ -45,7 +45,28 @@ export default function LiveNonMeStranglePage() {
   const [preset, setPreset] = useState<NonMeStranglePreset>("RETAIL_CAP");
   const [data, setData] = useState<NonMeStrangleLiveResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rearming, setRearming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const handleRearm = useCallback(
+    async (tranche: "ALL" | "E1_0900_PW_BREAK" | "E2_1430_TERM_DISC") => {
+      setRearming(tranche);
+      try {
+        const res = await fetch(`${API_BASE}/api/non-me-strangle/kill-switch/rearm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset, tranche }),
+        });
+        if (res.ok) {
+          const ks = await res.json();
+          setData((prev) => (prev ? { ...prev, kill_switch: ks } : prev));
+        }
+      } finally {
+        setRearming(null);
+      }
+    },
+    [preset]
+  );
 
   const fetchLive = useCallback(async (p: NonMeStranglePreset) => {
     setLoading(true);
@@ -234,6 +255,94 @@ export default function LiveNonMeStranglePage() {
               </div>
             </div>
           </div>
+
+          {/* Live Edge-Decay Kill Switch (Rolling 10-Trade Window) */}
+          {data.kill_switch && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck
+                    className={`h-4 w-4 ${
+                      data.kill_switch.overall_status === "ARMED" ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  />
+                  <span className="text-sm font-bold text-zinc-100">
+                    Edge-Decay Kill Switch · Rolling {data.kill_switch.window_size}-Trade Window ({preset})
+                  </span>
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                      data.kill_switch.overall_status === "ARMED"
+                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                        : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                    }`}
+                  >
+                    {data.kill_switch.overall_status.replace(/_/g, " ")}
+                  </span>
+                </div>
+                {data.kill_switch.overall_status !== "ARMED" && (
+                  <button
+                    onClick={() => handleRearm("ALL")}
+                    disabled={rearming !== null}
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-3 py-1 text-xs font-semibold text-rose-200 disabled:opacity-50"
+                  >
+                    {rearming === "ALL" ? "Re-Arming..." : "Re-Arm All Tranches"}
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {data.kill_switch.tranches.map((kt) => {
+                  const tripped = kt.status === "STAND_DOWN";
+                  return (
+                    <div
+                      key={kt.tranche}
+                      className={`rounded-lg border p-3 flex flex-wrap items-center justify-between gap-2 ${
+                        tripped
+                          ? "border-rose-500/40 bg-rose-500/10"
+                          : "border-zinc-800 bg-zinc-950/70"
+                      }`}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-bold text-zinc-100">{kt.tranche_label}</span>
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                              tripped
+                                ? "border-rose-500/40 bg-rose-500/20 text-rose-300"
+                                : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {kt.status.replace(/_/g, " ")}
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono text-zinc-300">
+                          Window: {kt.trades_in_window}/{kt.window_size}t · PnL{" "}
+                          <span className={kt.rolling_nat_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                            {kt.rolling_nat_pnl >= 0 ? "+" : "-"}$
+                            {Math.abs(kt.rolling_nat_pnl).toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          </span>{" "}
+                          · WR {kt.rolling_win_rate_pct.toFixed(0)}%
+                        </div>
+                        <div className="text-[11px] text-zinc-500">
+                          Trips if PnL &lt; {kt.min_pnl_threshold_usd < 0 ? `-$${Math.abs(kt.min_pnl_threshold_usd).toLocaleString()}` : "$0"} OR WR &lt; {kt.min_wr_threshold_pct.toFixed(0)}% (min {kt.min_trades_to_trip}t)
+                          {kt.tripped_reason ? ` · ${kt.tripped_reason}` : ""}
+                        </div>
+                      </div>
+                      {tripped && (
+                        <button
+                          onClick={() => handleRearm(kt.tranche)}
+                          disabled={rearming !== null}
+                          className="rounded-md border border-rose-500/40 bg-rose-500/20 hover:bg-rose-500/30 px-2.5 py-1 text-[11px] font-semibold text-rose-200 disabled:opacity-50"
+                        >
+                          {rearming === kt.tranche ? "Re-Arming..." : "Re-Arm"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* 2 Tranche Readiness Cards */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

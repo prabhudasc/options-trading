@@ -62,6 +62,10 @@ BWB_B3_MAX_SMILE = 1.0
 BWB_B3_MAX_RV = 15.0
 BWB_SETTLE_SECS = 15 * 3600
 
+# B1 (09:00 Put BWB) and B2 (12:00 25D Put BWB) failed 2022–2023 blind OOS (-$7,375 COB / -$8,923 Harsh)
+# and are demoted to PAPER / SHADOW ONLY. Only B3 (13:00 Call BWB) is live-active.
+BWB_SHADOW_TRANCHES: set[BwbTrancheId] = {"B1_0900_PUT_BWB", "B2_1200_PUT_BWB_25D"}
+
 TRANCHE_SPECS: list[tuple[BwbTrancheId, str, str, int, int]] = [
     ("B1_0900_PUT_BWB", "B1 · 09:00 Put BWB (ATM/−10/−30)", "09:00", 9 * 3600, 9 * 3600 + 15 * 60),
     ("B2_1200_PUT_BWB_25D", "B2 · 12:00 25Δ Put BWB (+10/0/−20)", "12:00", 12 * 3600, 12 * 3600 + 15 * 60),
@@ -388,6 +392,7 @@ def evaluate_bwb_live(
     tranches_out: list[BwbTrancheReadiness] = []
 
     for tid, tlabel, ent_str, start_s, end_s in TRANCHE_SPECS:
+        is_shadow = tid in BWB_SHADOW_TRANCHES
         in_win = start_s <= cur_secs < end_s
         mins_to: Optional[int] = max(1, (start_s - cur_secs + 59) // 60) if cur_secs < start_s else None
         built = build_bwb_candidate(tid, spot, exp0 or session_date, c0, vm["k_25p"]) if (exp0 and c0) else None
@@ -406,7 +411,23 @@ def evaluate_bwb_live(
         )
         fired = fired_map.get(tid)
         rd: Last30mReadinessState
-        if fired is not None:
+        if is_shadow:
+            gates.insert(
+                0,
+                Last30mGateItem(
+                    key="shadow_only",
+                    label="Live Desk Status",
+                    status="FAIL",
+                    value="PAPER / SHADOW ONLY",
+                    detail="Demoted after failing 2022–2023 blind OOS (-$7,375 COB / -$8,923 Harsh). Live alerts & webhooks disabled.",
+                ),
+            )
+            rd = "STAND_DOWN"
+            hl = "PAPER / SHADOW ONLY · Demoted (Failed 2022–2023 Blind OOS)"
+            mins_to = None
+            cand = None
+            fired = None
+        elif fired is not None:
             rd = "ACTIONABLE"
             hl = f"FIRED @ {fired.triggered_time_cst} · {fired.candidate.order_ticket_text}"
         elif cur_secs >= end_s:
@@ -431,24 +452,32 @@ def evaluate_bwb_live(
                 readiness=rd,
                 headline=hl,
                 minutes_to_entry=mins_to,
+                is_shadow_only=is_shadow,
                 gates=gates,
                 recommendation=cand,
                 triggered_alert=fired,
             )
         )
 
-    if any(t.triggered_alert is not None or t.readiness == "ACTIONABLE" for t in tranches_out):
+    active_tranches = [t for t in tranches_out if not t.is_shadow_only]
+    active_fired = [v for k, v in fired_map.items() if k not in BWB_SHADOW_TRANCHES]
+
+    if any(t.triggered_alert is not None or t.readiness == "ACTIONABLE" for t in active_tranches):
         overall: Last30mReadinessState = "ACTIONABLE"
-        headline = f"{len(fired_map)} BWB Tranche(s) Active · Hold to 15:00 CST Cash Settlement" if fired_map else "BWB Tranche Actionable Now"
-    elif any(t.readiness == "READY_BEFORE_WINDOW" for t in tranches_out):
+        headline = (
+            "B3 · 13:00 Call BWB Active · Hold to 15:00 CST Cash Settlement"
+            if active_fired
+            else "B3 · 13:00 Call BWB Actionable Now"
+        )
+    elif any(t.readiness == "READY_BEFORE_WINDOW" for t in active_tranches):
         overall = "READY_BEFORE_WINDOW"
-        headline = "BWB Desk Pre-Armed — Awaiting Next Entry Window (09:00 / 12:00 / 13:00 CST)"
-    elif all(t.readiness == "POST_WINDOW" for t in tranches_out):
+        headline = "B3 · 13:00 Call BWB Pre-Armed — Awaiting 13:00 CST Window (B1/B2 Shadow Only)"
+    elif active_tranches and all(t.readiness == "POST_WINDOW" for t in active_tranches):
         overall = "POST_WINDOW"
-        headline = "All 3 BWB Entry Windows Closed for Today"
+        headline = "B3 · 13:00 Call BWB Entry Window Closed for Today (B1/B2 Shadow Only)"
     else:
         overall = "STAND_DOWN"
-        headline = "Monitoring Volatility Skew, Smile & Intraday RV"
+        headline = "Monitoring B3 (13:00 Call BWB) · Smile & Intraday RV (B1/B2 Shadow Only)"
 
     return BwbLiveResponse(
         ticker=snapshot.ticker,
@@ -597,6 +626,8 @@ class BwbLiveAlertTracker:
 
         with self._lock:
             for tr in resp.tranches:
+                if tr.tranche in BWB_SHADOW_TRANCHES or tr.is_shadow_only:
+                    continue
                 if (
                     tr.tranche not in self._triggered
                     and (session_date, tr.tranche) not in self._fired_keys_from_db

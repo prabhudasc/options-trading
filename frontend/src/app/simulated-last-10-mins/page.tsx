@@ -188,7 +188,7 @@ function SimulatedLast10MinsInner() {
   const [requireContango, setRequireContango] = useState<boolean>(true);
   const [requireCounterDay, setRequireCounterDay] = useState<boolean>(true);
   const [minMocBar, setMinMocBar] = useState<number>(1.5);
-  const [sideMode, setSideMode] = useState<Last10mSideMode>("BOTH");
+  const [sideMode, setSideMode] = useState<Last10mSideMode>("BEAR_CALL_ONLY");
 
   const [sim, setSim] = useState<Last10mSimResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -269,7 +269,7 @@ function SimulatedLast10MinsInner() {
             require_contango: researchMode ? requireContango : true,
             require_counter_day_trend: researchMode ? requireCounterDay : true,
             min_moc_bar_pts: researchMode ? minMocBar : 1.5,
-            side_mode: researchMode ? sideMode : "BOTH",
+            side_mode: researchMode ? sideMode : "BEAR_CALL_ONLY",
             fetch_if_missing: shouldFetch,
           }),
         });

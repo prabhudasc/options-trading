@@ -24,7 +24,7 @@ function fmtUsd(v: number | null | undefined): string {
 export default function SimulatedBwbPage() {
   const [dates, setDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState("");
-  const [mode, setMode] = useState<BwbTrancheMode>("ALL");
+  const [mode, setMode] = useState<BwbTrancheMode>("B3_ONLY");
   const [sim, setSim] = useState<BwbSimResponse | null>(null);
   const [idx, setIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -124,7 +124,7 @@ export default function SimulatedBwbPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold">Simulated Broken-Wing Fly (BWB)</h1>
-            <p className="text-xs text-slate-400">08:45–15:00 CST Replay of Desk B-OPT-HOLD (B1 09:00, B2 12:00, B3 13:00 CST)</p>
+            <p className="text-xs text-slate-400">08:45–15:00 CST Replay &bull; B3 13:00 Call BWB Live Default &bull; B1 &amp; B2 Paper/Shadow Only</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -142,10 +142,10 @@ export default function SimulatedBwbPage() {
           {dates.map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
         <select value={mode} onChange={(e) => setMode(e.target.value as BwbTrancheMode)} className="px-3 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs">
-          <option value="ALL">All 3 Tranches (B1 + B2 + B3)</option>
-          <option value="B1_ONLY">B1 Only (09:00 Put BWB)</option>
-          <option value="B2_ONLY">B2 Only (12:00 25Δ Put BWB)</option>
-          <option value="B3_ONLY">B3 Only (13:00 Call BWB)</option>
+          <option value="B3_ONLY">B3 Only — 13:00 Call BWB (Live Default)</option>
+          <option value="ALL">All 3 Tranches (Includes B1/B2 Paper/Shadow)</option>
+          <option value="B1_ONLY">B1 Only — 09:00 Put BWB (Paper/Shadow Only)</option>
+          <option value="B2_ONLY">B2 Only — 12:00 25Δ Put BWB (Paper/Shadow Only)</option>
         </select>
         <button onClick={() => setPlaying((p) => !p)} disabled={!sim || loading} className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-semibold flex items-center gap-1.5">
           {playing ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}

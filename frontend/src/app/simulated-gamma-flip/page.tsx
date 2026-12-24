@@ -109,6 +109,7 @@ export default function SimulatedGammaFlipPage() {
   const [selectedDate, setSelectedDate] = useState<string>(() => getLastTradingDayBefore(todayCst));
   const [availableDates, setAvailableDates] = useState<string[]>([]);
   const [startTime, setStartTime] = useState<string>("08:45");
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
 
   const [simData, setSimData] = useState<GammaFlipSimResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -190,6 +191,7 @@ export default function SimulatedGammaFlipPage() {
             require_pos_gex_iv_guard: config.requirePosGexIvGuard,
             require_range_extreme: config.requireRangeExtreme,
             fill_delay_minutes: config.fillDelayMinutes,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) {
@@ -213,7 +215,7 @@ export default function SimulatedGammaFlipPage() {
         setLoading(false);
       }
     },
-    [selectedDate, startTime, config]
+    [selectedDate, startTime, config, enforceKillSwitch]
   );
 
   useEffect(() => {
@@ -356,6 +358,16 @@ export default function SimulatedGammaFlipPage() {
               ))}
             </select>
           </div>
+
+          <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={enforceKillSwitch}
+              onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+              className="accent-emerald-500"
+            />
+            <span>Rolling 10t Kill Switch</span>
+          </label>
 
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">

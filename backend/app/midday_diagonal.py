@@ -444,9 +444,20 @@ def evaluate_midday_diagonal_live(
         vix=vix,
         dvix_am=dvix_am,
         has_1dte_chain=has_1dte,
-        mode="BOTH",
+        mode="SF_2B_ONLY",
         in_entry_window=in_window,
     )
+    if net_gex < DIAGONAL_NEG_GEX_MAX:
+        gates.insert(
+            0,
+            Last30mGateItem(
+                key="pt1b_shadow",
+                label="PT-1b Neg-GEX Status",
+                status="FAIL",
+                value="PAPER / SHADOW ONLY",
+                detail="PT-1b demoted after failing 2022–2023 blind OOS (-$17,065 Harsh). Live alerts & webhooks disabled; only SF-2b Pos-GEX is active ($10k+ / Spread-Margin Broker).",
+            ),
+        )
 
     candidate: Optional[MiddayDiagonalCandidate] = None
     if regime is not None and has_1dte and exp0 and exp1:
@@ -647,6 +658,7 @@ class MiddayDiagonalLiveAlertTracker:
                 and session_date not in self._fired_dates_from_db
                 and resp.readiness == "ACTIONABLE"
                 and resp.recommendation is not None
+                and resp.recommendation.regime != "PT_1B_NEG_GEX"
             ):
                 cand = resp.recommendation
                 trig = MiddayDiagonalTriggeredAlert(

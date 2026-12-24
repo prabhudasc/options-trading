@@ -83,14 +83,14 @@ export default function MiddayDiagonalLivePage() {
             <CalendarRange className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-xl font-bold tracking-tight">Midday Diagonal (0DTE / 1DTE) — Live Desk</h1>
               <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-orange-500/15 border border-orange-500/40 text-orange-300">
-                12:00 CST · SF-2b &amp; PT-1b
+                12:00 CST · SF-2b Live Only · PT-1b Shadow
               </span>
             </div>
             <p className="text-xs text-slate-400">
-              Zero-overlap 2-regime desk: SF-2b Put Diagonal in Pos GEX (&gt;+$200M, VIX&ge;15) &bull; PT-1b Trend Diagonal in Neg GEX (&lt;-$200M, VIX&ge;20) &bull; Exit 14:50 CST
+              SF-2b Put Diagonal in Pos GEX (&gt;+$200M, VIX&ge;15 · 5Y: 311t, 73.0% WR, +$21,232 Harsh, t=+3.21, DD -$2,284) &bull; PT-1b Neg-GEX Demoted to Paper/Shadow Only &bull; Exit 14:50 CST
             </p>
           </div>
         </div>
@@ -116,6 +116,19 @@ export default function MiddayDiagonalLivePage() {
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
           </button>
+        </div>
+      </div>
+
+      {/* $10k+ Capital & Spread-Margin Broker Warning Banner */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 flex items-start gap-3">
+        <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-xs">
+          <div className="font-bold text-amber-200">
+            $10,000+ Capital &amp; Spread-Margin Broker Required — PT-1b (NEG_GEX) Demoted to Paper/Shadow Only
+          </div>
+          <p className="text-amber-100/85 leading-relaxed">
+            5-year audit: Combined desk had <span className="font-mono font-semibold text-rose-300">98.98%</span> 1Y lockout on $3,000 (<span className="font-mono">Avg Risk $2,243</span> for SF-2b), and <span className="font-semibold text-amber-200">PT-1b failed 2022–2023 blind OOS (-$17,065 Harsh)</span>. Only <span className="font-semibold text-emerald-300">SF-2b Pos-GEX</span> survived (5/5 yrs, +$21,232 Harsh, DD -$2,284), but requires a spread-margin broker (Robinhood Level 3 flags short-0DTE / lower-strike 1DTE put diagonals with ~$731k naked buying power).
+          </p>
         </div>
       </div>
 

@@ -77,6 +77,7 @@ export default function HistoricalIronCondorPage() {
   const [minShortDistPct, setMinShortDistPct] = useState<number>(0.40);
   const [afternoonSkipMorningBreach, setAfternoonSkipMorningBreach] = useState<boolean>(true);
   const [afternoonMaxVixChg, setAfternoonMaxVixChg] = useState<number>(1.0);
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
   const [btLoading, setBtLoading] = useState<boolean>(false);
   const [btError, setBtError] = useState<string | null>(null);
   const [btData, setBtData] = useState<IronCondorBacktestResponse | null>(null);
@@ -128,6 +129,7 @@ export default function HistoricalIronCondorPage() {
             afternoon_skip_morning_breach:
               overrides?.afternoonSkipMorningBreach ?? afternoonSkipMorningBreach,
             afternoon_max_vix_chg: overrides?.afternoonMaxVixChg ?? afternoonMaxVixChg,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) {
@@ -159,6 +161,7 @@ export default function HistoricalIronCondorPage() {
       minShortDistPct,
       afternoonSkipMorningBreach,
       afternoonMaxVixChg,
+      enforceKillSwitch,
     ]
   );
 
@@ -399,6 +402,19 @@ export default function HistoricalIronCondorPage() {
         </div>
       </div>
 
+      {/* $10k+ Capital Requirement Warning Banner */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 flex items-start gap-3">
+        <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-xs">
+          <div className="font-bold text-amber-200">
+            $10,000+ Capital Required — Do Not Trade Live on a $3,000 Account
+          </div>
+          <p className="text-amber-100/80 leading-relaxed">
+            5-year audit: Dual-tranche IC carries <span className="font-mono font-semibold text-amber-200">-2.48</span> negative skew (<span className="font-mono">-$1,820</span> worst day · <span className="font-mono">-$5,802</span> max DD) and <span className="font-mono font-semibold text-rose-300">32.55%</span> 1Y Natural lockout on $3,000 vs <span className="font-mono font-semibold text-emerald-300">0.26%</span> on $10,000+. Protected by Rolling 10-Trade Edge-Decay Kill Switch (&lt; -$2,000 Nat or &lt; 60% WR).
+          </p>
+        </div>
+      </div>
+
       {activeTab === "BACKTEST" ? (
         <>
           {/* Backtest Controls */}
@@ -444,6 +460,29 @@ export default function HistoricalIronCondorPage() {
               >
                 G4+ Contango (Low DD)
               </button>
+              <label className="ml-auto inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={enforceKillSwitch}
+                  onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+                  className="rounded border-slate-600 bg-slate-950 text-emerald-500 focus:ring-emerald-500"
+                />
+                <span>Enforce 10t Kill Switch (&lt; -$2k Nat / &lt; 60% WR)</span>
+                {btData?.kill_switch && (
+                  <span
+                    className={`ml-1 rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                      btData.kill_switch.status === "STAND_DOWN"
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                        : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                    }`}
+                  >
+                    {btData.kill_switch.status}
+                    {(btData.summary.kill_switch_skipped ?? 0) > 0
+                      ? ` · ${btData.summary.kill_switch_skipped} skipped`
+                      : ""}
+                  </span>
+                )}
+              </label>
               <button
                 type="button"
                 onClick={() => applyPreset("BASELINE")}

@@ -627,6 +627,21 @@ class Last30mTriggeredAlert(BaseModel):
     settled_limit_pnl: Optional[float] = None
 
 
+class Last30mKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -1000.0
+    min_wr_threshold_pct: float = 50.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class Last30mLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -660,6 +675,7 @@ class Last30mLiveResponse(BaseModel):
     vix_chg_30m: Optional[float] = None
     bc_midday_ret_pct: Optional[float] = None
     vix_ratio: Optional[float] = None
+    kill_switch: Optional[Last30mKillSwitchState] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[Last30mSpreadCandidate] = None
     alt_width_recommendation: Optional[Last30mSpreadCandidate] = None
@@ -687,6 +703,7 @@ class Last30mBacktestRequest(BaseModel):
     require_bc_midday_trend: bool = True
     require_bc_vol_guard: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class Last30mTradeRecord(BaseModel):
@@ -764,6 +781,7 @@ class Last30mBacktestSummary(BaseModel):
     green_months: int
     total_months: int
     max_consecutive_losses: int
+    kill_switch_skipped: int = 0
     bear_call: Last30mSideStats
     bull_put: Last30mSideStats
 
@@ -789,6 +807,8 @@ class Last30mBacktestResponse(BaseModel):
     require_vix_surge_guard: bool = True
     require_bc_midday_trend: bool = True
     require_bc_vol_guard: bool = True
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[Last30mKillSwitchState] = None
     summary: Last30mBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -849,6 +869,21 @@ class MiddayButterflyTriggeredAlert(BaseModel):
     settled_limit_pnl: Optional[float] = None
 
 
+class MiddayButterflyKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_limit_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -1800.0
+    min_wr_threshold_pct: float = 40.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class MiddayButterflyLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -888,6 +923,7 @@ class MiddayButterflyLiveResponse(BaseModel):
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
     triggered_alert: Optional[MiddayButterflyTriggeredAlert] = None
     webhooks_configured: bool = False
+    kill_switch: Optional[MiddayButterflyKillSwitchState] = None
 
 
 class MiddayButterflyBacktestRequest(BaseModel):
@@ -906,6 +942,7 @@ class MiddayButterflyBacktestRequest(BaseModel):
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class MiddayButterflyTradeRecord(BaseModel):
@@ -956,6 +993,8 @@ class MiddayButterflyBacktestSummary(BaseModel):
     green_months: int
     total_months: int
     max_consecutive_losses: int
+    kill_switch_blocked_trades: int = 0
+    kill_switch_trips: int = 0
 
 
 class MiddayButterflyBacktestResponse(BaseModel):
@@ -975,6 +1014,8 @@ class MiddayButterflyBacktestResponse(BaseModel):
     require_inside_0dte_walls: bool = True
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[MiddayButterflyKillSwitchState] = None
     summary: MiddayButterflyBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -998,6 +1039,7 @@ class MiddayButterflySimRequest(BaseModel):
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class MiddayButterflySimPositionState(BaseModel):
@@ -1078,6 +1120,8 @@ class MiddayButterflySimResponse(BaseModel):
     settle_spot: float = 0.0
     final_limit_pnl: Optional[float] = None
     final_natural_pnl: Optional[float] = None
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[MiddayButterflyKillSwitchState] = None
     frames: list[MiddayButterflySimFrame] = Field(default_factory=list)
 
 
@@ -1139,6 +1183,21 @@ class WallBreakTriggeredAlert(BaseModel):
     settled_limit_pnl: Optional[float] = None
 
 
+class WallBreakKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = 0.0
+    min_wr_threshold_pct: float = 40.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class WallBreakLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -1167,6 +1226,7 @@ class WallBreakLiveResponse(BaseModel):
     alt_width_recommendation: Optional[WallBreakCandidate] = None
     triggered_alert: Optional[WallBreakTriggeredAlert] = None
     webhooks_configured: bool = False
+    kill_switch: Optional[WallBreakKillSwitchState] = None
 
 
 class WallBreakBacktestRequest(BaseModel):
@@ -1188,6 +1248,7 @@ class WallBreakBacktestRequest(BaseModel):
     confirm_bars: int = Field(default=1, ge=1, le=5)
     fill_delay_minutes: int = Field(default=1, ge=0, le=5)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class WallBreakTradeRecord(BaseModel):
@@ -1252,6 +1313,8 @@ class WallBreakBacktestSummary(BaseModel):
     max_consecutive_losses: int
     bear_put: WallBreakSideStats
     bull_call: WallBreakSideStats
+    kill_switch_blocked_trades: int = 0
+    kill_switch_trips: int = 0
 
 
 class WallBreakBacktestResponse(BaseModel):
@@ -1271,6 +1334,8 @@ class WallBreakBacktestResponse(BaseModel):
     require_fresh_break: bool
     confirm_bars: int
     fill_delay_minutes: int
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[WallBreakKillSwitchState] = None
     summary: WallBreakBacktestSummary
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1297,6 +1362,7 @@ class WallBreakSimRequest(BaseModel):
     confirm_bars: int = Field(default=1, ge=1, le=5)
     fill_delay_minutes: int = Field(default=1, ge=0, le=5)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class WallBreakSimPositionState(BaseModel):
@@ -1366,6 +1432,8 @@ class WallBreakSimResponse(BaseModel):
     settle_spot: float = 0.0
     final_limit_pnl: Optional[float] = None
     final_natural_pnl: Optional[float] = None
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[WallBreakKillSwitchState] = None
     frames: list[WallBreakSimFrame] = Field(default_factory=list)
 
 
@@ -1394,6 +1462,7 @@ class Last30mSimRequest(BaseModel):
     require_bc_midday_trend: bool = True
     require_bc_vol_guard: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class Last30mSimPositionState(BaseModel):
@@ -1505,10 +1574,10 @@ class GammaFlipConfig(BaseModel):
     min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
     max_entry_ask: Optional[float] = Field(
-        default=None,
+        default=15.0,
         ge=2.0,
         le=100.0,
-        description="Optional max option Ask cap in dollars (e.g. 15.0 = $1,500 max outlay); None = Uncapped",
+        description="Locked max option Ask cap in dollars ($15.0 = $1,500 max outlay for $3k survival); None = Uncapped",
     )
     side_mode: GammaFlipSideMode = "BOTH"
     max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
@@ -1592,6 +1661,21 @@ class GammaFlipTriggeredAlert(BaseModel):
     exit_webhook_dispatched: bool = False
 
 
+class GammaFlipKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -500.0
+    min_wr_threshold_pct: float = 40.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class GammaFlipLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -1642,6 +1726,7 @@ class GammaFlipLiveResponse(BaseModel):
     triggered_alert: Optional[GammaFlipTriggeredAlert] = None
     webhooks_configured: bool = False
     auto_alert_enabled: bool = True
+    kill_switch: Optional[GammaFlipKillSwitchState] = None
 
 
 class GammaFlipBacktestRequest(BaseModel):
@@ -1652,7 +1737,7 @@ class GammaFlipBacktestRequest(BaseModel):
     window_end_cst: str = Field(default="11:00", pattern=r"^\d{2}:\d{2}$")
     min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
-    max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    max_entry_ask: Optional[float] = Field(default=15.0, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
     max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
     require_vix_gate: bool = True
@@ -1666,6 +1751,7 @@ class GammaFlipBacktestRequest(BaseModel):
     require_range_extreme: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class GammaFlipTradeRecord(BaseModel):
@@ -1752,6 +1838,8 @@ class GammaFlipBacktestSummary(BaseModel):
     max_consecutive_losses: int
     long_call: GammaFlipSideStats
     long_put: GammaFlipSideStats
+    kill_switch_blocked_trades: int = 0
+    kill_switch_trips: int = 0
 
 
 class GammaFlipBacktestResponse(BaseModel):
@@ -1764,7 +1852,7 @@ class GammaFlipBacktestResponse(BaseModel):
     window_end_cst: str
     min_vix: float
     delta_tier: GammaFlipDeltaTier
-    max_entry_ask: Optional[float] = None
+    max_entry_ask: Optional[float] = 15.0
     side_mode: GammaFlipSideMode
     require_vix_gate: bool
     require_liquidity_guard: bool
@@ -1776,6 +1864,8 @@ class GammaFlipBacktestResponse(BaseModel):
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
     fill_delay_minutes: int
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[GammaFlipKillSwitchState] = None
     summary: GammaFlipBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
     quarterly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -1792,7 +1882,7 @@ class GammaFlipSimRequest(BaseModel):
     start_time_cst: str = Field(default="08:45", pattern=r"^\d{2}:\d{2}$")
     min_vix: float = Field(default=18.0, ge=0.0, le=80.0)
     delta_tier: GammaFlipDeltaTier = "45D_OTM"
-    max_entry_ask: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    max_entry_ask: Optional[float] = Field(default=15.0, ge=2.0, le=100.0)
     side_mode: GammaFlipSideMode = "BOTH"
     max_spread_pct: float = Field(default=0.05, ge=0.02, le=0.35)
     require_vix_gate: bool = True
@@ -1806,6 +1896,7 @@ class GammaFlipSimRequest(BaseModel):
     require_range_extreme: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class GammaFlipSimPositionState(BaseModel):
@@ -1898,6 +1989,8 @@ class GammaFlipSimResponse(BaseModel):
     hold_minutes: Optional[int] = None
     final_natural_pnl: Optional[float] = None
     final_limit_pnl: Optional[float] = None
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[GammaFlipKillSwitchState] = None
     frames: list[GammaFlipSimFrame] = Field(default_factory=list)
 
 
@@ -2501,6 +2594,21 @@ class CrowdedFlowSyncResponse(BaseModel):
 Last10mSideMode = Literal["BOTH", "BULL_PUT_ONLY", "BEAR_CALL_ONLY"]
 
 
+class Last10mKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -600.0
+    min_wr_threshold_pct: float = 50.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class Last10mLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -2525,6 +2633,7 @@ class Last10mLiveResponse(BaseModel):
     moc_bar_pts: Optional[float] = None
     shock_threshold_pts: float = 3.5
     min_moc_bar_pts: float = 1.5
+    kill_switch: Optional[Last10mKillSwitchState] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     signal: PostMocSignal
     triggered_alert: Optional[PostMocTriggeredAlert] = None
@@ -2541,7 +2650,7 @@ class Last10mSimRequest(BaseModel):
     require_contango: bool = True
     require_counter_day_trend: bool = True
     min_moc_bar_pts: float = Field(default=1.5, ge=0.0, le=10.0)
-    side_mode: Last10mSideMode = "BOTH"
+    side_mode: Last10mSideMode = "BEAR_CALL_ONLY"
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
     fetch_if_missing: bool = False
 
@@ -2633,8 +2742,9 @@ class Last10mBacktestRequest(BaseModel):
     require_contango: bool = True
     require_counter_day_trend: bool = True
     min_moc_bar_pts: float = Field(default=1.5, ge=0.0, le=10.0)
-    side_mode: Last10mSideMode = "BOTH"
+    side_mode: Last10mSideMode = "BEAR_CALL_ONLY"
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class Last10mTradeRecord(BaseModel):
@@ -2689,6 +2799,7 @@ class Last10mBacktestSummary(BaseModel):
     green_months: int = 0
     total_months: int = 0
     max_consecutive_losses: int = 0
+    kill_switch_skipped: int = 0
     bull_put: Last30mSideStats = Field(
         default_factory=lambda: Last30mSideStats(
             trades=0,
@@ -2729,6 +2840,8 @@ class Last10mBacktestResponse(BaseModel):
     require_counter_day_trend: bool = True
     min_moc_bar_pts: float = 1.5
     side_mode: Last10mSideMode
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[Last10mKillSwitchState] = None
     summary: Last10mBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -2818,6 +2931,21 @@ class Last5mTriggeredAlert(BaseModel):
     webhook_dispatched: bool = False
 
 
+class Last5mKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -500.0
+    min_wr_threshold_pct: float = 70.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class Last5mLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -2845,6 +2973,7 @@ class Last5mLiveResponse(BaseModel):
     net_gex: Optional[float] = None
     triple_conflict: bool = False
     triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
+    kill_switch: Optional[Last5mKillSwitchState] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
     signal: Last5mSignal
     triggered_alert: Optional[Last5mTriggeredAlert] = None
@@ -2969,6 +3098,7 @@ class Last5mBacktestRequest(BaseModel):
     skip_month_end: bool = False
     require_contango: bool = False
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class Last5mTradeRecord(BaseModel):
@@ -3025,6 +3155,7 @@ class Last5mBacktestSummary(BaseModel):
     green_months: int = 0
     total_months: int = 0
     max_consecutive_losses: int = 0
+    kill_switch_skipped: int = 0
     bull_put: Last30mSideStats = Field(
         default_factory=lambda: Last30mSideStats(
             trades=0,
@@ -3102,6 +3233,8 @@ class Last5mBacktestResponse(BaseModel):
     triple_conflict_mode: Last5mTripleConflictMode = "STEP_OUT_10PT"
     skip_month_end: bool = False
     require_contango: bool = False
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[Last5mKillSwitchState] = None
     summary: Last5mBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -3116,6 +3249,21 @@ class Last5mBacktestResponse(BaseModel):
 IronCondorTrancheMode = Literal["BOTH", "MORNING", "AFTERNOON"]
 IronCondorExitMode = Literal["HOLD_TO_CLOSE", "TP50_SL2X", "SPOT_TOUCH_TESTED"]
 IronCondorRegimeFilter = Literal["ALL", "POS_GEX", "CONTANGO"]
+
+
+class IronCondorKillSwitchState(BaseModel):
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_natural_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -2000.0
+    min_wr_threshold_pct: float = 60.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+    updated_at: Optional[str] = None
 
 
 class IronCondorBacktestRequest(BaseModel):
@@ -3136,6 +3284,7 @@ class IronCondorBacktestRequest(BaseModel):
     afternoon_max_vix_chg: float = Field(default=1.0, ge=0.0, le=20.0)
     min_side_credit: float = Field(default=0.25, ge=0.05, le=5.0)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class IronCondorLiveReadiness(BaseModel):
@@ -3151,6 +3300,7 @@ class IronCondorLiveReadiness(BaseModel):
     morning_ref_put_short: Optional[float] = None
     morning_ref_call_short: Optional[float] = None
     g3_all_clear: bool
+    kill_switch: Optional[IronCondorKillSwitchState] = None
     gates: list[Last30mGateItem] = Field(default_factory=list)
 
 
@@ -3220,6 +3370,7 @@ class IronCondorBacktestSummary(BaseModel):
     green_months: int = 0
     total_months: int = 0
     max_consecutive_losses: int = 0
+    kill_switch_skipped: int = 0
     morning: IronCondorTrancheStats = Field(default_factory=IronCondorTrancheStats)
     afternoon: IronCondorTrancheStats = Field(default_factory=IronCondorTrancheStats)
 
@@ -3242,6 +3393,8 @@ class IronCondorBacktestResponse(BaseModel):
     min_short_dist_pct: float = 0.40
     afternoon_skip_morning_breach: bool = True
     afternoon_max_vix_chg: float = 1.0
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[IronCondorKillSwitchState] = None
     summary: IronCondorBacktestSummary
     yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -3829,7 +3982,7 @@ class MiddayDiagonalBacktestRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     start_date: Optional[str] = Field(default=None)
     end_date: Optional[str] = Field(default=None)
-    mode: MiddayDiagonalMode = "BOTH"
+    mode: MiddayDiagonalMode = "SF_2B_ONLY"
     entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
     exit_time_cst: str = Field(default="14:50", pattern=r"^\d{2}:\d{2}$")
     sf_offset_pts: float = Field(default=15.0, ge=5.0, le=25.0)
@@ -3922,7 +4075,7 @@ class MiddayDiagonalBacktestResponse(BaseModel):
 class MiddayDiagonalSimRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     date: str = Field(description="Trading date YYYY-MM-DD")
-    mode: MiddayDiagonalMode = "BOTH"
+    mode: MiddayDiagonalMode = "SF_2B_ONLY"
     entry_time_cst: str = Field(default="12:00", pattern=r"^\d{2}:\d{2}$")
     exit_time_cst: str = Field(default="14:50", pattern=r"^\d{2}:\d{2}$")
     sf_offset_pts: float = Field(default=15.0, ge=5.0, le=25.0)
@@ -4048,6 +4201,7 @@ class BwbTrancheReadiness(BaseModel):
     readiness: Last30mReadinessState
     headline: str
     minutes_to_entry: Optional[int] = None
+    is_shadow_only: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[BwbCandidate] = None
     triggered_alert: Optional[BwbTriggeredAlert] = None
@@ -4080,7 +4234,7 @@ class BwbBacktestRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     start_date: Optional[str] = Field(default=None)
     end_date: Optional[str] = Field(default=None)
-    tranche_mode: BwbTrancheMode = "ALL"
+    tranche_mode: BwbTrancheMode = "B3_ONLY"
     b1_min_put_slope: float = Field(default=1.5, ge=0.0, le=10.0)
     b2_min_put_slope: float = Field(default=2.0, ge=0.0, le=10.0)
     b2_max_vix: float = Field(default=25.0, ge=10.0, le=60.0)
@@ -4163,7 +4317,7 @@ class BwbBacktestResponse(BaseModel):
 class BwbSimRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     date: str = Field(description="Trading date YYYY-MM-DD")
-    tranche_mode: BwbTrancheMode = "ALL"
+    tranche_mode: BwbTrancheMode = "B3_ONLY"
 
 
 class BwbSimPosition(BaseModel):
@@ -4273,9 +4427,40 @@ class NonMeStrangleTrancheReadiness(BaseModel):
     readiness: Last30mReadinessState
     headline: str
     minutes_to_entry: Optional[int] = None
+    is_shadow_only: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[NonMeStrangleCandidate] = None
     triggered_alert: Optional[NonMeStrangleTriggeredAlert] = None
+
+
+class NonMeStrangleKillSwitchTrancheStatus(BaseModel):
+    tranche: NonMeStrangleTrancheId
+    tranche_label: str
+    status: Literal["ARMED", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    trades_in_window: int = 0
+    rolling_nat_pnl: float = 0.0
+    rolling_win_rate_pct: float = 0.0
+    min_pnl_threshold_usd: float = -1000.0
+    min_wr_threshold_pct: float = 40.0
+    tripped_reason: Optional[str] = None
+    tripped_at: Optional[str] = None
+    last_trade_date: Optional[str] = None
+
+
+class NonMeStrangleKillSwitchState(BaseModel):
+    preset: NonMeStranglePreset = "RETAIL_CAP"
+    overall_status: Literal["ARMED", "PARTIAL_STAND_DOWN", "STAND_DOWN"] = "ARMED"
+    window_size: int = 10
+    min_trades_to_trip: int = 4
+    tranches: list[NonMeStrangleKillSwitchTrancheStatus] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+
+class NonMeStrangleKillSwitchRearmRequest(BaseModel):
+    preset: NonMeStranglePreset = "RETAIL_CAP"
+    tranche: Literal["ALL", "E1_0900_PW_BREAK", "E2_1430_TERM_DISC"] = "ALL"
 
 
 class NonMeStrangleLiveResponse(BaseModel):
@@ -4305,6 +4490,7 @@ class NonMeStrangleLiveResponse(BaseModel):
     tranches: list[NonMeStrangleTrancheReadiness] = Field(default_factory=list)
     triggered_alerts: list[NonMeStrangleTriggeredAlert] = Field(default_factory=list)
     webhooks_configured: bool = False
+    kill_switch: Optional[NonMeStrangleKillSwitchState] = None
 
 
 class NonMeStrangleBacktestRequest(BaseModel):
@@ -4320,6 +4506,7 @@ class NonMeStrangleBacktestRequest(BaseModel):
     e2_min_pre30m_range: float = Field(default=8.0, ge=0.0, le=40.0)
     e2_min_iv_atm: float = Field(default=13.0, ge=0.0, le=40.0)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+    enforce_kill_switch: bool = True
 
 
 class NonMeStrangleTradeRecord(BaseModel):
@@ -4378,6 +4565,8 @@ class NonMeStrangleBacktestSummary(BaseModel):
     e1_win_rate_pct: float
     e2_nat_pnl: float
     e2_win_rate_pct: float
+    kill_switch_blocked_trades: int = 0
+    kill_switch_trips: int = 0
 
 
 class NonMeStrangleBacktestResponse(BaseModel):
@@ -4388,6 +4577,8 @@ class NonMeStrangleBacktestResponse(BaseModel):
     tranche_mode: NonMeStrangleTrancheMode
     available_start_date: Optional[str] = None
     available_end_date: Optional[str] = None
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[NonMeStrangleKillSwitchState] = None
     summary: NonMeStrangleBacktestSummary
     yearly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
     monthly_pnl: list[Last30mPeriodPnl] = Field(default_factory=list)
@@ -4401,6 +4592,7 @@ class NonMeStrangleSimRequest(BaseModel):
     preset: NonMeStranglePreset = "RETAIL_CAP"
     tranche_mode: NonMeStrangleTrancheMode = "ALL"
     e2_structure_override: Optional[NonMeStrangleE2Structure] = None
+    enforce_kill_switch: bool = True
 
 
 class NonMeStrangleSimPosition(BaseModel):
@@ -4451,6 +4643,8 @@ class NonMeStrangleSimResponse(BaseModel):
     settle_spot: float
     total_settled_nat_pnl: float
     total_settled_cob_pnl: float
+    enforce_kill_switch: bool = True
+    kill_switch: Optional[NonMeStrangleKillSwitchState] = None
     final_positions: list[NonMeStrangleSimPosition] = Field(default_factory=list)
     frames: list[NonMeStrangleSimFrame] = Field(default_factory=list)
 
@@ -4506,6 +4700,7 @@ class CallCondorTrancheReadiness(BaseModel):
     readiness: Last30mReadinessState
     headline: str
     minutes_to_entry: Optional[int] = None
+    is_shadow_only: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[CallCondorCandidate] = None
     triggered_alert: Optional[CallCondorTriggeredAlert] = None
@@ -4539,7 +4734,7 @@ class CallCondorBacktestRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     start_date: Optional[str] = Field(default=None)
     end_date: Optional[str] = Field(default=None)
-    tranche_mode: CallCondorTrancheMode = "ALL"
+    tranche_mode: CallCondorTrancheMode = "C1_1430_TERM_SPIKE"
     c2_max_hv_ratio: float = Field(default=0.85, ge=0.40, le=1.50)
     c2_min_skew: float = Field(default=3.0, ge=0.0, le=10.0)
     c3_max_smile_bfly: float = Field(default=0.5, ge=-5.0, le=5.0)
@@ -4625,7 +4820,7 @@ class CallCondorBacktestResponse(BaseModel):
 class CallCondorSimRequest(BaseModel):
     ticker: str = Field(default="SPX", min_length=1, max_length=12)
     date: str = Field(description="Trading date YYYY-MM-DD")
-    tranche_mode: CallCondorTrancheMode = "ALL"
+    tranche_mode: CallCondorTrancheMode = "C1_1430_TERM_SPIKE"
 
 
 class CallCondorSimPosition(BaseModel):
@@ -4729,6 +4924,7 @@ class CalendarDeskTrancheReadiness(BaseModel):
     readiness: Last30mReadinessState
     headline: str
     minutes_to_entry: Optional[int] = None
+    is_shadow_only: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[CalendarDeskCandidate] = None
     triggered_alert: Optional[CalendarDeskTriggeredAlert] = None
@@ -4960,6 +5156,7 @@ class VerticalDeskTrancheReadiness(BaseModel):
     readiness: Last30mReadinessState
     headline: str
     minutes_to_entry: Optional[int] = None
+    is_shadow_only: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[VerticalDeskCandidate] = None
     triggered_alert: Optional[VerticalDeskTriggeredAlert] = None

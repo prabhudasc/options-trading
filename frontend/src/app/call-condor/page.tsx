@@ -111,8 +111,10 @@ export default function LiveCallCondorPage() {
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-4 w-4 text-lime-400 shrink-0" />
           <span>
-            <strong className="text-lime-300">3Y Verified Pin Desk:</strong> 215 trades · <strong>75.3% WR</strong> ·{" "}
-            <strong>+$30,532 COB (+23.8% ROI)</strong> · +$26,998 Harsh · <strong>PF 2.74</strong> · <strong>t = +6.08</strong> · Max DD -$1,654 · 80% Green Months.
+            <strong className="text-lime-300">C1 · 14:30 Term-Spike Pin LIVE (5Y Blind OOS Verified):</strong> 102 trades ·{" "}
+            <strong>88.2% WR</strong> · <strong>+$5,634 COB</strong> (+$3,848 Harsh) · <strong>PF 2.88</strong> ·{" "}
+            <strong>t = +4.02</strong> · Max DD -$675 · 5/5 Green Years.{" "}
+            <strong className="text-amber-300">C2 &amp; C3 Demoted to Paper / Shadow Only</strong> (failed 2022–2023 blind OOS).
           </span>
         </div>
         {data && <span className="text-zinc-500 font-mono">{data.session_date} · {data.time_cst}</span>}
@@ -175,10 +177,24 @@ export default function LiveCallCondorPage() {
 
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             {data.tranches.map((tr) => (
-              <div key={tr.tranche} className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+              <div
+                key={tr.tranche}
+                className={`rounded-xl border p-4 space-y-3 ${
+                  tr.is_shadow_only
+                    ? "border-amber-500/30 bg-zinc-900/40 opacity-80"
+                    : "border-zinc-800 bg-zinc-900/70"
+                }`}
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div>
-                    <div className="text-sm font-bold text-zinc-100">{tr.tranche_label}</div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-bold text-zinc-100">{tr.tranche_label}</span>
+                      {tr.is_shadow_only && (
+                        <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border border-amber-500/40 bg-amber-500/15 text-amber-300">
+                          Paper / Shadow Only
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-zinc-400 mt-0.5">{tr.headline}</div>
                   </div>
                   <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border shrink-0 ${badgeClass(tr.readiness)}`}>

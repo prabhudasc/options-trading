@@ -47,6 +47,7 @@ from app.models import (
     WallBreakBacktestSummary,
     WallBreakCandidate,
     WallBreakDirection,
+    WallBreakKillSwitchState,
     WallBreakLiveResponse,
     WallBreakSideMode,
     WallBreakSideStats,
@@ -70,6 +71,171 @@ SNIPER_MAX_EM1130_USED = 1.10         # Directional move from 08:30 open <= 1.10
 SNIPER_MIN_CALL_ALIGNED_RP = 0.55     # Bull Call in NEG_GEX requires spot >= day_open or upper 45% of day range
 SNIPER_V_SQUEEZE_MIN_REBOUND_EM = 0.30
 SNIPER_V_SQUEEZE_MAX_CLOSE_STR = 0.25
+
+# Exact Calibrated Rolling 10-Trade Edge-Decay Kill Switch (< $0 OR < 40% WR, min 4 trades)
+WB_KS_WINDOW_SIZE = 10
+WB_KS_MIN_TRADES = 4
+WB_KS_MIN_PNL = 0.0
+WB_KS_MIN_WR = 40.0
+
+
+def _evaluate_wb_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> WallBreakKillSwitchState:
+    win_recs = records[-WB_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("natural_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= WB_KS_MIN_TRADES:
+        if roll_pnl < WB_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t PnL ${roll_pnl:+,.0f} < $0")
+        if roll_wr < WB_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {WB_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return WallBreakKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=WB_KS_WINDOW_SIZE,
+        min_trades_to_trip=WB_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_natural_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=WB_KS_MIN_PNL,
+        min_wr_threshold_pct=WB_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class WallBreakKillSwitchManager:
+    """Thread-safe persisted Rolling 10-Trade Edge-Decay Kill Switch for Wall-Break Debit."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched: bool = False
+        self._reason: Optional[str] = None
+        self._tripped_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if self._path.exists():
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    recs = raw.get("records")
+                    if isinstance(recs, list):
+                        self._records = recs
+                    self._latched = bool(raw.get("latched", False))
+                    self._reason = raw.get("reason")
+                    self._tripped_at = raw.get("tripped_at")
+                    self._updated_at = raw.get("updated_at")
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records,
+                "latched": self._latched,
+                "reason": self._reason,
+                "tripped_at": self._tripped_at,
+                "updated_at": self._updated_at,
+            }
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def seed_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> None:
+        try:
+            res = run_wall_break_backtest(
+                WallBreakBacktestRequest(ticker=ticker, enforce_kill_switch=False),
+                cache_dir,
+            )
+        except Exception:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            existing_dates = {str(r.get("date")) for r in self._records}
+            added = False
+            for t in reversed(res.trades):
+                if t.date not in existing_dates:
+                    self._records.append({"date": t.date, "natural_pnl": round(t.natural_pnl, 2), "is_win": bool(t.natural_pnl > 0.0)})
+                    existing_dates.add(t.date)
+                    added = True
+            if added:
+                self._records.sort(key=lambda r: str(r.get("date", "")))
+                self._records = self._records[-25:]
+                st = _evaluate_wb_kill_switch(self._records)
+                if st.status == "STAND_DOWN" and not self._latched:
+                    self._latched = True
+                    self._reason = st.tripped_reason
+                    self._tripped_at = now_iso
+                self._updated_at = now_iso
+                self._save()
+
+    def get_state(self) -> WallBreakKillSwitchState:
+        with self._lock:
+            return _evaluate_wb_kill_switch(
+                self._records,
+                latched_tripped=self._latched,
+                latched_reason=self._reason,
+                latched_at=self._tripped_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN", st.tripped_reason)
+
+    def record_settled_trade(
+        self,
+        session_date: str,
+        natural_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> WallBreakKillSwitchState:
+        w = (natural_pnl > 0.0) if is_win is None else bool(is_win)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            recs = [r for r in self._records if str(r.get("date")) != session_date]
+            recs.append({"date": session_date, "natural_pnl": round(float(natural_pnl), 2), "is_win": w})
+            recs.sort(key=lambda r: str(r.get("date", "")))
+            self._records = recs[-25:]
+            st = _evaluate_wb_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._latched = True
+                self._reason = st.tripped_reason
+                self._tripped_at = self._tripped_at or now_iso
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
+
+    def rearm(self) -> WallBreakKillSwitchState:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._latched = False
+            self._reason = None
+            self._tripped_at = None
+            st = _evaluate_wb_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._records = []
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
 
 
 def compute_spot_norm_gex(net_gex: float, spot: float) -> float:
@@ -1019,6 +1185,7 @@ def evaluate_wall_break_live(
     max_wall_dist_past: float = 20.0,
     fee_per_leg: float = 1.30,
     bar_tracker: Optional[WallBreakLiveBarTracker] = None,
+    kill_switch_state: Optional[WallBreakKillSwitchState] = None,
 ) -> WallBreakLiveResponse:
     """Evaluate real-time Dynamic NEG_GEX Wall-Break readiness & 2-leg debit ticket."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -1198,8 +1365,32 @@ def evaluate_wall_break_live(
         awaiting_candle_close=awaiting_candle_close,
     )
 
+    ks_tripped = bool(kill_switch_state and kill_switch_state.status == "STAND_DOWN")
+    g_ks = Last30mGateItem(
+        key="kill_switch",
+        label="Rolling 10t Kill Switch",
+        status="FAIL" if ks_tripped else "PASS",
+        value=(
+            f"STAND-DOWN ({kill_switch_state.tripped_reason})"
+            if (ks_tripped and kill_switch_state)
+            else (
+                f"ARMED ({kill_switch_state.trades_in_window}/10t · ${kill_switch_state.rolling_natural_pnl:+,.0f} · {kill_switch_state.rolling_win_rate_pct:.0f}% WR)"
+                if kill_switch_state
+                else "ARMED"
+            )
+        ),
+        detail="Halts Wall-Break Debit if rolling 10t PnL < $0 OR WR < 40% (min 4 trades).",
+    )
+    gates = [g_ks, *gates]
+
     readiness: Last30mReadinessState
-    if not regime_ready:
+    if ks_tripped:
+        readiness = "STAND_DOWN"
+        headline = "KILL SWITCH STAND-DOWN — Wall-Break Debit Halted"
+        subheadline = f"Blocked by Rolling 10t Kill Switch: {kill_switch_state.tripped_reason if kill_switch_state else 'Edge-decay breach'}. Click Re-Arm after review."
+        cand = None
+        alt_cand = None
+    elif not regime_ready:
         readiness = "STAND_DOWN"
         failed = [g.label for g in gates if g.key in ("gex", "volatility", "debit_liquidity") and g.status == "FAIL"]
         headline = (
@@ -1277,6 +1468,7 @@ def evaluate_wall_break_live(
         gates=gates,
         recommendation=cand,
         alt_width_recommendation=alt_cand,
+        kill_switch=kill_switch_state,
     )
 
 
@@ -1801,6 +1993,10 @@ def run_wall_break_backtest(
     trades: list[WallBreakTradeRecord] = []
     equity_curve: list[Last30mEquityPoint] = []
     daily_lim: list[float] = []
+    shadow_hist: list[dict[str, Any]] = []
+    ks_blocked_trades = 0
+    ks_trips = 0
+    ks_was_tripped = False
     monthly_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"trades": 0, "wins": 0, "lim": 0.0, "nat": 0.0})
     quarterly_map: dict[str, dict[str, Any]] = defaultdict(lambda: {"trades": 0, "wins": 0, "lim": 0.0, "nat": 0.0})
 
@@ -1937,6 +2133,28 @@ def run_wall_break_backtest(
         is_max_prof = payout >= (cand.wing_width - 0.01)
         fav_move = round((fill_s["spot"] - settle) if cand.right == "P" else (settle - fill_s["spot"]), 2)
 
+        ks_st = _evaluate_wb_kill_switch(shadow_hist)
+        tripped_now = ks_st.status == "STAND_DOWN"
+        if tripped_now and not ks_was_tripped:
+            ks_trips += 1
+        ks_was_tripped = tripped_now
+
+        # Always shadow-track outcome so rolling 10t window auto-rearms on recovery
+        shadow_hist.append({"date": dt_str, "natural_pnl": nat_pnl, "is_win": nat_pnl > 0.0})
+
+        if req.enforce_kill_switch and tripped_now:
+            ks_blocked_trades += 1
+            daily_lim.append(0.0)
+            equity_curve.append(
+                Last30mEquityPoint(
+                    date=dt_str,
+                    daily_limit_pnl=0.0,
+                    cumulative_limit_pnl=round(cum_lim, 2),
+                    cumulative_natural_pnl=round(cum_nat, 2),
+                )
+            )
+            continue
+
         cum_lim = round(cum_lim + lim_pnl, 2)
         cum_nat = round(cum_nat + nat_pnl, 2)
         peak_eq = max(peak_eq, cum_lim)
@@ -2037,7 +2255,11 @@ def run_wall_break_backtest(
         max_consecutive_losses=max_cl,
         bear_put=_side_stats([t for t in trades if t.right == "P"]),
         bull_call=_side_stats([t for t in trades if t.right == "C"]),
+        kill_switch_blocked_trades=ks_blocked_trades,
+        kill_switch_trips=ks_trips,
     )
+
+    final_ks = _evaluate_wb_kill_switch(shadow_hist)
 
     quarterly = [
         Last30mPeriodPnl(
@@ -2076,6 +2298,8 @@ def run_wall_break_backtest(
         require_fresh_break=req.require_fresh_break,
         confirm_bars=req.confirm_bars,
         fill_delay_minutes=req.fill_delay_minutes,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         quarterly=quarterly,
         monthly=monthly,
@@ -2398,6 +2622,41 @@ def simulate_wall_break_day(
     final_lim_pnl: Optional[float] = None
     final_nat_pnl: Optional[float] = None
 
+    # Strictly causal pre-session rolling 10-trade kill switch state (dates strictly < target_date)
+    prior_dates = sorted(d for d in available if d < target_date)
+    if prior_dates:
+        try:
+            prior_bt = run_wall_break_backtest(
+                WallBreakBacktestRequest(
+                    ticker=t_upper,
+                    start_date=prior_dates[0],
+                    end_date=prior_dates[-1],
+                    wing_width=req.wing_width,
+                    window_start_cst=req.window_start_cst,
+                    window_end_cst=req.window_end_cst,
+                    side_mode=req.side_mode,
+                    require_neg_gex=req.require_neg_gex,
+                    require_contango=req.require_contango,
+                    require_liquidity_guard=req.require_liquidity_guard,
+                    require_sniper_pack=req.require_sniper_pack,
+                    max_debit_pct=req.max_debit_pct,
+                    max_spread_cost=req.max_spread_cost,
+                    require_fresh_break=req.require_fresh_break,
+                    max_wall_dist_past=req.max_wall_dist_past,
+                    confirm_bars=req.confirm_bars,
+                    fill_delay_minutes=req.fill_delay_minutes,
+                    fee_per_leg=req.fee_per_leg,
+                    enforce_kill_switch=False,
+                ),
+                cache_dir,
+            )
+            sim_ks = prior_bt.kill_switch or _evaluate_wb_kill_switch([])
+        except Exception:
+            sim_ks = _evaluate_wb_kill_switch([])
+    else:
+        sim_ks = _evaluate_wb_kill_switch([])
+    sim_ks_blocked = bool(req.enforce_kill_switch and sim_ks.status == "STAND_DOWN")
+
     total_bars = len(minute_records)
     for idx, rec in enumerate(minute_records):
         cur_mins = rec["mins"]
@@ -2534,7 +2793,7 @@ def simulate_wall_break_day(
         )
 
         # Check trigger condition when not yet entered
-        if active_ticket is None and pending_fill is None and not (exhaust_stood_down or v_squeeze_stood_down):
+        if not sim_ks_blocked and active_ticket is None and pending_fill is None and not (exhaust_stood_down or v_squeeze_stood_down):
             if in_window and trigger_ready and broken_side is not None:
                 trig_right: Literal["P", "C"] = "P" if broken_side == "PUT_WALL" else "C"
                 trig_wall = rec["pw"] if trig_right == "P" else rec["cw"]
@@ -2713,5 +2972,7 @@ def simulate_wall_break_day(
         settle_spot=settle_spot,
         final_limit_pnl=final_lim_pnl,
         final_natural_pnl=final_nat_pnl,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=sim_ks,
         frames=frames,
     )

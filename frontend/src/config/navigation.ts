@@ -21,6 +21,7 @@ import {
   Target,
   Timer,
   TrendingUp,
+  Trophy,
   Waves,
   Zap,
 } from "lucide-react";
@@ -30,6 +31,7 @@ export type NavBadgeKey =
   | "alertsCount"
   | "breakerActive"
   | "consolidatedAlerts"
+  | "threeKChallenge"
   | "predictedCloseLive";
 export type NavItemTone = "live" | "simulated" | "historical" | "default";
 export type NavSessionPhase = "MORNING" | "MIDDAY" | "CLOSING_BELL";
@@ -136,6 +138,52 @@ export const NAV_SECTIONS: NavSection[] = [
         tone: "live",
         badgeKey: "predictedCloseLive",
         description: "14:45–15:00 CST Dealer GEX close estimator + 14:51 Post-MOC Imbalance Follow desk",
+      },
+    ],
+  },
+  {
+    id: "three-k-challenge",
+    title: "3K Challenge",
+    icon: Trophy,
+    collapsible: true,
+    defaultOpen: true,
+    dividerAfter: true,
+    timeTag: "Top 5",
+    activeWindowsCst: [
+      [8 * 60 + 55, 11 * 60],
+      [12 * 60, 14 * 60 + 50],
+    ],
+    items: [
+      {
+        id: "three-k-challenge-live",
+        label: "Live",
+        fullLabel: "3K Challenge — Live Rank 1–5 Alerts",
+        shortLabel: "3K Live",
+        href: "/3k-challenge",
+        icon: Trophy,
+        tone: "live",
+        badgeKey: "threeKChallenge",
+        description: "Rank 1–5 live alerts only: Vertical Desk, Midday Butterfly, Wall-Break, ME Strangle (14:45), Gamma-Flip",
+      },
+      {
+        id: "simulated-three-k-challenge",
+        label: "Simulated",
+        fullLabel: "3K Challenge — Simulated Replay (Rank 1–5)",
+        shortLabel: "3K Sim",
+        href: "/simulated-3k-challenge",
+        icon: FastForward,
+        tone: "simulated",
+        description: "08:30–15:00 CST chronological replay filtered strictly to Rank 1–5 (BONUS 14:45 ME Strangle)",
+      },
+      {
+        id: "historical-three-k-challenge",
+        label: "Historical",
+        fullLabel: "3K Challenge — Historical Backtest (Rank 1–5)",
+        shortLabel: "3K Hist",
+        href: "/historical-3k-challenge",
+        icon: LineChart,
+        tone: "historical",
+        description: "Multi-year $3,000 portfolio equity curve, drawdown, and blotter strictly for Rank 1–5 desks",
       },
     ],
   },

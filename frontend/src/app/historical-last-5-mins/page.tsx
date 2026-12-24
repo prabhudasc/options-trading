@@ -81,6 +81,7 @@ export default function HistoricalLast5MinsPage() {
   const [tripleConflictMode, setTripleConflictMode] = useState<Last5mTripleConflictMode>("STEP_OUT_10PT");
   const [skipMonthEnd, setSkipMonthEnd] = useState<boolean>(false);
   const [requireContango, setRequireContango] = useState<boolean>(false);
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
 
   const [rangePreset, setRangePreset] = useState<RangePreset>("ALL");
   const [startDate, setStartDate] = useState<string>("");
@@ -114,6 +115,7 @@ export default function HistoricalLast5MinsPage() {
             triple_conflict_mode: researchMode ? tripleConflictMode : "STEP_OUT_10PT",
             skip_month_end: researchMode ? skipMonthEnd : false,
             require_contango: researchMode ? requireContango : false,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -127,13 +129,13 @@ export default function HistoricalLast5MinsPage() {
         setLoading(false);
       }
     },
-    [startDate, endDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango]
+    [startDate, endDate, researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango, enforceKillSwitch]
   );
 
   useEffect(() => {
     void runBacktest();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango]);
+  }, [researchMode, wingWidth, otmCushion, bar55Thresh, minCredit, dquoteFilter, sideMode, tripleConflictMode, skipMonthEnd, requireContango, enforceKillSwitch]);
 
   const selectRange = (preset: RangePreset) => {
     setRangePreset(preset);
@@ -216,6 +218,30 @@ export default function HistoricalLast5MinsPage() {
               {researchMode ? <Unlock className="h-3.5 w-3.5" /> : <Lock className="h-3.5 w-3.5" />}
               {researchMode ? "Research Mode (Unlocked)" : "Live Parity Lock (10w +5pt / +10pt TC)"}
             </button>
+
+            <label className="inline-flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-950/20 px-2.5 py-1 text-[11px] text-slate-200 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={enforceKillSwitch}
+                onChange={(e) => setEnforceKillSwitch(e.target.checked)}
+                className="rounded border-slate-600 bg-slate-950 text-emerald-500"
+              />
+              <span>10t Kill Switch (&lt; -$500 / &lt; 70% WR)</span>
+              {data?.kill_switch && (
+                <span
+                  className={`rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+                    data.kill_switch.status === "STAND_DOWN"
+                      ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                      : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                  }`}
+                >
+                  {data.kill_switch.status}
+                  {(data.summary.kill_switch_skipped ?? 0) > 0
+                    ? ` · ${data.summary.kill_switch_skipped} skipped`
+                    : ""}
+                </span>
+              )}
+            </label>
 
             <div className="inline-flex rounded border border-slate-800 bg-[#060a10] p-0.5 text-[11px]">
               {(["1M", "3M", "6M", "1Y", "ALL"] as RangePreset[]).map((p) => (

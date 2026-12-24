@@ -165,7 +165,23 @@ export default function LiveIronCondorPage() {
   const [isChangingExecMode, setIsChangingExecMode] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<IronCondorLiveReadiness | null>(null);
+  const [ksBusy, setKsBusy] = useState<boolean>(false);
   const [cstMins, setCstMins] = useState<number>(() => getCstNowMinutes());
+
+  const handleKillSwitchAction = async (action: "rearm" | "stand-down" | "rehydrate") => {
+    setKsBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/iron-condor/kill-switch/${action}`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const ks = await res.json();
+        setReadiness((prev) => (prev ? { ...prev, kill_switch: ks } : prev));
+      }
+    } finally {
+      setKsBusy(false);
+    }
+  };
 
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -480,6 +496,85 @@ export default function LiveIronCondorPage() {
         <div className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {/* $10k+ Capital Requirement Warning Banner */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 flex items-start gap-3">
+        <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-xs">
+          <div className="font-bold text-amber-200">
+            $10,000+ Capital Required — Do Not Trade Live on a $3,000 Account
+          </div>
+          <p className="text-amber-100/80 leading-relaxed">
+            5-year Monte Carlo audit (2022–2026): Dual-tranche collateral peaks at <span className="font-mono font-semibold text-amber-200">$1,801/day</span> with <span className="font-mono font-semibold text-amber-200">-2.48</span> negative skew (<span className="font-mono">-$1,820</span> worst day · <span className="font-mono">-$5,802</span> max DD). Year-1 Natural lockout is <span className="font-mono font-semibold text-rose-300">32.55%</span> on $3,000 and <span className="font-mono font-semibold text-amber-200">9.06%</span> on $5,000 vs <span className="font-mono font-semibold text-emerald-300">0.26%</span> on $10,000+. Zero-guard raw edge is PF 1.01 (t = +0.17).
+          </p>
+        </div>
+      </div>
+
+      {/* Rolling 10-Trade Edge-Decay Kill Switch Strip */}
+      {readiness?.kill_switch && (
+        <div
+          className={`rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3 ${
+            readiness.kill_switch.status === "STAND_DOWN"
+              ? "border-rose-500/50 bg-rose-950/35"
+              : "border-emerald-500/35 bg-emerald-950/20"
+          }`}
+        >
+          <div className="space-y-0.5 text-xs">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-bold text-white">Rolling 10-Trade Edge-Decay Kill Switch</span>
+              <span
+                className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                  readiness.kill_switch.status === "STAND_DOWN"
+                    ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                    : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                }`}
+              >
+                {readiness.kill_switch.status}
+              </span>
+              <span className="font-mono text-slate-300">
+                {readiness.kill_switch.trades_in_window}/{readiness.kill_switch.window_size}t · Nat{" "}
+                {readiness.kill_switch.rolling_natural_pnl >= 0 ? "+" : "-"}$
+                {Math.abs(readiness.kill_switch.rolling_natural_pnl).toLocaleString("en-US", { maximumFractionDigits: 0 })} ·{" "}
+                {readiness.kill_switch.rolling_win_rate_pct.toFixed(1)}% WR
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-400">
+              {readiness.kill_switch.status === "STAND_DOWN"
+                ? `HALTED: ${readiness.kill_switch.tripped_reason || "Threshold breached"}`
+                : `Auto-halts live alerts if rolling ${readiness.kill_switch.window_size}t Natural P&L < -$2,000 OR WR < 60% (min ${readiness.kill_switch.min_trades_to_trip} trades).`}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {readiness.kill_switch.status === "STAND_DOWN" ? (
+              <button
+                type="button"
+                disabled={ksBusy}
+                onClick={() => void handleKillSwitchAction("rearm")}
+                className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+              >
+                Re-Arm
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={ksBusy}
+                onClick={() => void handleKillSwitchAction("stand-down")}
+                className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+              >
+                Manual Stand-Down
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={ksBusy}
+              onClick={() => void handleKillSwitchAction("rehydrate")}
+              className="rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+            >
+              Rehydrate 10t
+            </button>
+          </div>
         </div>
       )}
 

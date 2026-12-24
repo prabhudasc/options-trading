@@ -344,7 +344,21 @@ export default function LiveLast10MinsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [chimeEnabled, setChimeEnabled] = useState(true);
+  const [ksBusy, setKsBusy] = useState(false);
   const chimedDateRef = useRef<string | null>(null);
+
+  const handleKillSwitchAction = async (action: "rearm" | "stand-down" | "rehydrate") => {
+    setKsBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/last10m/kill-switch/${action}`, { method: "POST" });
+      if (res.ok) {
+        const ks = await res.json();
+        setData((prev) => (prev ? { ...prev, kill_switch: ks } : prev));
+      }
+    } finally {
+      setKsBusy(false);
+    }
+  };
 
   useEffect(() => {
     try {
@@ -404,6 +418,9 @@ export default function LiveLast10MinsPage() {
             <h1 className="text-base font-bold uppercase tracking-wider text-white">
               Last 10 Mins — Live 14:51 CST Post-MOC Desk
             </h1>
+            <span className="rounded-full border border-fuchsia-500/45 bg-fuchsia-500/15 px-2 py-0.5 text-[10px] font-bold tracking-wider text-fuchsia-200">
+              BEAR CALL ONLY · BULL PUT SHADOW
+            </span>
             {data && (
               <span
                 data-testid="l10-readiness-badge"
@@ -420,10 +437,72 @@ export default function LiveLast10MinsPage() {
             )}
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Mirrors live <strong className="text-slate-200">SPX Close &amp; Post-MOC</strong> alerts (14:49:00→14:51:00 CST{" "}
-            <strong className="text-fuchsia-300">≥ ±3.5 pt</strong> NYSE MOC shock ·{" "}
-            <strong className="text-slate-200">Option A+:</strong> Skip Month-End + Contango + Counter-Day Surprise + 14:50 Bar ≥ 1.5 pts · 85.7% 5-Yr WR, PF 2.70, Max DD $950).
+            Live locked to <strong className="text-fuchsia-300">Bear Call Credit Spreads ONLY</strong> (SELL MOC wave ≤ -3.5 pts · 5Y: <strong className="text-slate-200">89.7% WR, PF 4.37, t = +4.83, DD -$803</strong>) · Bull Put demoted to Paper/Shadow Only · Tight 10t Kill Switch (&lt; -$600 Nat / &lt; 50% WR).
           </p>
+          {data?.kill_switch && (
+            <div
+              className={`mt-2.5 rounded-lg border p-2.5 flex flex-wrap items-center justify-between gap-2.5 ${
+                data.kill_switch.status === "STAND_DOWN"
+                  ? "border-rose-500/50 bg-rose-950/35"
+                  : "border-emerald-500/35 bg-emerald-950/20"
+              }`}
+            >
+              <div className="space-y-0.5 text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="font-bold text-white">Rolling 10-Trade Kill Switch</span>
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                      data.kill_switch.status === "STAND_DOWN"
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                        : "border-emerald-500/40 bg-emerald-500/20 text-emerald-200"
+                    }`}
+                  >
+                    {data.kill_switch.status}
+                  </span>
+                  <span className="font-mono text-slate-300">
+                    {data.kill_switch.trades_in_window}/{data.kill_switch.window_size}t · Nat{" "}
+                    {data.kill_switch.rolling_natural_pnl >= 0 ? "+" : "-"}$
+                    {Math.abs(data.kill_switch.rolling_natural_pnl).toLocaleString("en-US", { maximumFractionDigits: 0 })} ·{" "}
+                    {data.kill_switch.rolling_win_rate_pct.toFixed(1)}% WR
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  {data.kill_switch.status === "STAND_DOWN"
+                    ? `HALTED: ${data.kill_switch.tripped_reason || "Threshold breached"}`
+                    : `Auto-halts live alerts if rolling ${data.kill_switch.window_size}t Natural P&L < -$600 OR WR < 50% (min ${data.kill_switch.min_trades_to_trip} trades).`}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {data.kill_switch.status === "STAND_DOWN" ? (
+                  <button
+                    type="button"
+                    disabled={ksBusy}
+                    onClick={() => void handleKillSwitchAction("rearm")}
+                    className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                  >
+                    Re-Arm
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={ksBusy}
+                    onClick={() => void handleKillSwitchAction("stand-down")}
+                    className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-500/25 disabled:opacity-40"
+                  >
+                    Manual Stand-Down
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={ksBusy}
+                  onClick={() => void handleKillSwitchAction("rehydrate")}
+                  className="rounded-md border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-40"
+                >
+                  Rehydrate 10t
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">

@@ -109,6 +109,7 @@ export default function SimulatedWallBreakPage() {
   const [requireFreshBreak, setRequireFreshBreak] = useState<boolean>(false);
   const [fillDelayMinutes, setFillDelayMinutes] = useState<number>(1);
   const [confirmBars, setConfirmBars] = useState<number>(1);
+  const [enforceKillSwitch, setEnforceKillSwitch] = useState<boolean>(true);
 
   const [simData, setSimData] = useState<WallBreakSimResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -172,6 +173,7 @@ export default function SimulatedWallBreakPage() {
             require_fresh_break: requireFreshBreak,
             confirm_bars: confirmBars,
             fill_delay_minutes: fillDelayMinutes,
+            enforce_kill_switch: enforceKillSwitch,
           }),
         });
         if (!res.ok) {
@@ -209,6 +211,7 @@ export default function SimulatedWallBreakPage() {
       requireFreshBreak,
       confirmBars,
       fillDelayMinutes,
+      enforceKillSwitch,
     ]
   );
 
@@ -458,6 +461,17 @@ export default function SimulatedWallBreakPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setEnforceKillSwitch((v) => !v)}
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                enforceKillSwitch
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                  : "border-slate-700 bg-[#070b11] text-slate-400"
+              }`}
+            >
+              Rolling 10t Kill Switch
+            </button>
             <button
               type="button"
               onClick={() => setRequireSniperPack((v) => !v)}

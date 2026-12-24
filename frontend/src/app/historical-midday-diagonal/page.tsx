@@ -16,9 +16,9 @@ function fmtUsd(v: number): string {
 }
 
 export default function HistoricalMiddayDiagonalPage() {
-  const [startDate, setStartDate] = useState("2024-01-01");
+  const [startDate, setStartDate] = useState("2022-01-01");
   const [endDate, setEndDate] = useState("2026-12-31");
-  const [mode, setMode] = useState<MiddayDiagonalMode>("BOTH");
+  const [mode, setMode] = useState<MiddayDiagonalMode>("SF_2B_ONLY");
   const [sfOffset, setSfOffset] = useState<number>(15);
   const [data, setData] = useState<MiddayDiagonalBacktestResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -103,7 +103,7 @@ export default function HistoricalMiddayDiagonalPage() {
           </div>
           <div>
             <h1 className="text-xl font-bold">Historical Midday Diagonal (0DTE / 1DTE)</h1>
-            <p className="text-xs text-slate-400">3-Year 12:00 CST Backtest &bull; SF-2b (Pos GEX Put Diagonal) + PT-1b (Neg GEX Trend Diagonal)</p>
+            <p className="text-xs text-slate-400">5-Year 12:00 CST Backtest &bull; SF-2b (Pos GEX Put Diagonal) Live Default &bull; PT-1b (Neg GEX) Paper/Shadow Only</p>
           </div>
         </div>
         <div className="flex items-center gap-2">
@@ -116,14 +116,20 @@ export default function HistoricalMiddayDiagonalPage() {
         </div>
       </div>
 
+      {/* $10k+ Capital & Spread-Margin Broker Warning Banner */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 text-xs text-amber-100/90">
+        <strong className="text-amber-200">$10,000+ Capital &amp; Spread-Margin Broker Required · PT-1b Demoted to Paper/Shadow Only:</strong>{" "}
+        PT-1b failed 2022–2023 blind OOS (-$17,065 Harsh) and caused all 5 worst days. SF-2b Pos-GEX survived 5/5 years (+$21,232 Harsh, t = +3.21, DD -$2,284), but averages $2,243 risk/contract (untradable on $3,000; requires spread-margin broker rather than Robinhood).
+      </div>
+
       {/* Controls */}
       <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-3.5 flex flex-wrap items-center gap-3">
         <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs" />
         <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs" />
         <select value={mode} onChange={(e) => setMode(e.target.value as MiddayDiagonalMode)} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs">
-          <option value="BOTH">Both Regimes (SF-2b + PT-1b)</option>
-          <option value="SF_2B_ONLY">SF-2b Only (Pos GEX Put)</option>
-          <option value="PT_1B_ONLY">PT-1b Only (Neg GEX Trend)</option>
+          <option value="SF_2B_ONLY">SF-2b Only — Pos GEX Put (Live Default · $10k+)</option>
+          <option value="BOTH">Both Regimes (Includes PT-1b Paper/Shadow)</option>
+          <option value="PT_1B_ONLY">PT-1b Only — Neg GEX Trend (Paper/Shadow Only)</option>
         </select>
         <select value={sfOffset} onChange={(e) => setSfOffset(Number(e.target.value))} className="px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs">
           <option value={15}>SF-2b Offset: 15pt (Default)</option>

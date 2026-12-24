@@ -31,6 +31,7 @@ from app.models import (
     MiddayButterflyBacktestResponse,
     MiddayButterflyBacktestSummary,
     MiddayButterflyCandidate,
+    MiddayButterflyKillSwitchState,
     MiddayButterflyLiveResponse,
     MiddayButterflySimFrame,
     MiddayButterflySimPositionState,
@@ -60,7 +61,172 @@ BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash s
 BUTTERFLY_ALLOWED_MIN_MINS = 11 * 60 + 45         # 11:45 CST (705)
 BUTTERFLY_ALLOWED_MAX_MINS = 12 * 60 + 45         # 12:45 CST (765)
 
+# Exact Calibrated Rolling 10-Trade Edge-Decay Kill Switch (< -$1,800 OR < 40% WR, min 4 trades)
+MB_KS_WINDOW_SIZE = 10
+MB_KS_MIN_TRADES = 4
+MB_KS_MIN_PNL = -1800.0
+MB_KS_MIN_WR = 40.0
+
 ButterflyWindowPhase = Literal["PRE_WINDOW", "ENTRY_WINDOW", "PAST_CUTOFF"]
+
+
+def _evaluate_mb_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> MiddayButterflyKillSwitchState:
+    win_recs = records[-MB_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("limit_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= MB_KS_MIN_TRADES:
+        if roll_pnl < MB_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t PnL ${roll_pnl:+,.0f} < -${abs(MB_KS_MIN_PNL):,.0f}")
+        if roll_wr < MB_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {MB_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return MiddayButterflyKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=MB_KS_WINDOW_SIZE,
+        min_trades_to_trip=MB_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_limit_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=MB_KS_MIN_PNL,
+        min_wr_threshold_pct=MB_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class MiddayButterflyKillSwitchManager:
+    """Thread-safe persisted Rolling 10-Trade Edge-Decay Kill Switch for Midday Butterfly."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched: bool = False
+        self._reason: Optional[str] = None
+        self._tripped_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if self._path.exists():
+            try:
+                raw = json.loads(self._path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    recs = raw.get("records")
+                    if isinstance(recs, list):
+                        self._records = recs
+                    self._latched = bool(raw.get("latched", False))
+                    self._reason = raw.get("reason")
+                    self._tripped_at = raw.get("tripped_at")
+                    self._updated_at = raw.get("updated_at")
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records,
+                "latched": self._latched,
+                "reason": self._reason,
+                "tripped_at": self._tripped_at,
+                "updated_at": self._updated_at,
+            }
+            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def seed_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> None:
+        try:
+            res = run_midday_butterfly_backtest(
+                MiddayButterflyBacktestRequest(ticker=ticker, enforce_kill_switch=False),
+                cache_dir,
+            )
+        except Exception:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            existing_dates = {str(r.get("date")) for r in self._records}
+            added = False
+            for t in res.trades:
+                if t.date not in existing_dates:
+                    self._records.append({"date": t.date, "limit_pnl": round(t.limit_pnl, 2), "is_win": bool(t.is_win)})
+                    existing_dates.add(t.date)
+                    added = True
+            if added:
+                self._records.sort(key=lambda r: str(r.get("date", "")))
+                self._records = self._records[-25:]
+                st = _evaluate_mb_kill_switch(self._records)
+                if st.status == "STAND_DOWN" and not self._latched:
+                    self._latched = True
+                    self._reason = st.tripped_reason
+                    self._tripped_at = now_iso
+                self._updated_at = now_iso
+                self._save()
+
+    def get_state(self) -> MiddayButterflyKillSwitchState:
+        with self._lock:
+            return _evaluate_mb_kill_switch(
+                self._records,
+                latched_tripped=self._latched,
+                latched_reason=self._reason,
+                latched_at=self._tripped_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN", st.tripped_reason)
+
+    def record_settled_trade(
+        self,
+        session_date: str,
+        limit_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> MiddayButterflyKillSwitchState:
+        w = (limit_pnl > 0.0) if is_win is None else bool(is_win)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            recs = [r for r in self._records if str(r.get("date")) != session_date]
+            recs.append({"date": session_date, "limit_pnl": round(float(limit_pnl), 2), "is_win": w})
+            recs.sort(key=lambda r: str(r.get("date", "")))
+            self._records = recs[-25:]
+            st = _evaluate_mb_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._latched = True
+                self._reason = st.tripped_reason
+                self._tripped_at = self._tripped_at or now_iso
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
+
+    def rearm(self) -> MiddayButterflyKillSwitchState:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._latched = False
+            self._reason = None
+            self._tripped_at = None
+            st = _evaluate_mb_kill_switch(self._records)
+            if st.status == "STAND_DOWN":
+                self._records = []
+            self._updated_at = now_iso
+            self._save()
+        return self.get_state()
 
 
 def is_wednesday_date(trade_date_iso: str) -> bool:
@@ -826,6 +992,7 @@ def evaluate_midday_butterfly_live(
     pos_in_morning_range: Optional[float] = None,
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
+    kill_switch_state: Optional[MiddayButterflyKillSwitchState] = None,
 ) -> MiddayButterflyLiveResponse:
     """Evaluate live 12:00 CST POS_GEX Iron Butterfly readiness (Pack M3) and build 4-leg recommendation."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -1083,11 +1250,34 @@ def evaluate_midday_butterfly_live(
         skip_low_vix_hod_creep=skip_low_vix_hod_creep,
     )
 
-    gates = [g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
-    setup_valid = gates_eval["structural_ok"] and fly_ok
+    ks_tripped = bool(kill_switch_state and kill_switch_state.status == "STAND_DOWN")
+    g_ks = Last30mGateItem(
+        key="kill_switch",
+        label="Rolling 10t Kill Switch",
+        status="FAIL" if ks_tripped else "PASS",
+        value=(
+            f"STAND-DOWN ({kill_switch_state.tripped_reason})"
+            if (ks_tripped and kill_switch_state)
+            else (
+                f"ARMED ({kill_switch_state.trades_in_window}/10t · ${kill_switch_state.rolling_limit_pnl:+,.0f} · {kill_switch_state.rolling_win_rate_pct:.0f}% WR)"
+                if kill_switch_state
+                else "ARMED"
+            )
+        ),
+        detail="Halts Midday Butterfly if rolling 10t PnL < -$1,800 OR WR < 40% (min 4 trades).",
+    )
+
+    gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
+    setup_valid = (not ks_tripped) and gates_eval["structural_ok"] and fly_ok
 
     readiness: Last30mReadinessState
-    if not setup_valid:
+    if ks_tripped:
+        readiness = "STAND_DOWN"
+        headline = "KILL SWITCH STAND-DOWN — Midday Butterfly Halted"
+        subheadline = f"Blocked by Rolling 10t Kill Switch: {kill_switch_state.tripped_reason if kill_switch_state else 'Edge-decay breach'}. Click Re-Arm after review."
+        primary_cand = None
+        alt_cand = None
+    elif not setup_valid:
         readiness = "STAND_DOWN"
         reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
         headline = "STAND DOWN — No Qualified Butterfly"
@@ -1142,6 +1332,7 @@ def evaluate_midday_butterfly_live(
         gates=gates,
         recommendation=primary_cand,
         alt_width_recommendation=alt_cand,
+        kill_switch=kill_switch_state,
     )
 
 
@@ -1508,6 +1699,10 @@ def run_midday_butterfly_backtest(
 
     cum_lim = cum_nat = peak_eq = max_dd = 0.0
     cur_cl = max_cl = 0
+    shadow_hist: list[dict[str, Any]] = []
+    ks_blocked_trades = 0
+    ks_trips = 0
+    ks_was_tripped = False
 
     for d in loaded_days:
         dt_str = d["date"]
@@ -1578,6 +1773,28 @@ def run_midday_butterfly_backtest(
         nat_pnl = round((cand.credit_natural - payout) * 100.0 - fees, 2)
         is_win = lim_pnl > 0.0
         is_max_loss = payout >= (cand.wing_width - 0.01)
+
+        ks_st = _evaluate_mb_kill_switch(shadow_hist)
+        tripped_now = ks_st.status == "STAND_DOWN"
+        if tripped_now and not ks_was_tripped:
+            ks_trips += 1
+        ks_was_tripped = tripped_now
+
+        # Always shadow-track outcome so rolling 10t window auto-rearms on recovery
+        shadow_hist.append({"date": dt_str, "limit_pnl": lim_pnl, "is_win": is_win})
+
+        if req.enforce_kill_switch and tripped_now:
+            ks_blocked_trades += 1
+            daily_lim.append(0.0)
+            equity_curve.append(
+                Last30mEquityPoint(
+                    date=dt_str,
+                    daily_limit_pnl=0.0,
+                    cumulative_limit_pnl=round(cum_lim, 2),
+                    cumulative_natural_pnl=round(cum_nat, 2),
+                )
+            )
+            continue
 
         cum_lim = round(cum_lim + lim_pnl, 2)
         cum_nat = round(cum_nat + nat_pnl, 2)
@@ -1677,7 +1894,11 @@ def run_midday_butterfly_backtest(
         green_months=green_months,
         total_months=len(monthly_map),
         max_consecutive_losses=max_cl,
+        kill_switch_blocked_trades=ks_blocked_trades,
+        kill_switch_trips=ks_trips,
     )
+
+    final_ks = _evaluate_mb_kill_switch(shadow_hist)
 
     quarterly = [
         Last30mPeriodPnl(
@@ -1717,6 +1938,8 @@ def run_midday_butterfly_backtest(
         require_inside_0dte_walls=req.require_inside_0dte_walls,
         skip_steep_wing_smile=req.skip_steep_wing_smile,
         skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         quarterly=quarterly,
         monthly=monthly,
@@ -2065,6 +2288,38 @@ def simulate_midday_butterfly_day(
     if settle_spot <= 0.0:
         settle_spot = minute_records[-1]["spot"]
 
+    # Strictly causal pre-session rolling 10-trade kill switch state (dates strictly < target_date)
+    prior_dates = sorted(d for d in available if d < target_date)
+    if prior_dates:
+        try:
+            prior_bt = run_midday_butterfly_backtest(
+                MiddayButterflyBacktestRequest(
+                    ticker=t_upper,
+                    start_date=prior_dates[0],
+                    end_date=prior_dates[-1],
+                    wing_width=req.wing_width,
+                    entry_time_cst=req.entry_time_cst,
+                    require_pos_gex=req.require_pos_gex,
+                    require_contango=req.require_contango,
+                    skip_wednesday=req.skip_wednesday,
+                    skip_thursday=req.skip_thursday,
+                    skip_month_end=req.skip_month_end,
+                    skip_extended_hod_rally=req.skip_extended_hod_rally,
+                    require_inside_0dte_walls=req.require_inside_0dte_walls,
+                    skip_steep_wing_smile=req.skip_steep_wing_smile,
+                    skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+                    fee_per_leg=req.fee_per_leg,
+                    enforce_kill_switch=False,
+                ),
+                cache_dir,
+            )
+            sim_ks = prior_bt.kill_switch or _evaluate_mb_kill_switch([])
+        except Exception:
+            sim_ks = _evaluate_mb_kill_switch([])
+    else:
+        sim_ks = _evaluate_mb_kill_switch([])
+    sim_ks_blocked = bool(req.enforce_kill_switch and sim_ks.status == "STAND_DOWN")
+
     # Walk chronologically minute-by-minute, locking in simulated entry & computing MTM P&L
     frames: list[MiddayButterflySimFrame] = []
     entry_frame_idx: Optional[int] = None
@@ -2225,8 +2480,19 @@ def simulate_midday_butterfly_day(
             skip_steep_wing_smile=req.skip_steep_wing_smile,
             skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
         )
-        gates = [g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
-        setup_valid = gates_eval["structural_ok"] and (live_cand is not None)
+        g_ks = Last30mGateItem(
+            key="kill_switch",
+            label="Rolling 10t Kill Switch",
+            status="FAIL" if sim_ks_blocked else "PASS",
+            value=(
+                f"STAND-DOWN ({sim_ks.tripped_reason})"
+                if sim_ks_blocked
+                else f"ARMED ({sim_ks.trades_in_window}/10t · ${sim_ks.rolling_limit_pnl:+,.0f} · {sim_ks.rolling_win_rate_pct:.0f}% WR)"
+            ),
+            detail="Halts Midday Butterfly if rolling 10t PnL < -$1,800 OR WR < 40% (min 4 trades).",
+        )
+        gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
+        setup_valid = (not sim_ks_blocked) and gates_eval["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
         if active_ticket is None and in_window and setup_valid and live_cand is not None:
@@ -2256,8 +2522,8 @@ def simulate_midday_butterfly_day(
                 subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Profit zone {active_ticket.lower_breakeven:.1f}–{active_ticket.upper_breakeven:.1f}."
         elif not setup_valid:
             readiness = "STAND_DOWN"
-            reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
-            headline = "STAND DOWN — No Qualified Butterfly"
+            reasons = [g.label for g in (g_ks, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
+            headline = "KILL SWITCH STAND-DOWN — Midday Butterfly Halted" if sim_ks_blocked else "STAND DOWN — No Qualified Butterfly"
             subheadline = f"Blocked by: {', '.join(reasons)}."
         elif cur_mins < entry_mins:
             readiness = "READY_BEFORE_WINDOW"
@@ -2377,5 +2643,7 @@ def simulate_midday_butterfly_day(
         settle_spot=settle_spot,
         final_limit_pnl=final_lim_pnl,
         final_natural_pnl=final_nat_pnl,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=sim_ks,
         frames=frames,
     )

@@ -269,6 +269,18 @@ export default function SimulatedIronCondorPage() {
       />
 
       {/* Header & Controls */}
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-3.5 flex items-start gap-3">
+        <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-xs">
+          <div className="font-bold text-amber-200">
+            $10,000+ Capital Required — Paper / Simulation Recommended Below $10k
+          </div>
+          <p className="text-amber-100/80 leading-relaxed">
+            5-year audit: <span className="font-mono font-semibold text-rose-300">32.55%</span> 1Y Natural lockout on $3,000 (<span className="font-mono">-2.48</span> skew · <span className="font-mono">-$1,820</span> worst dual-tranche day · <span className="font-mono">-$5,802</span> max DD) vs <span className="font-mono font-semibold text-emerald-300">0.26%</span> on $10,000+. Live execution is gated by the Rolling 10-Trade Kill Switch (&lt; -$2,000 Nat or &lt; 60% WR).
+          </p>
+        </div>
+      </div>
+
       <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div>

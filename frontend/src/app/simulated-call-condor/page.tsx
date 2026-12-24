@@ -14,7 +14,7 @@ function fmtUsd(v: number): string {
 export default function SimulatedCallCondorPage() {
   const [dates, setDates] = useState<string[]>([]);
   const [selectedDate, setSelectedDate] = useState("");
-  const [trancheMode, setTrancheMode] = useState<CallCondorTrancheMode>("ALL");
+  const [trancheMode, setTrancheMode] = useState<CallCondorTrancheMode>("C1_1430_TERM_SPIKE");
   const [sim, setSim] = useState<CallCondorSimResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,7 +95,7 @@ export default function SimulatedCallCondorPage() {
             <h1 className="text-xl md:text-2xl font-bold tracking-tight">Simulated Call Condor Pin Desk</h1>
           </div>
           <p className="text-xs md:text-sm text-zinc-400 mt-1">
-            Read-only intraday replay of C2 (11:00), C3 (13:00), and C1 (14:30) 4-strike All-Call Condors to 15:00 CST Cash Settlement
+            Read-only intraday replay · C1 (14:30) Live Production · C2 (11:00) &amp; C3 (13:00) Demoted to Paper/Shadow Only · 15:00 CST Cash Settlement
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -118,10 +118,10 @@ export default function SimulatedCallCondorPage() {
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">Tranches</label>
           <select value={trancheMode} onChange={(e) => setTrancheMode(e.target.value as CallCondorTrancheMode)} className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs">
-            <option value="ALL">All (C2 + C3 + C1)</option>
-            <option value="C2_1100_VOL_COMP">C2 · 11:00 Only</option>
-            <option value="C3_1300_FLAT_SMILE">C3 · 13:00 Only</option>
-            <option value="C1_1430_TERM_SPIKE">C1 · 14:30 Only</option>
+            <option value="C1_1430_TERM_SPIKE">C1 · 14:30 Only (Live Production)</option>
+            <option value="ALL">All (C1 + Shadow C2 &amp; C3)</option>
+            <option value="C2_1100_VOL_COMP">C2 · 11:00 Only (Paper/Shadow Only)</option>
+            <option value="C3_1300_FLAT_SMILE">C3 · 13:00 Only (Paper/Shadow Only)</option>
           </select>
         </div>
         <button onClick={runSim} disabled={loading || !selectedDate} className="rounded-lg bg-lime-600 hover:bg-lime-500 disabled:opacity-50 px-4 py-1.5 text-xs font-semibold text-zinc-950">

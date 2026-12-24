@@ -9,6 +9,7 @@ Strictly Polars + Python stdlib (zero pandas).
 
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import threading
@@ -26,6 +27,7 @@ from app.models import (
     Last10mBacktestRequest,
     Last10mBacktestResponse,
     Last10mBacktestSummary,
+    Last10mKillSwitchState,
     Last10mLiveResponse,
     Last10mSimFrame,
     Last10mSimPositionState,
@@ -63,6 +65,208 @@ from app.predicted_close import (
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 LAST10M_SIM_START_MINS = 14 * 60 + 40   # 14:40 CST (20-minute window into 15:00 close)
 LAST10M_INDEX_DIRNAME = ".last10m_index_v1"
+
+# Tight Sniper Rolling 10-Trade Edge-Decay Kill Switch (< -$600 Natural OR < 50% WR, min 4 trades)
+LAST10M_KS_WINDOW_SIZE = 10
+LAST10M_KS_MIN_TRADES = 4
+LAST10M_KS_MIN_PNL = -600.0
+LAST10M_KS_MIN_WR = 50.0
+
+
+def _evaluate_last10m_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> Last10mKillSwitchState:
+    win_recs = records[-LAST10M_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("natural_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= LAST10M_KS_MIN_TRADES:
+        if roll_pnl < LAST10M_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t Nat PnL ${roll_pnl:+,.0f} < -${abs(LAST10M_KS_MIN_PNL):,.0f}")
+        if roll_wr < LAST10M_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {LAST10M_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return Last10mKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=LAST10M_KS_WINDOW_SIZE,
+        min_trades_to_trip=LAST10M_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_natural_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=LAST10M_KS_MIN_PNL,
+        min_wr_threshold_pct=LAST10M_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class Last10mKillSwitchManager:
+    """Thread-safe, JSON-persisted Rolling 10-Trade Edge-Decay Kill Switch for Post-MOC 14:51."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched_tripped: bool = False
+        self._latched_reason: Optional[str] = None
+        self._latched_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                recs = raw.get("records")
+                if isinstance(recs, list):
+                    self._records = recs[-LAST10M_KS_WINDOW_SIZE:]
+                self._latched_tripped = bool(raw.get("latched_tripped", False))
+                self._latched_reason = raw.get("latched_reason")
+                self._latched_at = raw.get("latched_at")
+                self._updated_at = raw.get("updated_at")
+        except Exception:
+            pass
+
+    def _save_locked(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records[-LAST10M_KS_WINDOW_SIZE:],
+                "latched_tripped": self._latched_tripped,
+                "latched_reason": self._latched_reason,
+                "latched_at": self._latched_at,
+                "updated_at": self._updated_at,
+            }
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except Exception:
+            pass
+
+    def get_state(self) -> Last10mKillSwitchState:
+        with self._lock:
+            return _evaluate_last10m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN"), st.tripped_reason
+
+    def record_settled_trade(
+        self,
+        *,
+        trade_date: str,
+        natural_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> Last10mKillSwitchState:
+        with self._lock:
+            self._records = [r for r in self._records if r.get("date") != trade_date]
+            self._records.append(
+                {
+                    "date": trade_date,
+                    "natural_pnl": round(float(natural_pnl), 2),
+                    "is_win": bool(natural_pnl > 0.0) if is_win is None else bool(is_win),
+                }
+            )
+            self._records = self._records[-LAST10M_KS_WINDOW_SIZE:]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_last10m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+            if st.status == "STAND_DOWN" and not self._latched_tripped:
+                self._latched_tripped = True
+                self._latched_reason = st.tripped_reason
+                self._latched_at = now_iso
+            self._save_locked()
+            return _evaluate_last10m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def rehydrate_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> Last10mKillSwitchState:
+        try:
+            bt = run_last10m_backtest(
+                Last10mBacktestRequest(ticker=ticker, side_mode="BEAR_CALL_ONLY", enforce_kill_switch=False),
+                cache_dir=cache_dir,
+            )
+        except Exception:
+            return self.get_state()
+        chrono = list(reversed(bt.trades))[-LAST10M_KS_WINDOW_SIZE:]
+        with self._lock:
+            self._records = [
+                {
+                    "date": t.date,
+                    "natural_pnl": round(float(t.natural_pnl), 2),
+                    "is_win": bool(t.natural_pnl > 0.0),
+                }
+                for t in chrono
+            ]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_last10m_kill_switch(self._records, latched_tripped=False, updated_at=now_iso)
+            self._latched_tripped = st.status == "STAND_DOWN"
+            self._latched_reason = st.tripped_reason
+            self._latched_at = now_iso if self._latched_tripped else None
+            self._save_locked()
+            return _evaluate_last10m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def rearm(self) -> Last10mKillSwitchState:
+        with self._lock:
+            self._latched_tripped = False
+            self._latched_reason = None
+            self._latched_at = None
+            self._updated_at = datetime.now(timezone.utc).isoformat()
+            self._save_locked()
+            return _evaluate_last10m_kill_switch(self._records, updated_at=self._updated_at)
+
+    def set_manual_override(self, stand_down: bool, reason: Optional[str] = None) -> Last10mKillSwitchState:
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._latched_tripped = bool(stand_down)
+            self._latched_reason = (reason or "Manual operator STAND_DOWN") if stand_down else None
+            self._latched_at = now_iso if stand_down else None
+            self._updated_at = now_iso
+            self._save_locked()
+            return _evaluate_last10m_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
 
 _L10_CACHE_LOCK = threading.Lock()
 _L10_DAY_INDEX_MEM: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
@@ -159,6 +363,7 @@ def evaluate_last10m_live(
     triggered_post_moc: Optional[PostMocTriggeredAlert] = None,
     webhooks_configured: bool = False,
     now_utc: Optional[datetime] = None,
+    kill_switch_state: Optional[Last10mKillSwitchState] = None,
 ) -> Last10mLiveResponse:
     """Dedicated Live Last 10 Mins (14:51 CST Post-MOC) evaluation mirroring SPX Close & Post-MOC Option A+ 1:1."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -308,8 +513,60 @@ def evaluate_last10m_live(
 
     gates = [g_me, g_contango, g_cday, g_bar50, g_clock, g_shock]
 
-    if sig.status in ("SIGNAL_FIRED", "SETTLED"):
-        readiness: Last30mReadinessState = "ACTIONABLE"
+    # Bull Put Side Demoted to Paper/Shadow Only — only Bear Call (89.7% WR, PF 4.37, t=+4.83) is Live-Active
+    is_bull_put_shadow = (sig.direction == "BULL_PUT_SPREAD") or (
+        shock_val is not None and shock_val >= POST_MOC_SHOCK_THRESHOLD
+    )
+    gates.insert(
+        0,
+        Last30mGateItem(
+            key="side_mode",
+            label="Active Side (Bear Call Only)",
+            status="FAIL" if is_bull_put_shadow else "PASS",
+            value="BULL PUT SHADOW" if is_bull_put_shadow else "BEAR CALL ONLY",
+            detail=(
+                "Bull Put demoted to Paper/Shadow Only (t=+1.52, negative 2023 OOS). Live alerts blocked on BUY MOC waves."
+                if is_bull_put_shadow
+                else "Live mode locked to Bear Call Credit Spreads (89.7% WR, PF 4.37, t=+4.83, DD -$803). Bull Put is Paper/Shadow Only."
+            ),
+        ),
+    )
+
+    ks_tripped = kill_switch_state is not None and kill_switch_state.status == "STAND_DOWN"
+    if kill_switch_state is not None:
+        ks_ok = not ks_tripped
+        gates.insert(
+            0,
+            Last30mGateItem(
+                key="kill_switch",
+                label="Edge-Decay Kill Switch (10t)",
+                status="PASS" if ks_ok else "FAIL",
+                value=kill_switch_state.status,
+                detail=(
+                    f"Rolling {kill_switch_state.trades_in_window}/{kill_switch_state.window_size}t Nat "
+                    f"${kill_switch_state.rolling_natural_pnl:+,.0f} · {kill_switch_state.rolling_win_rate_pct:.0f}% WR"
+                    if ks_ok
+                    else (kill_switch_state.tripped_reason or "Edge-Decay Kill Switch STAND_DOWN")
+                ),
+            ),
+        )
+
+    headline = sig.headline
+    subheadline = sig.detail
+    if ks_tripped:
+        readiness: Last30mReadinessState = "STAND_DOWN"
+        headline = "STAND DOWN — Edge-Decay Kill Switch Tripped"
+        subheadline = (
+            kill_switch_state.tripped_reason
+            if (kill_switch_state and kill_switch_state.tripped_reason)
+            else "Rolling 10-trade Natural PnL < -$600 or WR < 50%."
+        )
+    elif is_bull_put_shadow:
+        readiness = "STAND_DOWN"
+        headline = "STAND DOWN — Bull Put Demoted to Paper / Shadow Only"
+        subheadline = "BUY MOC wave detected, but live Post-MOC is locked to Bear Call Only (89.7% WR, PF 4.37, t=+4.83)."
+    elif sig.status in ("SIGNAL_FIRED", "SETTLED"):
+        readiness = "ACTIONABLE"
     elif sig.status in ("WAITING_1449", "WATCHING_SHOCK"):
         readiness = "READY_BEFORE_WINDOW"
     elif sig.status == "NO_DATA":
@@ -326,8 +583,8 @@ def evaluate_last10m_live(
         session_date=s_date,
         source=source,
         readiness=readiness,
-        headline=sig.headline,
-        subheadline=sig.detail,
+        headline=headline,
+        subheadline=subheadline,
         minutes_to_trigger=mins_to_trig if cur_mins < POST_MOC_TRIGGER_MINS else 0,
         spot=spot,
         vix=vix,
@@ -343,6 +600,7 @@ def evaluate_last10m_live(
         moc_bar_pts=moc_bar_pts,
         shock_threshold_pts=sig.shock_threshold_pts,
         min_moc_bar_pts=POST_MOC_MIN_1450_BAR_PTS,
+        kill_switch=kill_switch_state,
         gates=gates,
         signal=sig,
         triggered_alert=triggered_post_moc if (triggered_post_moc and triggered_post_moc.session_date == s_date) else None,
@@ -864,9 +1122,17 @@ def run_last10m_backtest(
 
     cum_lim = cum_nat = peak_eq = max_dd = 0.0
     cur_consec = max_consec = 0
+    ks_records: list[dict[str, Any]] = []
+    ks_latched = False
+    ks_reason: Optional[str] = None
+    ks_at: Optional[str] = None
+    ks_skipped = 0
 
     for d in target:
         ds = d["date"]
+        if req.enforce_kill_switch and ks_latched:
+            ks_skipped += 1
+            continue
         is_me = bool(d["is_month_end"])
         vix_v = float(d["vix"])
         vix1d_v = float(d["vix1d"])
@@ -1000,6 +1266,20 @@ def run_last10m_backtest(
                 is_win=is_win,
             )
         )
+        ks_records.append(
+            {
+                "date": ds,
+                "natural_pnl": nat_p,
+                "is_win": nat_p > 0.0,
+            }
+        )
+        ks_records = ks_records[-LAST10M_KS_WINDOW_SIZE:]
+        if req.enforce_kill_switch and not ks_latched:
+            ks_eval = _evaluate_last10m_kill_switch(ks_records)
+            if ks_eval.status == "STAND_DOWN":
+                ks_latched = True
+                ks_reason = ks_eval.tripped_reason
+                ks_at = ds
 
     n = len(trades)
     wins = sum(1 for t in trades if t.is_win)
@@ -1049,8 +1329,16 @@ def run_last10m_backtest(
         green_months=sum(1 for m in monthly if m.limit_pnl > 0),
         total_months=len(monthly),
         max_consecutive_losses=max_consec,
+        kill_switch_skipped=ks_skipped,
         bull_put=_side_stats([t for t in trades if t.direction == "BULL_PUT_SPREAD"]),
         bear_call=_side_stats([t for t in trades if t.direction == "BEAR_CALL_SPREAD"]),
+    )
+
+    final_ks = _evaluate_last10m_kill_switch(
+        ks_records,
+        latched_tripped=ks_latched if req.enforce_kill_switch else False,
+        latched_reason=ks_reason if req.enforce_kill_switch else None,
+        latched_at=ks_at if req.enforce_kill_switch else None,
     )
 
     return Last10mBacktestResponse(
@@ -1067,6 +1355,8 @@ def run_last10m_backtest(
         require_counter_day_trend=req.require_counter_day_trend,
         min_moc_bar_pts=req.min_moc_bar_pts,
         side_mode=req.side_mode,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         yearly=yearly,
         monthly=monthly,

@@ -17,6 +17,7 @@ Strictly Polars + Python stdlib (zero pandas).
 """
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import threading
@@ -35,6 +36,7 @@ from app.models import (
     IronCondorBacktestRequest,
     IronCondorBacktestResponse,
     IronCondorBacktestSummary,
+    IronCondorKillSwitchState,
     IronCondorLiveReadiness,
     IronCondorTradeRecord,
     IronCondorTrancheStats,
@@ -63,6 +65,217 @@ MORNING_START_MIN = 9 * 60 + 45
 MORNING_END_MIN = 9 * 60 + 49
 AFTERNOON_START_MIN = 12 * 60 + 45
 AFTERNOON_END_MIN = 12 * 60 + 49
+
+# Calibrated Rolling 10-Trade Edge-Decay Kill Switch (< -$2,000 Natural OR < 60% WR, min 4 trades)
+IC_KS_WINDOW_SIZE = 10
+IC_KS_MIN_TRADES = 4
+IC_KS_MIN_PNL = -2000.0
+IC_KS_MIN_WR = 60.0
+
+
+def _evaluate_ic_kill_switch(
+    records: list[dict[str, Any]],
+    latched_tripped: bool = False,
+    latched_reason: Optional[str] = None,
+    latched_at: Optional[str] = None,
+    updated_at: Optional[str] = None,
+) -> IronCondorKillSwitchState:
+    win_recs = records[-IC_KS_WINDOW_SIZE:]
+    n = len(win_recs)
+    roll_pnl = round(sum(float(r.get("natural_pnl", 0.0)) for r in win_recs), 2)
+    wins = sum(1 for r in win_recs if bool(r.get("is_win", False)))
+    roll_wr = round((wins / n) * 100.0, 1) if n > 0 else 0.0
+    last_d = str(win_recs[-1].get("date")) if n > 0 and win_recs[-1].get("date") else None
+
+    breaches: list[str] = []
+    if n >= IC_KS_MIN_TRADES:
+        if roll_pnl < IC_KS_MIN_PNL:
+            breaches.append(f"Rolling {n}t Nat PnL ${roll_pnl:+,.0f} < -${abs(IC_KS_MIN_PNL):,.0f}")
+        if roll_wr < IC_KS_MIN_WR:
+            breaches.append(f"Rolling {n}t WR {roll_wr:.1f}% < {IC_KS_MIN_WR:.0f}%")
+
+    tripped = bool(breaches) or latched_tripped
+    reason = " · ".join(breaches) if breaches else latched_reason
+    return IronCondorKillSwitchState(
+        status="STAND_DOWN" if tripped else "ARMED",
+        window_size=IC_KS_WINDOW_SIZE,
+        min_trades_to_trip=IC_KS_MIN_TRADES,
+        trades_in_window=n,
+        rolling_natural_pnl=roll_pnl,
+        rolling_win_rate_pct=roll_wr,
+        min_pnl_threshold_usd=IC_KS_MIN_PNL,
+        min_wr_threshold_pct=IC_KS_MIN_WR,
+        tripped_reason=reason if tripped else None,
+        tripped_at=latched_at if tripped else None,
+        last_trade_date=last_d,
+        updated_at=updated_at,
+    )
+
+
+class IronCondorKillSwitchManager:
+    """Thread-safe, JSON-persisted Rolling 10-Trade Edge-Decay Kill Switch for Iron Condor."""
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._records: list[dict[str, Any]] = []
+        self._latched_tripped: bool = False
+        self._latched_reason: Optional[str] = None
+        self._latched_at: Optional[str] = None
+        self._updated_at: Optional[str] = None
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                recs = raw.get("records")
+                if isinstance(recs, list):
+                    self._records = recs[-IC_KS_WINDOW_SIZE:]
+                self._latched_tripped = bool(raw.get("latched_tripped", False))
+                self._latched_reason = raw.get("latched_reason")
+                self._latched_at = raw.get("latched_at")
+                self._updated_at = raw.get("updated_at")
+        except Exception:
+            pass
+
+    def _save_locked(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "records": self._records[-IC_KS_WINDOW_SIZE:],
+                "latched_tripped": self._latched_tripped,
+                "latched_reason": self._latched_reason,
+                "latched_at": self._latched_at,
+                "updated_at": self._updated_at,
+            }
+            tmp = self._path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            tmp.replace(self._path)
+        except Exception:
+            pass
+
+    def get_state(self) -> IronCondorKillSwitchState:
+        with self._lock:
+            return _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def is_blocked(self) -> tuple[bool, Optional[str]]:
+        st = self.get_state()
+        return (st.status == "STAND_DOWN"), st.tripped_reason
+
+    def record_settled_trade(
+        self,
+        *,
+        trade_date: str,
+        tranche: str,
+        natural_pnl: float,
+        is_win: Optional[bool] = None,
+    ) -> IronCondorKillSwitchState:
+        with self._lock:
+            key = (trade_date, tranche)
+            self._records = [r for r in self._records if (r.get("date"), r.get("tranche")) != key]
+            self._records.append(
+                {
+                    "date": trade_date,
+                    "tranche": tranche,
+                    "natural_pnl": round(float(natural_pnl), 2),
+                    "is_win": bool(natural_pnl > 0.0) if is_win is None else bool(is_win),
+                }
+            )
+            self._records = self._records[-IC_KS_WINDOW_SIZE:]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+            if st.status == "STAND_DOWN" and not self._latched_tripped:
+                self._latched_tripped = True
+                self._latched_reason = st.tripped_reason
+                self._latched_at = now_iso
+            self._save_locked()
+            return _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def rehydrate_from_backtest(self, cache_dir: Path, ticker: str = "SPX") -> IronCondorKillSwitchState:
+        try:
+            bt = run_iron_condor_backtest(
+                cache_dir,
+                IronCondorBacktestRequest(ticker=ticker, enforce_kill_switch=False),
+            )
+        except Exception:
+            return self.get_state()
+        chrono = list(reversed(bt.trades))[-IC_KS_WINDOW_SIZE:]
+        with self._lock:
+            self._records = [
+                {
+                    "date": t.date,
+                    "tranche": t.tranche,
+                    "natural_pnl": round(float(t.natural_pnl), 2),
+                    "is_win": bool(t.natural_pnl > 0.0),
+                }
+                for t in chrono
+            ]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._updated_at = now_iso
+            st = _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=False,
+                updated_at=now_iso,
+            )
+            self._latched_tripped = st.status == "STAND_DOWN"
+            self._latched_reason = st.tripped_reason
+            self._latched_at = now_iso if self._latched_tripped else None
+            self._save_locked()
+            return _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
+
+    def reset(self) -> IronCondorKillSwitchState:
+        with self._lock:
+            self._records = []
+            self._latched_tripped = False
+            self._latched_reason = None
+            self._latched_at = None
+            self._updated_at = datetime.now(timezone.utc).isoformat()
+            self._save_locked()
+            return _evaluate_ic_kill_switch(self._records, updated_at=self._updated_at)
+
+    def set_manual_override(self, stand_down: bool, reason: Optional[str] = None) -> IronCondorKillSwitchState:
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._latched_tripped = bool(stand_down)
+            self._latched_reason = (reason or "Manual operator STAND_DOWN") if stand_down else None
+            self._latched_at = now_iso if stand_down else None
+            self._updated_at = now_iso
+            self._save_locked()
+            return _evaluate_ic_kill_switch(
+                self._records,
+                latched_tripped=self._latched_tripped,
+                latched_reason=self._latched_reason,
+                latched_at=self._latched_at,
+                updated_at=self._updated_at,
+            )
 
 
 def list_iron_condor_dates(cache_dir: Path, ticker: str = "SPX") -> list[str]:
@@ -474,6 +687,7 @@ def evaluate_iron_condor_readiness(
     settings: Settings,
     morning_ref_range: Optional[tuple[float, float]] = None,
     open_vix: Optional[float] = None,
+    kill_switch: Optional[IronCondorKillSwitchState] = None,
 ) -> IronCondorLiveReadiness:
     """Evaluate the live 8-gate G3+ pre-entry checklist for the Iron Condor desk."""
     dt_cst = now_utc.astimezone(CENTRAL_TZ)
@@ -601,6 +815,24 @@ def evaluate_iron_condor_readiness(
             detail=vix_detail,
         ),
     ]
+    if kill_switch is not None:
+        ks_ok = kill_switch.status == "ARMED"
+        ks_detail = (
+            f"Rolling {kill_switch.trades_in_window}/{kill_switch.window_size}t Nat "
+            f"${kill_switch.rolling_natural_pnl:+,.0f} · {kill_switch.rolling_win_rate_pct:.0f}% WR"
+            if ks_ok
+            else (kill_switch.tripped_reason or "Edge-Decay Kill Switch STAND_DOWN")
+        )
+        gates.insert(
+            0,
+            Last30mGateItem(
+                key="kill_switch",
+                label="Edge-Decay Kill Switch (10t)",
+                status="PASS" if ks_ok else "FAIL",
+                value=kill_switch.status,
+                detail=ks_detail,
+            ),
+        )
     g3_all_clear = all(g.status == "PASS" for g in gates)
     return IronCondorLiveReadiness(
         session_date=session_date,
@@ -615,6 +847,7 @@ def evaluate_iron_condor_readiness(
         morning_ref_put_short=ref_put,
         morning_ref_call_short=ref_call,
         g3_all_clear=g3_all_clear,
+        kill_switch=kill_switch,
         gates=gates,
     )
 
@@ -642,6 +875,11 @@ def run_iron_condor_backtest(
     trades: list[IronCondorTradeRecord] = []
     cum_lim = 0.0
     days_with_trade: set[str] = set()
+    ks_records: list[dict[str, Any]] = []
+    ks_latched = False
+    ks_reason: Optional[str] = None
+    ks_at: Optional[str] = None
+    ks_skipped = 0
 
     # Detect actual last cached trading day of each completed month (handles holiday month-ends too)
     actual_month_ends: set[str] = set()
@@ -699,6 +937,9 @@ def run_iron_condor_backtest(
         for tranche_key, d_min, d_max in tranches_to_run:
             snap = snaps.get(tranche_key)
             if snap is None:
+                continue
+            if req.enforce_kill_switch and ks_latched:
+                ks_skipped += 1
                 continue
             if tranche_key == "MORNING":
                 if req.skip_nfp_morning and is_nfp:
@@ -822,6 +1063,21 @@ def run_iron_condor_backtest(
                     is_win=pnl_lim > 0.0,
                 )
             )
+            ks_records.append(
+                {
+                    "date": d_str,
+                    "tranche": tranche_key,
+                    "natural_pnl": pnl_nat,
+                    "is_win": pnl_nat > 0.0,
+                }
+            )
+            ks_records = ks_records[-IC_KS_WINDOW_SIZE:]
+            if req.enforce_kill_switch and not ks_latched:
+                ks_eval = _evaluate_ic_kill_switch(ks_records)
+                if ks_eval.status == "STAND_DOWN":
+                    ks_latched = True
+                    ks_reason = ks_eval.tripped_reason
+                    ks_at = d_str
 
     n = len(trades)
     wins = sum(1 for t in trades if t.is_win)
@@ -911,8 +1167,16 @@ def run_iron_condor_backtest(
         green_months=sum(1 for m in monthly if m.limit_pnl > 0),
         total_months=len(monthly),
         max_consecutive_losses=max_consec,
+        kill_switch_skipped=ks_skipped,
         morning=_compute_tranche_stats([t for t in trades if t.tranche == "MORNING"]),
         afternoon=_compute_tranche_stats([t for t in trades if t.tranche == "AFTERNOON"]),
+    )
+
+    final_ks = _evaluate_ic_kill_switch(
+        ks_records,
+        latched_tripped=ks_latched if req.enforce_kill_switch else False,
+        latched_reason=ks_reason if req.enforce_kill_switch else None,
+        latched_at=ks_at if req.enforce_kill_switch else None,
     )
 
     return IronCondorBacktestResponse(
@@ -933,6 +1197,8 @@ def run_iron_condor_backtest(
         min_short_dist_pct=req.min_short_dist_pct,
         afternoon_skip_morning_breach=req.afternoon_skip_morning_breach,
         afternoon_max_vix_chg=req.afternoon_max_vix_chg,
+        enforce_kill_switch=req.enforce_kill_switch,
+        kill_switch=final_ks,
         summary=summary,
         yearly=yearly,
         monthly=monthly,

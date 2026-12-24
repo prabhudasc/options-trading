@@ -24,6 +24,8 @@ import {
   type NavSection,
 } from "@/config/navigation";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
+import { isThreeKLiveAlert } from "@/lib/threeKChallenge";
+import type { ConsolidatedAlertItem } from "@/types/market";
 
 export const SIDEBAR_GROUPS_STORAGE_KEY = "zero_dte_sidebar_groups_v1";
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
@@ -154,6 +156,10 @@ export function SidebarNav({
     active: 0,
     total: 0,
   });
+  const [threeKCounts, setThreeKCounts] = useState<{ active: number; total: number }>({
+    active: 0,
+    total: 0,
+  });
   const [inPredictedCloseWindow, setInPredictedCloseWindow] = useState(false);
   const [cstClock, setCstClock] = useState<{ mins: number; isWeekday: boolean }>({
     mins: -1,
@@ -196,12 +202,16 @@ export function SidebarNav({
         if (!res || !res.ok || cancelled) return;
         const data = (await res.json()) as {
           summary?: { active_count?: number; total_fired?: number };
+          alerts?: ConsolidatedAlertItem[];
         };
         if (cancelled) return;
         setConsolidatedCounts({
           active: Number(data?.summary?.active_count ?? 0),
           total: Number(data?.summary?.total_fired ?? 0),
         });
+        const tkAlerts = (data?.alerts ?? []).filter(isThreeKLiveAlert);
+        const tkActive = tkAlerts.filter((a) => a.status === "ACTIVE" || a.status === "OPEN").length;
+        setThreeKCounts({ active: tkActive, total: tkAlerts.length });
       } catch {
         // Ignore network errors in sidebar badge poll
       }
@@ -224,6 +234,33 @@ export function SidebarNav({
         <span className="inline-flex items-center gap-1 font-mono-num rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300 border border-emerald-500/40">
           <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
           14:45
+        </span>
+      );
+    }
+    if (key === "threeKChallenge") {
+      const { active, total } = threeKCounts;
+      if (total === 0) return null;
+      if (active > 0) {
+        return compact ? (
+          <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+        ) : (
+          <span
+            data-testid="three-k-challenge-badge"
+            className="inline-flex items-center gap-1 font-mono-num rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 border border-amber-500/45"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-400 animate-pulse" />
+            {active}
+          </span>
+        );
+      }
+      return compact ? (
+        <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+      ) : (
+        <span
+          data-testid="three-k-challenge-badge"
+          className="font-mono-num rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/35"
+        >
+          {total}
         </span>
       );
     }
