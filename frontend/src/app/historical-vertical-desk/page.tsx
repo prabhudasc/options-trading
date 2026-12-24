@@ -12,7 +12,7 @@ function fmtUsd(v: number): string {
 }
 
 export default function HistoricalVerticalDeskPage() {
-  const [startDate, setStartDate] = useState("2024-01-01");
+  const [startDate, setStartDate] = useState("2022-01-01");
   const [endDate, setEndDate] = useState("2026-12-31");
   const [trancheMode, setTrancheMode] = useState<VerticalDeskTrancheMode>("ALL");
   const [outcomeFilter, setOutcomeFilter] = useState<"ALL" | "WIN" | "LOSS">("ALL");
@@ -71,10 +71,10 @@ export default function HistoricalVerticalDeskPage() {
         <div>
           <div className="flex items-center gap-2.5">
             <LineChart className="h-6 w-6 text-emerald-400" />
-            <h1 className="text-xl md:text-2xl font-bold tracking-tight">Historical Vertical Spread Desk (Clean All-4)</h1>
+            <h1 className="text-xl md:text-2xl font-bold tracking-tight">Historical Vertical Spread Desk (V3+V4 + Bull V1)</h1>
           </div>
           <p className="text-xs md:text-sm text-zinc-400 mt-1">
-            3-Year Forensic Backtest · V1 Bull Call (09:30) + V2 Bear Call (12:00) + V3 Bear Put &amp; V4 Bull Put (13:30) · COB Limit &amp; Strict Natural Ask→Bid
+            5-Year Forensic Backtest (2022–2026) · V3 Bear Put &amp; V4 Bull Put (13:30) + V1 Bull Call (09:30, SPX &gt; 200-DMA) · V2 Retired · COB Limit &amp; Strict Natural Ask→Bid
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -99,9 +99,8 @@ export default function HistoricalVerticalDeskPage() {
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">Tranche</label>
           <select value={trancheMode} onChange={(e) => setTrancheMode(e.target.value as VerticalDeskTrancheMode)} className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs">
-            <option value="ALL">All (V1 + V2 + V3 + V4)</option>
-            <option value="V1_0930_CALL_DEBIT">V1 · 09:30 Bull Call Debit</option>
-            <option value="V2_1200_CALL_CREDIT">V2 · 12:00 Bear Call Credit</option>
+            <option value="ALL">All Active (V1 Bull + V3 + V4)</option>
+            <option value="V1_0930_CALL_DEBIT">V1 · 09:30 Bull Call Debit (SPX &gt; 200-DMA)</option>
             <option value="V3_1330_PUT_DEBIT">V3 · 13:30 Bear Put Debit</option>
             <option value="V4_1330_PUT_CREDIT">V4 · 13:30 Bull Put Credit</option>
           </select>
@@ -145,8 +144,7 @@ export default function HistoricalVerticalDeskPage() {
             </div>
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
               <div className="text-[11px] text-zinc-500">Per-Tranche Natural</div>
-              <div className="text-[10px] font-mono text-zinc-200 mt-0.5">V1 CD: {data.summary.v1_trades}t · {data.summary.v1_win_rate_pct.toFixed(0)}% · {fmtUsd(data.summary.v1_nat_pnl)}</div>
-              <div className="text-[10px] font-mono text-zinc-300">V2 CC: {data.summary.v2_trades}t · {data.summary.v2_win_rate_pct.toFixed(0)}% · {fmtUsd(data.summary.v2_nat_pnl)}</div>
+              <div className="text-[10px] font-mono text-zinc-200 mt-1">V1 CD (Bull): {data.summary.v1_trades}t · {data.summary.v1_win_rate_pct.toFixed(0)}% · {fmtUsd(data.summary.v1_nat_pnl)}</div>
               <div className="text-[10px] font-mono text-emerald-300">V3 PD: {data.summary.v3_trades}t · {data.summary.v3_win_rate_pct.toFixed(0)}% · {fmtUsd(data.summary.v3_nat_pnl)}</div>
               <div className="text-[10px] font-mono text-cyan-300">V4 PC: {data.summary.v4_trades}t · {data.summary.v4_win_rate_pct.toFixed(0)}% · {fmtUsd(data.summary.v4_nat_pnl)}</div>
             </div>

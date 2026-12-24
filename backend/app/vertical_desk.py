@@ -20,6 +20,7 @@ Plain Buy / Sell wording everywhere (no BTO/STO).
 
 from __future__ import annotations
 
+import json
 import math
 import pickle
 import threading
@@ -46,6 +47,8 @@ from app.models import (
     VerticalDeskBacktestResponse,
     VerticalDeskBacktestSummary,
     VerticalDeskCandidate,
+    VerticalDeskKillSwitchStatus,
+    VerticalDeskKillSwitchTrancheStatus,
     VerticalDeskLiveResponse,
     VerticalDeskSimFrame,
     VerticalDeskSimPosition,
@@ -60,7 +63,7 @@ from app.non_me_strangle import _norm_iv_pct
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 MAX_RISK_CAP_DEFAULT = 1000.0
 
 V1_ENTRY_SECS = 9 * 3600 + 30 * 60
@@ -78,20 +81,237 @@ V2_MAX_PUT_SLOPE = 1.0
 V3_MIN_PC_OI = 1.20
 V4_MAX_PC_OI = 0.95
 
+# Live Edge-Decay Kill Switch Constants
+KS_DEBIT_WINDOW = 20
+KS_DEBIT_MIN_TRADES = 10
+KS_DEBIT_MIN_WR = 45.0
+KS_DEBIT_MIN_PF = 1.05
+KS_CREDIT_WINDOW = 30
+KS_CREDIT_BIG_LOSS_USD = -700.0
+KS_CREDIT_MAX_BIG_LOSSES = 2
+KS_DESK_HARD_STOP_DD = -1200.0
+
+_TRANCHE_KS_META: list[tuple[VerticalDeskTrancheId, str, str, int]] = [
+    ("V1_0930_CALL_DEBIT", "V1 · 09:30 Bull Call Debit (200-DMA Bull)", "DEBIT", KS_DEBIT_WINDOW),
+    ("V3_1330_PUT_DEBIT", "V3 · 13:30 Bear Put Debit", "DEBIT", KS_DEBIT_WINDOW),
+    ("V4_1330_PUT_CREDIT", "V4 · 13:30 Bull Put Credit", "CREDIT", KS_CREDIT_WINDOW),
+]
+
+
+class VerticalDeskKillSwitchManager:
+    """Hybrid rolling Edge-Decay Kill Switch (recent cached history + live SQLite/JSON outcomes)."""
+
+    def __init__(self, cache_dir: Optional[Path] = None, state_path: Optional[Path] = None) -> None:
+        self._lock = threading.Lock()
+        self._cache_dir = cache_dir
+        self._state_path = state_path
+        self._live_trades: list[dict[str, Any]] = []
+        self._rearm_desk_offset: int = 0
+        self._rearm_tranche_offsets: dict[str, int] = {}
+        self._rearm_watermark_iso: Optional[str] = None
+        self._seed_loaded: bool = False
+        self._seed_trades: list[dict[str, Any]] = []
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self._state_path is None or not self._state_path.exists():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                self._live_trades = list(data.get("live_trades") or [])
+                self._rearm_desk_offset = int(data.get("rearm_desk_offset") or 0)
+                self._rearm_tranche_offsets = {
+                    str(k): int(v) for k, v in (data.get("rearm_tranche_offsets") or {}).items()
+                }
+                self._rearm_watermark_iso = data.get("rearm_watermark_iso")
+        except Exception:
+            pass
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "live_trades": self._live_trades,
+                "rearm_desk_offset": self._rearm_desk_offset,
+                "rearm_tranche_offsets": self._rearm_tranche_offsets,
+                "rearm_watermark_iso": self._rearm_watermark_iso,
+            }
+            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _ensure_seed_locked(self) -> None:
+        if self._seed_loaded:
+            return
+        self._seed_loaded = True
+        if self._cache_dir is None or not self._cache_dir.exists():
+            return
+        p = _index_path(self._cache_dir, "SPX")
+        if not p.exists():
+            return
+        try:
+            res = run_vertical_desk_backtest(
+                VerticalDeskBacktestRequest(ticker="SPX", start_date="2024-01-01", end_date="2026-12-31"),
+                cache_dir=self._cache_dir,
+            )
+            self._seed_trades = [
+                {"id": f"{t.date}:{t.tranche}", "date": t.date, "tranche": t.tranche, "nat_pnl": float(t.nat_pnl)}
+                for t in res.trades
+            ]
+        except Exception:
+            self._seed_trades = []
+
+    def _combined_trades_locked(self) -> list[dict[str, Any]]:
+        self._ensure_seed_locked()
+        by_id: dict[str, dict[str, Any]] = {}
+        order: list[str] = []
+        for t in self._seed_trades:
+            tid = str(t["id"])
+            if tid not in by_id:
+                order.append(tid)
+            by_id[tid] = t
+        for t in self._live_trades:
+            tid = str(t["id"])
+            if tid not in by_id:
+                order.append(tid)
+            by_id[tid] = t
+        return [by_id[k] for k in order]
+
+    def record_live_trade(self, session_date: str, tranche: VerticalDeskTrancheId, nat_pnl: float) -> None:
+        with self._lock:
+            tid = f"{session_date}:{tranche}"
+            rec = {
+                "id": tid,
+                "date": session_date,
+                "tranche": tranche,
+                "nat_pnl": round(float(nat_pnl), 2),
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            }
+            self._live_trades = [t for t in self._live_trades if t.get("id") != tid]
+            self._live_trades.append(rec)
+            self._save_state()
+
+    def rearm(self, target: str = "ALL") -> VerticalDeskKillSwitchStatus:
+        with self._lock:
+            comb = self._combined_trades_locked()
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._rearm_watermark_iso = now_iso
+            if target in ("ALL", "DESK"):
+                self._rearm_desk_offset = len(comb)
+            for t_id, _lbl, _knd, _win in _TRANCHE_KS_META:
+                if target in ("ALL", t_id):
+                    cnt_t = sum(1 for x in comb if x["tranche"] == t_id)
+                    self._rearm_tranche_offsets[t_id] = cnt_t
+            self._save_state()
+        return self.evaluate()
+
+    def evaluate(self) -> VerticalDeskKillSwitchStatus:
+        with self._lock:
+            comb = self._combined_trades_locked()
+            # Desk-level peak-to-trough DD (from rearm offset, or across live/recent window)
+            desk_seq = comb[self._rearm_desk_offset :]
+            eq = 0.0
+            pk = 0.0
+            worst_dd = 0.0
+            for item in desk_seq:
+                eq += float(item["nat_pnl"])
+                if eq > pk:
+                    pk = eq
+                cur_dd = eq - pk
+                if cur_dd < worst_dd:
+                    worst_dd = cur_dd
+            # Active drawdown from peak right now (so recovery clears, or worst_dd trips until re-armed!)
+            live_dd = round(eq - pk, 2)
+            desk_tripped = worst_dd <= KS_DESK_HARD_STOP_DD
+            desk_reason = (
+                f"HARD STOP TRIPPED (DD ${worst_dd:+,.0f} ≤ ${KS_DESK_HARD_STOP_DD:,.0f})"
+                if desk_tripped
+                else f"HEALTHY (Live DD ${live_dd:+,.0f} vs ${KS_DESK_HARD_STOP_DD:,.0f} stop)"
+            )
+
+            tranche_statuses: list[VerticalDeskKillSwitchTrancheStatus] = []
+            any_tranche_tripped = False
+
+            for t_id, t_lbl, kind, win_sz in _TRANCHE_KS_META:
+                all_t = [x for x in comb if x["tranche"] == t_id]
+                off = self._rearm_tranche_offsets.get(t_id, 0)
+                active_t = all_t[off:]
+                window = active_t[-win_sz:]
+                n_w = len(window)
+                pnls = [float(x["nat_pnl"]) for x in window]
+                wins = [p for p in pnls if p > 0.0]
+                losses = [p for p in pnls if p <= 0.0]
+                wr = round(len(wins) / n_w * 100.0, 1) if n_w > 0 else 100.0
+                gw = sum(wins)
+                gl = -sum(losses)
+                pf = round((gw / gl) if gl > 0.0 else (99.9 if gw > 0.0 else 0.0), 2)
+                big_l = sum(1 for p in pnls if p <= KS_CREDIT_BIG_LOSS_USD)
+                roll_pnl = round(sum(pnls), 2)
+                manually_rearmed = off > 0 and n_w == 0
+
+                tripped = False
+                reason = "HEALTHY"
+                if manually_rearmed:
+                    reason = "RE-ARMED (awaiting new trades)"
+                elif kind == "DEBIT":
+                    if n_w >= KS_DEBIT_MIN_TRADES and (wr < KS_DEBIT_MIN_WR or pf < KS_DEBIT_MIN_PF):
+                        tripped = True
+                        reason = f"DEBIT DECAY ({n_w}t: WR {wr:.1f}% < {KS_DEBIT_MIN_WR:.0f}% or PF {pf:.2f} < {KS_DEBIT_MIN_PF:.2f})"
+                else:
+                    if big_l >= KS_CREDIT_MAX_BIG_LOSSES:
+                        tripped = True
+                        reason = f"CREDIT TAIL ALERT ({big_l} losses ≤ ${KS_CREDIT_BIG_LOSS_USD:,.0f} in last {n_w}t)"
+
+                if tripped:
+                    any_tranche_tripped = True
+                tranche_statuses.append(
+                    VerticalDeskKillSwitchTrancheStatus(
+                        tranche=t_id,
+                        tranche_label=t_lbl,
+                        kind=kind,  # type: ignore[arg-type]
+                        window_size=win_sz,
+                        trades_in_window=n_w,
+                        win_rate_pct=wr,
+                        profit_factor=pf,
+                        big_losses_in_window=big_l,
+                        rolling_pnl_usd=roll_pnl,
+                        tripped=tripped,
+                        manually_rearmed=manually_rearmed,
+                        reason=reason,
+                    )
+                )
+
+            return VerticalDeskKillSwitchStatus(
+                desk_tripped=desk_tripped,
+                desk_drawdown_usd=round(worst_dd if desk_tripped else live_dd, 2),
+                desk_hard_stop_usd=KS_DESK_HARD_STOP_DD,
+                desk_peak_equity_usd=round(pk, 2),
+                desk_current_equity_usd=round(eq, 2),
+                desk_reason=desk_reason,
+                any_tripped=desk_tripped or any_tranche_tripped,
+                live_trades_recorded=len(self._live_trades),
+                rearm_watermark_iso=self._rearm_watermark_iso,
+                tranches=tranche_statuses,
+            )
+
 _INDEX_LOCK = threading.Lock()
 _INDEX_MEM_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
 _PREV_RET_CACHE: dict[str, dict[str, float]] = {}
+_SMA200_CACHE: dict[str, dict[str, tuple[float, bool]]] = {}
 
 
 def _fk(val: float) -> str:
     return f"{int(val)}" if float(val).is_integer() else f"{val:.1f}"
 
 
-def _compute_prev_day_ret_map(cache_dir: Path, ticker: str = "SPX") -> dict[str, float]:
-    """Strictly causal prior-session close-to-close return (%) for every cached session."""
+def _compute_daily_regime_maps(cache_dir: Path, ticker: str = "SPX") -> tuple[dict[str, float], dict[str, tuple[float, bool]]]:
+    """Strictly causal prior-day return (%) and 200-DMA bull-regime map for every cached session."""
     key = f"{ticker.upper()}::{cache_dir}"
-    if key in _PREV_RET_CACHE:
-        return _PREV_RET_CACHE[key]
+    if key in _PREV_RET_CACHE and key in _SMA200_CACHE:
+        return _PREV_RET_CACHE[key], _SMA200_CACHE[key]
     daily_close: dict[str, float] = {}
     for folder in sorted(cache_dir.glob(f"{ticker.upper()}_*_1m")):
         parts = folder.name.split("_")
@@ -108,16 +328,52 @@ def _compute_prev_day_ret_map(cache_dir: Path, ticker: str = "SPX") -> dict[str,
         except Exception:
             continue
     s_dates = sorted(daily_close.keys())
-    out: dict[str, float] = {}
+    ret_out: dict[str, float] = {}
+    sma_out: dict[str, tuple[float, bool]] = {}
+    closes_arr = [daily_close[d] for d in s_dates]
     for i, ds in enumerate(s_dates):
-        if i >= 2 and daily_close[s_dates[i - 2]] > 0.0:
-            prev_c = daily_close[s_dates[i - 1]]
-            prev2_c = daily_close[s_dates[i - 2]]
-            out[ds] = round((prev_c - prev2_c) / prev2_c * 100.0, 3)
+        if i >= 2 and closes_arr[i - 2] > 0.0:
+            ret_out[ds] = round((closes_arr[i - 1] - closes_arr[i - 2]) / closes_arr[i - 2] * 100.0, 3)
         else:
-            out[ds] = 0.0
-    _PREV_RET_CACHE[key] = out
-    return out
+            ret_out[ds] = 0.0
+        if i >= 200:
+            sma = float(np.mean(closes_arr[i - 200 : i]))
+            prev_c = closes_arr[i - 1]
+            sma_out[ds] = (round(sma, 2), prev_c > sma)
+        elif i >= 50:
+            # Warmup fallback for early 2022 sessions with <200 prior cached days
+            sma = float(np.mean(closes_arr[:i]))
+            prev_c = closes_arr[i - 1]
+            sma_out[ds] = (round(sma, 2), prev_c > sma)
+        else:
+            sma_out[ds] = (0.0, False)
+    _PREV_RET_CACHE[key] = ret_out
+    _SMA200_CACHE[key] = sma_out
+    return ret_out, sma_out
+
+
+def _compute_prev_day_ret_map(cache_dir: Path, ticker: str = "SPX") -> dict[str, float]:
+    rmap, _ = _compute_daily_regime_maps(cache_dir, ticker)
+    return rmap
+
+
+def get_live_sma200_regime(ticker: str, session_date: str, cache_dir: Optional[Path], spot: float = 0.0) -> tuple[float, bool]:
+    """Strictly causal (sma200, is_bull_above_200dma) for live/sim session_date."""
+    if cache_dir is None or not cache_dir.exists():
+        return (0.0, True)
+    _, smap = _compute_daily_regime_maps(cache_dir, ticker)
+    if session_date in smap:
+        sma, above = smap[session_date]
+        if sma > 0.0 and spot > 0.0:
+            return (sma, spot > sma)
+        return (sma, above)
+    prior_dates = sorted(d for d in smap.keys() if d < session_date)
+    if prior_dates:
+        last_sma, last_above = smap[prior_dates[-1]]
+        if last_sma > 0.0 and spot > 0.0:
+            return (last_sma, spot > last_sma)
+        return (last_sma, last_above)
+    return (0.0, True)
 
 
 def get_live_prev_day_return(ticker: str, session_date: str, cache_dir: Path) -> float:
@@ -441,7 +697,12 @@ def _index_path(cache_dir: Path, ticker: str) -> Path:
     return idx_dir / f"_index_{ticker.upper()}.pkl"
 
 
-def _build_session_record(folder: Path, prev_day_ret: float) -> Optional[dict[str, Any]]:
+def _build_session_record(
+    folder: Path,
+    prev_day_ret: float,
+    sma200: float = 0.0,
+    above_sma200: bool = True,
+) -> Optional[dict[str, Any]]:
     ds = folder.name.split("_")[1]
     bp = folder / "bars.parquet"
     cp = folder / "chains.parquet"
@@ -492,7 +753,6 @@ def _build_session_record(folder: Path, prev_day_ret: float) -> Optional[dict[st
     tranches_out: dict[str, dict[str, Any]] = {}
     specs: list[tuple[VerticalDeskTrancheId, int, int, str]] = [
         ("V1_0930_CALL_DEBIT", 9, 30, "09:30 CST"),
-        ("V2_1200_CALL_CREDIT", 12, 0, "12:00 CST"),
         ("V3_1330_PUT_DEBIT", 13, 30, "13:30 CST"),
         ("V4_1330_PUT_CREDIT", 13, 30, "13:30 CST"),
     ]
@@ -531,6 +791,8 @@ def _build_session_record(folder: Path, prev_day_ret: float) -> Optional[dict[st
             "dvix_am": round(dvix_am, 2),
             "is_up_vol_crush": is_up_vol_crush,
             "prev_day_ret": round(prev_day_ret, 3),
+            "sma200": round(sma200, 2),
+            "above_sma200": (spot > sma200) if sma200 > 0.0 else above_sma200,
             "pc_oi": mv["pc_oi"],
             "put_slope": mv["put_slope"],
             "call_wall": mv["call_wall"],
@@ -560,12 +822,21 @@ def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict
             except Exception:
                 idx_data = {}
 
-        folders = sorted(cache_dir.glob(f"{t_up}_202[456]-*_1m"))
+        folders = sorted(cache_dir.glob(f"{t_up}_202[2-9]-*_1m"))
         missing = [f for f in folders if f.name.split("_")[1] not in idx_data]
         if missing:
-            prev_map = _compute_prev_day_ret_map(cache_dir, t_up)
+            prev_map, sma_map = _compute_daily_regime_maps(cache_dir, t_up)
             with ThreadPoolExecutor(max_workers=4) as ex:
-                futs = [ex.submit(_build_session_record, f, prev_map.get(f.name.split("_")[1], 0.0)) for f in missing]
+                futs = [
+                    ex.submit(
+                        _build_session_record,
+                        f,
+                        prev_map.get(f.name.split("_")[1], 0.0),
+                        sma_map.get(f.name.split("_")[1], (0.0, True))[0],
+                        sma_map.get(f.name.split("_")[1], (0.0, True))[1],
+                    )
+                    for f in missing
+                ]
                 for fut in futs:
                     rec = fut.result()
                     if rec:
@@ -624,7 +895,7 @@ def run_vertical_desk_backtest(
     fee_delta_rt = 4.0 * (req.fee_per_leg - DEFAULT_FEE_PER_LEG)
 
     wanted: list[VerticalDeskTrancheId] = (
-        ["V1_0930_CALL_DEBIT", "V2_1200_CALL_CREDIT", "V3_1330_PUT_DEBIT", "V4_1330_PUT_CREDIT"]
+        ["V1_0930_CALL_DEBIT", "V3_1330_PUT_DEBIT", "V4_1330_PUT_CREDIT"]
         if req.tranche_mode == "ALL"
         else [req.tranche_mode]
     )
@@ -637,11 +908,12 @@ def run_vertical_desk_backtest(
             if not tr:
                 continue
             if t_id == "V1_0930_CALL_DEBIT":
+                if req.v1_require_above_sma200 and not tr.get("above_sma200", True):
+                    continue
                 if not (tr["prev_day_ret"] > req.v1_min_prev_ret and tr["is_up_vol_crush"]):
                     continue
             elif t_id == "V2_1200_CALL_CREDIT":
-                if not (tr["pc_oi"] < req.v2_max_pc_oi and tr["put_slope"] < req.v2_max_put_slope):
-                    continue
+                continue  # Retired: failed 2022-2023 blind OOS (-$4,136)
             elif t_id == "V3_1330_PUT_DEBIT":
                 if not (tr["is_up_vol_crush"] and tr["pc_oi"] > req.v3_min_pc_oi):
                     continue
@@ -804,8 +1076,10 @@ def evaluate_vertical_desk_live(
     open_price: Optional[float] = None,
     open_vix: Optional[float] = None,
     prev_day_ret_pct: Optional[float] = None,
+    sma200_override: Optional[float] = None,
     cache_dir: Optional[Path] = None,
     triggered_by_tranche: Optional[dict[str, VerticalDeskTriggeredAlert]] = None,
+    kill_switch_status: Optional[VerticalDeskKillSwitchStatus] = None,
     webhooks_configured: bool = False,
 ) -> VerticalDeskLiveResponse:
     now = now_utc or (snapshot.timestamp if snapshot else datetime.now(timezone.utc))
@@ -840,6 +1114,12 @@ def evaluate_vertical_desk_live(
     else:
         prev_ret = 0.0
 
+    if sma200_override is not None and sma200_override > 0.0:
+        sma200 = float(sma200_override)
+        above_sma200 = spot > sma200 if spot > 0.0 else True
+    else:
+        sma200, above_sma200 = get_live_sma200_regime(t_up, ds, cache_dir, spot=spot)
+
     c0 = _extract_0dte_chain_from_df(snapshot.chain if snapshot else None, ds)
     mv = _compute_vertical_micro(c0, spot) if (c0 and spot > 0.0) else {
         "pc_oi": 1.0,
@@ -854,8 +1134,7 @@ def evaluate_vertical_desk_live(
     trig_map = triggered_by_tranche or {}
 
     tranche_specs: list[tuple[VerticalDeskTrancheId, str, str, str, int, int]] = [
-        ("V1_0930_CALL_DEBIT", "V1 · 09:30 Bull Call Debit", "CALL_DEBIT", "09:30 CST", V1_ENTRY_SECS, V1_END_SECS),
-        ("V2_1200_CALL_CREDIT", "V2 · 12:00 Bear Call Credit", "CALL_CREDIT", "12:00 CST", V2_ENTRY_SECS, V2_END_SECS),
+        ("V1_0930_CALL_DEBIT", "V1 · 09:30 Bull Call Debit (200-DMA Bull)", "CALL_DEBIT", "09:30 CST", V1_ENTRY_SECS, V1_END_SECS),
         ("V3_1330_PUT_DEBIT", "V3 · 13:30 Bear Put Debit", "PUT_DEBIT", "13:30 CST", V3_ENTRY_SECS, V3_END_SECS),
         ("V4_1330_PUT_CREDIT", "V4 · 13:30 Bull Put Credit", "PUT_CREDIT", "13:30 CST", V4_ENTRY_SECS, V4_END_SECS),
     ]
@@ -867,9 +1146,17 @@ def evaluate_vertical_desk_live(
     for t_id, t_lbl, fam, ent_lbl, s_start, s_end in tranche_specs:
         gates: list[Last30mGateItem] = []
         if t_id == "V1_0930_CALL_DEBIT":
+            g0 = above_sma200
             g1 = prev_ret > V1_MIN_PREV_RET
             g2 = is_up_vol_crush
             gates = [
+                Last30mGateItem(
+                    key="bull_sma200",
+                    label="Bull Regime (SPX > 200-DMA)",
+                    status="PASS" if g0 else "FAIL",
+                    value=f"{spot:.1f} vs 200-DMA {sma200:.0f}" if sma200 > 0 else "BULL (Warmup)",
+                    detail="Auto-enables V1 in bull markets (SPX > 200-DMA); disables in bear regimes (2022 guard)",
+                ),
                 Last30mGateItem(
                     key="prev_day_ret",
                     label="Prior Day Return > +0.50%",
@@ -943,6 +1230,31 @@ def evaluate_vertical_desk_live(
                 ),
             ]
 
+        ks_tr = (
+            next((x for x in kill_switch_status.tranches if x.tranche == t_id), None)
+            if kill_switch_status is not None
+            else None
+        )
+        ks_blocked = bool(
+            kill_switch_status is not None
+            and (kill_switch_status.desk_tripped or (ks_tr is not None and ks_tr.tripped))
+        )
+        if kill_switch_status is not None:
+            ks_val = (
+                kill_switch_status.desk_reason
+                if kill_switch_status.desk_tripped
+                else (ks_tr.reason if ks_tr is not None else "HEALTHY")
+            )
+            gates.append(
+                Last30mGateItem(
+                    key="kill_switch",
+                    label="Edge-Decay Kill Switch",
+                    status="FAIL" if ks_blocked else "PASS",
+                    value="TRIPPED" if ks_blocked else "ARMED",
+                    detail=ks_val,
+                )
+            )
+
         all_pass = all(g.status == "PASS" for g in gates)
         in_win = s_start <= sec <= s_end
         mins_to = max(0, int((s_start - sec + 59) // 60)) if sec < s_start else 0
@@ -954,6 +1266,9 @@ def evaluate_vertical_desk_live(
             r_state: Last30mReadinessState = "ACTIONABLE"
             hl = f"FIRED @ {trig.triggered_time_cst} — {trig.candidate.order_ticket_text}"
             any_actionable = True
+        elif ks_blocked:
+            r_state = "STAND_DOWN"
+            hl = f"KILL SWITCH TRIPPED — {kill_switch_status.desk_reason if (kill_switch_status and kill_switch_status.desk_tripped) else (ks_tr.reason if ks_tr else 'Edge decay')}"
         elif in_win and all_pass and cand is not None:
             r_state = "ACTIONABLE"
             hl = f"ACTIONABLE — {cand.order_ticket_text}"
@@ -1011,6 +1326,8 @@ def evaluate_vertical_desk_live(
         vix=round(vix, 2),
         dvix_am=round(dvix_am, 2),
         prev_day_ret_pct=round(prev_ret, 3),
+        sma200=round(sma200, 2),
+        above_sma200=above_sma200,
         pc_oi_ratio=pc_oi,
         put_skew_slope=put_slope,
         call_wall=call_wall,
@@ -1018,6 +1335,7 @@ def evaluate_vertical_desk_live(
         quad=quad,
         tranches=tranches_res,
         triggered_alerts=list(trig_map.values()),
+        kill_switch=kill_switch_status,
         webhooks_configured=webhooks_configured,
     )
 
@@ -1067,11 +1385,16 @@ def build_vertical_desk_alert_event(
 
 
 class VerticalDeskLiveAlertTracker:
-    """Stateful live monitor for Vertical Spread Desk (V1 / V2 / V3 / V4) with restart hardening."""
+    """Stateful live monitor for Vertical Spread Desk (V1 / V2 / V3 / V4) with restart hardening & Kill Switch."""
 
-    def __init__(self, cache_dir: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        cache_dir: Optional[Path] = None,
+        kill_switch: Optional[VerticalDeskKillSwitchManager] = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._cache_dir = cache_dir
+        self._kill_switch = kill_switch
         self._session_date: str = ""
         self._open_price: float = 0.0
         self._open_vix: float = 0.0
@@ -1142,6 +1465,7 @@ class VerticalDeskLiveAlertTracker:
             op_vix = self._open_vix
             fired_copy = {k: v.model_copy(deep=True) for k, v in self._triggered.items()}
 
+        ks_status = self._kill_switch.evaluate() if self._kill_switch is not None else None
         live_res = evaluate_vertical_desk_live(
             snapshot=snapshot,
             now_utc=now,
@@ -1150,6 +1474,7 @@ class VerticalDeskLiveAlertTracker:
             prev_day_ret_pct=prev_day_ret_override,
             cache_dir=self._cache_dir,
             triggered_by_tranche=fired_copy,
+            kill_switch_status=ks_status,
             webhooks_configured=webhooks_configured,
         )
 
@@ -1209,6 +1534,8 @@ class VerticalDeskLiveAlertTracker:
                             v1_trig.exit_time_cst = ex_t_cst
                             v1_trig.settled_cob_pnl = pnl_cob
                             v1_trig.settled_nat_pnl = pnl_nat
+                            if self._kill_switch is not None:
+                                self._kill_switch.record_live_trade(ds, "V1_0930_CALL_DEBIT", pnl_nat)
                             for tr in live_res.tranches:
                                 if tr.tranche == "V1_0930_CALL_DEBIT":
                                     tr.triggered_alert = v1_trig.model_copy(deep=True)
@@ -1241,7 +1568,31 @@ class VerticalDeskLiveAlertTracker:
                                 )
                             )
 
+            # Auto-settle any still-open V1-V4 triggered trades at/after 15:00 CST into Kill Switch ledger
+            if dt_cst.hour >= 15 and live_res.spot > 0.0:
+                for tid_open, tr_open in self._triggered.items():
+                    if tr_open.exit_reason is not None:
+                        continue
+                    c_o = tr_open.candidate
+                    r_ch = "C" if c_o.option_type == "CALL" else "P"
+                    is_crd = c_o.order_side == "CREDIT"
+                    cob_deb = (-c_o.entry_cob_usd if is_crd else c_o.entry_cob_usd) / 100.0
+                    nat_deb = (-c_o.entry_nat_usd if is_crd else c_o.entry_nat_usd) / 100.0
+                    intr_l = max(0.0, live_res.spot - c_o.long_strike) if r_ch == "C" else max(0.0, c_o.long_strike - live_res.spot)
+                    intr_s = max(0.0, live_res.spot - c_o.short_strike) if r_ch == "C" else max(0.0, c_o.short_strike - live_res.spot)
+                    exp_v = intr_l - intr_s
+                    s_cob = round((exp_v - cob_deb) * 100.0 - 2.0 * DEFAULT_FEE_PER_LEG, 2)
+                    s_nat = round((exp_v - nat_deb) * 100.0 - 2.0 * DEFAULT_FEE_PER_LEG, 2)
+                    tr_open.exit_reason = "EXPIRY_SETTLE"
+                    tr_open.exit_time_cst = "15:00 CST"
+                    tr_open.settled_cob_pnl = s_cob
+                    tr_open.settled_nat_pnl = s_nat
+                    if self._kill_switch is not None:
+                        self._kill_switch.record_live_trade(ds, tid_open, s_nat)
+
             live_res.triggered_alerts = [v.model_copy(deep=True) for v in self._triggered.values()]
+            if self._kill_switch is not None:
+                live_res.kill_switch = self._kill_switch.evaluate()
 
         return live_res, newly_fired
 
@@ -1294,6 +1645,7 @@ def run_vertical_desk_simulation(
         )
     exp0 = exps[0]
     prev_ret = get_live_prev_day_return(t_up, ds, cache_dir)
+    sma200_sim, above_sma200_sim = get_live_sma200_regime(t_up, ds, cache_dir)
 
     cols = ["bar_epoch", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv", "open_interest"]
     chain_0: dict[int, dict[tuple[float, str], tuple[float, float, float, float, float, float, float]]] = {}
@@ -1315,7 +1667,7 @@ def run_vertical_desk_simulation(
     last_bar_i = len(rows) - 1
 
     wanted = (
-        {"V1_0930_CALL_DEBIT", "V2_1200_CALL_CREDIT", "V3_1330_PUT_DEBIT", "V4_1330_PUT_CREDIT"}
+        {"V1_0930_CALL_DEBIT", "V3_1330_PUT_DEBIT", "V4_1330_PUT_CREDIT"}
         if req.tranche_mode == "ALL"
         else {req.tranche_mode}
     )
@@ -1338,12 +1690,11 @@ def run_vertical_desk_simulation(
         mv = _compute_vertical_micro(c0_e, spot) if c0_e else {"pc_oi": 1.0, "call_wall": spot + 50.0, "iv_atm": 0.0, "put_slope": 0.0}
         note_parts: list[str] = []
 
-        # Entry checks at exact 09:30, 12:00, 13:30 CST bars
+        # Entry checks at exact 09:30 (V1 Bull 200-DMA) and 13:30 CST (V3 & V4) bars (V2 retired)
         entry_triggers: list[tuple[VerticalDeskTrancheId, bool]] = []
         if (hh, mm) == (9, 30) and "V1_0930_CALL_DEBIT" in wanted and "V1_0930_CALL_DEBIT" not in active:
-            entry_triggers.append(("V1_0930_CALL_DEBIT", prev_ret > V1_MIN_PREV_RET and is_up_vol_crush))
-        if (hh, mm) == (12, 0) and "V2_1200_CALL_CREDIT" in wanted and "V2_1200_CALL_CREDIT" not in active:
-            entry_triggers.append(("V2_1200_CALL_CREDIT", mv["pc_oi"] < V2_MAX_PC_OI and mv["put_slope"] < V2_MAX_PUT_SLOPE))
+            bull_ok = (spot > sma200_sim) if sma200_sim > 0.0 else above_sma200_sim
+            entry_triggers.append(("V1_0930_CALL_DEBIT", bull_ok and prev_ret > V1_MIN_PREV_RET and is_up_vol_crush))
         if (hh, mm) == (13, 30):
             if "V3_1330_PUT_DEBIT" in wanted and "V3_1330_PUT_DEBIT" not in active:
                 entry_triggers.append(("V3_1330_PUT_DEBIT", is_up_vol_crush and mv["pc_oi"] > V3_MIN_PC_OI))

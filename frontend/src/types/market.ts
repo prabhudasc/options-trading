@@ -2917,6 +2917,28 @@ export interface LongStrangleTrancheReadiness {
   triggered_alert: LongStrangleTriggeredAlert | null;
 }
 
+export interface LongStrangleKillSwitchTrancheStatus {
+  tranche: LongStrangleTranche;
+  tranche_label: string;
+  window_size: number;
+  trades_in_window: number;
+  win_rate_pct: number;
+  min_win_rate_pct: number;
+  rolling_pnl_usd: number;
+  avg_real_imp_ratio: number | null;
+  min_real_imp_ratio: number;
+  tripped: boolean;
+  manually_rearmed: boolean;
+  reason: string;
+}
+
+export interface LongStrangleKillSwitchStatus {
+  any_tripped: boolean;
+  live_trades_recorded: number;
+  rearm_watermark_iso: string | null;
+  tranches: LongStrangleKillSwitchTrancheStatus[];
+}
+
 export interface LongStrangleLiveResponse {
   ticker: string;
   timestamp_cst: string;
@@ -2940,6 +2962,7 @@ export interface LongStrangleLiveResponse {
   primary_1030: LongStrangleTrancheReadiness;
   bonus_1445: LongStrangleTrancheReadiness;
   triggered_alerts: LongStrangleTriggeredAlert[];
+  kill_switch?: LongStrangleKillSwitchStatus | null;
   notes: string[];
 }
 
@@ -4331,6 +4354,34 @@ export interface VerticalDeskTrancheReadiness {
   triggered_alert: VerticalDeskTriggeredAlert | null;
 }
 
+export interface VerticalDeskKillSwitchTrancheStatus {
+  tranche: VerticalDeskTrancheId;
+  tranche_label: string;
+  kind: "DEBIT" | "CREDIT";
+  window_size: number;
+  trades_in_window: number;
+  win_rate_pct: number;
+  profit_factor: number;
+  big_losses_in_window: number;
+  rolling_pnl_usd: number;
+  tripped: boolean;
+  manually_rearmed: boolean;
+  reason: string;
+}
+
+export interface VerticalDeskKillSwitchStatus {
+  desk_tripped: boolean;
+  desk_drawdown_usd: number;
+  desk_hard_stop_usd: number;
+  desk_peak_equity_usd: number;
+  desk_current_equity_usd: number;
+  desk_reason: string;
+  any_tripped: boolean;
+  live_trades_recorded: number;
+  rearm_watermark_iso: string | null;
+  tranches: VerticalDeskKillSwitchTrancheStatus[];
+}
+
 export interface VerticalDeskLiveResponse {
   ticker: string;
   timestamp: string;
@@ -4348,9 +4399,12 @@ export interface VerticalDeskLiveResponse {
   put_skew_slope: number;
   call_wall: number;
   above_call_wall: boolean;
+  sma200: number;
+  above_sma200: boolean;
   quad: string;
   tranches: VerticalDeskTrancheReadiness[];
   triggered_alerts: VerticalDeskTriggeredAlert[];
+  kill_switch: VerticalDeskKillSwitchStatus | null;
   webhooks_configured: boolean;
 }
 

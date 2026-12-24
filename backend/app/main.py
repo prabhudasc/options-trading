@@ -49,6 +49,7 @@ from app.long_strangle import (
     BONUS_WINDOW_END_MINS,
     PRIMARY_ENTRY_MINS,
     PRIMARY_WINDOW_END_MINS,
+    LongStrangleKillSwitchManager,
     build_long_strangle_signal,
     compute_prior_day_mtd_return_pct,
     evaluate_long_strangle_live,
@@ -141,6 +142,7 @@ from app.calendar_desk import (
     run_calendar_desk_simulation,
 )
 from app.vertical_desk import (
+    VerticalDeskKillSwitchManager,
     VerticalDeskLiveAlertTracker,
     evaluate_vertical_desk_live,
     list_vertical_desk_dates,
@@ -172,6 +174,7 @@ from app.wall_break import (
     simulate_wall_break_day,
 )
 from app.consolidated_alerts import build_consolidated_live_alerts
+from app.eod_backfill import EodBackfillScheduler
 from app.consolidated_replay import (
     list_consolidated_simulation_dates,
     run_consolidated_alerts_backtest,
@@ -245,6 +248,8 @@ from app.models import (
     Last5mTriggeredAlert,
     LongStrangleBacktestRequest,
     LongStrangleBacktestResponse,
+    LongStrangleKillSwitchRearmRequest,
+    LongStrangleKillSwitchStatus,
     LongStrangleLiveResponse,
     LongStrangleSimRequest,
     LongStrangleSimResponse,
@@ -299,6 +304,8 @@ from app.models import (
     CalendarDeskTriggeredAlert,
     VerticalDeskBacktestRequest,
     VerticalDeskBacktestResponse,
+    VerticalDeskKillSwitchRearmRequest,
+    VerticalDeskKillSwitchStatus,
     VerticalDeskLiveResponse,
     VerticalDeskSimRequest,
     VerticalDeskSimResponse,
@@ -461,7 +468,14 @@ class EngineRuntime:
         self._call_condor_fired_by_date: dict[str, list[CallCondorTriggeredAlert]] = {}
         self._calendar_desk_tracker = CalendarDeskLiveAlertTracker()
         self._calendar_desk_fired_by_date: dict[str, list[CalendarDeskTriggeredAlert]] = {}
-        self._vertical_desk_tracker = VerticalDeskLiveAlertTracker(self.settings.resolved_cache_dir)
+        self._vertical_desk_ks = VerticalDeskKillSwitchManager(
+            cache_dir=self.settings.resolved_cache_dir,
+            state_path=self.settings.resolved_database_path.parent / "vertical_desk_kill_switch.json",
+        )
+        self._vertical_desk_tracker = VerticalDeskLiveAlertTracker(
+            self.settings.resolved_cache_dir,
+            kill_switch=self._vertical_desk_ks,
+        )
         self._vertical_desk_fired_by_date: dict[str, list[VerticalDeskTriggeredAlert]] = {}
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_bar_tracker = WallBreakLiveBarTracker()
@@ -486,6 +500,10 @@ class EngineRuntime:
         self._long_strangle_fired_by_key: dict[tuple[str, str], LongStrangleTriggeredAlert] = {}
         self._long_strangle_fired_keys_from_db: set[tuple[str, str]] = set()
         self._long_strangle_mtd_cache: dict[tuple[str, str], Optional[float]] = {}
+        self._long_strangle_ks = LongStrangleKillSwitchManager(
+            cache_dir=self.settings.resolved_cache_dir,
+            state_path=self.settings.resolved_database_path.parent / "long_strangle_kill_switch.json",
+        )
         self._open_positions: dict[int, TrackedPosition] = {}
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
@@ -494,6 +512,10 @@ class EngineRuntime:
         self._otm_daily_counts: dict[tuple[str, str], int] = {}
         self._otm_consecutive_losses: dict[tuple[str, str], int] = {}
         self._eval_task: Optional[asyncio.Task[None]] = None
+        self.eod_backfill = EodBackfillScheduler(
+            self.settings,
+            loader=self.simulation._loader,
+        )
 
     async def start(self) -> None:
         await self.db.init()
@@ -551,9 +573,11 @@ class EngineRuntime:
         await self.live_alerts.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
         self.ingestion.start()
+        self.eod_backfill.start()
         logger.info("EngineRuntime started (mock_mode=%s)", self.settings.mock_mode)
 
     async def stop(self) -> None:
+        await self.eod_backfill.stop()
         await self.live_alerts.stop()
         await self.simulation.shutdown()
         await self.ingestion.stop()
@@ -1709,6 +1733,17 @@ class EngineRuntime:
                         }
                     )
                 if ex_tr.signal.status != prev_status:
+                    if ex_tr.signal.settled_pnl_nat is not None:
+                        s_ent = float(ex_tr.signal.spot_at_entry or 0.0)
+                        real_mv = abs((float(snapshot.spot) - s_ent) / s_ent * 100.0) if s_ent > 0.0 else None
+                        imp_mv = (float(ex_tr.signal.debit_natural) / s_ent * 100.0) if s_ent > 0.0 else None
+                        self._long_strangle_ks.record_live_trade(
+                            cst_date_str,
+                            tr_name,  # type: ignore[arg-type]
+                            float(ex_tr.signal.settled_pnl_nat),
+                            realized_move_pct=real_mv,
+                            implied_move_pct=imp_mv,
+                        )
                     if ex_tr.signal.status in ("BE_LOCK", "TP_HIT"):
                         exit_ev = format_long_strangle_ratchet_event(
                             ex_tr,
@@ -1753,6 +1788,8 @@ class EngineRuntime:
         for tr_name, win_start, win_end in tranches_to_check:
             key = (cst_date_str, tr_name)
             if key in self._long_strangle_fired_by_key or key in self._long_strangle_fired_keys_from_db:
+                continue
+            if self._long_strangle_ks.is_tranche_blocked(tr_name):  # type: ignore[arg-type]
                 continue
             if not (win_start <= cur_mins <= win_end):
                 continue
@@ -2514,7 +2551,19 @@ def create_app(
             "tickers": rt.settings.ticker_list,
             "ws_clients": rt.ws_hub.client_count,
             "webhooks_configured": rt.alerts.webhooks_configured,
+            "eod_backfill": rt.eod_backfill.get_status(),
         }
+
+    @app.get("/api/system/eod-backfill/status")
+    async def get_eod_backfill_status() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        return rt.eod_backfill.get_status()
+
+    @app.post("/api/system/eod-backfill/run")
+    async def run_eod_backfill_now() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        res = await rt.eod_backfill.run_backfill_once()
+        return res.to_dict()
 
     @app.get("/api/state/{ticker}", response_model=MarketStatePayload)
     async def get_market_state(ticker: str) -> MarketStatePayload:
@@ -3072,8 +3121,16 @@ def create_app(
             open_vix=open_vix,
             cache_dir=rt.settings.resolved_cache_dir,
             triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
+            kill_switch_status=rt._vertical_desk_ks.evaluate(),
             webhooks_configured=rt.alerts.webhooks_configured,
         )
+
+    @app.post("/api/vertical-desk/kill-switch/rearm", response_model=VerticalDeskKillSwitchStatus)
+    async def post_vertical_desk_kill_switch_rearm(
+        req: VerticalDeskKillSwitchRearmRequest,
+    ) -> VerticalDeskKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._vertical_desk_ks.rearm, req.target)
 
     @app.post("/api/vertical-desk/backtest", response_model=VerticalDeskBacktestResponse)
     async def post_vertical_desk_backtest(req: VerticalDeskBacktestRequest) -> VerticalDeskBacktestResponse:
@@ -3644,6 +3701,7 @@ def create_app(
         today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         data_src = "LIVE_FEED" if snap is not None else "EMPTY"
         mtd_ret_pct = await rt._resolve_long_strangle_mtd_pct(t_upper, today_cst)
+        ks_status = await asyncio.to_thread(rt._long_strangle_ks.evaluate)
         return evaluate_long_strangle_live(
             ticker=t_upper,
             snapshot=snap,
@@ -3652,7 +3710,15 @@ def create_app(
             fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
             mtd_ret_pct=mtd_ret_pct,
+            kill_switch_status=ks_status,
         )
+
+    @app.post("/api/long-strangles/kill-switch/rearm", response_model=LongStrangleKillSwitchStatus)
+    async def post_long_strangles_kill_switch_rearm(
+        req: LongStrangleKillSwitchRearmRequest,
+    ) -> LongStrangleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(rt._long_strangle_ks.rearm, req.target)
 
     @app.get("/api/long-strangles/dates")
     async def get_long_strangles_dates(
@@ -4040,6 +4106,7 @@ def create_app(
                     open_vix=v_ovix,
                     cache_dir=rt.settings.resolved_cache_dir,
                     triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
+                    kill_switch_status=rt._vertical_desk_ks.evaluate(),
                     webhooks_configured=rt.alerts.webhooks_configured,
                 )
             except Exception:

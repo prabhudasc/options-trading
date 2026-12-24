@@ -3335,6 +3335,32 @@ class LongStrangleTrancheReadiness(BaseModel):
     triggered_alert: Optional[LongStrangleTriggeredAlert] = None
 
 
+class LongStrangleKillSwitchTrancheStatus(BaseModel):
+    tranche: LongStrangleTranche
+    tranche_label: str
+    window_size: int = 8
+    trades_in_window: int = 0
+    win_rate_pct: float = 0.0
+    min_win_rate_pct: float = 45.0
+    rolling_pnl_usd: float = 0.0
+    avg_real_imp_ratio: Optional[float] = None
+    min_real_imp_ratio: float = 1.05
+    tripped: bool = False
+    manually_rearmed: bool = False
+    reason: str = "ARMED"
+
+
+class LongStrangleKillSwitchStatus(BaseModel):
+    any_tripped: bool = False
+    live_trades_recorded: int = 0
+    rearm_watermark_iso: Optional[str] = None
+    tranches: list[LongStrangleKillSwitchTrancheStatus] = Field(default_factory=list)
+
+
+class LongStrangleKillSwitchRearmRequest(BaseModel):
+    target: Literal["ALL", "PRIMARY_1030", "BONUS_1445"] = "ALL"
+
+
 class LongStrangleLiveResponse(BaseModel):
     ticker: str
     timestamp_cst: str
@@ -3358,6 +3384,7 @@ class LongStrangleLiveResponse(BaseModel):
     primary_1030: LongStrangleTrancheReadiness
     bonus_1445: LongStrangleTrancheReadiness
     triggered_alerts: list[LongStrangleTriggeredAlert] = Field(default_factory=list)
+    kill_switch: Optional[LongStrangleKillSwitchStatus] = None
     notes: list[str] = Field(default_factory=list)
 
 
@@ -4938,6 +4965,45 @@ class VerticalDeskTrancheReadiness(BaseModel):
     triggered_alert: Optional[VerticalDeskTriggeredAlert] = None
 
 
+class VerticalDeskKillSwitchTrancheStatus(BaseModel):
+    tranche: VerticalDeskTrancheId
+    tranche_label: str
+    kind: Literal["DEBIT", "CREDIT"]
+    window_size: int
+    trades_in_window: int
+    win_rate_pct: float
+    profit_factor: float
+    big_losses_in_window: int = 0
+    rolling_pnl_usd: float = 0.0
+    tripped: bool = False
+    manually_rearmed: bool = False
+    reason: str = "HEALTHY"
+
+
+class VerticalDeskKillSwitchStatus(BaseModel):
+    desk_tripped: bool = False
+    desk_drawdown_usd: float = 0.0
+    desk_hard_stop_usd: float = -1200.0
+    desk_peak_equity_usd: float = 0.0
+    desk_current_equity_usd: float = 0.0
+    desk_reason: str = "HEALTHY"
+    any_tripped: bool = False
+    live_trades_recorded: int = 0
+    rearm_watermark_iso: Optional[str] = None
+    tranches: list[VerticalDeskKillSwitchTrancheStatus] = Field(default_factory=list)
+
+
+class VerticalDeskKillSwitchRearmRequest(BaseModel):
+    target: Literal[
+        "ALL",
+        "DESK",
+        "V1_0930_CALL_DEBIT",
+        "V2_1200_CALL_CREDIT",
+        "V3_1330_PUT_DEBIT",
+        "V4_1330_PUT_CREDIT",
+    ] = "ALL"
+
+
 class VerticalDeskLiveResponse(BaseModel):
     ticker: str
     timestamp: str
@@ -4951,6 +5017,8 @@ class VerticalDeskLiveResponse(BaseModel):
     vix: float
     dvix_am: float
     prev_day_ret_pct: float
+    sma200: float = 0.0
+    above_sma200: bool = True
     pc_oi_ratio: float
     put_skew_slope: float
     call_wall: float
@@ -4958,6 +5026,7 @@ class VerticalDeskLiveResponse(BaseModel):
     quad: str
     tranches: list[VerticalDeskTrancheReadiness] = Field(default_factory=list)
     triggered_alerts: list[VerticalDeskTriggeredAlert] = Field(default_factory=list)
+    kill_switch: Optional[VerticalDeskKillSwitchStatus] = None
     webhooks_configured: bool = False
 
 
@@ -4967,6 +5036,7 @@ class VerticalDeskBacktestRequest(BaseModel):
     end_date: Optional[str] = Field(default=None)
     tranche_mode: VerticalDeskTrancheMode = "ALL"
     v1_min_prev_ret: float = Field(default=0.50, ge=0.0, le=3.0)
+    v1_require_above_sma200: bool = Field(default=True)
     v2_max_pc_oi: float = Field(default=0.85, ge=0.3, le=2.0)
     v2_max_put_slope: float = Field(default=1.0, ge=-2.0, le=5.0)
     v3_min_pc_oi: float = Field(default=1.20, ge=0.8, le=3.0)

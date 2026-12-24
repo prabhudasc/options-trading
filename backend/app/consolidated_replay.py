@@ -109,7 +109,7 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "NON_ME_STRANGLE": ("Long Strangles (Non-ME)", "09:00 & 14:30 CST"),
     "CALL_CONDOR_PIN": ("Call Condor Pin", "11:00 / 13:00 / 14:30 CST"),
     "CALENDAR_DESK": ("Horizontal Calendar", "09:00 / 11:00 / 13:00 CST"),
-    "VERTICAL_DESK": ("Vertical Spread Desk", "09:30 / 12:00 / 13:30 CST"),
+    "VERTICAL_DESK": ("Vertical Spread Desk", "09:30 (Bull 200-DMA) / 13:30 CST"),
     "WALL_BREAK": ("Wall-Break Debit", "12:30–14:30 CST"),
     "CROWDED_FLOW": ("Crowded-Flow Fade", "11:30–14:15 CST"),
     "LAST_30_MINS": ("Last 30 Mins", "14:30–14:35 CST"),

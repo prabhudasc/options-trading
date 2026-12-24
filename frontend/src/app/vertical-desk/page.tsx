@@ -43,6 +43,7 @@ function gateIcon(g: Last30mGateItem) {
 export default function LiveVerticalDeskPage() {
   const [data, setData] = useState<VerticalDeskLiveResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rearming, setRearming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const fetchLive = useCallback(async () => {
@@ -62,6 +63,22 @@ export default function LiveVerticalDeskPage() {
     }
   }, []);
 
+  const handleRearm = useCallback(async (target: string) => {
+    setRearming(target);
+    try {
+      const res = await fetch(`${API_BASE}/api/vertical-desk/kill-switch/rearm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target }),
+      });
+      if (res.ok) {
+        await fetchLive();
+      }
+    } finally {
+      setRearming(null);
+    }
+  }, [fetchLive]);
+
   useEffect(() => {
     fetchLive();
     const id = setInterval(fetchLive, 15000);
@@ -75,7 +92,7 @@ export default function LiveVerticalDeskPage() {
           <div className="flex items-center gap-2.5">
             <Layers className="h-6 w-6 text-emerald-400" />
             <h1 className="text-xl md:text-2xl font-bold tracking-tight">
-              Vertical Spread Desk · Live (Clean All-4)
+              Vertical Spread Desk · Live (V3+V4 + Bull V1)
             </h1>
             {data && (
               <span className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border ${badgeClass(data.overall_readiness)}`}>
@@ -84,7 +101,7 @@ export default function LiveVerticalDeskPage() {
             )}
           </div>
           <p className="text-xs md:text-sm text-zinc-400 mt-1">
-            Options Level 3 Defined-Risk 0DTE 10-Wide Verticals (Max Risk ≤ $1,000/ct) · V1 Bull Call (09:30), V2 Bear Call (12:00), V3 Bear Put &amp; V4 Bull Put (13:30 CST)
+            Options Level 3 Defined-Risk 0DTE 10-Wide Verticals (Max Risk ≤ $1,000/ct) · V3 Bear Put &amp; V4 Bull Put (13:30 All-Weather) + V1 Bull Call (09:30 when SPX &gt; 200-DMA; V2 retired)
           </p>
         </div>
 
@@ -105,8 +122,8 @@ export default function LiveVerticalDeskPage() {
         <div className="flex items-center gap-2">
           <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
           <span>
-            <strong className="text-emerald-300">3Y Verified Clean All-4:</strong> 373 trades · <strong>84.5% WR</strong> ·{" "}
-            <strong>+$46,018 COB</strong> (<strong>+$41,637 Natural</strong>) · <strong>PF 3.46 Nat</strong> · <strong>t = +8.68</strong> · Max DD <strong>-$990</strong> · <strong>92% Green Months (33/36)</strong>.
+            <strong className="text-emerald-300">5Y Verified (2022–2026):</strong> 455 trades · <strong>80.4% WR</strong> ·{" "}
+            <strong>+$47,913 COB</strong> (<strong>+$42,011 Natural</strong>) · <strong>PF 2.54 Nat</strong> · <strong>t = +7.22</strong> · Max DD <strong>-$1,528</strong> · <strong>5/5 Green Years (48/60 Mo)</strong>.
           </span>
         </div>
         {data && <span className="text-zinc-500 font-mono">{data.session_date} · {data.time_cst}</span>}
@@ -151,14 +168,16 @@ export default function LiveVerticalDeskPage() {
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
               <div className="text-[11px] uppercase tracking-wider text-zinc-500">0DTE P/C OI Ratio</div>
               <div className="text-lg font-bold font-mono mt-1 text-cyan-300">{data.pc_oi_ratio.toFixed(2)}</div>
-              <div className="text-xs text-zinc-400">V2 &lt;0.85 · V3 &gt;1.20 · V4 &lt;0.95</div>
+              <div className="text-xs text-zinc-400">V3 &gt;1.20 · V4 &lt;0.95</div>
             </div>
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
-              <div className="text-[11px] uppercase tracking-wider text-zinc-500">Put Slope (&lt;+1.0v)</div>
-              <div className={`text-lg font-bold font-mono mt-1 ${data.put_skew_slope < 1.0 ? "text-emerald-400" : "text-zinc-200"}`}>
-                {data.put_skew_slope >= 0 ? "+" : ""}{data.put_skew_slope.toFixed(2)}v
+              <div className="text-[11px] uppercase tracking-wider text-zinc-500">200-DMA Bull Regime</div>
+              <div className={`text-lg font-bold font-mono mt-1 ${data.above_sma200 ? "text-emerald-400" : "text-rose-400"}`}>
+                {data.above_sma200 ? "BULL (V1 ON)" : "BEAR (V1 OFF)"}
               </div>
-              <div className="text-xs text-zinc-400">V2 Bear Call Gate</div>
+              <div className="text-xs font-mono text-zinc-400">
+                {data.sma200 > 0 ? `200-DMA ${data.sma200.toFixed(0)}` : "200-DMA n/a"}
+              </div>
             </div>
             <div className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
               <div className="text-[11px] uppercase tracking-wider text-zinc-500">0DTE Call Wall</div>
@@ -168,6 +187,101 @@ export default function LiveVerticalDeskPage() {
               <div className="text-xs text-zinc-400">{data.above_call_wall ? "ABOVE CW (V4 PASS)" : "Below Call Wall"}</div>
             </div>
           </div>
+
+          {data.kill_switch && (
+            <div
+              className={`rounded-xl border p-4 space-y-3 ${
+                data.kill_switch.any_tripped
+                  ? "border-rose-500/60 bg-rose-950/25"
+                  : "border-emerald-500/30 bg-zinc-900/70"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <ShieldCheck
+                    className={`h-4 w-4 shrink-0 ${
+                      data.kill_switch.any_tripped ? "text-rose-400" : "text-emerald-400"
+                    }`}
+                  />
+                  <span className="text-sm font-bold">
+                    Live Edge-Decay Kill Switches
+                  </span>
+                  <span
+                    className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                      data.kill_switch.any_tripped
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-300"
+                        : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                    }`}
+                  >
+                    {data.kill_switch.desk_tripped
+                      ? "DESK HARD STOP TRIPPED"
+                      : data.kill_switch.any_tripped
+                      ? "TRANCHE TRIPPED"
+                      : "ALL ARMED · HEALTHY"}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 text-xs font-mono">
+                  <span className={data.kill_switch.desk_tripped ? "text-rose-300 font-bold" : "text-zinc-300"}>
+                    Desk DD: ${data.kill_switch.desk_drawdown_usd.toFixed(0)} / ${data.kill_switch.desk_hard_stop_usd.toFixed(0)} Hard Stop
+                  </span>
+                  <button
+                    onClick={() => handleRearm("ALL")}
+                    disabled={rearming !== null}
+                    className="rounded-lg border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-zinc-100"
+                  >
+                    {rearming === "ALL" ? "Re-Arming..." : "Re-Arm / Reset All"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                {data.kill_switch.tranches.map((ks) => (
+                  <div
+                    key={ks.tranche}
+                    className={`rounded-lg border p-2.5 text-xs space-y-1 ${
+                      ks.tripped
+                        ? "border-rose-500/50 bg-rose-500/10"
+                        : "border-zinc-800 bg-zinc-950/70"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="font-bold text-zinc-200 truncate">{ks.tranche.slice(0, 2)} · {ks.kind}</span>
+                      <span
+                        className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                          ks.tripped
+                            ? "border-rose-500/50 bg-rose-500/20 text-rose-300"
+                            : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                        }`}
+                      >
+                        {ks.tripped ? "TRIPPED" : "ARMED"}
+                      </span>
+                    </div>
+                    {ks.kind === "DEBIT" ? (
+                      <div className="font-mono text-[11px] text-zinc-300">
+                        Last {ks.trades_in_window}/{ks.window_size}t: WR {ks.win_rate_pct.toFixed(1)}% (&ge;45%) · PF {ks.profit_factor.toFixed(2)} (&ge;1.05)
+                      </div>
+                    ) : (
+                      <div className="font-mono text-[11px] text-zinc-300">
+                        Last {ks.trades_in_window}/{ks.window_size}t: {ks.big_losses_in_window}/2 max losses (&le;-$700) · WR {ks.win_rate_pct.toFixed(1)}%
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-[10px] text-zinc-400">
+                      <span className="truncate">{ks.reason}</span>
+                      {ks.tripped && (
+                        <button
+                          onClick={() => handleRearm(ks.tranche)}
+                          disabled={rearming !== null}
+                          className="ml-1 shrink-0 text-amber-300 hover:underline font-semibold"
+                        >
+                          Re-Arm
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             {data.tranches.map((tr) => (

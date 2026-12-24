@@ -24,6 +24,7 @@ Strictly Polars + Python stdlib (zero pandas).
 from __future__ import annotations
 
 import calendar
+import json
 import math
 import pickle
 import threading
@@ -48,6 +49,8 @@ from app.models import (
     LongStrangleBacktestResponse,
     LongStrangleBacktestSummary,
     LongStrangleBonusExitMode,
+    LongStrangleKillSwitchStatus,
+    LongStrangleKillSwitchTrancheStatus,
     LongStrangleLiveResponse,
     LongStranglePrimaryExitMode,
     LongStrangleSignal,
@@ -1847,6 +1850,7 @@ def evaluate_long_strangle_live(
     fired_primary: Optional[LongStrangleTriggeredAlert] = None,
     fired_bonus: Optional[LongStrangleTriggeredAlert] = None,
     mtd_ret_pct: Optional[float] = None,
+    kill_switch_status: Optional[LongStrangleKillSwitchStatus] = None,
 ) -> LongStrangleLiveResponse:
     dt_cst = now_utc.astimezone(CENTRAL_TZ)
     session_date = dt_cst.strftime("%Y-%m-%d")
@@ -1961,6 +1965,23 @@ def evaluate_long_strangle_live(
         ),
     ]
 
+    p_ks = (
+        next((x for x in kill_switch_status.tranches if x.tranche == "PRIMARY_1030"), None)
+        if kill_switch_status is not None
+        else None
+    )
+    p_ks_blocked = bool(p_ks is not None and p_ks.tripped and fired_primary is None)
+    if p_ks is not None:
+        p_gates.append(
+            Last30mGateItem(
+                key="kill_switch",
+                label="Edge-Decay Kill Switch (8t)",
+                status="FAIL" if p_ks.tripped else "PASS",
+                value="TRIPPED" if p_ks.tripped else "ARMED",
+                detail=p_ks.reason,
+            )
+        )
+
     if fired_primary is not None:
         p_state: Last30mReadinessState = "ACTIONABLE"
         be_note = (
@@ -1969,6 +1990,10 @@ def evaluate_long_strangle_live(
             else ""
         )
         p_reason = f"Primary 10:30 fired at {fired_primary.fired_at_cst} ({fired_primary.signal.status}{be_note})"
+    elif p_ks_blocked and p_ks is not None:
+        p_state = "STAND_DOWN"
+        p_reason = f"BLOCKED by Edge-Decay Kill Switch: {p_ks.reason}"
+        p_preview = None
     elif not is_me:
         p_state = "STAND_DOWN"
         p_reason = f"Stand down — not a Month-End day (next: {next_me})"
@@ -2124,9 +2149,30 @@ def evaluate_long_strangle_live(
         ),
     ]
 
+    b_ks = (
+        next((x for x in kill_switch_status.tranches if x.tranche == "BONUS_1445"), None)
+        if kill_switch_status is not None
+        else None
+    )
+    b_ks_blocked = bool(b_ks is not None and b_ks.tripped and fired_bonus is None)
+    if b_ks is not None:
+        b_gates.append(
+            Last30mGateItem(
+                key="kill_switch",
+                label="Edge-Decay Kill Switch (8t)",
+                status="FAIL" if b_ks.tripped else "PASS",
+                value="TRIPPED" if b_ks.tripped else "ARMED",
+                detail=b_ks.reason,
+            )
+        )
+
     if fired_bonus is not None:
         b_state: Last30mReadinessState = "ACTIONABLE"
         b_reason = f"Bonus 14:45 fired at {fired_bonus.fired_at_cst} ({fired_bonus.signal.status})"
+    elif b_ks_blocked and b_ks is not None:
+        b_state = "STAND_DOWN"
+        b_reason = f"BLOCKED by Edge-Decay Kill Switch: {b_ks.reason}"
+        b_preview = None
     elif not is_me:
         b_state = "STAND_DOWN"
         b_reason = f"Stand down — not a Month-End day (next: {next_me})"
@@ -2233,5 +2279,241 @@ def evaluate_long_strangle_live(
         primary_1030=primary_readiness,
         bonus_1445=bonus_readiness,
         triggered_alerts=triggered_list,
+        kill_switch=kill_switch_status,
         notes=notes,
     )
+
+
+# =============================================================================
+# Live Edge-Decay Kill Switch Manager (Rolling 8-Trade Window per Tranche)
+# =============================================================================
+LS_KS_WINDOW = 8
+LS_KS_MIN_SAMPLE = 4
+LS_KS_MIN_REAL_IMP_RATIO = 1.05
+LS_KS_PRIMARY_MIN_WR = 45.0
+LS_KS_BONUS_MIN_WR = 60.0
+
+_LS_KS_TRANCHE_META: tuple[tuple[LongStrangleTranche, str, float], ...] = (
+    ("PRIMARY_1030", "Primary 10:30 CST (25Δ)", LS_KS_PRIMARY_MIN_WR),
+    ("BONUS_1445", "Bonus 14:45 CST (Non-QE)", LS_KS_BONUS_MIN_WR),
+)
+
+
+class LongStrangleKillSwitchManager:
+    """Rolling 8-trade edge-decay kill switch for Month-End Long Strangles.
+
+    Trips a tranche automatically (hard STAND_DOWN) when >= 4 trades in its
+    rolling 8-trade window breach ANY of:
+      1. Rolling mean Realized / Implied move ratio < 1.05x (dealers priced in MOC move)
+      2. Rolling 8-trade Natural P&L < $0
+      3. Rolling 8-trade Win Rate < 45% (Primary 10:30) or < 60% (Bonus 14:45)
+    """
+
+    def __init__(
+        self,
+        cache_dir: Optional[Path] = None,
+        state_path: Optional[Path] = None,
+        ticker: str = "SPX",
+    ) -> None:
+        self._cache_dir = cache_dir
+        self._state_path = state_path
+        self._ticker = ticker.strip().upper() or "SPX"
+        self._lock = threading.Lock()
+        self._seeded = False
+        self._seed_trades: list[dict[str, Any]] = []
+        self._live_trades: list[dict[str, Any]] = []
+        self._rearm_watermark_iso: Optional[str] = None
+        self._rearmed_tranches: dict[str, str] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if not self._state_path or not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                self._live_trades = list(raw.get("live_trades", []))
+                self._rearm_watermark_iso = raw.get("rearm_watermark_iso")
+                self._rearmed_tranches = dict(raw.get("rearmed_tranches", {}))
+        except Exception:
+            pass
+
+    def _save_state_locked(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "live_trades": self._live_trades[-200:],
+                "rearm_watermark_iso": self._rearm_watermark_iso,
+                "rearmed_tranches": self._rearmed_tranches,
+            }
+            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _ensure_seed_locked(self) -> None:
+        if self._seeded:
+            return
+        self._seeded = True
+        if not self._cache_dir or not self._cache_dir.exists():
+            return
+        try:
+            res = run_long_strangle_backtest(
+                LongStrangleBacktestRequest(
+                    ticker=self._ticker,
+                    start_date="2022-01-01",
+                    end_date="2026-12-31",
+                ),
+                cache_dir=self._cache_dir,
+            )
+            self._seed_trades = [
+                {
+                    "date": t.date,
+                    "tranche": t.tranche,
+                    "nat_pnl": float(t.natural_pnl),
+                    "realized_move_pct": abs(float(t.realized_move_pct)),
+                    "implied_move_pct": float(t.implied_move_pct),
+                    "recorded_at_iso": f"{t.date}T21:00:00+00:00",
+                }
+                for t in res.trades
+            ]
+        except Exception:
+            self._seed_trades = []
+
+    def record_live_trade(
+        self,
+        trade_date: str,
+        tranche: LongStrangleTranche,
+        nat_pnl_usd: float,
+        realized_move_pct: Optional[float] = None,
+        implied_move_pct: Optional[float] = None,
+    ) -> LongStrangleKillSwitchStatus:
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            # Deduplicate by (date, tranche)
+            self._live_trades = [
+                t
+                for t in self._live_trades
+                if not (t.get("date") == trade_date and t.get("tranche") == tranche)
+            ]
+            self._live_trades.append(
+                {
+                    "date": trade_date,
+                    "tranche": tranche,
+                    "nat_pnl": round(float(nat_pnl_usd), 2),
+                    "realized_move_pct": abs(float(realized_move_pct)) if realized_move_pct is not None else None,
+                    "implied_move_pct": float(implied_move_pct) if implied_move_pct is not None else None,
+                    "recorded_at_iso": now_iso,
+                }
+            )
+            self._save_state_locked()
+            return self._evaluate_locked()
+
+    def rearm(self, target: Literal["ALL", "PRIMARY_1030", "BONUS_1445"] = "ALL") -> LongStrangleKillSwitchStatus:
+        with self._lock:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            if target == "ALL":
+                self._rearm_watermark_iso = now_iso
+                for tid, _, _ in _LS_KS_TRANCHE_META:
+                    self._rearmed_tranches[tid] = now_iso
+            else:
+                self._rearmed_tranches[target] = now_iso
+            self._save_state_locked()
+            return self._evaluate_locked()
+
+    def evaluate(self) -> LongStrangleKillSwitchStatus:
+        with self._lock:
+            return self._evaluate_locked()
+
+    def is_tranche_blocked(self, tranche: LongStrangleTranche) -> bool:
+        st = self.evaluate()
+        tr = next((x for x in st.tranches if x.tranche == tranche), None)
+        return bool(tr is not None and tr.tripped)
+
+    def _evaluate_locked(self) -> LongStrangleKillSwitchStatus:
+        self._ensure_seed_locked()
+        merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        for rec in self._seed_trades:
+            merged_by_key[(str(rec["date"]), str(rec["tranche"]))] = rec
+        for rec in self._live_trades:
+            merged_by_key[(str(rec["date"]), str(rec["tranche"]))] = rec
+
+        all_trades = sorted(
+            merged_by_key.values(),
+            key=lambda r: (str(r["date"]), str(r.get("recorded_at_iso", ""))),
+        )
+
+        tranche_statuses: list[LongStrangleKillSwitchTrancheStatus] = []
+        any_tripped = False
+
+        for tid, lbl, min_wr in _LS_KS_TRANCHE_META:
+            wm = max(
+                [x for x in (self._rearm_watermark_iso, self._rearmed_tranches.get(tid)) if x],
+                default=None,
+            )
+            t_list = [
+                r
+                for r in all_trades
+                if r["tranche"] == tid and (wm is None or str(r.get("recorded_at_iso", "")) > wm)
+            ]
+            win_slice = t_list[-LS_KS_WINDOW:]
+            n = len(win_slice)
+            wins = sum(1 for r in win_slice if float(r["nat_pnl"]) > 0.0)
+            wr = round((wins / n * 100.0) if n > 0 else 0.0, 1)
+            rolling_pnl = round(sum(float(r["nat_pnl"]) for r in win_slice), 2)
+
+            ratios = [
+                float(r["realized_move_pct"]) / float(r["implied_move_pct"])
+                for r in win_slice
+                if r.get("realized_move_pct") is not None
+                and r.get("implied_move_pct") is not None
+                and float(r["implied_move_pct"]) > 0.0
+            ]
+            avg_ratio = round(sum(ratios) / len(ratios), 2) if ratios else None
+
+            reasons: list[str] = []
+            tripped = False
+            if n >= LS_KS_MIN_SAMPLE:
+                if avg_ratio is not None and avg_ratio < LS_KS_MIN_REAL_IMP_RATIO:
+                    tripped = True
+                    reasons.append(f"Real/Imp {avg_ratio:.2f}x < {LS_KS_MIN_REAL_IMP_RATIO:.2f}x")
+                if rolling_pnl < 0.0:
+                    tripped = True
+                    reasons.append(f"8t P&L ${rolling_pnl:,.0f} < $0")
+                if wr < min_wr:
+                    tripped = True
+                    reasons.append(f"WR {wr:.1f}% < {min_wr:.0f}%")
+
+            if tripped:
+                any_tripped = True
+                reason_txt = "TRIPPED: " + " · ".join(reasons)
+            elif n < LS_KS_MIN_SAMPLE:
+                reason_txt = f"ARMED (warmup {n}/{LS_KS_MIN_SAMPLE}t)"
+            else:
+                r_str = f"{avg_ratio:.2f}x" if avg_ratio is not None else "n/a"
+                reason_txt = f"ARMED · Real/Imp {r_str} · WR {wr:.0f}% · ${rolling_pnl:+,.0f}"
+
+            tranche_statuses.append(
+                LongStrangleKillSwitchTrancheStatus(
+                    tranche=tid,
+                    tranche_label=lbl,
+                    window_size=LS_KS_WINDOW,
+                    trades_in_window=n,
+                    win_rate_pct=wr,
+                    min_win_rate_pct=min_wr,
+                    rolling_pnl_usd=rolling_pnl,
+                    avg_real_imp_ratio=avg_ratio,
+                    min_real_imp_ratio=LS_KS_MIN_REAL_IMP_RATIO,
+                    tripped=tripped,
+                    manually_rearmed=bool(wm),
+                    reason=reason_txt,
+                )
+            )
+
+        return LongStrangleKillSwitchStatus(
+            any_tripped=any_tripped,
+            live_trades_recorded=len(self._live_trades),
+            rearm_watermark_iso=self._rearm_watermark_iso,
+            tranches=tranche_statuses,
+        )

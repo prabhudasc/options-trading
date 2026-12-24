@@ -89,10 +89,10 @@ export default function SimulatedVerticalDeskPage() {
         <div>
           <div className="flex items-center gap-2.5">
             <FastForward className="h-6 w-6 text-amber-400" />
-            <h1 className="text-xl md:text-2xl font-bold tracking-tight">Simulated Vertical Spread Desk (Clean All-4)</h1>
+            <h1 className="text-xl md:text-2xl font-bold tracking-tight">Simulated Vertical Spread Desk (V3+V4 + Bull V1)</h1>
           </div>
           <p className="text-xs md:text-sm text-zinc-400 mt-1">
-            Read-only intraday replay of V1 Call Debit (09:30), V2 Call Credit (12:00), V3 Put Debit &amp; V4 Put Credit (13:30 CST)
+            Read-only intraday replay of V1 Call Debit (09:30 when SPX &gt; 200-DMA), V3 Put Debit &amp; V4 Put Credit (13:30 CST · V2 retired)
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -115,9 +115,8 @@ export default function SimulatedVerticalDeskPage() {
         <div>
           <label className="block text-[11px] text-zinc-400 mb-1">Tranches</label>
           <select value={trancheMode} onChange={(e) => setTrancheMode(e.target.value as VerticalDeskTrancheMode)} className="rounded-lg border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs">
-            <option value="ALL">All (V1 + V2 + V3 + V4)</option>
-            <option value="V1_0930_CALL_DEBIT">V1 · 09:30 Bull Call Debit</option>
-            <option value="V2_1200_CALL_CREDIT">V2 · 12:00 Bear Call Credit</option>
+            <option value="ALL">All Active (V1 Bull + V3 + V4)</option>
+            <option value="V1_0930_CALL_DEBIT">V1 · 09:30 Bull Call Debit (SPX &gt; 200-DMA)</option>
             <option value="V3_1330_PUT_DEBIT">V3 · 13:30 Bear Put Debit</option>
             <option value="V4_1330_PUT_CREDIT">V4 · 13:30 Bull Put Credit</option>
           </select>

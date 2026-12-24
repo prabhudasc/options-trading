@@ -221,6 +221,7 @@ function TrancheCard({
 export default function LiveLongStranglesPage() {
   const [data, setData] = useState<LongStrangleLiveResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [rearming, setRearming] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -245,6 +246,25 @@ export default function LiveLongStranglesPage() {
     const timer = setInterval(fetchLive, 5000);
     return () => clearInterval(timer);
   }, [fetchLive]);
+
+  const handleRearm = useCallback(
+    async (target: "ALL" | "PRIMARY_1030" | "BONUS_1445") => {
+      setRearming(target);
+      try {
+        const res = await fetch(`${API_BASE}/api/long-strangles/kill-switch/rearm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target }),
+        });
+        if (res.ok) {
+          await fetchLive();
+        }
+      } finally {
+        setRearming(null);
+      }
+    },
+    [fetchLive]
+  );
 
   const handleCopy = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
@@ -431,6 +451,107 @@ export default function LiveLongStranglesPage() {
       {error && (
         <div className="rounded-xl border border-rose-500/40 bg-rose-950/30 p-4 text-xs text-rose-200">
           Failed to sync live readiness: {error}
+        </div>
+      )}
+
+      {/* Live Edge-Decay Kill Switches (Rolling 8-Trade Window) */}
+      {data?.kill_switch && (
+        <div
+          className={`rounded-xl border p-4 space-y-3 ${
+            data.kill_switch.any_tripped
+              ? "border-rose-500/60 bg-rose-950/25"
+              : "border-emerald-500/30 bg-slate-900/75"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck
+                className={`h-4 w-4 shrink-0 ${
+                  data.kill_switch.any_tripped ? "text-rose-400" : "text-emerald-400"
+                }`}
+              />
+              <span className="text-sm font-semibold text-slate-100">
+                Live Edge-Decay Kill Switches (Rolling 8-Trade Window)
+              </span>
+              <span
+                className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border ${
+                  data.kill_switch.any_tripped
+                    ? "border-rose-500/50 bg-rose-500/20 text-rose-300"
+                    : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                }`}
+              >
+                {data.kill_switch.any_tripped ? "TRANCHE TRIPPED" : "ALL ARMED · HEALTHY"}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleRearm("ALL")}
+              disabled={rearming !== null}
+              className="rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-slate-100"
+            >
+              {rearming === "ALL" ? "Re-Arming..." : "Re-Arm / Reset All"}
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {data.kill_switch.tranches.map((ks) => (
+              <div
+                key={ks.tranche}
+                className={`rounded-lg border p-3 text-xs space-y-1.5 ${
+                  ks.tripped
+                    ? "border-rose-500/50 bg-rose-500/10"
+                    : "border-slate-800 bg-slate-950/70"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-100">{ks.tranche_label}</span>
+                  <span
+                    className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border ${
+                      ks.tripped
+                        ? "border-rose-500/50 bg-rose-500/20 text-rose-300"
+                        : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                    }`}
+                  >
+                    {ks.tripped ? "TRIPPED · STAND DOWN" : "ARMED"}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] text-slate-300">
+                  Last {ks.trades_in_window}/{ks.window_size}t: Real/Imp{" "}
+                  <span
+                    className={
+                      ks.avg_real_imp_ratio !== null && ks.avg_real_imp_ratio < ks.min_real_imp_ratio
+                        ? "text-rose-300 font-bold"
+                        : "text-emerald-300"
+                    }
+                  >
+                    {ks.avg_real_imp_ratio !== null ? `${ks.avg_real_imp_ratio.toFixed(2)}x` : "--"}
+                  </span>{" "}
+                  (&ge;{ks.min_real_imp_ratio.toFixed(2)}x) · P&amp;L{" "}
+                  <span className={ks.rolling_pnl_usd < 0 ? "text-rose-300 font-bold" : "text-emerald-300"}>
+                    {fmtDollar(ks.rolling_pnl_usd, true)}
+                  </span>{" "}
+                  (&ge;$0) · WR{" "}
+                  <span className={ks.win_rate_pct < ks.min_win_rate_pct ? "text-rose-300 font-bold" : "text-emerald-300"}>
+                    {ks.win_rate_pct.toFixed(1)}%
+                  </span>{" "}
+                  (&ge;{ks.min_win_rate_pct.toFixed(0)}%)
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span className="truncate">{ks.reason}</span>
+                  {ks.tripped && (
+                    <button
+                      type="button"
+                      onClick={() => handleRearm(ks.tranche)}
+                      disabled={rearming !== null}
+                      className="ml-2 shrink-0 text-amber-300 hover:underline font-semibold"
+                    >
+                      Re-Arm
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       )}
 

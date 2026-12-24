@@ -408,7 +408,6 @@ export const NAV_SECTIONS: NavSection[] = [
     timeTag: "09:30",
     activeWindowsCst: [
       [9 * 60 + 30, 9 * 60 + 40],
-      [12 * 60, 12 * 60 + 10],
       [13 * 60 + 30, 13 * 60 + 40],
     ],
     items: [
@@ -420,7 +419,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/vertical-desk",
         icon: Layers,
         tone: "live",
-        description: "Clean All-4 0DTE Verticals: V1 Call Debit (09:30), V2 Call Credit (12:00), V3 Put Debit & V4 Put Credit (13:30) — 84.5% WR",
+        description: "All-Weather 0DTE Verticals: V3 Put Debit & V4 Put Credit (13:30) + V1 Call Debit (09:30 when SPX > 200-DMA) — 5/5 Green Years",
       },
       {
         id: "simulated-vertical-desk",
@@ -430,7 +429,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/simulated-vertical-desk",
         icon: FastForward,
         tone: "simulated",
-        description: "Minute-by-minute 08:30–15:00 CST replay of V1, V2, V3, and V4 Vertical Spread tranches",
+        description: "Minute-by-minute 08:30–15:00 CST replay of V1 (Bull 200-DMA), V3, and V4 Vertical Spread tranches",
       },
       {
         id: "historical-vertical-desk",
@@ -440,7 +439,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/historical-vertical-desk",
         icon: LineChart,
         tone: "historical",
-        description: "3-year Clean All-4 Verticals backtest (COB & Natural Ask→Bid · 84.5% WR · PF 3.46 · -$990 Max DD)",
+        description: "5-year (2022–2026) Verticals backtest (COB & Natural · 80.4% WR · PF 2.54 · 5/5 Green Years · V2 Retired)",
       },
     ],
   },

@@ -1127,7 +1127,7 @@ def normalize_db_alert_fallback(
     details = ev.details or {}
     tag = str(details.get("source_tag") or "").upper()
     s_date = str(details.get("session_date") or "").strip()
-    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC", "CROWDED_FLOW", "LAST_5_MINS"):
+    if not s_date or tag not in ("LAST_30_MINS", "MIDDAY_BUTTERFLY", "WALL_BREAK", "GAMMA_FLIP", "POST_MOC", "CROWDED_FLOW", "LAST_5_MINS", "VERTICAL_DESK"):
         return None
     # Skip exit-only AlertEvents (they annotate the corresponding entry alert instead)
     if ev.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP"):
@@ -1136,6 +1136,51 @@ def normalize_db_alert_fallback(
     ticker = (ev.ticker or "SPX").upper()
     triggered_cst = str(details.get("triggered_cst") or details.get("time_cst") or "")
     spot = float(details.get("spot_price") or details.get("spot") or 0.0)
+
+    if tag == "VERTICAL_DESK":
+        tranche = str(details.get("tranche") or "V1_0930_CALL_DEBIT")
+        family = str(details.get("family") or "CALL_DEBIT")
+        opt_type = "CALL" if str(details.get("option_type") or "CALL").upper() == "CALL" else "PUT"
+        order_side = "CREDIT" if str(details.get("order_side") or "DEBIT").upper() == "CREDIT" else "DEBIT"
+        kl = float(details.get("long_strike") or 0.0)
+        ks = float(details.get("short_strike") or 0.0)
+        max_r = float(details.get("max_risk_nat_usd") or 0.0)
+        v_legs = (
+            [
+                ConsolidatedOrderLeg(action="SELL", option_type=opt_type, strike=ks, role=f"Short {opt_type.title()}"),
+                ConsolidatedOrderLeg(action="BUY", option_type=opt_type, strike=kl, role="Long Protective Wing"),
+            ]
+            if order_side == "CREDIT"
+            else [
+                ConsolidatedOrderLeg(action="BUY", option_type=opt_type, strike=kl, role=f"Long {opt_type.title()}"),
+                ConsolidatedOrderLeg(action="SELL", option_type=opt_type, strike=ks, role="Short Cap Wing"),
+            ]
+        )
+        return ConsolidatedAlertItem(
+            uid=f"vertical_desk:{s_date}:{tranche}",
+            strategy_id="VERTICAL_DESK",
+            strategy_label="Vertical Spread Desk",
+            strategy_href="/vertical-desk",
+            session_date=s_date,
+            triggered_at=ev.timestamp,
+            triggered_time_cst=_format_cst_time(ev.timestamp, triggered_cst),
+            ticker=ticker,
+            direction="BULLISH" if family in ("CALL_DEBIT", "PUT_CREDIT") else "BEARISH",
+            structure_label=tranche,
+            status="ACTIVE",
+            status_detail="Restored from SQLite · Cash settle 15:00 CST",
+            spot_at_trigger=spot,
+            headline=ev.title,
+            order_ticket_text=ev.message,
+            order_side=order_side,
+            robinhood_strategy_name=f"0DTE {family.replace('_', ' ').title()} Spread",
+            entry_price_label=ev.message.split("@")[-1].strip() if "@" in ev.message else "See ticket",
+            max_risk_label=f"${max_r:,.0f} / ct" if max_r > 0 else "Max Risk ≤ $1,000",
+            exit_rule_label="TP +100% / SL -50% or 15:00 CST" if tranche == "V1_0930_CALL_DEBIT" else "Hold to 15:00 CST Cash Settle",
+            legs=v_legs,
+            context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else ""] if t],
+            webhook_dispatched=bool(ev.webhook_sent),
+        )
 
     if tag == "MIDDAY_BUTTERFLY":
         spec = str(details.get("primary_20w") or ev.title)
@@ -2228,9 +2273,16 @@ def build_consolidated_live_alerts(
         vert_text = f"{vert_fired_cnt} FIRED" if vert_active_cnt > 0 else "SETTLED"
         vert_detail = f"{vert_fired_cnt} Vertical tranche(s) active · Cash settle 15:00 CST"
     elif vertical_desk_live is not None:
-        vert_state = _map_readiness(vertical_desk_live.overall_readiness)
-        vert_text = vertical_desk_live.overall_readiness.replace("_", " ")
-        vert_detail = f"{vertical_desk_live.quad} · P/C OI {vertical_desk_live.pc_oi_ratio:.2f} · PutSlp {vertical_desk_live.put_skew_slope:+.1f}v"
+        ks = vertical_desk_live.kill_switch
+        if ks is not None and ks.desk_tripped:
+            vert_state = "STAND_DOWN"
+            vert_text = "KILL SWITCH"
+            vert_detail = ks.desk_reason
+        else:
+            vert_state = _map_readiness(vertical_desk_live.overall_readiness)
+            vert_text = vertical_desk_live.overall_readiness.replace("_", " ")
+            ks_tag = " · KS TRIPPED" if (ks is not None and ks.any_tripped) else ""
+            vert_detail = f"{vertical_desk_live.quad} · P/C OI {vertical_desk_live.pc_oi_ratio:.2f} · PutSlp {vertical_desk_live.put_skew_slope:+.1f}v{ks_tag}"
     else:
         vert_state = "OFFLINE"
         vert_text = "OFFLINE"
@@ -2239,7 +2291,7 @@ def build_consolidated_live_alerts(
         ConsolidatedDeskStatus(
             strategy_id="VERTICAL_DESK",
             label="Vertical Spread Desk",
-            window_label="09:30 / 12:00 / 13:30 CST",
+            window_label="09:30 (Bull 200-DMA) / 13:30 CST",
             href="/vertical-desk",
             status=vert_state,
             status_text=vert_text,
