@@ -1,14 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertTriangle,
   Bell,
   BellOff,
+  BellRing,
   Check,
-  ChevronDown,
-  ChevronUp,
   Copy,
   ExternalLink,
   FastForward,
@@ -1054,49 +1053,77 @@ export default function ThreeKChallengeLivePage() {
         </div>
       </section>
 
-      {/* Rank 1-5 Live Alert Feed */}
-      <section className="space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-xs font-bold uppercase tracking-wider text-white">
-              Rank 1–5 Live Alert Feed ({filteredAlerts.length})
+      {/* Unified Alert Blotter (1:1 parity with /consolidated-alerts, scoped strictly to Rank 1–5) */}
+      <section className="rounded-lg border border-slate-800 bg-[#0b111b] overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <h2 className="mr-2 text-xs font-bold uppercase tracking-wider text-white">
+              Unified Alert Blotter
             </h2>
-            <span className="text-[11px] text-slate-500">
-              Strict 1-contract Robinhood Level 3 execution tickets
-            </span>
+            <button
+              type="button"
+              onClick={() => setRankFilter("ALL")}
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                rankFilter === "ALL"
+                  ? "border-sky-500/50 bg-sky-500/20 text-sky-200"
+                  : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              All ({rankAlerts.length})
+            </button>
+            {THREE_K_RANKED_STRATEGIES.map((sid) => {
+              const meta = THREE_K_DESK_META[sid];
+              const cnt = rankAlerts.filter((a) => a.strategy_id === sid).length;
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => setRankFilter((cur) => (cur === sid ? "ALL" : sid))}
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+                    rankFilter === sid
+                      ? meta.badgeCls
+                      : "border-slate-800 bg-[#070b11] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  #{meta.rank} {meta.shortLabel} ({cnt})
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center gap-1 text-[11px]">
+          <div className="inline-flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
             {(["ALL", "ACTIVE", "CLOSED"] as const).map((st) => (
               <button
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter(st)}
-                className={`rounded border px-2 py-0.5 font-semibold transition-colors ${
+                className={`rounded px-2 py-0.5 font-semibold transition-colors ${
                   statusFilter === st
-                    ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                    : "border-slate-800 bg-[#0b111b] text-slate-400 hover:text-white"
+                    ? "bg-slate-700/80 text-white"
+                    : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {st}
+                {st === "ALL" ? "All Status" : st === "ACTIVE" ? "Active" : "Closed"}
               </button>
             ))}
           </div>
         </div>
 
-        {filteredAlerts.length === 0 ? (
-          <div className="rounded-lg border border-slate-800/90 bg-[#0b111b] p-8 text-center space-y-2">
-            <Trophy className="mx-auto h-7 w-7 text-amber-500/50" />
-            <div className="text-sm font-semibold text-slate-200">
-              No Rank 1–5 alerts fired yet today
-            </div>
-            <p className="mx-auto max-w-lg text-xs text-slate-400">
-              Standing guard on your 5 audited $3,000 desks (08:55 Gamma-Flip → 09:30/13:30
-              Vertical Desk → 12:00 Midday Butterfly → 12:30–14:30 Wall-Break → 14:45 Month-End
-              Bonus). When a high-conviction Rank 1–5 setup passes all live gates &amp; kill
-              switches, the chime will fire and the Robinhood ticket will appear here immediately.
+        {loading && !data ? (
+          <div className="p-8 text-center text-xs text-slate-400">
+            Loading Rank 1–5 live alerts…
+          </div>
+        ) : filteredAlerts.length === 0 ? (
+          <div className="p-10 text-center">
+            <BellRing className="mx-auto h-7 w-7 text-slate-600" />
+            <p className="mt-2 text-sm font-semibold text-slate-300">
+              No gate-passed Rank 1–5 alerts fired yet
+              {rankFilter !== "ALL" ? ` for #${THREE_K_DESK_META[rankFilter].rank} ${THREE_K_DESK_META[rankFilter].shortLabel}` : " today"}
             </p>
-            <div className="pt-2 flex flex-wrap justify-center gap-2">
+            <p className="mt-1 text-xs text-slate-500 max-w-lg mx-auto">
+              Only alerts that pass every structural gate &amp; kill switch across your 5 audited $3,000 desks appear here (08:55 Gamma-Flip → 09:30/13:30 Vertical Desk → 12:00 Midday Butterfly → 12:30–14:30 Wall-Break → 14:45 Month-End Bonus).
+            </p>
+            <div className="pt-4 flex flex-wrap justify-center gap-2">
               <Link
                 href="/simulated-3k-challenge"
                 className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-[#060a10] px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-amber-500/50"
@@ -1114,179 +1141,157 @@ export default function ThreeKChallengeLivePage() {
             </div>
           </div>
         ) : (
-          <div className="space-y-3">
-            {filteredAlerts.map((alert) => {
-              if (!isThreeKStrategyId(alert.strategy_id)) return null;
-              const meta = THREE_K_DESK_META[alert.strategy_id];
-              const isNew = Boolean(freshUids[alert.uid]);
-              const isExpanded = Boolean(expandedLegs[alert.uid]);
-              const riskUsd = parseMaxRiskUsd(alert.max_risk_label);
-
-              return (
-                <article
-                  key={alert.uid}
-                  className={`rounded-lg border bg-[#0b111b] p-4 transition-all ${
-                    isNew
-                      ? "border-amber-400/80 shadow-[0_0_20px_rgba(245,158,11,0.15)]"
-                      : "border-slate-800/90"
-                  }`}
-                >
-                  {/* Top Row */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span
-                        className={`rounded border px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider ${meta.rankBadgeCls}`}
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 bg-[#070b11] text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="px-3 py-2.5">Time CST</th>
+                  <th className="px-3 py-2.5">Strategy</th>
+                  <th className="px-3 py-2.5">Ticker</th>
+                  <th className="px-3 py-2.5">Structure &amp; Ticket</th>
+                  <th className="px-3 py-2.5">Entry / Side</th>
+                  <th className="px-3 py-2.5">Risk / Exit</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5 text-right">P&amp;L</th>
+                  <th className="px-3 py-2.5 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAlerts.map((alert) => {
+                  if (!isThreeKStrategyId(alert.strategy_id)) return null;
+                  const meta = THREE_K_DESK_META[alert.strategy_id];
+                  const isNew = Boolean(freshUids[alert.uid]);
+                  const legsOpen = Boolean(expandedLegs[`row:${alert.uid}`]);
+                  const riskUsd = parseMaxRiskUsd(alert.max_risk_label);
+                  return (
+                    <Fragment key={alert.uid}>
+                      <tr
+                        className={`border-b border-slate-800/70 hover:bg-slate-800/30 transition-colors ${
+                          isNew ? "bg-amber-500/5" : ""
+                        }`}
                       >
-                        Rank #{meta.rank}
-                      </span>
-                      <span
-                        className={`rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${meta.badgeCls}`}
-                      >
-                        {meta.shortLabel}
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase ${statusBadgeClass(
-                          alert.status
-                        )}`}
-                      >
-                        {alert.status}
-                      </span>
-                      <span
-                        className={`rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase ${directionBadgeClass(
-                          alert.direction
-                        )}`}
-                      >
-                        {alert.direction}
-                      </span>
-                      {isNew && (
-                        <span className="rounded border border-amber-400/60 bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-extrabold uppercase text-amber-200 animate-pulse">
-                          NEW
-                        </span>
-                      )}
-                      <span className="font-mono-num text-[11px] text-slate-400">
-                        {alert.triggered_time_cst} · {alert.ticker} @{" "}
-                        {alert.spot_at_trigger.toFixed(2)}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-2">
-                      {alert.live_pnl !== null && (
-                        <span
-                          className={`rounded border px-2 py-0.5 font-mono-num text-xs font-bold ${
-                            alert.live_pnl >= 0
-                              ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                              : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                        <td className="px-3 py-2.5 font-mono-num whitespace-nowrap text-slate-300">
+                          <div>{alert.triggered_time_cst}</div>
+                          {isNew && (
+                            <span className="mt-0.5 inline-block rounded border border-amber-400/60 bg-amber-500/25 px-1 py-0.2 text-[9px] font-extrabold uppercase text-amber-200 animate-pulse">
+                              NEW
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <span
+                              className={`inline-flex items-center rounded border px-1.5 py-0.5 text-[10px] font-extrabold ${meta.rankBadgeCls}`}
+                            >
+                              #{meta.rank}
+                            </span>
+                            <span
+                              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold ${meta.badgeCls}`}
+                            >
+                              {meta.shortLabel}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono-num font-bold text-white whitespace-nowrap">
+                          {alert.ticker}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-semibold text-white">{alert.headline}</div>
+                          <div className="text-[11px] text-slate-400">{alert.structure_label}</div>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono-num whitespace-nowrap text-slate-200">
+                          <div>{alert.entry_price_label}</div>
+                          <span className="text-[10px] text-slate-500">{alert.order_side}</span>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="font-mono-num text-amber-300/90">
+                            {alert.max_risk_label}
+                            {riskUsd > 0 && balance > 0
+                              ? ` (${((riskUsd / balance) * 100).toFixed(0)}%)`
+                              : ""}
+                          </div>
+                          <div className="text-[11px] text-slate-400">{alert.exit_rule_label}</div>
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <span
+                            className={`inline-flex rounded border px-1.5 py-0.5 text-[10px] font-bold ${statusBadgeClass(
+                              alert.status
+                            )}`}
+                          >
+                            {alert.status}
+                          </span>
+                          <div className="mt-0.5 text-[10px] text-slate-400">{alert.status_detail}</div>
+                        </td>
+                        <td
+                          className={`px-3 py-2.5 text-right font-mono-num font-bold whitespace-nowrap ${
+                            alert.live_pnl === null
+                              ? "text-slate-500"
+                              : alert.live_pnl >= 0
+                                ? "text-emerald-400"
+                                : "text-rose-400"
                           }`}
                         >
                           {fmtPnl(alert.live_pnl)}
-                        </span>
+                          {alert.live_pnl_pct !== null && (
+                            <div className="text-[10px] font-normal">
+                              {alert.live_pnl_pct > 0 ? "+" : ""}
+                              {alert.live_pnl_pct.toFixed(1)}%
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyTicket(alert)}
+                              className="rounded border border-slate-700 bg-[#070b11] p-1 text-slate-300 hover:border-sky-500/40 hover:text-sky-300"
+                              title="Copy order ticket"
+                              aria-label={`Copy ticket for ${alert.headline}`}
+                            >
+                              {copiedUid === alert.uid ? (
+                                <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedLegs((prev) => ({
+                                  ...prev,
+                                  [`row:${alert.uid}`]: !prev[`row:${alert.uid}`],
+                                }))
+                              }
+                              className="rounded border border-slate-700 bg-[#070b11] px-1.5 py-1 text-[10px] font-semibold text-slate-300 hover:border-emerald-500/40 hover:text-emerald-300"
+                              title="Toggle Robinhood leg checklist"
+                            >
+                              Legs ({alert.legs.length})
+                            </button>
+                            <Link
+                              href={alert.strategy_href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="rounded border border-slate-700 bg-[#070b11] p-1 text-slate-400 hover:border-sky-500/40 hover:text-sky-300"
+                              title={`Open ${alert.strategy_label} in new tab`}
+                              aria-label={`Open ${alert.strategy_label}`}
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </Link>
+                          </div>
+                        </td>
+                      </tr>
+                      {legsOpen && (
+                        <tr className="bg-[#070b11]">
+                          <td colSpan={9} className="px-4 pb-3 pt-1">
+                            <RobinhoodLegChecklist alert={alert} />
+                          </td>
+                        </tr>
                       )}
-                      <Link
-                        href={alert.strategy_href}
-                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#060a10] px-2 py-1 text-[11px] font-semibold text-slate-300 hover:border-sky-500/40 hover:text-white"
-                      >
-                        Desk <ExternalLink className="h-3 w-3" />
-                      </Link>
-                    </div>
-                  </div>
-
-                  {/* Headline */}
-                  <div className="mt-2">
-                    <h3 className="text-sm font-bold text-white">{alert.headline}</h3>
-                    <p className="mt-0.5 text-xs text-slate-400">{alert.status_detail}</p>
-                  </div>
-
-                  {/* Ticket Bar + 1-Click Copy */}
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-800 bg-[#060a10] px-3 py-2">
-                    <code className="font-mono-num text-xs font-semibold text-amber-200 break-all">
-                      {alert.order_ticket_text}
-                    </code>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyTicket(alert)}
-                        className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-2.5 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/25 transition-colors"
-                      >
-                        {copiedUid === alert.uid ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-300" />
-                            Copied
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            Copy Robinhood Ticket
-                          </>
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedLegs((prev) => ({ ...prev, [alert.uid]: !prev[alert.uid] }))
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0b111b] px-2 py-1 text-[11px] font-semibold text-slate-300 hover:text-white"
-                      >
-                        Legs ({alert.legs.length})
-                        {isExpanded ? (
-                          <ChevronUp className="h-3 w-3" />
-                        ) : (
-                          <ChevronDown className="h-3 w-3" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Risk & Execution Metadata Strip */}
-                  <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
-                    <div className="rounded border border-slate-800/70 bg-[#060a10]/60 px-2.5 py-1.5">
-                      <span className="text-slate-500 block text-[10px] uppercase">Entry Price</span>
-                      <span className="font-mono-num font-semibold text-slate-200">
-                        {alert.entry_price_label}
-                      </span>
-                    </div>
-                    <div className="rounded border border-slate-800/70 bg-[#060a10]/60 px-2.5 py-1.5">
-                      <span className="text-slate-500 block text-[10px] uppercase">
-                        Max Risk (1 ct)
-                      </span>
-                      <span className="font-mono-num font-semibold text-amber-200">
-                        {alert.max_risk_label}
-                        {riskUsd > 0 && balance > 0
-                          ? ` (${((riskUsd / balance) * 100).toFixed(0)}% bal)`
-                          : ""}
-                      </span>
-                    </div>
-                    <div className="rounded border border-slate-800/70 bg-[#060a10]/60 px-2.5 py-1.5">
-                      <span className="text-slate-500 block text-[10px] uppercase">Exit Rule</span>
-                      <span className="font-semibold text-slate-200">{alert.exit_rule_label}</span>
-                    </div>
-                    <div className="rounded border border-slate-800/70 bg-[#060a10]/60 px-2.5 py-1.5">
-                      <span className="text-slate-500 block text-[10px] uppercase">
-                        Robinhood Order
-                      </span>
-                      <span className="font-semibold text-sky-300">
-                        {alert.robinhood_strategy_name} ({alert.order_side})
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Context Tags */}
-                  {alert.context_tags.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {alert.context_tags.map((tag, i) => (
-                        <span
-                          key={`${alert.uid}-tag-${i}`}
-                          className="rounded border border-slate-800 bg-[#060a10] px-1.5 py-0.5 text-[10px] text-slate-400"
-                        >
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  {isExpanded && <RobinhoodLegChecklist alert={alert} />}
-                </article>
-              );
-            })}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
           </div>
         )}
       </section>

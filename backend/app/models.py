@@ -2030,6 +2030,7 @@ ConsolidatedStrategyId = Literal[
     "CALL_CONDOR_PIN",
     "CALENDAR_DESK",
     "VERTICAL_DESK",
+    "OPENING_DIP_FADE",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -5384,5 +5385,240 @@ class VerticalDeskSimResponse(BaseModel):
     total_settled_nat_pnl: float
     final_positions: list[VerticalDeskSimPosition] = Field(default_factory=list)
     frames: list[VerticalDeskSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Opening GEX-Pin Dip Fade Desk (08:34–08:45 CST, Bull Put Credit Spread -> 15:00 CST)
+# ---------------------------------------------------------------------------
+
+OpeningDipFadeReadinessState = Literal[
+    "WAITING_WINDOW",
+    "SCANNING",
+    "ARMED",
+    "TRIGGERED",
+    "SKIPPED",
+    "LOCKED_KILL_SWITCH",
+    "CLOSED",
+]
+
+
+class OpeningDipFadeGateItem(BaseModel):
+    key: str
+    label: str
+    passed: bool
+    value: str
+    requirement: str
+
+
+class OpeningDipFadeKillSwitchState(BaseModel):
+    active: bool = False
+    reason: Optional[str] = None
+    window_size: int = 8
+    min_trades: int = 4
+    pnl_floor_usd: float = -1200.0
+    wr_floor_pct: float = 65.0
+    rolling_trades: int = 0
+    rolling_wins: int = 0
+    rolling_wr_pct: float = 0.0
+    rolling_natural_pnl: float = 0.0
+    recent_pnls: list[float] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+
+class OpeningDipFadeCandidate(BaseModel):
+    expiration: str
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    credit_mid: float
+    credit_cob: float
+    credit_harsh: float
+    credit_nat: float
+    credit_cob_usd: float
+    credit_nat_usd: float
+    max_risk_cob_usd: float
+    max_risk_nat_usd: float
+    spread_pts: float
+    order_ticket_text: str
+
+
+class OpeningDipFadeTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    open_spot: float
+    spot_at_trigger: float
+    ret_open_pct: float
+    dip_threshold_pct: float
+    net_gex: float
+    vix: float
+    candidate: OpeningDipFadeCandidate
+    tp_frac: Optional[float] = None
+    exit_reason: Optional[str] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+
+
+class OpeningDipFadeLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    state: OpeningDipFadeReadinessState
+    state_label: str
+    in_entry_window: bool
+    window_label: str = "08:34–08:45 CST"
+    open_spot: float = 0.0
+    spot: float = 0.0
+    ret_open_pct: float = 0.0
+    dip_threshold_pct: float = -0.20
+    width_pts: float = 10.0
+    target_delta: float = 0.25
+    tp_frac: Optional[float] = None
+    net_gex: float = 0.0
+    vix: float = 0.0
+    gates: list[OpeningDipFadeGateItem] = Field(default_factory=list)
+    candidate: Optional[OpeningDipFadeCandidate] = None
+    triggered_today: Optional[OpeningDipFadeTriggeredAlert] = None
+    kill_switch: OpeningDipFadeKillSwitchState = Field(default_factory=OpeningDipFadeKillSwitchState)
+    rationale: str = ""
+
+
+class OpeningDipFadeTradeRecord(BaseModel):
+    date: str
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: Literal["CASH_SETTLE", "TAKE_PROFIT_50"]
+    open_spot: float
+    entry_spot: float
+    eod_spot: float
+    ret_open_pct: float
+    net_gex: float
+    vix: float
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    credit_cob_usd: float
+    credit_nat_usd: float
+    max_risk_nat_usd: float
+    cob_pnl: float
+    harsh_pnl: float
+    natural_pnl: float
+    delay1m_natural_pnl: Optional[float] = None
+    kill_switch_halted: bool = False
+
+
+class OpeningDipFadeBacktestSummary(BaseModel):
+    total_sessions: int = 0
+    pos_gex_sessions: int = 0
+    total_trades: int = 0
+    wins_nat: int = 0
+    losses_nat: int = 0
+    win_rate_nat: float = 0.0
+    win_rate_cob: float = 0.0
+    total_cob_pnl: float = 0.0
+    total_harsh_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_cob_pnl: float = 0.0
+    avg_natural_pnl: float = 0.0
+    avg_delay1m_natural_pnl: float = 0.0
+    profit_factor_cob: float = 0.0
+    profit_factor_nat: float = 0.0
+    max_drawdown_nat: float = 0.0
+    worst_day_nat: float = 0.0
+    avg_credit_nat_usd: float = 0.0
+    avg_max_risk_nat_usd: float = 0.0
+    kill_switch_halts: int = 0
+
+
+class OpeningDipFadeBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: str = Field(default="2022-01-03")
+    end_date: str = Field(default="2026-12-24")
+    dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
+    width_pts: float = Field(default=10.0, ge=5.0, le=25.0)
+    target_delta: float = Field(default=0.25, ge=0.10, le=0.40)
+    tp_frac: Optional[float] = Field(default=None, ge=0.10, le=0.90)
+    enable_kill_switch: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class OpeningDipFadeBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    dip_threshold_pct: float
+    width_pts: float
+    target_delta: float
+    tp_frac: Optional[float] = None
+    enable_kill_switch: bool = False
+    summary: OpeningDipFadeBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[OpeningDipFadeTradeRecord] = Field(default_factory=list)
+
+
+class OpeningDipFadeSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    open_spot: float
+    ret_open_pct: float
+    net_gex: float
+    vix: float
+    in_entry_window: bool
+    position_status: Literal["NONE", "OPEN", "CLOSED"]
+    entry_time_cst: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    short_strike: Optional[float] = None
+    long_strike: Optional[float] = None
+    entry_cob_usd: float = 0.0
+    entry_nat_usd: float = 0.0
+    current_debit_cob_usd: float = 0.0
+    unrealized_cob_pnl: float = 0.0
+    settled_cob_pnl: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+    event_note: Optional[str] = None
+
+
+class OpeningDipFadeSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
+    width_pts: float = Field(default=10.0, ge=5.0, le=25.0)
+    target_delta: float = Field(default=0.25, ge=0.10, le=0.40)
+    tp_frac: Optional[float] = Field(default=None, ge=0.10, le=0.90)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class OpeningDipFadeSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    dip_threshold_pct: float
+    width_pts: float
+    target_delta: float
+    tp_frac: Optional[float] = None
+    open_spot: float = 0.0
+    eod_spot: float = 0.0
+    total_bars: int = 0
+    triggered: bool = False
+    trade: Optional[OpeningDipFadeTradeRecord] = None
+    frames: list[OpeningDipFadeSimFrame] = Field(default_factory=list)
+
 
 

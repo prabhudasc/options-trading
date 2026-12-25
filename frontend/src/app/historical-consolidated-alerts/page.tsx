@@ -26,6 +26,7 @@ type RangePreset = "1M" | "3M" | "6M" | "1Y" | "ALL";
 type TradeFilter = "ALL" | "WINS" | "LOSSES";
 
 const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
+  "OPENING_DIP_FADE",
   "GAMMA_FLIP",
   "LIVE_ALERTS",
   "IRON_CONDOR",
@@ -48,6 +49,10 @@ const STRATEGY_STYLE: Record<
   ConsolidatedStrategyId,
   { short: string; badge: string }
 > = {
+  OPENING_DIP_FADE: {
+    short: "Opening Dip",
+    badge: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
+  },
   GAMMA_FLIP: {
     short: "Gamma-Flip",
     badge: "border-violet-500/40 bg-violet-500/15 text-violet-300",

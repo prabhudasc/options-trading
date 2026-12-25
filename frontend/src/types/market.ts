@@ -1818,6 +1818,7 @@ export type ConsolidatedStrategyId =
   | "CALL_CONDOR_PIN"
   | "CALENDAR_DESK"
   | "VERTICAL_DESK"
+  | "OPENING_DIP_FADE"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
@@ -4721,4 +4722,214 @@ export interface VerticalDeskSimResponse {
   total_settled_nat_pnl: number;
   final_positions: VerticalDeskSimPosition[];
   frames: VerticalDeskSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Opening GEX-Pin Dip Fade Desk (08:34–08:45 CST, 0DTE Bull Put -> 15:00 CST)
+// ---------------------------------------------------------------------------
+
+export type OpeningDipFadeReadinessState =
+  | "WAITING_WINDOW"
+  | "SCANNING"
+  | "ARMED"
+  | "TRIGGERED"
+  | "SKIPPED"
+  | "LOCKED_KILL_SWITCH"
+  | "CLOSED";
+
+export interface OpeningDipFadeGateItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  value: string;
+  requirement: string;
+}
+
+export interface OpeningDipFadeKillSwitchState {
+  active: boolean;
+  reason: string | null;
+  window_size: number;
+  min_trades: number;
+  pnl_floor_usd: number;
+  wr_floor_pct: number;
+  rolling_trades: number;
+  rolling_wins: number;
+  rolling_wr_pct: number;
+  rolling_natural_pnl: number;
+  recent_pnls: number[];
+  updated_at: string | null;
+}
+
+export interface OpeningDipFadeCandidate {
+  expiration: string;
+  short_strike: number;
+  long_strike: number;
+  width_pts: number;
+  short_delta: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  credit_mid: number;
+  credit_cob: number;
+  credit_harsh: number;
+  credit_nat: number;
+  credit_cob_usd: number;
+  credit_nat_usd: number;
+  max_risk_cob_usd: number;
+  max_risk_nat_usd: number;
+  spread_pts: number;
+  order_ticket_text: string;
+}
+
+export interface OpeningDipFadeTriggeredAlert {
+  alert_id: number;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  open_spot: number;
+  spot_at_trigger: number;
+  ret_open_pct: number;
+  dip_threshold_pct: number;
+  net_gex: number;
+  vix: number;
+  candidate: OpeningDipFadeCandidate;
+  tp_frac: number | null;
+  exit_reason: string | null;
+  settled_cob_pnl: number | null;
+  settled_nat_pnl: number | null;
+}
+
+export interface OpeningDipFadeLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  state: OpeningDipFadeReadinessState;
+  state_label: string;
+  in_entry_window: boolean;
+  window_label: string;
+  open_spot: number;
+  spot: number;
+  ret_open_pct: number;
+  dip_threshold_pct: number;
+  width_pts: number;
+  target_delta: number;
+  tp_frac: number | null;
+  net_gex: number;
+  vix: number;
+  gates: OpeningDipFadeGateItem[];
+  candidate: OpeningDipFadeCandidate | null;
+  triggered_today: OpeningDipFadeTriggeredAlert | null;
+  kill_switch: OpeningDipFadeKillSwitchState;
+  rationale: string;
+}
+
+export interface OpeningDipFadeTradeRecord {
+  date: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: "CASH_SETTLE" | "TAKE_PROFIT_50";
+  open_spot: number;
+  entry_spot: number;
+  eod_spot: number;
+  ret_open_pct: number;
+  net_gex: number;
+  vix: number;
+  short_strike: number;
+  long_strike: number;
+  width_pts: number;
+  short_delta: number;
+  credit_cob_usd: number;
+  credit_nat_usd: number;
+  max_risk_nat_usd: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  natural_pnl: number;
+  delay1m_natural_pnl: number | null;
+  kill_switch_halted: boolean;
+}
+
+export interface OpeningDipFadeBacktestSummary {
+  total_sessions: number;
+  pos_gex_sessions: number;
+  total_trades: number;
+  wins_nat: number;
+  losses_nat: number;
+  win_rate_nat: number;
+  win_rate_cob: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  total_natural_pnl: number;
+  avg_cob_pnl: number;
+  avg_natural_pnl: number;
+  avg_delay1m_natural_pnl: number;
+  profit_factor_cob: number;
+  profit_factor_nat: number;
+  max_drawdown_nat: number;
+  worst_day_nat: number;
+  avg_credit_nat_usd: number;
+  avg_max_risk_nat_usd: number;
+  kill_switch_halts: number;
+}
+
+export interface OpeningDipFadeBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  dip_threshold_pct: number;
+  width_pts: number;
+  target_delta: number;
+  tp_frac: number | null;
+  enable_kill_switch: boolean;
+  summary: OpeningDipFadeBacktestSummary;
+  equity_curve: Last30mEquityPoint[];
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  trades: OpeningDipFadeTradeRecord[];
+}
+
+export interface OpeningDipFadeSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  open_spot: number;
+  ret_open_pct: number;
+  net_gex: number;
+  vix: number;
+  in_entry_window: boolean;
+  position_status: "NONE" | "OPEN" | "CLOSED";
+  entry_time_cst: string | null;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  short_strike: number | null;
+  long_strike: number | null;
+  entry_cob_usd: number;
+  entry_nat_usd: number;
+  current_debit_cob_usd: number;
+  unrealized_cob_pnl: number;
+  settled_cob_pnl: number | null;
+  settled_nat_pnl: number | null;
+  event_note: string | null;
+}
+
+export interface OpeningDipFadeSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  dip_threshold_pct: number;
+  width_pts: number;
+  target_delta: number;
+  tp_frac: number | null;
+  open_spot: number;
+  eod_spot: number;
+  total_bars: number;
+  triggered: boolean;
+  trade: OpeningDipFadeTradeRecord | null;
+  frames: OpeningDipFadeSimFrame[];
 }

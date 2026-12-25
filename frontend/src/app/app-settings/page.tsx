@@ -1,0 +1,632 @@
+"use client";
+
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  Bell,
+  Check,
+  Database,
+  ExternalLink,
+  Loader2,
+  Mail,
+  MailCheck,
+  MailX,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  Settings,
+  ShieldAlert,
+  ShieldCheck,
+  Trophy,
+  Volume2,
+} from "lucide-react";
+import {
+  THREE_K_BALANCE_STORAGE_KEY,
+  THREE_K_CHIME_STORAGE_KEY,
+  THREE_K_MAX_CONCURRENT,
+  THREE_K_MAX_DEPLOYED_USD,
+  THREE_K_STARTING_CAPITAL,
+  playThreeKChime,
+} from "@/lib/threeKChallenge";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+const PUSH_PREF_KEY = "zero_dte_3k_challenge_push_v1";
+const MAX_CONCURRENT_KEY = "zero_dte_3k_max_concurrent_v1";
+const MAX_DEPLOYED_KEY = "zero_dte_3k_max_deployed_usd_v1";
+
+interface EmailConfigData {
+  gmail_configured: boolean;
+  gmail_alert_scope: string;
+  three_k_alerts_mail: boolean;
+  consolidated_alerts_mail: boolean;
+  recipients_count: number;
+  recipient_hint: string;
+}
+
+interface KillSwitchRow {
+  desk_id: string;
+  label: string;
+  href: string;
+  active: boolean;
+  detail: string;
+  rank_3k: number | null;
+}
+
+interface KillSwitchesResponse {
+  total: number;
+  tripped_count: number;
+  items: KillSwitchRow[];
+}
+
+interface BackfillStatus {
+  enabled?: boolean;
+  running?: boolean;
+  scheduled_time_cst?: string;
+  last_run_at?: string | null;
+  last_status?: string | null;
+  last_summary?: string | null;
+}
+
+function ToggleSwitch({
+  checked,
+  disabled,
+  onChange,
+  label,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:opacity-50 ${
+        checked
+          ? "border-emerald-500/60 bg-emerald-500/30"
+          : "border-slate-700 bg-slate-800/90"
+      }`}
+    >
+      <span
+        className={`inline-block h-4 w-4 transform rounded-full transition-transform ${
+          checked ? "translate-x-5 bg-emerald-400" : "translate-x-1 bg-slate-400"
+        }`}
+      />
+    </button>
+  );
+}
+
+export default function AppSettingsPage() {
+  // 1. Email routing state
+  const [emailCfg, setEmailCfg] = useState<EmailConfigData | null>(null);
+  const [savingEmail, setSavingEmail] = useState(false);
+  const [testingEmail, setTestingEmail] = useState(false);
+  const [emailToast, setEmailToast] = useState<{ ok: boolean; text: string } | null>(null);
+
+  // 2. Kill-switch center
+  const [ksData, setKsData] = useState<KillSwitchesResponse | null>(null);
+  const [resettingDesk, setResettingDesk] = useState<string | null>(null);
+
+  // 3. 3K Challenge Guardrails (localStorage synced)
+  const [balanceStr, setBalanceStr] = useState(String(THREE_K_STARTING_CAPITAL));
+  const [maxConcStr, setMaxConcStr] = useState(String(THREE_K_MAX_CONCURRENT));
+  const [maxDepStr, setMaxDepStr] = useState(String(THREE_K_MAX_DEPLOYED_USD));
+  const [savedGuardrails, setSavedGuardrails] = useState(false);
+
+  // 4. Audio & Push prefs
+  const [chimeOn, setChimeOn] = useState(true);
+  const [pushOn, setPushOn] = useState(false);
+
+  // 5. EOD Backfill
+  const [backfill, setBackfill] = useState<BackfillStatus | null>(null);
+  const [runningBackfill, setRunningBackfill] = useState(false);
+  const [backfillMsg, setBackfillMsg] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    try {
+      const [eRes, kRes, bRes] = await Promise.all([
+        fetch(`${API_BASE}/api/alerts/email-config`).catch(() => null),
+        fetch(`${API_BASE}/api/system/kill-switches`).catch(() => null),
+        fetch(`${API_BASE}/api/system/eod-backfill/status`).catch(() => null),
+      ]);
+      if (eRes && eRes.ok) setEmailCfg((await eRes.json()) as EmailConfigData);
+      if (kRes && kRes.ok) setKsData((await kRes.json()) as KillSwitchesResponse);
+      if (bRes && bRes.ok) setBackfill((await bRes.json()) as BackfillStatus);
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadAll();
+    try {
+      const b = window.localStorage.getItem(THREE_K_BALANCE_STORAGE_KEY);
+      if (b) setBalanceStr(b);
+      const mc = window.localStorage.getItem(MAX_CONCURRENT_KEY);
+      if (mc) setMaxConcStr(mc);
+      const md = window.localStorage.getItem(MAX_DEPLOYED_KEY);
+      if (md) setMaxDepStr(md);
+      const ch = window.localStorage.getItem(THREE_K_CHIME_STORAGE_KEY);
+      if (ch === "false") setChimeOn(false);
+      const pu = window.localStorage.getItem(PUSH_PREF_KEY);
+      if (pu === "true" && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        setPushOn(true);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [loadAll]);
+
+  const updateEmailToggles = async (next3k: boolean, nextCons: boolean) => {
+    setSavingEmail(true);
+    setEmailToast(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/alerts/email-config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          three_k_alerts_mail: next3k,
+          consolidated_alerts_mail: nextCons,
+        }),
+      });
+      const json = (await res.json()) as EmailConfigData & { detail?: string };
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      setEmailCfg(json);
+      setEmailToast({ ok: true, text: `Saved: active email scope is ${json.gmail_alert_scope}` });
+      window.setTimeout(() => setEmailToast(null), 4000);
+    } catch (err) {
+      setEmailToast({ ok: false, text: err instanceof Error ? err.message : "Failed to save email settings" });
+    } finally {
+      setSavingEmail(false);
+    }
+  };
+
+  const handleSendTestEmail = async () => {
+    setTestingEmail(true);
+    setEmailToast(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/alerts/test-email`, { method: "POST" });
+      const json = (await res.json()) as { message?: string; detail?: string };
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      setEmailToast({ ok: true, text: json.message || "Test email sent!" });
+      window.setTimeout(() => setEmailToast(null), 5000);
+    } catch (err) {
+      setEmailToast({ ok: false, text: err instanceof Error ? err.message : "Test email failed" });
+    } finally {
+      setTestingEmail(false);
+    }
+  };
+
+  const handleResetKs = async (deskId: string) => {
+    setResettingDesk(deskId);
+    try {
+      await fetch(`${API_BASE}/api/system/kill-switches/${deskId}/reset`, { method: "POST" });
+      await loadAll();
+    } finally {
+      setResettingDesk(null);
+    }
+  };
+
+  const handleSaveGuardrails = () => {
+    const bal = Math.max(0, Math.round(Number(balanceStr) || THREE_K_STARTING_CAPITAL));
+    const mc = Math.max(1, Math.min(5, Math.round(Number(maxConcStr) || THREE_K_MAX_CONCURRENT)));
+    const md = Math.max(500, Math.round(Number(maxDepStr) || THREE_K_MAX_DEPLOYED_USD));
+    setBalanceStr(String(bal));
+    setMaxConcStr(String(mc));
+    setMaxDepStr(String(md));
+    try {
+      window.localStorage.setItem(THREE_K_BALANCE_STORAGE_KEY, String(bal));
+      window.localStorage.setItem(MAX_CONCURRENT_KEY, String(mc));
+      window.localStorage.setItem(MAX_DEPLOYED_KEY, String(md));
+    } catch {
+      // ignore
+    }
+    setSavedGuardrails(true);
+    window.setTimeout(() => setSavedGuardrails(false), 2500);
+  };
+
+  const handleToggleChime = (next: boolean) => {
+    setChimeOn(next);
+    try {
+      window.localStorage.setItem(THREE_K_CHIME_STORAGE_KEY, String(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleTogglePush = async (next: boolean) => {
+    if (!next) {
+      setPushOn(false);
+      try {
+        window.localStorage.setItem(PUSH_PREF_KEY, "false");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (typeof Notification === "undefined") return;
+    const perm = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+    const ok = perm === "granted";
+    setPushOn(ok);
+    try {
+      window.localStorage.setItem(PUSH_PREF_KEY, String(ok));
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleRunBackfill = async () => {
+    setRunningBackfill(true);
+    setBackfillMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/system/eod-backfill/run`, { method: "POST" });
+      const json = (await res.json()) as { message?: string; status?: string; detail?: string };
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      setBackfillMsg(json.message || "EOD backfill triggered.");
+      await loadAll();
+    } catch (err) {
+      setBackfillMsg(err instanceof Error ? err.message : "Failed to trigger backfill");
+    } finally {
+      setRunningBackfill(false);
+    }
+  };
+
+  const routingSummary = (() => {
+    if (!emailCfg) return { label: "Loading...", cls: "border-slate-700 bg-slate-800/70 text-slate-300" };
+    if (emailCfg.three_k_alerts_mail && emailCfg.consolidated_alerts_mail) {
+      return {
+        label: "ALL DESKS (DEDUPED — 1 EMAIL PER ALERT)",
+        cls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-300",
+      };
+    }
+    if (emailCfg.three_k_alerts_mail && !emailCfg.consolidated_alerts_mail) {
+      return {
+        label: "3K CHALLENGE ONLY (RANK #1–#5 · ME BONUS 14:45 ONLY)",
+        cls: "border-amber-500/50 bg-amber-500/15 text-amber-200",
+      };
+    }
+    if (!emailCfg.three_k_alerts_mail && emailCfg.consolidated_alerts_mail) {
+      return {
+        label: "CONSOLIDATED NON-3K DESKS ONLY (RANK #1–#5 MUTED)",
+        cls: "border-sky-500/50 bg-sky-500/15 text-sky-200",
+      };
+    }
+    return {
+      label: "ALL GMAIL ALERTS PAUSED (OFF)",
+      cls: "border-rose-500/50 bg-rose-500/15 text-rose-300",
+    };
+  })();
+
+  return (
+    <div className="min-h-screen bg-[#070b11] text-slate-100 p-4 md:p-6 space-y-5 max-w-6xl mx-auto">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-4">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <Settings className="h-5 w-5 text-sky-400" />
+            <h1 className="text-xl font-bold tracking-tight">Settings</h1>
+          </div>
+          <p className="mt-1 text-xs text-slate-400">
+            App-wide email alert routing, unified kill-switch controls, 3K Challenge guardrails, notifications &amp; EOD data automation.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => void loadAll()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800"
+        >
+          <RefreshCw className="h-3.5 w-3.5" /> Refresh Status
+        </button>
+      </div>
+
+      {/* Section 1: Gmail Alert Routing */}
+      <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {emailCfg?.three_k_alerts_mail || emailCfg?.consolidated_alerts_mail ? (
+              <MailCheck className="h-4 w-4 text-emerald-400" />
+            ) : (
+              <MailX className="h-4 w-4 text-rose-400" />
+            )}
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              Gmail Alert Routing &amp; Diagnostics
+            </h2>
+          </div>
+          <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold tracking-wide ${routingSummary.cls}`}>
+            {routingSummary.label}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {/* Toggle 1: 3K Challenge Alerts Mail */}
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-[#070b11] p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Trophy className="h-4 w-4 text-amber-400" />
+                <span className="text-sm font-semibold text-white">3K Challenge Alerts Mail</span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Send Gmail alerts for Rank #1–#5 live desks (Vertical Desk, Midday Butterfly, Wall-Break, ME Strangle BONUS 14:45 only, Gamma-Flip).
+              </p>
+            </div>
+            <ToggleSwitch
+              label="Toggle 3K Challenge Alerts Mail"
+              checked={Boolean(emailCfg?.three_k_alerts_mail)}
+              disabled={savingEmail || !emailCfg}
+              onChange={(next) => void updateEmailToggles(next, Boolean(emailCfg?.consolidated_alerts_mail))}
+            />
+          </div>
+
+          {/* Toggle 2: Consolidated Alerts Mail */}
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-[#070b11] p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Mail className="h-4 w-4 text-sky-400" />
+                <span className="text-sm font-semibold text-white">Consolidated Alerts Mail</span>
+              </div>
+              <p className="text-xs text-slate-400">
+                Send Gmail alerts for all other live Consolidated desks (Opening Dip Fade, Long OTM, Iron Condor, Non-ME Strangle, BWB, Call Condor, Calendar, Last 30m/10m/5m). Deduped when both switches are ON.
+              </p>
+            </div>
+            <ToggleSwitch
+              label="Toggle Consolidated Alerts Mail"
+              checked={Boolean(emailCfg?.consolidated_alerts_mail)}
+              disabled={savingEmail || !emailCfg}
+              onChange={(next) => void updateEmailToggles(Boolean(emailCfg?.three_k_alerts_mail), next)}
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3 text-slate-400">
+            <span>
+              SMTP Status:{" "}
+              <strong className={emailCfg?.gmail_configured ? "text-emerald-400" : "text-rose-400"}>
+                {emailCfg?.gmail_configured ? "Configured" : "Not Configured"}
+              </strong>
+            </span>
+            {emailCfg?.recipient_hint && (
+              <span className="font-mono-num text-slate-300">
+                Recipient: {emailCfg.recipient_hint}
+                {emailCfg.recipients_count > 1 ? ` (+${emailCfg.recipients_count - 1})` : ""}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {emailToast && (
+              <span className={`text-xs font-medium ${emailToast.ok ? "text-emerald-400" : "text-rose-400"}`}>
+                {emailToast.text}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleSendTestEmail()}
+              disabled={testingEmail || !emailCfg?.gmail_configured}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/45 bg-sky-500/15 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+            >
+              {testingEmail ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+              Send Test Email
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Section 2: Unified Kill-Switch Control Center */}
+      <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {(ksData?.tripped_count ?? 0) > 0 ? (
+              <ShieldAlert className="h-4 w-4 text-rose-400" />
+            ) : (
+              <ShieldCheck className="h-4 w-4 text-emerald-400" />
+            )}
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              Unified Kill-Switch Control Center
+            </h2>
+          </div>
+          <span className="font-mono-num text-xs text-slate-400">
+            {ksData ? `${ksData.tripped_count} tripped / ${ksData.total} monitored desks` : "Loading..."}
+          </span>
+        </div>
+
+        {ksData && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-800 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  <th className="py-2 pr-3">Desk</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3">Rolling Metrics / Reason</th>
+                  <th className="py-2 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {ksData.items.map((row) => (
+                  <tr key={row.desk_id} className="hover:bg-slate-800/30">
+                    <td className="py-2.5 pr-3 font-semibold text-slate-200 whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        {row.rank_3k !== null && (
+                          <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                            3K #{row.rank_3k}
+                          </span>
+                        )}
+                        <span>{row.label}</span>
+                      </div>
+                    </td>
+                    <td className="py-2.5 pr-3 whitespace-nowrap">
+                      <span
+                        className={`inline-flex rounded border px-2 py-0.5 text-[10px] font-bold ${
+                          row.active
+                            ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
+                            : "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                        }`}
+                      >
+                        {row.active ? "TRIPPED" : "OK"}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono-num text-slate-400">{row.detail}</td>
+                    <td className="py-2.5 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleResetKs(row.desk_id)}
+                          disabled={resettingDesk === row.desk_id}
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#070b11] px-2 py-1 text-[11px] font-semibold text-slate-300 hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" /> Reset
+                        </button>
+                        <Link
+                          href={row.href}
+                          className="rounded border border-slate-700 bg-[#070b11] p-1 text-slate-400 hover:text-sky-300"
+                          title={`Open ${row.label}`}
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </Link>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Section 3 & 4: 3K Guardrails + Audio/Push */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Trophy className="h-4 w-4 text-amber-400" />
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              3K Challenge Account &amp; Risk Guardrails
+            </h2>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5 text-xs">
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Challenge Balance ($)</span>
+              <input
+                type="number"
+                value={balanceStr}
+                onChange={(e) => setBalanceStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Max Concurrent</span>
+              <input
+                type="number"
+                value={maxConcStr}
+                onChange={(e) => setMaxConcStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Max Deployed ($)</span>
+              <input
+                type="number"
+                value={maxDepStr}
+                onChange={(e) => setMaxDepStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+          </div>
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBalanceStr(String(THREE_K_STARTING_CAPITAL));
+                setMaxConcStr(String(THREE_K_MAX_CONCURRENT));
+                setMaxDepStr(String(THREE_K_MAX_DEPLOYED_USD));
+              }}
+              className="text-xs text-slate-400 hover:text-slate-200 underline"
+            >
+              Restore Defaults ($3,000 / 2 / $2,000)
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveGuardrails}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/50 bg-amber-500/15 px-3 py-1.5 text-xs font-semibold text-amber-200 hover:bg-amber-500/25"
+            >
+              {savedGuardrails ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : null}
+              {savedGuardrails ? "Saved" : "Save Guardrails"}
+            </button>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Bell className="h-4 w-4 text-sky-400" />
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              Audio Chime &amp; Browser Push Notifications
+            </h2>
+          </div>
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#070b11] px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs">
+                <Volume2 className="h-4 w-4 text-amber-400" />
+                <div>
+                  <div className="font-semibold text-slate-200">Live Alert Audio Chime</div>
+                  <div className="text-[11px] text-slate-500">Plays a 3-note chime when a live alert fires</div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => playThreeKChime()}
+                  className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-300 hover:text-white"
+                >
+                  Test
+                </button>
+                <ToggleSwitch label="Toggle Audio Chime" checked={chimeOn} onChange={handleToggleChime} />
+              </div>
+            </div>
+            <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#070b11] px-3.5 py-2.5">
+              <div className="flex items-center gap-2 text-xs">
+                <Bell className="h-4 w-4 text-sky-400" />
+                <div>
+                  <div className="font-semibold text-slate-200">Browser Push Notifications</div>
+                  <div className="text-[11px] text-slate-500">Desktop OS alert popup even when tab is minimized</div>
+                </div>
+              </div>
+              <ToggleSwitch label="Toggle Browser Push" checked={pushOn} onChange={(n) => void handleTogglePush(n)} />
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Section 5: EOD ThetaData Auto-Backfill */}
+      <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 flex flex-wrap items-center justify-between gap-4">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <Database className="h-4 w-4 text-emerald-400" />
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              EOD ThetaData Auto-Backfill
+            </h2>
+          </div>
+          <div className="text-xs text-slate-400 font-mono-num">
+            {backfill
+              ? `Scheduler: ${backfill.enabled ? "ACTIVE" : "DISABLED"} · Running: ${backfill.running ? "YES" : "NO"}${
+                  backfill.last_run_at ? ` · Last Run: ${backfill.last_run_at}` : ""
+                }${backfill.last_status ? ` (${backfill.last_status})` : ""}`
+              : "Checking EOD backfill scheduler..."}
+          </div>
+          {backfillMsg && <div className="text-xs text-emerald-300">{backfillMsg}</div>}
+        </div>
+        <button
+          type="button"
+          onClick={() => void handleRunBackfill()}
+          disabled={runningBackfill || Boolean(backfill?.running)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+        >
+          {runningBackfill ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}
+          Run Backfill Now
+        </button>
+      </section>
+    </div>
+  );
+}

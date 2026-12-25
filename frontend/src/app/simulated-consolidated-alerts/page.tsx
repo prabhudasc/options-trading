@@ -98,6 +98,11 @@ const STRATEGY_STYLE: Record<
     badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     dotColor: "#10b981",
   },
+  OPENING_DIP_FADE: {
+    short: "Opening Dip",
+    badge: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
+    dotColor: "#34d399",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

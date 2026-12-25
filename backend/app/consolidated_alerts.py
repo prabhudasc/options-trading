@@ -52,6 +52,8 @@ from app.models import (
     CalendarDeskTriggeredAlert,
     VerticalDeskLiveResponse,
     VerticalDeskTriggeredAlert,
+    OpeningDipFadeLiveResponse,
+    OpeningDipFadeTriggeredAlert,
     PostMocSignal,
     PostMocTriggeredAlert,
     WallBreakLiveResponse,
@@ -441,6 +443,54 @@ def normalize_calendar_desk_alert(tr: CalendarDeskTriggeredAlert) -> Consolidate
             f"Skew {tr.skew_25d:+.1f}v · Bfly {tr.smile_bfly:+.1f}v",
         ],
         webhook_dispatched=tr.webhook_dispatched,
+    )
+
+
+def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled_cob_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    legs = [
+        ConsolidatedOrderLeg(action="SELL", option_type="PUT", strike=float(c.short_strike), role=f"Short ~25Δ Put ({c.expiration})"),
+        ConsolidatedOrderLeg(action="BUY", option_type="PUT", strike=float(c.long_strike), role=f"Long Protective Wing ({c.expiration})"),
+    ]
+    leg_str = f"Sell {_fk(c.short_strike)}P / Buy {_fk(c.long_strike)}P"
+    return ConsolidatedAlertItem(
+        uid=f"opening_dip_fade:{tr.session_date}",
+        strategy_id="OPENING_DIP_FADE",
+        strategy_label="Opening Dip Fade",
+        strategy_href="/opening-dip-fade",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="BULLISH",
+        structure_label=f"0DTE Bull Put ({int(c.width_pts)}w)",
+        status=status,
+        status_detail=f"{tr.exit_reason or 'CASH_SETTLE'} @ 15:00 CST" if settled else "Hold to 15:00 CST Cash Settle ($0 exit fee)",
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"Opening GEX-Pin Dip Fade · {leg_str}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name="0DTE Bull Put Credit Spread",
+        entry_price_label=f"${c.credit_cob:.2f} CR COB (${c.credit_nat:.2f} Nat)",
+        max_risk_label=f"${c.max_risk_nat_usd:,.0f} / ct (10pt Wing)",
+        exit_rule_label="Hold to 15:00 CST Cash Settlement ($0 exit spread & fee)",
+        exit_price_label="15:00 CST" if settled else None,
+        live_pnl=tr.settled_cob_pnl,
+        live_pnl_pct=(
+            round((tr.settled_cob_pnl / c.max_risk_nat_usd) * 100.0, 1)
+            if (tr.settled_cob_pnl is not None and c.max_risk_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"Dip {tr.ret_open_pct:+.2f}% vs Open {tr.open_spot:.2f}",
+            f"Net GEX {_fmt_gex(tr.net_gex)}",
+            f"VIX {tr.vix:.1f}",
+        ],
+        webhook_dispatched=True,
     )
 
 
@@ -1567,6 +1617,8 @@ def build_consolidated_live_alerts(
     calendar_desk_fired: list[CalendarDeskTriggeredAlert] = (),  # type: ignore[assignment]
     vertical_desk_live: Optional[VerticalDeskLiveResponse] = None,
     vertical_desk_fired: list[VerticalDeskTriggeredAlert] = (),  # type: ignore[assignment]
+    opening_dip_fade_live: Optional[OpeningDipFadeLiveResponse] = None,
+    opening_dip_fade_fired: Optional[OpeningDipFadeTriggeredAlert] = None,
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -1609,6 +1661,9 @@ def build_consolidated_live_alerts(
         if vert_tr.session_date == session_date:
             item = normalize_vertical_desk_alert(vert_tr)
             items_by_uid[item.uid] = item
+    if opening_dip_fade_fired is not None and opening_dip_fade_fired.session_date == session_date:
+        item = normalize_opening_dip_fade_alert(opening_dip_fade_fired)
+        items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
             item = normalize_bwb_alert(bwb_tr)
@@ -1679,6 +1734,7 @@ def build_consolidated_live_alerts(
         "CALL_CONDOR_PIN": 0,
         "CALENDAR_DESK": 0,
         "VERTICAL_DESK": 0,
+        "OPENING_DIP_FADE": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -2365,8 +2421,43 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 16 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 17: Opening GEX-Pin Dip Fade (08:34–08:45 CST)
+    odf_fired_cnt = counts_by_strat["OPENING_DIP_FADE"]
+    odf_active_cnt = active_by_strat["OPENING_DIP_FADE"]
+    if odf_fired_cnt > 0:
+        odf_state: ConsolidatedDeskState = "FIRED"
+        odf_text = "FIRED" if odf_active_cnt > 0 else "SETTLED"
+        odf_detail = "Bull Put Credit Spread active · Cash settle 15:00 CST"
+    elif opening_dip_fade_live is not None:
+        if opening_dip_fade_live.kill_switch.active:
+            odf_state = "STAND_DOWN"
+            odf_text = "KILL SWITCH"
+            odf_detail = opening_dip_fade_live.kill_switch.reason or "Rolling 8-trade kill switch active"
+        else:
+            odf_state = _map_readiness(opening_dip_fade_live.state)
+            odf_text = opening_dip_fade_live.state.replace("_", " ")
+            odf_detail = f"Dip {opening_dip_fade_live.ret_open_pct:+.2f}% (thr {opening_dip_fade_live.dip_threshold_pct:+.2f}%) · GEX {_fmt_gex(opening_dip_fade_live.net_gex)}"
+    else:
+        odf_state = "OFFLINE"
+        odf_text = "OFFLINE"
+        odf_detail = "Awaiting SPX 0DTE opening chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="OPENING_DIP_FADE",
+            label="Opening Dip Fade",
+            window_label="08:34–08:45 CST",
+            href="/opening-dip-fade",
+            status=odf_state,
+            status_text=odf_text,
+            detail=odf_detail,
+            fired_count=odf_fired_cnt,
+            active_count=odf_active_cnt,
+        )
+    )
+
+    # Order all 17 desks chronologically from 08:30 AM CST to 03:00 PM CST
     _desk_chrono_order = {
+        "OPENING_DIP_FADE": -1, # 08:34–08:45 CST
         "GAMMA_FLIP": 0,        # 08:55–11:00 CST
         "LIVE_ALERTS": 1,       # 09:00–11:00 CST
         "NON_ME_STRANGLE": 2,   # 09:00 & 14:30 CST

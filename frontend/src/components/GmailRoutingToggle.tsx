@@ -1,12 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Check, Loader2, Mail, MailX, Send } from "lucide-react";
+import Link from "next/link";
+import { Check, Loader2, Mail, MailX, Send, Settings } from "lucide-react";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export type GmailAlertScope =
   | "THREE_K_CHALLENGE"
+  | "CONSOLIDATED_NON_3K"
   | "ALL"
   | "OFF"
   | "LAST_30_MINS"
@@ -15,6 +17,8 @@ export type GmailAlertScope =
 interface EmailConfigResponse {
   gmail_configured: boolean;
   gmail_alert_scope: GmailAlertScope;
+  three_k_alerts_mail?: boolean;
+  consolidated_alerts_mail?: boolean;
   recipients_count: number;
   recipient_hint: string;
 }
@@ -24,7 +28,7 @@ interface GmailRoutingToggleProps {
 }
 
 const SCOPE_OPTIONS: Array<{
-  value: "THREE_K_CHALLENGE" | "ALL" | "OFF";
+  value: "THREE_K_CHALLENGE" | "CONSOLIDATED_NON_3K" | "ALL" | "OFF";
   label: string;
   activeCls: string;
   title: string;
@@ -33,19 +37,25 @@ const SCOPE_OPTIONS: Array<{
     value: "THREE_K_CHALLENGE",
     label: "3K Only",
     activeCls: "border-amber-500/60 bg-amber-500/20 text-amber-200",
-    title: "Email ONLY Rank #1–#5 (3K Challenge Live, including ME BONUS 14:45 only; mutes all other 11 desks)",
+    title: "3K Alerts Mail ON / Consolidated Mail OFF — emails ONLY Rank #1–#5 (ME BONUS 14:45 only)",
+  },
+  {
+    value: "CONSOLIDATED_NON_3K",
+    label: "Non-3K",
+    activeCls: "border-sky-500/60 bg-sky-500/20 text-sky-200",
+    title: "3K Alerts Mail OFF / Consolidated Mail ON — emails non-3K desks only",
   },
   {
     value: "ALL",
     label: "All Desks",
     activeCls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-200",
-    title: "Email all live Consolidated Alerts desks",
+    title: "Both ON — emails all live desks (deduped, 1 email per alert)",
   },
   {
     value: "OFF",
     label: "Email Off",
     activeCls: "border-rose-500/50 bg-rose-500/15 text-rose-200",
-    title: "Pause all outbound Gmail alert emails",
+    title: "Both OFF — pauses all outbound Gmail alert emails",
   },
 ];
 
@@ -70,7 +80,9 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
     void loadConfig();
   }, [loadConfig]);
 
-  const handleSetScope = async (nextScope: "THREE_K_CHALLENGE" | "ALL" | "OFF") => {
+  const handleSetScope = async (
+    nextScope: "THREE_K_CHALLENGE" | "CONSOLIDATED_NON_3K" | "ALL" | "OFF"
+  ) => {
     if (saving || config?.gmail_alert_scope === nextScope) return;
     setSaving(true);
     setFeedback(null);
@@ -90,6 +102,8 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
         text:
           nextScope === "THREE_K_CHALLENGE"
             ? "Gmail routed to 3K Challenge (Rank #1–#5) ONLY."
+            : nextScope === "CONSOLIDATED_NON_3K"
+            ? "Gmail routed to Non-3K Consolidated desks ONLY."
             : nextScope === "ALL"
             ? "Gmail routed to All Live Desks."
             : "Gmail alert emails paused.",
@@ -167,6 +181,13 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
             (Non-3K desks muted)
           </span>
         )}
+        <Link
+          href="/app-settings"
+          title="Open Settings"
+          className="ml-0.5 rounded border border-slate-800 bg-[#060a10] p-1 text-slate-400 hover:border-sky-500/40 hover:text-sky-300"
+        >
+          <Settings className="h-3 w-3" />
+        </Link>
       </div>
     );
   }
@@ -209,14 +230,24 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
           {!gmailReady
             ? "SMTP not configured in backend/.env"
             : currentScope === "THREE_K_CHALLENGE"
-            ? `Rank #1–#5 Entries + Exits only (11 other desks & 10:30 ME muted) · ${config?.recipient_hint}`
+            ? `Rank #1–#5 Entries + Exits only (other desks & 10:30 ME muted) · ${config?.recipient_hint}`
+            : currentScope === "CONSOLIDATED_NON_3K"
+            ? `Non-3K Consolidated desks only (Rank #1–#5 muted) · ${config?.recipient_hint}`
             : currentScope === "ALL"
-            ? `All live desks emailing · ${config?.recipient_hint}`
+            ? `All live desks emailing (deduped) · ${config?.recipient_hint}`
             : "All live Gmail alerts paused"}
         </span>
       </div>
 
       <div className="flex items-center gap-2">
+        <Link
+          href="/app-settings"
+          title="Manage all email, kill-switch & app settings"
+          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#060a10] px-2 py-1 text-[11px] font-semibold text-slate-300 hover:border-sky-500/40 hover:text-sky-200"
+        >
+          <Settings className="h-3 w-3" />
+          Settings
+        </Link>
         {feedback && (
           <span
             className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-semibold ${

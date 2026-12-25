@@ -155,6 +155,17 @@ from app.vertical_desk import (
     run_vertical_desk_backtest,
     run_vertical_desk_simulation,
 )
+from app.opening_dip_fade import (
+    DEFAULT_DIP_THRESHOLD_PCT,
+    DEFAULT_TARGET_DELTA,
+    DEFAULT_WIDTH_PTS,
+    OpeningDipFadeKillSwitchManager,
+    evaluate_opening_dip_fade_live,
+    format_opening_dip_fade_alert_event,
+    list_opening_dip_fade_dates,
+    run_opening_dip_fade_backtest,
+    simulate_opening_dip_fade_day,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -291,6 +302,13 @@ from app.models import (
     MiddayDiagonalSimRequest,
     MiddayDiagonalSimResponse,
     MiddayDiagonalTriggeredAlert,
+    OpeningDipFadeBacktestRequest,
+    OpeningDipFadeBacktestResponse,
+    OpeningDipFadeKillSwitchState,
+    OpeningDipFadeLiveResponse,
+    OpeningDipFadeSimRequest,
+    OpeningDipFadeSimResponse,
+    OpeningDipFadeTriggeredAlert,
     BwbBacktestRequest,
     BwbBacktestResponse,
     BwbLiveResponse,
@@ -507,6 +525,12 @@ class EngineRuntime:
             kill_switch=self._vertical_desk_ks,
         )
         self._vertical_desk_fired_by_date: dict[str, list[VerticalDeskTriggeredAlert]] = {}
+        self._opening_dip_fade_ks = OpeningDipFadeKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "opening_dip_fade_kill_switch_state.json",
+        )
+        self._opening_dip_fade_open_spot_by_date: dict[str, float] = {}
+        self._opening_dip_fade_fired_by_date: dict[str, OpeningDipFadeTriggeredAlert] = {}
+        self._opening_dip_fade_settled_dates: set[str] = set()
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -876,6 +900,7 @@ class EngineRuntime:
                 greeks_tier=self.ingestion.live_greeks_tier,
                 warmup_feed=self.ingestion.live_feed,
             )
+            await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
             await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_diagonal_auto_alert(snapshot, snap_utc)
@@ -891,6 +916,66 @@ class EngineRuntime:
             await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
             await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
             await self._evaluate_long_strangle_auto_alert(snapshot, snap_utc)
+
+    async def _evaluate_opening_dip_fade_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        spot = float(snapshot.spot or 0.0)
+        if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._opening_dip_fade_open_spot_by_date:
+            self._opening_dip_fade_open_spot_by_date[session_date] = spot
+
+        open_spot = self._opening_dip_fade_open_spot_by_date.get(session_date, spot)
+        existing = self._opening_dip_fade_fired_by_date.get(session_date)
+
+        # Cash-settle into rolling kill switch at >= 15:00 CST
+        if existing is not None and cur_mins >= 15 * 60 and session_date not in self._opening_dip_fade_settled_dates and spot > 0.0:
+            c = existing.candidate
+            settle_db = max(0.0, c.short_strike - spot) - max(0.0, c.long_strike - spot)
+            cob_pnl = round((c.credit_cob - settle_db) * 100.0 - 2.60, 2)
+            nat_pnl = round((c.credit_nat - settle_db) * 100.0 - 2.60, 2)
+            existing.exit_reason = "CASH_SETTLE"
+            existing.settled_cob_pnl = cob_pnl
+            existing.settled_nat_pnl = nat_pnl
+            self._opening_dip_fade_ks.record_trade(session_date, nat_pnl)
+            self._opening_dip_fade_settled_dates.add(session_date)
+            return
+
+        if existing is not None:
+            return
+
+        resp = await asyncio.to_thread(
+            evaluate_opening_dip_fade_live,
+            snapshot,
+            open_spot,
+            self._opening_dip_fade_ks.get_state(),
+            None,
+        )
+        if resp.state == "ARMED" and resp.candidate is not None and not resp.kill_switch.active:
+            triggered = OpeningDipFadeTriggeredAlert(
+                session_date=session_date,
+                triggered_at=snap_utc.isoformat(),
+                triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
+                ticker=snapshot.ticker.upper(),
+                open_spot=resp.open_spot,
+                spot_at_trigger=resp.spot,
+                ret_open_pct=resp.ret_open_pct,
+                dip_threshold_pct=resp.dip_threshold_pct,
+                net_gex=resp.net_gex,
+                vix=resp.vix,
+                candidate=resp.candidate,
+                tp_frac=resp.tp_frac,
+            )
+            self._opening_dip_fade_fired_by_date[session_date] = triggered
+            ev = format_opening_dip_fade_alert_event(triggered)
+            persisted = await self.alerts.emit(ev)
+            triggered.alert_id = persisted.id or 0
 
     async def _evaluate_midday_diagonal_auto_alert(
         self,
@@ -3200,6 +3285,71 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/opening-dip-fade/live", response_model=OpeningDipFadeLiveResponse)
+    async def get_opening_dip_fade_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        dip_threshold_pct: float = Query(default=DEFAULT_DIP_THRESHOLD_PCT, ge=-1.0, le=-0.05),
+        width_pts: float = Query(default=DEFAULT_WIDTH_PTS, ge=5.0, le=25.0),
+        target_delta: float = Query(default=DEFAULT_TARGET_DELTA, ge=0.10, le=0.40),
+        tp_frac: Optional[float] = Query(default=None, ge=0.10, le=0.90),
+    ) -> OpeningDipFadeLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE chain for {t_upper}.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        open_spot = rt._opening_dip_fade_open_spot_by_date.get(today_cst, float(snap.spot or 0.0))
+        return await asyncio.to_thread(
+            evaluate_opening_dip_fade_live,
+            snap,
+            open_spot,
+            rt._opening_dip_fade_ks.get_state(),
+            rt._opening_dip_fade_fired_by_date.get(today_cst),
+            dip_threshold_pct,
+            width_pts,
+            target_delta,
+            tp_frac,
+        )
+
+    @app.post("/api/opening-dip-fade/kill-switch/reset", response_model=OpeningDipFadeKillSwitchState)
+    async def post_opening_dip_fade_ks_reset() -> OpeningDipFadeKillSwitchState:
+        rt: EngineRuntime = app.state.runtime
+        return rt._opening_dip_fade_ks.reset()
+
+    @app.post("/api/opening-dip-fade/backtest", response_model=OpeningDipFadeBacktestResponse)
+    async def post_opening_dip_fade_backtest(
+        req: OpeningDipFadeBacktestRequest,
+    ) -> OpeningDipFadeBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_opening_dip_fade_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/opening-dip-fade/simulate/dates")
+    async def get_opening_dip_fade_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_opening_dip_fade_dates, t_upper, rt.settings.resolved_cache_dir)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/opening-dip-fade/simulate", response_model=OpeningDipFadeSimResponse)
+    async def post_opening_dip_fade_simulate(req: OpeningDipFadeSimRequest) -> OpeningDipFadeSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(simulate_opening_dip_fade_day, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/calendar-desk/live", response_model=CalendarDeskLiveResponse)
     async def get_calendar_desk_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
@@ -3574,6 +3724,8 @@ def create_app(
         return {
             "gmail_configured": rt.settings.gmail_configured,
             "gmail_alert_scope": rt.alerts.gmail_alert_scope,
+            "three_k_alerts_mail": rt.alerts.three_k_alerts_mail,
+            "consolidated_alerts_mail": rt.alerts.consolidated_alerts_mail,
             "recipients_count": len(recipients),
             "recipient_hint": recipients[0] if recipients else "",
         }
@@ -3581,9 +3733,18 @@ def create_app(
     @app.put("/api/alerts/email-config")
     async def update_alert_email_config(payload: dict) -> dict:
         rt: EngineRuntime = app.state.runtime
-        raw_scope = str(payload.get("gmail_alert_scope") or "").strip().upper()
         try:
-            updated = await rt.alerts.set_gmail_alert_scope(raw_scope)
+            if "three_k_alerts_mail" in payload or "consolidated_alerts_mail" in payload:
+                tk_on = bool(
+                    payload.get("three_k_alerts_mail", rt.alerts.three_k_alerts_mail)
+                )
+                cons_on = bool(
+                    payload.get("consolidated_alerts_mail", rt.alerts.consolidated_alerts_mail)
+                )
+                updated = await rt.alerts.set_email_toggles(tk_on, cons_on)
+            else:
+                raw_scope = str(payload.get("gmail_alert_scope") or "").strip().upper()
+                updated = await rt.alerts.set_gmail_alert_scope(raw_scope)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         recipients = rt.settings.gmail_recipients
@@ -3591,9 +3752,208 @@ def create_app(
             "ok": True,
             "gmail_configured": rt.settings.gmail_configured,
             "gmail_alert_scope": updated,
+            "three_k_alerts_mail": rt.alerts.three_k_alerts_mail,
+            "consolidated_alerts_mail": rt.alerts.consolidated_alerts_mail,
             "recipients_count": len(recipients),
             "recipient_hint": recipients[0] if recipients else "",
         }
+
+    @app.get("/api/system/kill-switches")
+    async def get_all_kill_switches() -> dict:
+        """Aggregate live kill-switch status across all KS-protected desks in one call."""
+        rt: EngineRuntime = app.state.runtime
+
+        def _collect() -> list[dict]:
+            rows: list[dict] = []
+
+            def _add(desk_id: str, label: str, href: str, active: bool, detail: str, rank_3k: Optional[int] = None):
+                rows.append(
+                    {
+                        "desk_id": desk_id,
+                        "label": label,
+                        "href": href,
+                        "active": bool(active),
+                        "detail": detail,
+                        "rank_3k": rank_3k,
+                    }
+                )
+
+            try:
+                vk = rt._vertical_desk_ks.evaluate()
+                _add(
+                    "VERTICAL_DESK",
+                    "Vertical Spread Desk",
+                    "/vertical-desk",
+                    bool(vk.desk_tripped or vk.any_tripped),
+                    vk.desk_reason if vk.desk_tripped else ("Tranche tripped" if vk.any_tripped else "All active tranches OK"),
+                    rank_3k=1,
+                )
+            except Exception:
+                pass
+
+            try:
+                mb = rt._midday_butterfly_ks.get_state()
+                _add(
+                    "MIDDAY_BUTTERFLY",
+                    "Midday Butterfly",
+                    "/midday-butterfly",
+                    bool(getattr(mb, "active", False) or getattr(mb, "tripped", False)),
+                    getattr(mb, "reason", None) or f"Rolling {getattr(mb, 'rolling_trades', 0)}t · WR {getattr(mb, 'rolling_wr_pct', 0.0):.0f}%",
+                    rank_3k=2,
+                )
+            except Exception:
+                pass
+
+            try:
+                wb = rt._wall_break_ks.get_state()
+                _add(
+                    "WALL_BREAK",
+                    "Wall-Break Debit",
+                    "/wall-break",
+                    bool(getattr(wb, "active", False) or getattr(wb, "tripped", False)),
+                    getattr(wb, "reason", None) or f"Rolling {getattr(wb, 'rolling_trades', 0)}t · WR {getattr(wb, 'rolling_wr_pct', 0.0):.0f}%",
+                    rank_3k=3,
+                )
+            except Exception:
+                pass
+
+            try:
+                ls = rt._long_strangle_ks.evaluate()
+                _add(
+                    "LONG_STRANGLE_ME",
+                    "Long Strangles (ME)",
+                    "/long-strangles",
+                    bool(getattr(ls, "any_tripped", False)),
+                    "Tranche tripped" if getattr(ls, "any_tripped", False) else "All tranches OK",
+                    rank_3k=4,
+                )
+            except Exception:
+                pass
+
+            try:
+                gf = rt._gamma_flip_ks.get_state()
+                _add(
+                    "GAMMA_FLIP",
+                    "Gamma-Flip Cross",
+                    "/gamma-flip",
+                    bool(getattr(gf, "active", False) or getattr(gf, "tripped", False)),
+                    getattr(gf, "reason", None) or f"Rolling {getattr(gf, 'rolling_trades', 0)}t · WR {getattr(gf, 'rolling_wr_pct', 0.0):.0f}%",
+                    rank_3k=5,
+                )
+            except Exception:
+                pass
+
+            try:
+                odf = rt._opening_dip_fade_ks.get_state()
+                _add(
+                    "OPENING_DIP_FADE",
+                    "Opening Dip Fade",
+                    "/opening-dip-fade",
+                    bool(odf.active),
+                    odf.reason or f"Rolling {odf.rolling_trades}/{odf.window_size}t · ${odf.rolling_natural_pnl:+,.0f} · {odf.rolling_wr_pct:.0f}% WR",
+                )
+            except Exception:
+                pass
+
+            try:
+                nms = rt._non_me_strangle_ks.get_state("RETAIL_CAP")
+                _add(
+                    "NON_ME_STRANGLE",
+                    "Long Strangles (Non-ME)",
+                    "/non-me-strangle",
+                    bool(getattr(nms, "any_tripped", False) or getattr(nms, "active", False)),
+                    getattr(nms, "reason", None) or "Rolling 10-trade window OK",
+                )
+            except Exception:
+                pass
+
+            try:
+                l30 = rt._last30m_ks.get_state()
+                _add(
+                    "LAST_30_MINS",
+                    "Last 30 Mins",
+                    "/last-30-mins",
+                    bool(getattr(l30, "active", False) or getattr(l30, "tripped", False)),
+                    getattr(l30, "reason", None) or "Kill switch armed & OK",
+                )
+            except Exception:
+                pass
+
+            try:
+                pm = rt._post_moc_ks.get_state()
+                _add(
+                    "POST_MOC",
+                    "Last 10 Mins (Post-MOC)",
+                    "/last-10-mins",
+                    bool(getattr(pm, "active", False) or getattr(pm, "tripped", False)),
+                    getattr(pm, "reason", None) or "Rolling 10-trade window OK",
+                )
+            except Exception:
+                pass
+
+            try:
+                l5 = rt._last5m_ks.get_state()
+                _add(
+                    "LAST_5_MINS",
+                    "Last 5 Mins (d-Quote)",
+                    "/last-5-mins",
+                    bool(getattr(l5, "active", False) or getattr(l5, "tripped", False)),
+                    getattr(l5, "reason", None) or "Rolling 10-trade window OK",
+                )
+            except Exception:
+                pass
+
+            try:
+                ic = rt._iron_condor_ks.get_state()
+                _add(
+                    "IRON_CONDOR",
+                    "Iron Condor",
+                    "/iron-condor",
+                    bool(getattr(ic, "active", False) or getattr(ic, "tripped", False)),
+                    getattr(ic, "reason", None) or "Rolling 10-trade window OK",
+                )
+            except Exception:
+                pass
+
+            return rows
+
+        items = await asyncio.to_thread(_collect)
+        return {
+            "total": len(items),
+            "tripped_count": sum(1 for x in items if x["active"]),
+            "items": items,
+        }
+
+    @app.post("/api/system/kill-switches/{desk_id}/reset")
+    async def reset_system_kill_switch(desk_id: str) -> dict:
+        """Reset/rearm a specific desk's edge-decay kill switch."""
+        rt: EngineRuntime = app.state.runtime
+        did = desk_id.strip().upper()
+        if did == "VERTICAL_DESK":
+            await asyncio.to_thread(rt._vertical_desk_ks.rearm, "ALL")
+        elif did == "MIDDAY_BUTTERFLY":
+            await asyncio.to_thread(rt._midday_butterfly_ks.rearm)
+        elif did == "WALL_BREAK":
+            await asyncio.to_thread(rt._wall_break_ks.rearm)
+        elif did == "LONG_STRANGLE_ME":
+            await asyncio.to_thread(rt._long_strangle_ks.rearm, "ALL")
+        elif did == "GAMMA_FLIP":
+            await asyncio.to_thread(rt._gamma_flip_ks.rearm)
+        elif did == "OPENING_DIP_FADE":
+            rt._opening_dip_fade_ks.reset()
+        elif did == "NON_ME_STRANGLE":
+            await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
+        elif did == "LAST_30_MINS":
+            await asyncio.to_thread(rt._last30m_ks.rearm)
+        elif did == "POST_MOC":
+            await asyncio.to_thread(rt._post_moc_ks.rearm)
+        elif did == "LAST_5_MINS":
+            await asyncio.to_thread(rt._last5m_ks.rearm)
+        elif did == "IRON_CONDOR":
+            await asyncio.to_thread(rt._iron_condor_ks.rearm)
+        else:
+            raise HTTPException(status_code=404, detail=f"Unknown kill-switch desk_id '{desk_id}'")
+        return {"ok": True, "desk_id": did}
 
     @app.post("/api/alerts/test-email")
     async def send_test_alert_email() -> dict:
@@ -4401,6 +4761,20 @@ def create_app(
             except Exception:
                 vert_live = None
 
+        odf_live: Optional[OpeningDipFadeLiveResponse] = None
+        if snap is not None:
+            try:
+                odf_open = rt._opening_dip_fade_open_spot_by_date.get(today_cst, float(snap.spot or 0.0))
+                odf_live = await asyncio.to_thread(
+                    evaluate_opening_dip_fade_live,
+                    snap,
+                    odf_open,
+                    rt._opening_dip_fade_ks.get_state(),
+                    rt._opening_dip_fade_fired_by_date.get(today_cst),
+                )
+            except Exception:
+                odf_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -4441,6 +4815,8 @@ def create_app(
             calendar_desk_fired=rt._calendar_desk_fired_by_date.get(today_cst, []),
             vertical_desk_live=vert_live,
             vertical_desk_fired=rt._vertical_desk_fired_by_date.get(today_cst, []),
+            opening_dip_fade_live=odf_live,
+            opening_dip_fade_fired=rt._opening_dip_fade_fired_by_date.get(today_cst),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

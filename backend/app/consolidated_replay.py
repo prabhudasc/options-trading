@@ -45,6 +45,7 @@ from app.non_me_strangle import run_non_me_strangle_backtest
 from app.call_condor import run_call_condor_backtest
 from app.calendar_desk import run_calendar_desk_backtest
 from app.vertical_desk import run_vertical_desk_backtest
+from app.opening_dip_fade import run_opening_dip_fade_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
     ConsolidatedBacktestResponse,
@@ -73,6 +74,7 @@ from app.models import (
     CallCondorBacktestRequest,
     CalendarDeskBacktestRequest,
     VerticalDeskBacktestRequest,
+    OpeningDipFadeBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -80,6 +82,7 @@ from app.wall_break import run_wall_break_backtest
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
+    "OPENING_DIP_FADE",
     "GAMMA_FLIP",
     "LIVE_ALERTS",
     "IRON_CONDOR",
@@ -99,6 +102,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
 ]
 
 STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
+    "OPENING_DIP_FADE": ("Opening Dip Fade", "08:34–08:45 CST (Pos GEX · 10w Bull Put)"),
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
     "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST ($10k+ Cap)"),
@@ -746,6 +750,42 @@ def _run_sync_desk_backtest(
                     exit_reason=tr.exit_reason,
                     is_win=tr.win,
                     detail_note=f"{tr.tranche_label} · RV {tr.rv_intra:.1f}%",
+                )
+            )
+        return out
+
+    if strategy_id == "OPENING_DIP_FADE":
+        res = run_opening_dip_fade_backtest(
+            OpeningDipFadeBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 514)
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
+            contract = f"Sell {_fk(tr.short_strike)}P / Buy {_fk(tr.long_strike)}P ({int(tr.width_pts)}w)"
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:OPENING_DIP_FADE:{idx}",
+                    date=tr.date,
+                    strategy_id="OPENING_DIP_FADE",
+                    strategy_label="Opening Dip Fade",
+                    direction="BULLISH",
+                    order_side="CREDIT",
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=_fmt_mins_cst(ext_m),
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=max(ent_m, ext_m),
+                    spot_entry=round(tr.entry_spot, 2),
+                    spot_exit=round(tr.eod_spot, 2),
+                    entry_price=round(tr.credit_cob_usd / 100.0, 2),
+                    exit_value=round((tr.credit_cob_usd - tr.cob_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_nat_usd), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.natural_pnl > 0.0,
+                    detail_note=f"Dip {tr.ret_open_pct:+.2f}% · VIX {tr.vix:.1f} · 15:00 Cash Settle",
                 )
             )
         return out
@@ -1505,6 +1545,7 @@ async def _load_recorded_live_sqlite_alerts(
         "CALL_CONDOR_PIN": "CALL_CONDOR_PIN",
         "CALENDAR_DESK": "CALENDAR_DESK",
         "VERTICAL_DESK": "VERTICAL_DESK",
+        "OPENING_DIP_FADE": "OPENING_DIP_FADE",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

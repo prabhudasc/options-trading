@@ -177,6 +177,12 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-emerald-400",
     Icon: Layers,
   },
+  OPENING_DIP_FADE: {
+    shortLabel: "Opening Dip",
+    badgeCls: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
+    accentBorder: "border-l-emerald-300",
+    Icon: Zap,
+  },
   WALL_BREAK: {
     shortLabel: "Wall-Break",
     badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",

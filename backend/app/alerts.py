@@ -40,6 +40,7 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "CROWDED_FLOW",
         "LAST_5_MINS",
         "LONG_STRANGLE_ME",
+        "OPENING_DIP_FADE",
     }
 )
 
@@ -64,7 +65,7 @@ THREE_K_SUBJECT_TAGS: dict[str, str] = {
 }
 
 VALID_GMAIL_ALERT_SCOPES: frozenset[str] = frozenset(
-    {"THREE_K_CHALLENGE", "ALL", "OFF", "LAST_30_MINS", "ENTRIES_ONLY"}
+    {"THREE_K_CHALLENGE", "CONSOLIDATED_NON_3K", "ALL", "OFF", "LAST_30_MINS", "ENTRIES_ONLY"}
 )
 GMAIL_SCOPE_SETTING_KEY = "gmail_alert_scope"
 _SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")
@@ -93,6 +94,29 @@ class AlertDispatcher:
     @property
     def gmail_alert_scope(self) -> str:
         return self._gmail_alert_scope
+
+    @property
+    def three_k_alerts_mail(self) -> bool:
+        return self._gmail_alert_scope in {"THREE_K_CHALLENGE", "ALL", "ENTRIES_ONLY"}
+
+    @property
+    def consolidated_alerts_mail(self) -> bool:
+        return self._gmail_alert_scope in {"ALL", "CONSOLIDATED_NON_3K", "LAST_30_MINS", "ENTRIES_ONLY"}
+
+    async def set_email_toggles(
+        self,
+        three_k_alerts_mail: bool,
+        consolidated_alerts_mail: bool,
+    ) -> str:
+        if three_k_alerts_mail and consolidated_alerts_mail:
+            target = "ALL"
+        elif three_k_alerts_mail and not consolidated_alerts_mail:
+            target = "THREE_K_CHALLENGE"
+        elif not three_k_alerts_mail and consolidated_alerts_mail:
+            target = "CONSOLIDATED_NON_3K"
+        else:
+            target = "OFF"
+        return await self.set_gmail_alert_scope(target)
 
     async def set_gmail_alert_scope(self, scope: str) -> str:
         normalized = scope.strip().upper()
@@ -252,6 +276,8 @@ class AlertDispatcher:
             return False
         if scope == "THREE_K_CHALLENGE":
             return self._is_three_k_challenge_event(event)
+        if scope == "CONSOLIDATED_NON_3K":
+            return not self._is_three_k_challenge_event(event)
         if scope == "LAST_30_MINS":
             return str(event.details.get("source_tag", "")).upper() == "LAST_30_MINS"
         if scope == "ENTRIES_ONLY":
