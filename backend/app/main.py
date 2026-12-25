@@ -2151,6 +2151,7 @@ class EngineRuntime:
             require_inside_0dte_walls=True,
             skip_steep_wing_smile=True,
             skip_low_vix_hod_creep=True,
+            skip_overbought_low_vix=True,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -2169,6 +2170,7 @@ class EngineRuntime:
             or live_res.is_steep_wing_smile
             or live_res.is_extended_hod_rally
             or live_res.is_low_vix_hod_creep
+            or live_res.is_overbought_low_vix
             or abs(rec.wing_width - BUTTERFLY_STRICT_WING_WIDTH) > 1e-6
         ):
             return
@@ -2430,6 +2432,7 @@ class EngineRuntime:
             require_active_open=cfg.require_active_open,
             require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
             require_range_extreme=cfg.require_range_extreme,
+            require_below_50dma=cfg.require_below_50dma,
             auto_alert_enabled=cfg.auto_alert_enabled,
             kill_switch_state=self._gamma_flip_ks.get_state(),
         )
@@ -2869,6 +2872,7 @@ def create_app(
             require_inside_0dte_walls=True,
             skip_steep_wing_smile=True,
             skip_low_vix_hod_creep=True,
+            skip_overbought_low_vix=True,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -2937,6 +2941,7 @@ def create_app(
                 "require_inside_0dte_walls": True,
                 "skip_steep_wing_smile": True,
                 "skip_low_vix_hod_creep": True,
+                "skip_overbought_low_vix": True,
             }
         )
         try:
@@ -3438,6 +3443,7 @@ def create_app(
         require_active_open: Optional[bool] = Query(default=None),
         require_pos_gex_iv_guard: Optional[bool] = Query(default=None),
         require_range_extreme: Optional[bool] = Query(default=None),
+        require_below_50dma: Optional[bool] = Query(default=None),
     ) -> GammaFlipLiveResponse:
         rt: EngineRuntime = app.state.runtime
         cfg = rt._gamma_flip_config
@@ -3476,6 +3482,9 @@ def create_app(
             ),
             require_range_extreme=(
                 cfg.require_range_extreme if require_range_extreme is None else require_range_extreme
+            ),
+            require_below_50dma=(
+                cfg.require_below_50dma if require_below_50dma is None else require_below_50dma
             ),
             auto_alert_enabled=cfg.auto_alert_enabled,
             kill_switch_state=ks_state,
@@ -4199,6 +4208,7 @@ def create_app(
                     require_inside_0dte_walls=True,
                     skip_steep_wing_smile=True,
                     skip_low_vix_hod_creep=True,
+                    skip_overbought_low_vix=True,
                     morning_range_pct=bfly_morn_rng_pct,
                     pos_in_morning_range=bfly_pos_in_rng,
                     include_alt_width=False,
@@ -4236,6 +4246,7 @@ def create_app(
                     require_active_open=cfg.require_active_open,
                     require_pos_gex_iv_guard=cfg.require_pos_gex_iv_guard,
                     require_range_extreme=cfg.require_range_extreme,
+                    require_below_50dma=cfg.require_below_50dma,
                     auto_alert_enabled=cfg.auto_alert_enabled,
                     kill_switch_state=rt._gamma_flip_ks.get_state(),
                 ),

@@ -27,6 +27,7 @@ export interface GammaFlipUiConfig {
   requireActiveOpen: boolean;
   requirePosGexIvGuard: boolean;
   requireRangeExtreme: boolean;
+  requireBelow50Dma: boolean;
   autoAlertEnabled: boolean;
   fillDelayMinutes: number;
 }
@@ -48,6 +49,7 @@ export const DEFAULT_GAMMA_FLIP_CONFIG: GammaFlipUiConfig = {
   requireActiveOpen: true,
   requirePosGexIvGuard: true,
   requireRangeExtreme: true,
+  requireBelow50Dma: true,
   autoAlertEnabled: true,
   fillDelayMinutes: 0,
 };
@@ -116,6 +118,7 @@ function toApiConfig(cfg: GammaFlipUiConfig): ApiGammaFlipConfig {
     require_active_open: cfg.requireActiveOpen,
     require_pos_gex_iv_guard: cfg.requirePosGexIvGuard,
     require_range_extreme: cfg.requireRangeExtreme,
+    require_below_50dma: cfg.requireBelow50Dma,
     auto_alert_enabled: cfg.autoAlertEnabled,
   };
 }
@@ -145,6 +148,8 @@ function fromApiConfig(api: ApiGammaFlipConfig, prevFillDelay = 0): GammaFlipUiC
       typeof api.require_pos_gex_iv_guard === "boolean" ? api.require_pos_gex_iv_guard : true,
     requireRangeExtreme:
       typeof api.require_range_extreme === "boolean" ? api.require_range_extreme : true,
+    requireBelow50Dma:
+      typeof api.require_below_50dma === "boolean" ? api.require_below_50dma : true,
     autoAlertEnabled:
       typeof api.auto_alert_enabled === "boolean" ? api.auto_alert_enabled : true,
     fillDelayMinutes: prevFillDelay,
@@ -222,6 +227,10 @@ function readStoredConfig(): GammaFlipUiConfig {
         typeof parsed.requireRangeExtreme === "boolean"
           ? parsed.requireRangeExtreme
           : DEFAULT_GAMMA_FLIP_CONFIG.requireRangeExtreme,
+      requireBelow50Dma:
+        typeof parsed.requireBelow50Dma === "boolean"
+          ? parsed.requireBelow50Dma
+          : DEFAULT_GAMMA_FLIP_CONFIG.requireBelow50Dma,
       autoAlertEnabled:
         typeof parsed.autoAlertEnabled === "boolean"
           ? parsed.autoAlertEnabled
@@ -518,6 +527,17 @@ export function GammaFlipControlsBar({
         <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
           Sniper Pack v3 Guards
         </span>
+        <button
+          type="button"
+          onClick={() => onChange({ requireBelow50Dma: !config.requireBelow50Dma })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.requireBelow50Dma
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Prior Close ≤ 50-DMA
+        </button>
         <button
           type="button"
           onClick={() => onChange({ requireRangeExtreme: !config.requireRangeExtreme })}

@@ -918,6 +918,8 @@ class MiddayButterflyLiveResponse(BaseModel):
     pos_in_morning_range: Optional[float] = None
     is_extended_hod_rally: bool = False
     is_low_vix_hod_creep: bool = False
+    ext_above_50dma_pct: Optional[float] = None
+    is_overbought_low_vix: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -941,6 +943,7 @@ class MiddayButterflyBacktestRequest(BaseModel):
     require_inside_0dte_walls: bool = True
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
+    skip_overbought_low_vix: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
     enforce_kill_switch: bool = True
 
@@ -1014,6 +1017,7 @@ class MiddayButterflyBacktestResponse(BaseModel):
     require_inside_0dte_walls: bool = True
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
+    skip_overbought_low_vix: bool = True
     enforce_kill_switch: bool = True
     kill_switch: Optional[MiddayButterflyKillSwitchState] = None
     summary: MiddayButterflyBacktestSummary
@@ -1038,6 +1042,7 @@ class MiddayButterflySimRequest(BaseModel):
     require_inside_0dte_walls: bool = True
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
+    skip_overbought_low_vix: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
     enforce_kill_switch: bool = True
 
@@ -1091,6 +1096,8 @@ class MiddayButterflySimFrame(BaseModel):
     pos_in_morning_range: Optional[float] = None
     is_extended_hod_rally: bool = False
     is_low_vix_hod_creep: bool = False
+    ext_above_50dma_pct: Optional[float] = None
+    is_overbought_low_vix: bool = False
     gates: list[Last30mGateItem] = Field(default_factory=list)
     recommendation: Optional[MiddayButterflyCandidate] = None
     alt_width_recommendation: Optional[MiddayButterflyCandidate] = None
@@ -1114,6 +1121,7 @@ class MiddayButterflySimResponse(BaseModel):
     require_inside_0dte_walls: bool = True
     skip_steep_wing_smile: bool = True
     skip_low_vix_hod_creep: bool = True
+    skip_overbought_low_vix: bool = True
     total_frames: int
     entry_frame_index: Optional[int] = None
     triggered: bool = False
@@ -1590,6 +1598,7 @@ class GammaFlipConfig(BaseModel):
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
+    require_below_50dma: bool = True
     auto_alert_enabled: bool = True
 
 
@@ -1714,6 +1723,8 @@ class GammaFlipLiveResponse(BaseModel):
     atm_iv_to_vix: float = 0.0
     is_fomc_day: bool = False
     pos_gex_iv_stood_down: bool = False
+    sma50: float = 0.0
+    below_50dma: bool = True
     prior_crosses_before_window: int = 0
     dist_to_gflip_pts: float = 0.0
     pre_armed: bool = False
@@ -1749,6 +1760,7 @@ class GammaFlipBacktestRequest(BaseModel):
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
+    require_below_50dma: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
     enforce_kill_switch: bool = True
@@ -1863,6 +1875,7 @@ class GammaFlipBacktestResponse(BaseModel):
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
+    require_below_50dma: bool = True
     fill_delay_minutes: int
     enforce_kill_switch: bool = True
     kill_switch: Optional[GammaFlipKillSwitchState] = None
@@ -1894,6 +1907,7 @@ class GammaFlipSimRequest(BaseModel):
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
+    require_below_50dma: bool = True
     fill_delay_minutes: int = Field(default=0, ge=0, le=3)
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
     enforce_kill_switch: bool = True
@@ -1978,6 +1992,7 @@ class GammaFlipSimResponse(BaseModel):
     require_active_open: bool = True
     require_pos_gex_iv_guard: bool = True
     require_range_extreme: bool = True
+    require_below_50dma: bool = True
     fill_delay_minutes: int
     total_frames: int
     entry_frame_index: Optional[int] = None

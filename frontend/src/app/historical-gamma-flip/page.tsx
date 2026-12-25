@@ -114,6 +114,7 @@ export default function HistoricalGammaFlipPage() {
             require_active_open: config.requireActiveOpen,
             require_pos_gex_iv_guard: config.requirePosGexIvGuard,
             require_range_extreme: config.requireRangeExtreme,
+            require_below_50dma: config.requireBelow50Dma,
             fill_delay_minutes: config.fillDelayMinutes,
             enforce_kill_switch: enforceKillSwitch,
           }),

@@ -14,6 +14,7 @@ export interface MiddayButterflyConfig {
   requireInside0dteWalls: boolean;
   skipSteepWingSmile: boolean;
   skipLowVixHodCreep: boolean;
+  skipOverboughtLowVix: boolean;
 }
 
 export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
@@ -28,6 +29,7 @@ export const DEFAULT_MIDDAY_BUTTERFLY_CONFIG: MiddayButterflyConfig = {
   requireInside0dteWalls: true,
   skipSteepWingSmile: true,
   skipLowVixHodCreep: true,
+  skipOverboughtLowVix: true,
 };
 
 export const MIDDAY_BUTTERFLY_STORAGE_KEY = "zero_dte_midday_butterfly_config_v3";
@@ -92,6 +94,10 @@ function readStoredConfig(): MiddayButterflyConfig {
         typeof parsed.skipLowVixHodCreep === "boolean"
           ? parsed.skipLowVixHodCreep
           : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipLowVixHodCreep,
+      skipOverboughtLowVix:
+        typeof parsed.skipOverboughtLowVix === "boolean"
+          ? parsed.skipOverboughtLowVix
+          : DEFAULT_MIDDAY_BUTTERFLY_CONFIG.skipOverboughtLowVix,
     };
   } catch {
     return DEFAULT_MIDDAY_BUTTERFLY_CONFIG;
@@ -279,6 +285,17 @@ export function MiddayButterflyControlsBar({ config, onChange }: MiddayButterfly
           }`}
         >
           Skip Low-VIX HOD (&lt;14 &amp; &gt;75%)
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ skipOverboughtLowVix: !config.skipOverboughtLowVix })}
+          className={`rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+            config.skipOverboughtLowVix
+              ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+              : "border-slate-700 bg-[#070b11] text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          Skip Overbought Low-Vol (&gt;+3% 50-DMA &amp; VIX &lt;15)
         </button>
       </div>
     </section>

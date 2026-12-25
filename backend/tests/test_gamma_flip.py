@@ -542,7 +542,8 @@ async def test_config_persistence_and_live_scalp_entry_plus_exit_alerts(tmp_path
     cfg_path = tmp_path / "gamma_flip_config.json"
     default_cfg = load_gamma_flip_config(cfg_path)
     assert default_cfg.window_end_cst == "11:00"
-    assert default_cfg.max_entry_ask is None
+    assert default_cfg.max_entry_ask == 15.0
+    assert default_cfg.require_below_50dma is True
 
     saved = save_gamma_flip_config(
         cfg_path,

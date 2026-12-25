@@ -71,6 +71,108 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 _GF_CACHE_LOCK = threading.Lock()
 _GF_DAY_CACHE: dict[tuple[str, str, str], Optional[dict[str, Any]]] = {}
+_SMA50_LOCK = threading.Lock()
+_SMA50_CACHE: dict[tuple[str, str, int, str], dict[str, tuple[float, float, bool, bool]]] = {}
+_SMA50_RAW_SERIES_CACHE: dict[tuple[str, str, int, str], tuple[list[str], list[float]]] = {}
+
+GAMMA_FLIP_SMA_WINDOW = 50
+GAMMA_FLIP_SMA_MIN_WARMUP = 10
+
+
+def _load_daily_close_series(cache_dir: Path, ticker: str = "SPX") -> tuple[list[str], list[float]]:
+    """Load sorted (dates, daily_closes) for ticker from cached 1m bars.parquet sessions."""
+    if not cache_dir or not cache_dir.exists():
+        return [], []
+    t_up = ticker.strip().upper() or "SPX"
+    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
+    if not folders:
+        return [], []
+    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
+    with _SMA50_LOCK:
+        cached = _SMA50_RAW_SERIES_CACHE.get(sig)
+        if cached is not None:
+            return cached
+
+    daily_close: dict[str, float] = {}
+    for folder in folders:
+        parts = folder.name.split("_")
+        if len(parts) != 3 or len(parts[1]) != 10:
+            continue
+        bp = folder / "bars.parquet"
+        if not bp.exists():
+            continue
+        try:
+            bdf = pl.read_parquet(bp, columns=["bar_epoch", "close"]).sort("bar_epoch")
+            if len(bdf) > 0:
+                daily_close[parts[1]] = float(bdf["close"][-1])
+        except Exception:
+            continue
+
+    s_dates = sorted(daily_close.keys())
+    closes = [daily_close[d] for d in s_dates]
+    with _SMA50_LOCK:
+        _SMA50_RAW_SERIES_CACHE[sig] = (s_dates, closes)
+    return s_dates, closes
+
+
+def _compute_sma50_map(cache_dir: Path, ticker: str = "SPX") -> dict[str, tuple[float, float, bool, bool]]:
+    """Strictly causal map: date -> (prev_day_close, sma50, prev_close <= sma50, has_history)."""
+    if not cache_dir or not cache_dir.exists():
+        return {}
+    t_up = ticker.strip().upper() or "SPX"
+    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
+    if not folders:
+        return {}
+    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
+    with _SMA50_LOCK:
+        cached = _SMA50_CACHE.get(sig)
+        if cached is not None:
+            return cached
+
+    s_dates, closes = _load_daily_close_series(cache_dir, t_up)
+    out: dict[str, tuple[float, float, bool, bool]] = {}
+    for i, ds in enumerate(s_dates):
+        if i >= GAMMA_FLIP_SMA_WINDOW:
+            prev_c = closes[i - 1]
+            sma50 = float(np.mean(closes[i - GAMMA_FLIP_SMA_WINDOW : i]))
+            out[ds] = (round(prev_c, 2), round(sma50, 2), prev_c <= sma50, True)
+        elif i >= GAMMA_FLIP_SMA_MIN_WARMUP:
+            prev_c = closes[i - 1]
+            sma50 = float(np.mean(closes[:i]))
+            out[ds] = (round(prev_c, 2), round(sma50, 2), prev_c <= sma50, True)
+        else:
+            prev_c = closes[i - 1] if i >= 1 else 0.0
+            out[ds] = (round(prev_c, 2), 0.0, True, False)
+
+    with _SMA50_LOCK:
+        _SMA50_CACHE[sig] = out
+    return out
+
+
+def get_live_sma50_regime(
+    ticker: str,
+    session_date: str,
+    cache_dir: Optional[Path],
+) -> tuple[float, float, bool, bool]:
+    """Strictly causal (prev_day_close, sma50, is_below_50dma, has_history) for live/sim session_date."""
+    if cache_dir is None or not cache_dir.exists():
+        return (0.0, 0.0, True, False)
+    t_up = ticker.strip().upper() or "SPX"
+    smap = _compute_sma50_map(cache_dir, t_up)
+    if session_date in smap:
+        return smap[session_date]
+    s_dates, closes = _load_daily_close_series(cache_dir, t_up)
+    prior_closes = [c for d, c in zip(s_dates, closes) if d < session_date]
+    n_prior = len(prior_closes)
+    if n_prior >= GAMMA_FLIP_SMA_WINDOW:
+        prev_c = prior_closes[-1]
+        sma50 = float(np.mean(prior_closes[-GAMMA_FLIP_SMA_WINDOW:]))
+        return (round(prev_c, 2), round(sma50, 2), prev_c <= sma50, True)
+    if n_prior >= GAMMA_FLIP_SMA_MIN_WARMUP:
+        prev_c = prior_closes[-1]
+        sma50 = float(np.mean(prior_closes))
+        return (round(prev_c, 2), round(sma50, 2), prev_c <= sma50, True)
+    return (0.0, 0.0, True, False)
 
 DELTA_TIER_SPECS: dict[GammaFlipDeltaTier, dict[str, Any]] = {
     "45D_OTM": {"dmin": 0.38, "dmax": 0.50, "dtgt": 0.45, "otm_only": True, "label": "45Δ Near-ATM OTM"},
@@ -791,6 +893,11 @@ def _evaluate_gamma_flip_gates(
     require_active_open: bool = True,
     require_pos_gex_iv_guard: bool = True,
     require_range_extreme: bool = True,
+    require_below_50dma: bool = True,
+    prev_day_close: float = 0.0,
+    sma50: float = 0.0,
+    below_50dma: bool = True,
+    has_sma50_history: bool = False,
     session_high: Optional[float] = None,
     session_low: Optional[float] = None,
     active_open_stood_down: bool = False,
@@ -891,6 +998,45 @@ def _evaluate_gamma_flip_gates(
             status="FAIL",
             value="FOMC BLACKOUT",
             detail="Scheduled FOMC announcement day — morning Gamma-Flip crosses stall in pre-Fed vol pin.",
+        )
+
+    # Gate 1c (Causal 50-DMA Regime): Pullback / Bear Regime (Prior Close <= 50-DMA)
+    below_50dma_ok = (not require_below_50dma) or (not has_sma50_history) or below_50dma
+    if not require_below_50dma:
+        g_sma50 = Last30mGateItem(
+            key="below_50dma",
+            label="Pullback / Bear Regime (Prior Close ≤ 50-DMA)",
+            status="INFO",
+            value=(
+                f"{prev_day_close:.1f} vs {sma50:.1f} (Gate Off)"
+                if has_sma50_history and sma50 > 0.0
+                else "Gate Off"
+            ),
+            detail="Causal 50-DMA regime filter bypassed in settings.",
+        )
+    elif not has_sma50_history or sma50 <= 0.0:
+        g_sma50 = Last30mGateItem(
+            key="below_50dma",
+            label="Pullback / Bear Regime (Prior Close ≤ 50-DMA)",
+            status="INFO",
+            value="Warmup (<10d cache)",
+            detail="Insufficient cached daily history to compute 50-DMA — defaulting to pass.",
+        )
+    elif below_50dma:
+        g_sma50 = Last30mGateItem(
+            key="below_50dma",
+            label="Pullback / Bear Regime (Prior Close ≤ 50-DMA)",
+            status="PASS",
+            value=f"{prev_day_close:.1f} ≤ {sma50:.1f} ({prev_day_close - sma50:+.1f}p)",
+            detail="Prior close below 50-DMA — pullback/bear regime where Gamma-Flip cascades print 88.9% WR (PF 10.31).",
+        )
+    else:
+        g_sma50 = Last30mGateItem(
+            key="below_50dma",
+            label="Pullback / Bear Regime (Prior Close ≤ 50-DMA)",
+            status="FAIL",
+            value=f"Bull Uptrend: {prev_day_close:.1f} > {sma50:.1f} ({prev_day_close - sma50:+.1f}p)",
+            detail="Prior close above 50-DMA bull trend — dip-buying absorbs Gamma-Flip crosses (51.9% WR, -$8 +1m median). Standing down.",
         )
 
     # Gate 2 (Sniper Pack): Fresh Flip (0 prior opening-chop crosses before window_start_cst)
@@ -1335,6 +1481,7 @@ def _evaluate_gamma_flip_gates(
     gates = [
         g_win,
         g_fomc,
+        g_sma50,
         g_fresh,
         g_open_rng,
         g_vix,
@@ -1348,6 +1495,7 @@ def _evaluate_gamma_flip_gates(
     ]
     regime_ready = (
         fomc_ok
+        and below_50dma_ok
         and vix_ok
         and fresh_ok
         and active_open_ok
@@ -2102,6 +2250,7 @@ def evaluate_gamma_flip_live(
     require_active_open: bool = True,
     require_pos_gex_iv_guard: bool = True,
     require_range_extreme: bool = True,
+    require_below_50dma: bool = True,
     fee_per_leg: float = 1.30,
     auto_alert_enabled: bool = True,
     kill_switch_state: Optional[GammaFlipKillSwitchState] = None,
@@ -2282,6 +2431,10 @@ def evaluate_gamma_flip_live(
             auto_alert_enabled=auto_alert_enabled,
         )
 
+    prev_day_c, sma50_val, below_50_val, has_50_hist = get_live_sma50_regime(
+        t_upper, session_date, cache_dir
+    )
+
     (
         gates,
         cross_dir,
@@ -2341,6 +2494,11 @@ def evaluate_gamma_flip_live(
         require_active_open=require_active_open,
         require_pos_gex_iv_guard=require_pos_gex_iv_guard,
         require_range_extreme=require_range_extreme,
+        require_below_50dma=require_below_50dma,
+        prev_day_close=prev_day_c,
+        sma50=sma50_val,
+        below_50dma=below_50_val,
+        has_sma50_history=has_50_hist,
         session_high=session_high,
         session_low=session_low,
         active_open_stood_down=active_open_stood_down,
@@ -2364,6 +2522,7 @@ def evaluate_gamma_flip_live(
         )
         base_ok = (
             (not skip_fomc or not is_fomc_day)
+            and (not require_below_50dma or not has_50_hist or below_50_val)
             and (not require_fresh_flip or prior_crosses_before_window == 0)
             and (not require_vix_gate or vix_val >= min_vix)
             and (not require_strong_close or close_str >= SNIPER_MIN_CLOSE_STRENGTH)
@@ -2433,6 +2592,10 @@ def evaluate_gamma_flip_live(
         readiness = "STAND_DOWN"
         headline = "STAND DOWN — FOMC Rate Decision Blackout"
         subheadline = "Scheduled FOMC announcement day — Sniper Pack v2 stands down to avoid pre-Fed vol pin chop."
+    elif require_below_50dma and has_50_hist and not below_50_val:
+        readiness = "STAND_DOWN"
+        headline = f"STAND DOWN — Bull Uptrend (Prior Close {prev_day_c:.1f} > 50-DMA {sma50_val:.1f})"
+        subheadline = "Gamma-Flip Cross arms only in pullback/bear regimes (prior close ≤ 50-DMA: 88.9% WR, PF 10.31)."
     elif require_vix_gate and vix_val < min_vix:
         readiness = "STAND_DOWN"
         headline = f"STAND DOWN — VIX {vix_val:.2f} Below Active-Vol Floor ({min_vix:.0f})"
@@ -2505,6 +2668,8 @@ def evaluate_gamma_flip_live(
         atm_iv_to_vix=atm_iv_vix,
         is_fomc_day=is_fomc_day,
         pos_gex_iv_stood_down=pos_gex_iv_stood_down,
+        sma50=round(sma50_val, 2),
+        below_50dma=below_50_val,
         prior_crosses_before_window=prior_crosses_before_window,
         dist_to_gflip_pts=dist_gf,
         pre_armed=pre_armed,
@@ -2729,6 +2894,7 @@ def run_gamma_flip_backtest(
         parsed_days = list(ex.map(lambda d: _load_cached_day_gamma_flip(t_upper, d, cache_dir), target_dates))
 
     valid_days = [d for d in parsed_days if d is not None]
+    sma50_map = _compute_sma50_map(cache_dir, t_upper) if req.require_below_50dma else {}
     trades: list[GammaFlipTradeRecord] = []
     cum_nat = 0.0
     cum_lim = 0.0
@@ -2752,6 +2918,13 @@ def run_gamma_flip_backtest(
         if req.skip_fomc and is_fomc_month_end_date(day["date"]):
             daily_pnls.append(0.0)
             continue
+
+        # Causal 50-DMA Gate: Prior Close <= 50-DMA (Pullback / Bear Regime Only)
+        if req.require_below_50dma:
+            s50 = sma50_map.get(day["date"])
+            if s50 is not None and s50[3] and not s50[2]:
+                daily_pnls.append(0.0)
+                continue
 
         # Sniper Pack Gate: Fresh Flip (0 prior opening-chop crosses strictly before start_mins)
         prior_before_win = sum(1 for c in candidates if int(c["mins"]) < start_mins)
@@ -3095,6 +3268,7 @@ def run_gamma_flip_backtest(
         require_active_open=req.require_active_open,
         require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
         require_range_extreme=req.require_range_extreme,
+        require_below_50dma=req.require_below_50dma,
         fill_delay_minutes=req.fill_delay_minutes,
         enforce_kill_switch=req.enforce_kill_switch,
         kill_switch=final_ks,
@@ -3202,6 +3376,9 @@ def simulate_gamma_flip_day(
     prior_crosses_before_window = count_prior_crosses_before_window(enriched, win_start_mins)
     full_opening_range_pts = compute_opening_range_width(enriched, win_start_mins)
     is_fomc_day = is_fomc_month_end_date(target_date)
+    prev_day_c_sim, sma50_sim, below_50_sim, has_50_hist_sim = get_live_sma50_regime(
+        t_upper, target_date, cache_dir
+    )
 
     # Strictly causal pre-session rolling 10-trade kill switch state (dates strictly < target_date)
     prior_dates = sorted(d for d in available if d < target_date)
@@ -3228,6 +3405,7 @@ def simulate_gamma_flip_day(
                     require_active_open=req.require_active_open,
                     require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
                     require_range_extreme=req.require_range_extreme,
+                    require_below_50dma=req.require_below_50dma,
                     fill_delay_minutes=req.fill_delay_minutes,
                     fee_per_leg=req.fee_per_leg,
                     enforce_kill_switch=False,
@@ -3402,6 +3580,11 @@ def simulate_gamma_flip_day(
             require_active_open=req.require_active_open,
             require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
             require_range_extreme=req.require_range_extreme,
+            require_below_50dma=req.require_below_50dma,
+            prev_day_close=prev_day_c_sim,
+            sma50=sma50_sim,
+            below_50dma=below_50_sim,
+            has_sma50_history=has_50_hist_sim,
             session_high=sim_day_hi,
             session_low=sim_day_lo,
             active_open_stood_down=active_open_stood_down,
@@ -3416,6 +3599,7 @@ def simulate_gamma_flip_day(
         # Schedule causal fill when cross triggers inside window & all Sniper Pack v2 guards pass
         in_window = win_start_mins <= cur_mins <= win_end_mins
         fomc_ok = (not req.skip_fomc) or (not is_fomc_day)
+        sma50_ok = (not req.require_below_50dma) or (not has_50_hist_sim) or below_50_sim
         vix_ok = (not req.require_vix_gate) or (float(b["vix"]) >= req.min_vix)
         fresh_ok = (not req.require_fresh_flip) or (prior_crosses_before_window == 0)
         close_ok = (not req.require_strong_close) or (close_str_now >= SNIPER_MIN_CLOSE_STRENGTH)
@@ -3439,6 +3623,7 @@ def simulate_gamma_flip_day(
             and not range_ext_stood_down
             and in_window
             and fomc_ok
+            and sma50_ok
             and vix_ok
             and fresh_ok
             and close_ok
@@ -3584,6 +3769,10 @@ def simulate_gamma_flip_day(
             readiness = "POST_WINDOW"
             headline = f"POST-WINDOW — No Cross Triggered ({req.window_start_cst}–{req.window_end_cst} CST)"
             subheadline = "Window cutoff passed without all protective gates aligning."
+        elif req.require_below_50dma and has_50_hist_sim and not below_50_sim:
+            readiness = "STAND_DOWN"
+            headline = f"STAND DOWN — Bull Uptrend (Prior Close {prev_day_c_sim:.1f} > 50-DMA {sma50_sim:.1f})"
+            subheadline = "Gamma-Flip Cross requires pullback/bear regime (prior close ≤ 50-DMA); standing down."
         elif req.require_vix_gate and float(b["vix"]) < req.min_vix:
             readiness = "STAND_DOWN"
             headline = f"STAND DOWN — VIX {b['vix']:.2f} < {req.min_vix:.0f}"
@@ -3657,6 +3846,7 @@ def simulate_gamma_flip_day(
         require_active_open=req.require_active_open,
         require_pos_gex_iv_guard=req.require_pos_gex_iv_guard,
         require_range_extreme=req.require_range_extreme,
+        require_below_50dma=req.require_below_50dma,
         fill_delay_minutes=req.fill_delay_minutes,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,

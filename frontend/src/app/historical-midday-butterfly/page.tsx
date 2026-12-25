@@ -83,6 +83,7 @@ export default function HistoricalMiddayButterflyPage() {
             require_inside_0dte_walls: activeConfig.requireInside0dteWalls,
             skip_steep_wing_smile: activeConfig.skipSteepWingSmile,
             skip_low_vix_hod_creep: activeConfig.skipLowVixHodCreep,
+            skip_overbought_low_vix: activeConfig.skipOverboughtLowVix,
             enforce_kill_switch: enforceKillSwitch,
           }),
         });
@@ -213,7 +214,7 @@ export default function HistoricalMiddayButterflyPage() {
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
                 <span className="text-slate-400">Gates:</span>{" "}
                 <strong className="text-emerald-300">
-                  POS_GEX (≥ +$1.0B) + Contango + Pack M3 (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD)
+                  POS_GEX (≥ +$1.0B) + Contango + Pack M3+ (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD • No Ext50&gt;+3%/VIX&lt;15)
                 </strong>
               </span>
               <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">

@@ -190,6 +190,7 @@ export default function SimulatedGammaFlipPage() {
             require_active_open: config.requireActiveOpen,
             require_pos_gex_iv_guard: config.requirePosGexIvGuard,
             require_range_extreme: config.requireRangeExtreme,
+            require_below_50dma: config.requireBelow50Dma,
             fill_delay_minutes: config.fillDelayMinutes,
             enforce_kill_switch: enforceKillSwitch,
           }),
@@ -513,6 +514,17 @@ export default function SimulatedGammaFlipPage() {
           <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 mr-1">
             Sniper Pack v2 Guards
           </span>
+          <button
+            type="button"
+            onClick={() => updateConfig({ requireBelow50Dma: !config.requireBelow50Dma })}
+            className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition-colors ${
+              config.requireBelow50Dma
+                ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-300"
+                : "border-slate-700 bg-[#070b11] text-slate-400"
+            }`}
+          >
+            Prior Close ≤ 50-DMA
+          </button>
           <button
             type="button"
             onClick={() => updateConfig({ skipFomc: !config.skipFomc })}

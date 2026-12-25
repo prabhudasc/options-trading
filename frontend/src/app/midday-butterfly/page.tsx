@@ -285,7 +285,7 @@ export default function LiveMiddayButterflyPage() {
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">
             <span className="text-slate-400">Gates:</span>{" "}
             <strong className="text-emerald-300">
-              POS_GEX + Contango + Pack M3 (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD)
+              POS_GEX + Contango + Pack M3+ (No Wed/Thu/ME • 0DTE Walls • Smile ≤ +2.0v • No Ext/Low-VIX HOD • No Ext50&gt;+3%/VIX&lt;15)
             </strong>
           </span>
           <span className="rounded border border-slate-700/80 bg-[#070b11] px-2.5 py-1 text-slate-200">

@@ -6,10 +6,16 @@ import polars as pl
 from app.consolidated_alerts import build_consolidated_live_alerts
 from app.midday_butterfly import (
     MiddayButterflyKillSwitchManager,
+    evaluate_midday_butterfly_gates,
     evaluate_midday_butterfly_live,
+    get_live_mb_ext50_pct,
     run_midday_butterfly_backtest,
 )
-from app.models import MiddayButterflyBacktestRequest, RawMarketSnapshot
+from app.models import (
+    MiddayButterflyBacktestRequest,
+    MiddayButterflySimRequest,
+    RawMarketSnapshot,
+)
 
 
 def test_midday_butterfly_kill_switch_thresholds_and_rearm(tmp_path: Path) -> None:
@@ -109,6 +115,93 @@ def test_midday_butterfly_backtest_returns_kill_switch_state() -> None:
         ),
         cache_dir,
     )
+    assert res.skip_overbought_low_vix is True
     assert res.kill_switch is not None
     assert res.kill_switch.status == "ARMED"
     assert res.kill_switch.trades_in_window == 10
+    assert res.summary.total_trades == 96
+
+
+def test_midday_butterfly_overbought_low_vix_guard(tmp_path: Path) -> None:
+    assert MiddayButterflyBacktestRequest().skip_overbought_low_vix is True
+    assert MiddayButterflySimRequest(date="2026-06-15").skip_overbought_low_vix is True
+
+    # Unit gate truth table
+    blk = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=14.2, vix1d=10.0, ext_above_50dma_pct=3.5, skip_overbought_low_vix=True
+    )
+    assert blk["is_overbought_low_vix"] is True
+    assert blk["overbought_low_vix_ok"] is False
+    assert blk["structural_ok"] is False
+
+    # Same Ext50 > +3% with VIX >= 15 MUST PASS
+    ok_vix = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=15.5, vix1d=11.0, ext_above_50dma_pct=4.5, skip_overbought_low_vix=True
+    )
+    assert ok_vix["is_overbought_low_vix"] is False
+    assert ok_vix["structural_ok"] is True
+
+    # Low VIX < 15 with Ext50 <= +3% MUST PASS
+    ok_ext = evaluate_midday_butterfly_gates(
+        net_gex=5e9, vix=13.8, vix1d=10.0, ext_above_50dma_pct=2.5, skip_overbought_low_vix=True
+    )
+    assert ok_ext["is_overbought_low_vix"] is False
+    assert ok_ext["structural_ok"] is True
+
+    # Strictly causal cache check: 12 rising days -> prev_close 6300 vs avg ~6025 (+4.56% > +3%)
+    for i in range(12):
+        ds = f"2026-05-{i + 1:02d}"
+        d_dir = tmp_path / f"SPX_{ds}_1m"
+        d_dir.mkdir(parents=True, exist_ok=True)
+        close_px = 6000.0 if i < 11 else 6300.0
+        pl.DataFrame({"bar_epoch": [1000 + i], "close": [close_px]}).write_parquet(
+            d_dir / "bars.parquet"
+        )
+
+    prev_c, sma50, ext50 = get_live_mb_ext50_pct("SPX", "2026-05-15", tmp_path)
+    assert prev_c == 6300.0
+    assert sma50 is not None and ext50 is not None and ext50 > 3.0
+
+    chain = pl.DataFrame(
+        {
+            "expiration": ["2026-05-15", "2026-05-15"],
+            "strike": [6300.0, 6300.0],
+            "right": ["C", "P"],
+            "bid": [5.0, 5.0],
+            "ask": [5.2, 5.2],
+            "mid": [5.1, 5.1],
+            "delta": [0.5, -0.5],
+            "gamma": [0.02, 0.02],
+            "open_interest": [1000.0, 1000.0],
+            "iv": [14.0, 14.0],
+        }
+    )
+    snap = RawMarketSnapshot(
+        ticker="SPX",
+        timestamp=datetime(2026, 5, 15, 17, 5, 0, tzinfo=timezone.utc),
+        spot=6300.0,
+        vix=14.2,
+        vix1d=10.5,
+        chain=chain,
+    )
+    live_blk = evaluate_midday_butterfly_live(
+        ticker="SPX",
+        latest_snapshot=snap,
+        live_ticks_dir=tmp_path,
+        cache_dir=tmp_path,
+        skip_overbought_low_vix=True,
+    )
+    assert live_blk.is_overbought_low_vix is True
+    assert live_blk.ext_above_50dma_pct is not None and live_blk.ext_above_50dma_pct > 3.0
+    g_ob = next(g for g in live_blk.gates if g.key == "overbought_low_vix")
+    assert g_ob.status == "FAIL"
+
+    live_off = evaluate_midday_butterfly_live(
+        ticker="SPX",
+        latest_snapshot=snap,
+        live_ticks_dir=tmp_path,
+        cache_dir=tmp_path,
+        skip_overbought_low_vix=False,
+    )
+    g_ob_off = next(g for g in live_off.gates if g.key == "overbought_low_vix")
+    assert g_ob_off.status == "PASS"

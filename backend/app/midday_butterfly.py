@@ -54,6 +54,10 @@ BUTTERFLY_EXTENDED_HOD_MIN_RANGE_PCT = 0.70       # Morning high-low expansion >
 BUTTERFLY_MAX_WING_SMILE_IV_PTS = 2.0             # Pack M3: max (Wing IV - ATM Body IV) in vol pts (blocks fat-tail kurtosis pricing)
 BUTTERFLY_LOW_VIX_HOD_MAX_VIX = 14.0              # Pack M3: low-vol ceiling where thin credits lose HOD cushion
 BUTTERFLY_LOW_VIX_HOD_MIN_POS = 0.75              # Pack M3: top 25% of morning range under low VIX (<14)
+BUTTERFLY_OVERBOUGHT_EXT50_PCT = 3.0              # Pack M3+: causal prior-close extension > +3.0% above 50-DMA
+BUTTERFLY_OVERBOUGHT_MAX_VIX = 15.0               # Pack M3+: complacent low-VIX ceiling (<15.0) paired with >+3% 50-DMA
+BUTTERFLY_SMA50_WINDOW = 50
+BUTTERFLY_SMA50_MIN_WARMUP = 10
 BUTTERFLY_WINDOW_START_SECS = 12 * 3600           # 12:00:00 CST inclusive
 BUTTERFLY_HARD_CUTOFF_SECS = 12 * 3600 + 15 * 60  # 12:15:00 CST exclusive -> 12:00:00–12:14:59 CST
 BUTTERFLY_SETTLE_SECS = 15 * 3600                 # 15:00:00 CST European cash settlement
@@ -397,6 +401,107 @@ def get_butterfly_window_phase(dt_cst: datetime) -> ButterflyWindowPhase:
     return "PAST_CUTOFF"
 
 
+_MB_EXT50_LOCK = threading.Lock()
+_MB_EXT50_SERIES_CACHE: dict[tuple[str, str, int, str], tuple[list[str], list[float]]] = {}
+_MB_EXT50_MAP_CACHE: dict[tuple[str, str, int, str], dict[str, tuple[float, float, float]]] = {}
+
+
+def _load_mb_daily_closes(cache_dir: Path, ticker: str = "SPX") -> tuple[list[str], list[float]]:
+    if not cache_dir or not cache_dir.exists():
+        return [], []
+    t_up = ticker.strip().upper() or "SPX"
+    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
+    if not folders:
+        return [], []
+    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
+    with _MB_EXT50_LOCK:
+        cached = _MB_EXT50_SERIES_CACHE.get(sig)
+        if cached is not None:
+            return cached
+
+    daily_close: dict[str, float] = {}
+    for folder in folders:
+        parts = folder.name.split("_")
+        if len(parts) != 3 or len(parts[1]) != 10:
+            continue
+        bp = folder / "bars.parquet"
+        if not bp.exists():
+            continue
+        try:
+            bdf = pl.read_parquet(bp, columns=["bar_epoch", "close"]).sort("bar_epoch")
+            if len(bdf) > 0:
+                daily_close[parts[1]] = float(bdf["close"][-1])
+        except Exception:
+            continue
+
+    s_dates = sorted(daily_close.keys())
+    closes = [daily_close[d] for d in s_dates]
+    with _MB_EXT50_LOCK:
+        _MB_EXT50_SERIES_CACHE[sig] = (s_dates, closes)
+    return s_dates, closes
+
+
+def _compute_mb_ext50_map(cache_dir: Path, ticker: str = "SPX") -> dict[str, tuple[float, float, float]]:
+    """Strictly causal map: date -> (prev_day_close, sma50, ext_above_50dma_pct)."""
+    if not cache_dir or not cache_dir.exists():
+        return {}
+    t_up = ticker.strip().upper() or "SPX"
+    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
+    if not folders:
+        return {}
+    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
+    with _MB_EXT50_LOCK:
+        cached = _MB_EXT50_MAP_CACHE.get(sig)
+        if cached is not None:
+            return cached
+
+    s_dates, closes = _load_mb_daily_closes(cache_dir, t_up)
+    out: dict[str, tuple[float, float, float]] = {}
+    for i, ds in enumerate(s_dates):
+        if i >= BUTTERFLY_SMA50_WINDOW:
+            prev_c = closes[i - 1]
+            sma50 = sum(closes[i - BUTTERFLY_SMA50_WINDOW : i]) / BUTTERFLY_SMA50_WINDOW
+            ext = ((prev_c - sma50) / sma50 * 100.0) if sma50 > 0.0 else 0.0
+            out[ds] = (round(prev_c, 2), round(sma50, 2), round(ext, 3))
+        elif i >= BUTTERFLY_SMA50_MIN_WARMUP:
+            prev_c = closes[i - 1]
+            sma50 = sum(closes[:i]) / i
+            ext = ((prev_c - sma50) / sma50 * 100.0) if sma50 > 0.0 else 0.0
+            out[ds] = (round(prev_c, 2), round(sma50, 2), round(ext, 3))
+
+    with _MB_EXT50_LOCK:
+        _MB_EXT50_MAP_CACHE[sig] = out
+    return out
+
+
+def get_live_mb_ext50_pct(
+    ticker: str,
+    session_date: str,
+    cache_dir: Optional[Path],
+) -> tuple[Optional[float], Optional[float], Optional[float]]:
+    """Strictly causal (prev_day_close, sma50, ext_above_50dma_pct) for live/sim session_date."""
+    if cache_dir is None or not cache_dir.exists():
+        return (None, None, None)
+    t_up = ticker.strip().upper() or "SPX"
+    emap = _compute_mb_ext50_map(cache_dir, t_up)
+    if session_date in emap:
+        return emap[session_date]
+    s_dates, closes = _load_mb_daily_closes(cache_dir, t_up)
+    prior_closes = [c for d, c in zip(s_dates, closes) if d < session_date]
+    n_prior = len(prior_closes)
+    if n_prior >= BUTTERFLY_SMA50_WINDOW:
+        prev_c = prior_closes[-1]
+        sma50 = sum(prior_closes[-BUTTERFLY_SMA50_WINDOW:]) / BUTTERFLY_SMA50_WINDOW
+        ext = ((prev_c - sma50) / sma50 * 100.0) if sma50 > 0.0 else 0.0
+        return (round(prev_c, 2), round(sma50, 2), round(ext, 3))
+    if n_prior >= BUTTERFLY_SMA50_MIN_WARMUP:
+        prev_c = prior_closes[-1]
+        sma50 = sum(prior_closes) / n_prior
+        ext = ((prev_c - sma50) / sma50 * 100.0) if sma50 > 0.0 else 0.0
+        return (round(prev_c, 2), round(sma50, 2), round(ext, 3))
+    return (None, None, None)
+
+
 def evaluate_midday_butterfly_gates(
     *,
     net_gex: float,
@@ -409,6 +514,7 @@ def evaluate_midday_butterfly_gates(
     wing_smile_iv_pts: Optional[float] = None,
     morning_range_pct: Optional[float] = None,
     pos_in_morning_range: Optional[float] = None,
+    ext_above_50dma_pct: Optional[float] = None,
     require_pos_gex: bool = True,
     require_contango: bool = True,
     skip_wednesday: bool = True,
@@ -418,6 +524,7 @@ def evaluate_midday_butterfly_gates(
     require_inside_0dte_walls: bool = True,
     skip_steep_wing_smile: bool = True,
     skip_low_vix_hod_creep: bool = True,
+    skip_overbought_low_vix: bool = True,
 ) -> dict[str, bool]:
     """Single-source-of-truth Midday Butterfly Pack M3 structural gate evaluator shared by Live, Historical, and Simulated."""
     is_pos_gex = net_gex >= BUTTERFLY_MIN_POS_GEX
@@ -456,6 +563,12 @@ def evaluate_midday_butterfly_gates(
         and pos_in_morning_range is not None
         and pos_in_morning_range > BUTTERFLY_LOW_VIX_HOD_MIN_POS
     )
+    is_overbought_low_vix = (
+        ext_above_50dma_pct is not None
+        and ext_above_50dma_pct > BUTTERFLY_OVERBOUGHT_EXT50_PCT
+        and vix > 0.0
+        and vix < BUTTERFLY_OVERBOUGHT_MAX_VIX
+    )
 
     gex_ok = is_pos_gex or (not require_pos_gex)
     contango_ok = is_contango or (not require_contango)
@@ -466,6 +579,7 @@ def evaluate_midday_butterfly_gates(
     wing_smile_ok = (not is_steep_wing_smile) or (not skip_steep_wing_smile)
     ext_hod_ok = (not is_ext_hod) or (not skip_extended_hod_rally)
     low_vix_hod_ok = (not is_low_vix_hod) or (not skip_low_vix_hod_creep)
+    overbought_low_vix_ok = (not is_overbought_low_vix) or (not skip_overbought_low_vix)
     calendar_ok = wed_ok and thu_ok and me_ok
     hod_ok = ext_hod_ok and low_vix_hod_ok
     return {
@@ -478,6 +592,7 @@ def evaluate_midday_butterfly_gates(
         "is_steep_wing_smile": is_steep_wing_smile,
         "is_extended_hod_rally": is_ext_hod,
         "is_low_vix_hod_creep": is_low_vix_hod,
+        "is_overbought_low_vix": is_overbought_low_vix,
         "gex_ok": gex_ok,
         "contango_ok": contango_ok,
         "wed_ok": wed_ok,
@@ -488,6 +603,7 @@ def evaluate_midday_butterfly_gates(
         "wing_smile_ok": wing_smile_ok,
         "ext_hod_ok": ext_hod_ok,
         "low_vix_hod_ok": low_vix_hod_ok,
+        "overbought_low_vix_ok": overbought_low_vix_ok,
         "hod_ok": hod_ok,
         "structural_ok": (
             gex_ok
@@ -496,6 +612,7 @@ def evaluate_midday_butterfly_gates(
             and walls_0dte_ok
             and wing_smile_ok
             and hod_ok
+            and overbought_low_vix_ok
         ),
     }
 
@@ -517,7 +634,9 @@ def _build_pack_m3_gate_items(
     require_inside_0dte_walls: bool,
     skip_steep_wing_smile: bool,
     skip_low_vix_hod_creep: bool,
-) -> tuple[Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem]:
+    ext_above_50dma_pct: Optional[float] = None,
+    skip_overbought_low_vix: bool = True,
+) -> tuple[Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem]:
     """Build Pack M3 gate items: 0DTE Pin Corridor, Wing Smile Guard, Calendar Guard, and Morning HOD/Low-VIX Guard."""
     # 1. 0DTE Pin Corridor (PW0 <= Spot <= CW0)
     walls_ok = gates_eval["walls_0dte_ok"]
@@ -644,7 +763,38 @@ def _build_pack_m3_gate_items(
         value=hod_val,
         detail=hod_detail,
     )
-    return g_walls0, g_smile, g_cal, g_hod
+
+    # 5. Overbought Low-Vol Melt-Up Guard (Prior Close > +3.0% above 50-DMA AND VIX < 15.0)
+    ob_lv_ok = gates_eval["overbought_low_vix_ok"]
+    is_ob_lv = gates_eval["is_overbought_low_vix"]
+    if ext_above_50dma_pct is not None:
+        ob_val = f"Ext50 {ext_above_50dma_pct:+.1f}% · VIX {vix:.1f}"
+    else:
+        ob_val = f"Warmup (<10d cache) · VIX {vix:.1f}"
+
+    if not skip_overbought_low_vix:
+        ob_detail = "Overbought Low-Vol melt-up guard disabled in research mode."
+    elif is_ob_lv:
+        ob_detail = (
+            f"OVERBOUGHT LOW-VOL MELT-UP (Ext50 {ext_above_50dma_pct:+.1f}% > +{BUTTERFLY_OVERBOUGHT_EXT50_PCT:.0f}% & "
+            f"VIX {vix:.1f} < {BUTTERFLY_OVERBOUGHT_MAX_VIX:.0f}): thin butterfly credits + fragile overextended afternoon air-pockets "
+            "(5Y dropped PF 1.03, +$8/t) — stands down."
+            if ext_above_50dma_pct is not None
+            else "Blocked by Overbought Low-Vol Melt-Up guard."
+        )
+    else:
+        ob_detail = (
+            f"Not in complacent overbought melt-up (requires Ext50 ≤ +{BUTTERFLY_OVERBOUGHT_EXT50_PCT:.0f}% or VIX ≥ {BUTTERFLY_OVERBOUGHT_MAX_VIX:.0f}) — safe for ATM pin."
+        )
+
+    g_ob_lv = Last30mGateItem(
+        key="overbought_low_vix",
+        label=f"Overbought Low-Vol Guard (Ext50 ≤ +{BUTTERFLY_OVERBOUGHT_EXT50_PCT:.0f}% or VIX ≥ {BUTTERFLY_OVERBOUGHT_MAX_VIX:.0f})",
+        status="PASS" if ob_lv_ok else "FAIL",
+        value=ob_val,
+        detail=ob_detail,
+    )
+    return g_walls0, g_smile, g_cal, g_hod, g_ob_lv
 
 
 # Compact in-memory cache of per-day 11:45..12:45 CST snapshots: (ticker, date_str, mtime) -> dict or None (half-day sentinel)
@@ -988,6 +1138,7 @@ def evaluate_midday_butterfly_live(
     require_inside_0dte_walls: bool = True,
     skip_steep_wing_smile: bool = True,
     skip_low_vix_hod_creep: bool = True,
+    skip_overbought_low_vix: bool = True,
     morning_range_pct: Optional[float] = None,
     pos_in_morning_range: Optional[float] = None,
     include_alt_width: bool = False,
@@ -1124,6 +1275,7 @@ def evaluate_midday_butterfly_live(
         )
 
     _, _, wing_smile_iv_pts = compute_butterfly_wing_smile_iv(primary_cand, z_iv)
+    _, _, ext50_pct_live = get_live_mb_ext50_pct(t_upper, session_date, cache_dir)
 
     gates_eval = evaluate_midday_butterfly_gates(
         net_gex=net_gex,
@@ -1136,6 +1288,7 @@ def evaluate_midday_butterfly_live(
         wing_smile_iv_pts=wing_smile_iv_pts,
         morning_range_pct=eff_morn_rng_pct,
         pos_in_morning_range=eff_pos_in_rng,
+        ext_above_50dma_pct=ext50_pct_live,
         require_pos_gex=require_pos_gex,
         require_contango=require_contango,
         skip_wednesday=skip_wednesday,
@@ -1145,6 +1298,7 @@ def evaluate_midday_butterfly_live(
         require_inside_0dte_walls=require_inside_0dte_walls,
         skip_steep_wing_smile=skip_steep_wing_smile,
         skip_low_vix_hod_creep=skip_low_vix_hod_creep,
+        skip_overbought_low_vix=skip_overbought_low_vix,
     )
     is_pos_gex = gates_eval["is_pos_gex"]
     is_contango = gates_eval["is_contango"]
@@ -1232,7 +1386,7 @@ def evaluate_midday_butterfly_live(
         ),
     )
 
-    g_walls0, g_smile, g_cal, g_hod = _build_pack_m3_gate_items(
+    g_walls0, g_smile, g_cal, g_hod, g_ob_lv = _build_pack_m3_gate_items(
         gates_eval=gates_eval,
         spot=spot,
         vix=vix,
@@ -1248,6 +1402,8 @@ def evaluate_midday_butterfly_live(
         require_inside_0dte_walls=require_inside_0dte_walls,
         skip_steep_wing_smile=skip_steep_wing_smile,
         skip_low_vix_hod_creep=skip_low_vix_hod_creep,
+        ext_above_50dma_pct=ext50_pct_live,
+        skip_overbought_low_vix=skip_overbought_low_vix,
     )
 
     ks_tripped = bool(kill_switch_state and kill_switch_state.status == "STAND_DOWN")
@@ -1267,7 +1423,7 @@ def evaluate_midday_butterfly_live(
         detail="Halts Midday Butterfly if rolling 10t PnL < -$1,800 OR WR < 40% (min 4 trades).",
     )
 
-    gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
+    gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_ob_lv, g_fly]
     setup_valid = (not ks_tripped) and gates_eval["structural_ok"] and fly_ok
 
     readiness: Last30mReadinessState
@@ -1279,7 +1435,7 @@ def evaluate_midday_butterfly_live(
         alt_cand = None
     elif not setup_valid:
         readiness = "STAND_DOWN"
-        reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
+        reasons = [g.label for g in (g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_ob_lv, g_fly) if g.status == "FAIL"]
         headline = "STAND DOWN — No Qualified Butterfly"
         subheadline = f"Blocked by: {', '.join(reasons)}."
     elif in_entry_window:
@@ -1329,6 +1485,8 @@ def evaluate_midday_butterfly_live(
         pos_in_morning_range=eff_pos_in_rng,
         is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
         is_low_vix_hod_creep=gates_eval["is_low_vix_hod_creep"],
+        ext_above_50dma_pct=ext50_pct_live,
+        is_overbought_low_vix=gates_eval["is_overbought_low_vix"],
         gates=gates,
         recommendation=primary_cand,
         alt_width_recommendation=alt_cand,
@@ -1593,6 +1751,7 @@ def run_midday_butterfly_backtest(
             require_inside_0dte_walls=req.require_inside_0dte_walls,
             skip_steep_wing_smile=req.skip_steep_wing_smile,
             skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+            skip_overbought_low_vix=req.skip_overbought_low_vix,
             summary=empty_summary,
         )
 
@@ -1656,6 +1815,7 @@ def run_midday_butterfly_backtest(
     with ThreadPoolExecutor(max_workers=6) as pool:
         loaded_pairs = list(pool.map(_load_one, target_dates))
     loaded_days = [d for _, d in loaded_pairs if d is not None]
+    ext50_map = _compute_mb_ext50_map(cache_dir, t_upper) if req.skip_overbought_low_vix else {}
 
     # Atomically persist/refresh 1-file binary bundle when new or modified days were built (including None sentinels for half-days)
     if bundle_dirty and loaded_pairs:
@@ -1726,6 +1886,8 @@ def run_midday_butterfly_backtest(
             if cand is None:
                 continue
             _, _, wing_smile = compute_butterfly_wing_smile_iv(cand, s.get("z_iv"))
+            ext50_info = ext50_map.get(dt_str)
+            ext50_val = ext50_info[2] if ext50_info is not None else None
             ge = evaluate_midday_butterfly_gates(
                 net_gex=s["net_gex"],
                 vix=s["vix"],
@@ -1737,6 +1899,7 @@ def run_midday_butterfly_backtest(
                 wing_smile_iv_pts=wing_smile,
                 morning_range_pct=s.get("morn_rng_pct"),
                 pos_in_morning_range=s.get("pos_in_rng"),
+                ext_above_50dma_pct=ext50_val,
                 require_pos_gex=req.require_pos_gex,
                 require_contango=req.require_contango,
                 skip_wednesday=req.skip_wednesday,
@@ -1746,6 +1909,7 @@ def run_midday_butterfly_backtest(
                 require_inside_0dte_walls=req.require_inside_0dte_walls,
                 skip_steep_wing_smile=req.skip_steep_wing_smile,
                 skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+                skip_overbought_low_vix=req.skip_overbought_low_vix,
             )
             if not ge["structural_ok"]:
                 continue
@@ -1938,6 +2102,7 @@ def run_midday_butterfly_backtest(
         require_inside_0dte_walls=req.require_inside_0dte_walls,
         skip_steep_wing_smile=req.skip_steep_wing_smile,
         skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+        skip_overbought_low_vix=req.skip_overbought_low_vix,
         enforce_kill_switch=req.enforce_kill_switch,
         kill_switch=final_ks,
         summary=summary,
@@ -2289,6 +2454,7 @@ def simulate_midday_butterfly_day(
         settle_spot = minute_records[-1]["spot"]
 
     # Strictly causal pre-session rolling 10-trade kill switch state (dates strictly < target_date)
+    _, _, ext50_pct_sim = get_live_mb_ext50_pct(t_upper, target_date, cache_dir)
     prior_dates = sorted(d for d in available if d < target_date)
     if prior_dates:
         try:
@@ -2308,6 +2474,7 @@ def simulate_midday_butterfly_day(
                     require_inside_0dte_walls=req.require_inside_0dte_walls,
                     skip_steep_wing_smile=req.skip_steep_wing_smile,
                     skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+                    skip_overbought_low_vix=req.skip_overbought_low_vix,
                     fee_per_leg=req.fee_per_leg,
                     enforce_kill_switch=False,
                 ),
@@ -2362,6 +2529,7 @@ def simulate_midday_butterfly_day(
             wing_smile_iv_pts=wing_smile_iv_pts,
             morning_range_pct=rec.get("morn_rng_pct"),
             pos_in_morning_range=rec.get("pos_in_rng"),
+            ext_above_50dma_pct=ext50_pct_sim,
             require_pos_gex=req.require_pos_gex,
             require_contango=req.require_contango,
             skip_wednesday=req.skip_wednesday,
@@ -2371,6 +2539,7 @@ def simulate_midday_butterfly_day(
             require_inside_0dte_walls=req.require_inside_0dte_walls,
             skip_steep_wing_smile=req.skip_steep_wing_smile,
             skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+            skip_overbought_low_vix=req.skip_overbought_low_vix,
         )
         is_pos = gates_eval["is_pos_gex"]
         is_cont = gates_eval["is_contango"]
@@ -2463,7 +2632,7 @@ def simulate_midday_butterfly_day(
                 else f"Could not price symmetrical {int(req.wing_width)}-wide 0DTE ATM Iron Butterfly."
             ),
         )
-        g_walls0, g_smile, g_cal, g_hod = _build_pack_m3_gate_items(
+        g_walls0, g_smile, g_cal, g_hod, g_ob_lv = _build_pack_m3_gate_items(
             gates_eval=gates_eval,
             spot=spot,
             vix=vix_v,
@@ -2479,6 +2648,8 @@ def simulate_midday_butterfly_day(
             require_inside_0dte_walls=req.require_inside_0dte_walls,
             skip_steep_wing_smile=req.skip_steep_wing_smile,
             skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+            ext_above_50dma_pct=ext50_pct_sim,
+            skip_overbought_low_vix=req.skip_overbought_low_vix,
         )
         g_ks = Last30mGateItem(
             key="kill_switch",
@@ -2491,7 +2662,7 @@ def simulate_midday_butterfly_day(
             ),
             detail="Halts Midday Butterfly if rolling 10t PnL < -$1,800 OR WR < 40% (min 4 trades).",
         )
-        gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly]
+        gates = [g_ks, g_clock, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_ob_lv, g_fly]
         setup_valid = (not sim_ks_blocked) and gates_eval["structural_ok"] and (live_cand is not None)
 
         # Trigger simulated fill on the FIRST qualifying bar inside the entry window
@@ -2522,7 +2693,7 @@ def simulate_midday_butterfly_day(
                 subheadline = f"Entered {entry_time_actual} @ ${active_ticket.credit_limit:.2f} Lim • Profit zone {active_ticket.lower_breakeven:.1f}–{active_ticket.upper_breakeven:.1f}."
         elif not setup_valid:
             readiness = "STAND_DOWN"
-            reasons = [g.label for g in (g_ks, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_fly) if g.status == "FAIL"]
+            reasons = [g.label for g in (g_ks, g_gex, g_walls0, g_vol, g_smile, g_cal, g_hod, g_ob_lv, g_fly) if g.status == "FAIL"]
             headline = "KILL SWITCH STAND-DOWN — Midday Butterfly Halted" if sim_ks_blocked else "STAND DOWN — No Qualified Butterfly"
             subheadline = f"Blocked by: {', '.join(reasons)}."
         elif cur_mins < entry_mins:
@@ -2613,6 +2784,8 @@ def simulate_midday_butterfly_day(
                 pos_in_morning_range=rec.get("pos_in_rng"),
                 is_extended_hod_rally=gates_eval["is_extended_hod_rally"],
                 is_low_vix_hod_creep=gates_eval["is_low_vix_hod_creep"],
+                ext_above_50dma_pct=ext50_pct_sim,
+                is_overbought_low_vix=gates_eval["is_overbought_low_vix"],
                 gates=gates,
                 recommendation=shown_cand,
                 alt_width_recommendation=shown_alt,
@@ -2637,6 +2810,7 @@ def simulate_midday_butterfly_day(
         require_inside_0dte_walls=req.require_inside_0dte_walls,
         skip_steep_wing_smile=req.skip_steep_wing_smile,
         skip_low_vix_hod_creep=req.skip_low_vix_hod_creep,
+        skip_overbought_low_vix=req.skip_overbought_low_vix,
         total_frames=len(frames),
         entry_frame_index=entry_frame_idx,
         triggered=active_ticket is not None,

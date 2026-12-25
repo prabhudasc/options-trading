@@ -887,6 +887,8 @@ export interface MiddayButterflyLiveResponse {
   pos_in_morning_range?: number | null;
   is_extended_hod_rally?: boolean;
   is_low_vix_hod_creep?: boolean;
+  ext_above_50dma_pct?: number | null;
+  is_overbought_low_vix?: boolean;
   gates: Last30mGateItem[];
   recommendation: MiddayButterflyCandidate | null;
   alt_width_recommendation: MiddayButterflyCandidate | null;
@@ -964,6 +966,7 @@ export interface MiddayButterflyBacktestResponse {
   require_inside_0dte_walls?: boolean;
   skip_steep_wing_smile?: boolean;
   skip_low_vix_hod_creep?: boolean;
+  skip_overbought_low_vix?: boolean;
   enforce_kill_switch?: boolean;
   kill_switch?: MiddayButterflyKillSwitchState | null;
   summary: MiddayButterflyBacktestSummary;
@@ -1022,6 +1025,8 @@ export interface MiddayButterflySimFrame {
   pos_in_morning_range?: number | null;
   is_extended_hod_rally?: boolean;
   is_low_vix_hod_creep?: boolean;
+  ext_above_50dma_pct?: number | null;
+  is_overbought_low_vix?: boolean;
   gates: Last30mGateItem[];
   recommendation: MiddayButterflyCandidate | null;
   alt_width_recommendation: MiddayButterflyCandidate | null;
@@ -1045,6 +1050,7 @@ export interface MiddayButterflySimResponse {
   require_inside_0dte_walls?: boolean;
   skip_steep_wing_smile?: boolean;
   skip_low_vix_hod_creep?: boolean;
+  skip_overbought_low_vix?: boolean;
   total_frames: number;
   entry_frame_index: number | null;
   triggered: boolean;
@@ -1438,6 +1444,7 @@ export interface GammaFlipConfig {
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
   require_range_extreme?: boolean;
+  require_below_50dma?: boolean;
   auto_alert_enabled: boolean;
 }
 
@@ -1562,6 +1569,8 @@ export interface GammaFlipLiveResponse {
   atm_iv_to_vix?: number;
   is_fomc_day?: boolean;
   pos_gex_iv_stood_down?: boolean;
+  sma50?: number;
+  below_50dma?: boolean;
   prior_crosses_before_window: number;
   dist_to_gflip_pts: number;
   pre_armed: boolean;
@@ -1686,6 +1695,7 @@ export interface GammaFlipBacktestResponse {
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
   require_range_extreme?: boolean;
+  require_below_50dma?: boolean;
   fill_delay_minutes: number;
   enforce_kill_switch?: boolean;
   kill_switch?: GammaFlipKillSwitchState | null;
@@ -1776,6 +1786,7 @@ export interface GammaFlipSimResponse {
   require_active_open?: boolean;
   require_pos_gex_iv_guard?: boolean;
   require_range_extreme?: boolean;
+  require_below_50dma?: boolean;
   fill_delay_minutes: number;
   total_frames: number;
   entry_frame_index: number | null;

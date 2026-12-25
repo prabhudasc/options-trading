@@ -218,6 +218,7 @@ export default function LiveGammaFlipPage() {
       require_active_open: String(config.requireActiveOpen),
       require_pos_gex_iv_guard: String(config.requirePosGexIvGuard),
       require_range_extreme: String(config.requireRangeExtreme),
+      require_below_50dma: String(config.requireBelow50Dma),
       use_saved_cap: "false",
     });
     if (config.maxEntryAsk != null) {
