@@ -25,6 +25,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { SessionTimeBar } from "@/components/SessionTimeBar";
+import { GmailRoutingToggle } from "@/components/GmailRoutingToggle";
 import {
   THREE_K_BALANCE_STORAGE_KEY,
   THREE_K_CHIME_STORAGE_KEY,
@@ -630,6 +631,9 @@ export default function ThreeKChallengeLivePage() {
           </Link>
         </div>
       </div>
+
+      {/* Live Gmail Alert Routing Bar (3K Challenge Only / All Desks / Off + Test Email) */}
+      <GmailRoutingToggle variant="full" />
 
       {/* Live Tape Strip */}
       {data && (

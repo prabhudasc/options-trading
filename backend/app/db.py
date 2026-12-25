@@ -81,6 +81,12 @@ CREATE INDEX IF NOT EXISTS idx_tickets_ts ON trade_tickets(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status, ticker);
 CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alert_events(timestamp DESC);
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sim_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
@@ -882,3 +888,28 @@ class Database:
             )
             rows = await cursor.fetchall()
         return [str(row["trade_date"]) for row in rows]
+
+    async def get_app_setting(self, key: str) -> Optional[str]:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?",
+                (key,),
+            )
+            row = await cursor.fetchone()
+        return str(row["value"]) if row is not None else None
+
+    async def set_app_setting(self, key: str, value: str, updated_at: str) -> None:
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO app_settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, updated_at),
+            )
+            await conn.commit()

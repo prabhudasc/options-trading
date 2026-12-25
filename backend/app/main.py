@@ -3558,6 +3558,34 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return await rt.db.get_recent_alerts(limit=limit)
 
+    @app.get("/api/alerts/email-config")
+    async def get_alert_email_config() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        recipients = rt.settings.gmail_recipients
+        return {
+            "gmail_configured": rt.settings.gmail_configured,
+            "gmail_alert_scope": rt.alerts.gmail_alert_scope,
+            "recipients_count": len(recipients),
+            "recipient_hint": recipients[0] if recipients else "",
+        }
+
+    @app.put("/api/alerts/email-config")
+    async def update_alert_email_config(payload: dict) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        raw_scope = str(payload.get("gmail_alert_scope") or "").strip().upper()
+        try:
+            updated = await rt.alerts.set_gmail_alert_scope(raw_scope)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        recipients = rt.settings.gmail_recipients
+        return {
+            "ok": True,
+            "gmail_configured": rt.settings.gmail_configured,
+            "gmail_alert_scope": updated,
+            "recipients_count": len(recipients),
+            "recipient_hint": recipients[0] if recipients else "",
+        }
+
     @app.post("/api/alerts/test-email")
     async def send_test_alert_email() -> dict:
         rt: EngineRuntime = app.state.runtime
@@ -4732,7 +4760,7 @@ def create_app(
             "discord_configured": bool(s.discord_webhook_url),
             "telegram_configured": bool(s.telegram_bot_token and s.telegram_chat_id),
             "gmail_configured": s.gmail_configured,
-            "gmail_alert_scope": s.gmail_alert_scope,
+            "gmail_alert_scope": rt.alerts.gmail_alert_scope,
         }
 
     # ==========================================================================

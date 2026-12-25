@@ -188,9 +188,9 @@ class Settings(BaseSettings):
         default="",
         description="Comma-separated recipient emails; defaults to gmail_smtp_user if blank",
     )
-    gmail_alert_scope: Literal["ALL", "LAST_30_MINS", "ENTRIES_ONLY"] = Field(
-        default="ALL",
-        description="Which alerts to email: ALL, LAST_30_MINS, or ENTRIES_ONLY",
+    gmail_alert_scope: Literal["THREE_K_CHALLENGE", "ALL", "OFF", "LAST_30_MINS", "ENTRIES_ONLY"] = Field(
+        default="THREE_K_CHALLENGE",
+        description="Which alerts to email: THREE_K_CHALLENGE (Rank 1-5 only), ALL, OFF, LAST_30_MINS, or ENTRIES_ONLY",
     )
 
     # Server & CORS

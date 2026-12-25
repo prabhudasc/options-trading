@@ -21,20 +21,52 @@ CENTRAL_TZ = ZoneInfo("America/Chicago")
 GMAIL_SMTP_HOST = "smtp.gmail.com"
 GMAIL_SMTP_PORT = 465
 
-# Only alerts from the 9 live desks on Consolidated Live Alerts may ever trigger Gmail.
+# Official live desks on Consolidated Live Alerts eligible for Gmail delivery.
 LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     {
         "LIVE_ALERTS",
         "IRON_CONDOR",
         "GAMMA_FLIP",
         "MIDDAY_BUTTERFLY",
+        "MIDDAY_DIAGONAL",
+        "BWB_DESK",
+        "NON_ME_STRANGLE",
+        "CALL_CONDOR_PIN",
+        "CALENDAR_DESK",
+        "VERTICAL_DESK",
         "WALL_BREAK",
         "LAST_30_MINS",
         "POST_MOC",
         "CROWDED_FLOW",
         "LAST_5_MINS",
+        "LONG_STRANGLE_ME",
     }
 )
+
+# Strict Rank #1-#5 desks for the 3K Challenge Gmail filter.
+# Note: LONG_STRANGLE_ME is further restricted to BONUS_1445 ONLY in _is_three_k_challenge_event().
+THREE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
+    {
+        "VERTICAL_DESK",
+        "MIDDAY_BUTTERFLY",
+        "WALL_BREAK",
+        "LONG_STRANGLE_ME",
+        "GAMMA_FLIP",
+    }
+)
+
+THREE_K_SUBJECT_TAGS: dict[str, str] = {
+    "VERTICAL_DESK": "3K #1 VERTICAL",
+    "MIDDAY_BUTTERFLY": "3K #2 FLY",
+    "WALL_BREAK": "3K #3 WALL-BREAK",
+    "LONG_STRANGLE_ME": "3K #4 ME-1445",
+    "GAMMA_FLIP": "3K #5 GAMMA-FLIP",
+}
+
+VALID_GMAIL_ALERT_SCOPES: frozenset[str] = frozenset(
+    {"THREE_K_CHALLENGE", "ALL", "OFF", "LAST_30_MINS", "ENTRIES_ONLY"}
+)
+GMAIL_SCOPE_SETTING_KEY = "gmail_alert_scope"
 _SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")
 _RTH_GMAIL_START_SECS = 8 * 3600 + 30 * 60   # 08:30:00 CST
 _RTH_GMAIL_END_SECS = 15 * 3600 + 5 * 60     # 15:05:00 CST (5m buffer for 15:00 CST close)
@@ -56,6 +88,23 @@ class AlertDispatcher:
         self._queue: asyncio.Queue[tuple[int, AlertEvent]] = asyncio.Queue(maxsize=256)
         self._client: Optional[httpx.AsyncClient] = None
         self._worker_task: Optional[asyncio.Task[None]] = None
+        self._gmail_alert_scope: str = settings.gmail_alert_scope
+
+    @property
+    def gmail_alert_scope(self) -> str:
+        return self._gmail_alert_scope
+
+    async def set_gmail_alert_scope(self, scope: str) -> str:
+        normalized = scope.strip().upper()
+        if normalized not in VALID_GMAIL_ALERT_SCOPES:
+            raise ValueError(
+                f"Invalid gmail_alert_scope '{scope}'. Expected one of: {sorted(VALID_GMAIL_ALERT_SCOPES)}"
+            )
+        self._gmail_alert_scope = normalized
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self._db.set_app_setting(GMAIL_SCOPE_SETTING_KEY, normalized, ts)
+        logger.info("Updated live Gmail alert scope to %s (persisted in SQLite)", normalized)
+        return normalized
 
     @property
     def webhooks_configured(self) -> bool:
@@ -66,6 +115,13 @@ class AlertDispatcher:
         )
 
     async def start(self) -> None:
+        try:
+            saved_scope = await self._db.get_app_setting(GMAIL_SCOPE_SETTING_KEY)
+            if saved_scope and saved_scope.strip().upper() in VALID_GMAIL_ALERT_SCOPES:
+                self._gmail_alert_scope = saved_scope.strip().upper()
+                logger.info("Restored persisted Gmail alert scope from SQLite: %s", self._gmail_alert_scope)
+        except Exception as exc:
+            logger.warning("Failed to load persisted Gmail alert scope: %s", exc)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0))
         self._worker_task = asyncio.create_task(self._dispatch_loop(), name="alert-dispatcher")
 
@@ -167,10 +223,35 @@ class AlertDispatcher:
 
         return True
 
+    def _is_three_k_challenge_event(self, event: AlertEvent) -> bool:
+        """True iff event belongs strictly to Rank #1-#5 (and BONUS 14:45 ONLY for LONG_STRANGLE_ME)."""
+        details = event.details or {}
+        source_tag = str(details.get("source_tag") or "").strip().upper()
+        if source_tag not in THREE_K_GMAIL_SOURCE_TAGS:
+            return False
+        if source_tag == "LONG_STRANGLE_ME":
+            haystack = " ".join(
+                [
+                    str(details.get("tranche") or ""),
+                    str(details.get("tranche_label") or ""),
+                    str(details.get("triggered_cst") or ""),
+                    str(event.title or ""),
+                    str(event.message or ""),
+                ]
+            ).upper()
+            if "PRIMARY" in haystack or "10:30" in haystack:
+                return False
+            return "BONUS" in haystack or "14:45" in haystack
+        return True
+
     def _should_send_gmail(self, event: AlertEvent) -> bool:
         if not self._is_live_desk_event(event):
             return False
-        scope = self._settings.gmail_alert_scope
+        scope = self._gmail_alert_scope
+        if scope == "OFF":
+            return False
+        if scope == "THREE_K_CHALLENGE":
+            return self._is_three_k_challenge_event(event)
         if scope == "LAST_30_MINS":
             return str(event.details.get("source_tag", "")).upper() == "LAST_30_MINS"
         if scope == "ENTRIES_ONLY":
@@ -180,7 +261,11 @@ class AlertDispatcher:
     def _build_gmail_message(self, event: AlertEvent) -> EmailMessage:
         sender = self._settings.gmail_smtp_user.strip()
         recipients = self._settings.gmail_recipients
-        subject = f"[{event.ticker}] {event.title}"
+        source_tag = str((event.details or {}).get("source_tag") or "").strip().upper()
+        if self._is_three_k_challenge_event(event) and source_tag in THREE_K_SUBJECT_TAGS:
+            subject = f"[{THREE_K_SUBJECT_TAGS[source_tag]}] [{event.ticker}] {event.title}"
+        else:
+            subject = f"[{event.ticker}] {event.title}"
 
         ts_cst = event.timestamp
         try:
@@ -257,6 +342,15 @@ class AlertDispatcher:
                 "Gmail SMTP is not configured. Set GMAIL_SMTP_USER and GMAIL_APP_PASSWORD in backend/.env and restart the backend.",
             )
         ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        scope = self._gmail_alert_scope
+        scope_desc = (
+            "3K Challenge Only (Rank #1–#5: Vertical Desk, Midday Butterfly, Wall-Break, "
+            "Month-End Strangle BONUS 14:45 Only, Gamma-Flip — Entries + Intraday Exits)"
+            if scope == "THREE_K_CHALLENGE"
+            else "Paused (OFF — live alert emails muted)"
+            if scope == "OFF"
+            else f"Scope: {scope}"
+        )
         test_event = AlertEvent(
             timestamp=ts_iso,
             ticker="SPX",
@@ -264,12 +358,11 @@ class AlertDispatcher:
             strategy="BEAR_CALL_SPREAD",
             title="TEST ALERT • Gmail Delivery Verified",
             message=(
-                "Your 0DTE Quant Desk Gmail alert channel is working! Live alerts "
-                "(including Last 30 Mins 14:30–14:32 CST 10-Wide Strategy H tickets, hard cutoff 14:33 CST) will be delivered here."
+                f"Your 0DTE Quant Desk Gmail alert channel is working! Active routing: {scope_desc}."
             ),
             details={
                 "source_tag": "TEST_EMAIL",
-                "alert_scope": self._settings.gmail_alert_scope,
+                "alert_scope": scope,
                 "recipients": ", ".join(self._settings.gmail_recipients),
             },
         )

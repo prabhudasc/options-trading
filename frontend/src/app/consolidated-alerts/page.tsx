@@ -29,6 +29,7 @@ import {
   Zap,
 } from "lucide-react";
 import { SessionTimeBar } from "@/components/SessionTimeBar";
+import { GmailRoutingToggle } from "@/components/GmailRoutingToggle";
 import type {
   ConsolidatedAlertItem,
   ConsolidatedDeskState,
@@ -599,12 +600,13 @@ export default function ConsolidatedLiveAlertsPage() {
 
       {/* Top Header & Control Bar */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             <BellRing className="h-5 w-5 text-emerald-400" />
             <h1 className="text-base font-bold tracking-wider text-white uppercase">
               Consolidated Live Alerts
             </h1>
+            <GmailRoutingToggle variant="compact" />
             {data && (
               <span
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-bold tracking-wider ${

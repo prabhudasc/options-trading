@@ -230,3 +230,149 @@ def test_gmail_config_secret_redaction_and_test_email_endpoint(tmp_path: Path) -
             r_ok = client.post("/api/alerts/test-email")
             assert r_ok.status_code == 200
             assert r_ok.json()["ok"] is True
+
+
+async def test_three_k_challenge_gmail_scope_filtering_and_subject_prefixes(tmp_path: Path) -> None:
+    settings = Settings(
+        mock_mode=False,
+        database_path=str(tmp_path / "gmail_3k.db"),
+        gmail_smtp_user="trader@gmail.com",
+        gmail_app_password="abcd efgh ijkl mnop",
+        gmail_alert_scope="THREE_K_CHALLENGE",
+    )
+    db = Database(settings.resolved_database_path)
+    await db.init()
+    live_now = datetime(2026, 12, 7, 13, 30, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+    live_ts = live_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    disp = AlertDispatcher(settings, db, now_fn=lambda: live_now)
+
+    try:
+        # Rank #1-#5 entries & exits MUST PASS + carry Rank subject prefixes
+        allowed_cases = [
+            ("VERTICAL_DESK", "NEW_TICKET", {"source_tag": "VERTICAL_DESK"}, "[3K #1 VERTICAL]"),
+            ("VERTICAL_DESK", "EXIT_TAKE_PROFIT", {"source_tag": "VERTICAL_DESK"}, "[3K #1 VERTICAL]"),
+            ("MIDDAY_BUTTERFLY", "NEW_TICKET", {"source_tag": "MIDDAY_BUTTERFLY"}, "[3K #2 FLY]"),
+            ("WALL_BREAK", "NEW_TICKET", {"source_tag": "WALL_BREAK"}, "[3K #3 WALL-BREAK]"),
+            (
+                "LONG_STRANGLE_ME",
+                "NEW_TICKET",
+                {"source_tag": "LONG_STRANGLE_ME", "tranche": "BONUS_1445", "tranche_label": "BONUS 14:45"},
+                "[3K #4 ME-1445]",
+            ),
+            ("GAMMA_FLIP", "NEW_TICKET", {"source_tag": "GAMMA_FLIP"}, "[3K #5 GAMMA-FLIP]"),
+            ("GAMMA_FLIP", "EXIT_STOP_LOSS", {"source_tag": "GAMMA_FLIP"}, "[3K #5 GAMMA-FLIP]"),
+        ]
+        for tag, ev_type, details, expected_prefix in allowed_cases:
+            ev = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type=ev_type,
+                strategy="BEAR_CALL_SPREAD",
+                title=f"Test {tag}",
+                message="Live 3K desk alert",
+                details=details,
+            )
+            assert disp._should_send_gmail(ev) is True, f"Expected {tag} ({ev_type}) to pass THREE_K_CHALLENGE"
+            msg = disp._build_gmail_message(ev)
+            assert msg["Subject"].startswith(expected_prefix), f"Unexpected subject: {msg['Subject']}"
+
+        # Month-End Strangle PRIMARY_1030 MUST BE BLOCKED in THREE_K_CHALLENGE mode
+        ev_me_primary = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · 10:30 PRIMARY)",
+            message="Primary 10:30 strangle",
+            details={"source_tag": "LONG_STRANGLE_ME", "tranche": "PRIMARY_1030"},
+        )
+        assert disp._should_send_gmail(ev_me_primary) is False
+
+        # All other 11 desks MUST BE BLOCKED in THREE_K_CHALLENGE mode
+        for other_tag in [
+            "LIVE_ALERTS",
+            "IRON_CONDOR",
+            "LAST_30_MINS",
+            "POST_MOC",
+            "LAST_5_MINS",
+            "CROWDED_FLOW",
+            "MIDDAY_DIAGONAL",
+            "BWB_DESK",
+            "NON_ME_STRANGLE",
+            "CALL_CONDOR_PIN",
+            "CALENDAR_DESK",
+        ]:
+            ev_other = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title=f"Other {other_tag}",
+                message="Should be muted in 3K mode",
+                details={"source_tag": other_tag},
+            )
+            assert disp._should_send_gmail(ev_other) is False, f"Expected {other_tag} to be blocked in 3K mode"
+
+        # Switching to OFF blocks everything, even Rank #1
+        await disp.set_gmail_alert_scope("OFF")
+        ev_v1 = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BEAR_PUT_DEBIT",
+            title="V3 Put Debit",
+            message="Test",
+            details={"source_tag": "VERTICAL_DESK"},
+        )
+        assert disp._should_send_gmail(ev_v1) is False
+
+        # Switching to ALL restores non-3K desks and persists across dispatcher restarts
+        await disp.set_gmail_alert_scope("ALL")
+        ev_l30 = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BEAR_CALL_SPREAD",
+            title="Last 30m",
+            message="Test",
+            details={"source_tag": "LAST_30_MINS"},
+        )
+        assert disp._should_send_gmail(ev_l30) is True
+
+        disp_restarted = AlertDispatcher(settings, db, now_fn=lambda: live_now)
+        await disp_restarted.start()
+        try:
+            assert disp_restarted.gmail_alert_scope == "ALL"
+        finally:
+            await disp_restarted.stop()
+    finally:
+        await db.close()
+
+
+def test_email_config_api_persists_scope(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "email_cfg_api.db")
+    settings = Settings(
+        mock_mode=True,
+        database_path=db_file,
+        gmail_smtp_user="trader@gmail.com",
+        gmail_app_password="secret app pass",
+        gmail_alert_scope="THREE_K_CHALLENGE",
+    )
+    # Default is THREE_K_CHALLENGE
+    with TestClient(create_app(settings)) as client:
+        r0 = client.get("/api/alerts/email-config")
+        assert r0.status_code == 200
+        assert r0.json()["gmail_alert_scope"] == "THREE_K_CHALLENGE"
+
+        r1 = client.put("/api/alerts/email-config", json={"gmail_alert_scope": "OFF"})
+        assert r1.status_code == 200
+        assert r1.json()["gmail_alert_scope"] == "OFF"
+
+        r_bad = client.put("/api/alerts/email-config", json={"gmail_alert_scope": "BOGUS"})
+        assert r_bad.status_code == 400
+
+    # Persisted across restart
+    with TestClient(create_app(settings)) as client2:
+        r2 = client2.get("/api/alerts/email-config")
+        assert r2.status_code == 200
+        assert r2.json()["gmail_alert_scope"] == "OFF"
