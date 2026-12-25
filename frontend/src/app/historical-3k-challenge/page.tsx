@@ -31,6 +31,14 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 type RangePreset = "1M" | "3M" | "6M" | "1Y" | "ALL";
 type TradeFilter = "ALL" | "WINS" | "LOSSES";
+type LedgerMode = "MONTHLY_RESET" | "CUMULATIVE";
+type SortOrder = "NEWEST" | "OLDEST";
+
+interface LedgerTrade extends ConsolidatedHistoricalTrade {
+  monthly_balance_nat: number;
+  cumulative_balance_nat: number;
+  is_month_first_trade: boolean;
+}
 
 function fmtUsd(val: number, decimals = 0): string {
   const abs = Math.abs(val).toLocaleString("en-US", {
@@ -42,6 +50,12 @@ function fmtUsd(val: number, decimals = 0): string {
 
 function fmtRisk(val: number): string {
   return `$${Math.round(val).toLocaleString("en-US")}`;
+}
+
+function fmtBalance(val: number): string {
+  const rounded = Math.round(val);
+  const abs = Math.abs(rounded).toLocaleString("en-US");
+  return rounded < 0 ? `-$${abs}` : `$${abs}`;
 }
 
 function fmtMinsCst(mins: number): string {
@@ -136,6 +150,8 @@ export default function HistoricalThreeKChallengePage() {
     () => new Set(THREE_K_RANKED_STRATEGIES)
   );
   const [tradeFilter, setTradeFilter] = useState<TradeFilter>("ALL");
+  const [ledgerMode, setLedgerMode] = useState<LedgerMode>("MONTHLY_RESET");
+  const [sortOrder, setSortOrder] = useState<SortOrder>("NEWEST");
   const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
   const [showAllTrades, setShowAllTrades] = useState<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -236,12 +252,17 @@ export default function HistoricalThreeKChallengePage() {
     if (!btData) return null;
 
     const chrono = [...btData.trades]
-      .reverse()
       .filter(
         (t) =>
           isThreeKHistoricalTrade(t) &&
           isThreeKStrategyId(t.strategy_id) &&
           enabledRanks.has(t.strategy_id)
+      )
+      .sort(
+        (a, b) =>
+          a.date.localeCompare(b.date) ||
+          a.exit_mins_cst - b.exit_mins_cst ||
+          a.entry_mins_cst - b.entry_mins_cst
       );
 
     let cumLim = 0;
@@ -252,13 +273,16 @@ export default function HistoricalThreeKChallengePage() {
     let maxDdNat = 0;
     let curCl = 0;
     let maxCl = 0;
+    let ledgerMonth: string | null = null;
+    let monthBalNat = THREE_K_STARTING_CAPITAL;
+    let cumBalNat = THREE_K_STARTING_CAPITAL;
 
     const byDay = new Map<string, ConsolidatedHistoricalTrade[]>();
     const byStrat = new Map<ThreeKStrategyId, ConsolidatedHistoricalTrade[]>();
     const mMap = new Map<string, { trades: number; wins: number; lim: number; nat: number }>();
     const yMap = new Map<string, { trades: number; wins: number; lim: number; nat: number }>();
 
-    const renumbered: ConsolidatedHistoricalTrade[] = chrono.map((t) => {
+    const renumbered: LedgerTrade[] = chrono.map((t) => {
       cumLim = Math.round((cumLim + t.limit_pnl) * 100) / 100;
       cumNat = Math.round((cumNat + t.natural_pnl) * 100) / 100;
       peakLim = Math.max(peakLim, cumLim);
@@ -284,6 +308,14 @@ export default function HistoricalThreeKChallengePage() {
 
       const mo = t.date.slice(0, 7);
       const yr = t.date.slice(0, 4);
+      const isMonthFirst = mo !== ledgerMonth;
+      if (isMonthFirst) {
+        ledgerMonth = mo;
+        monthBalNat = THREE_K_STARTING_CAPITAL;
+      }
+      monthBalNat = Math.round((monthBalNat + t.natural_pnl) * 100) / 100;
+      cumBalNat = Math.round((cumBalNat + t.natural_pnl) * 100) / 100;
+
       const mb = mMap.get(mo) ?? { trades: 0, wins: 0, lim: 0, nat: 0 };
       mb.trades += 1;
       mb.wins += t.natural_pnl > 0 ? 1 : 0;
@@ -298,7 +330,13 @@ export default function HistoricalThreeKChallengePage() {
       yb.nat += t.natural_pnl;
       yMap.set(yr, yb);
 
-      return { ...t, cumulative_limit_pnl: cumLim };
+      return {
+        ...t,
+        cumulative_limit_pnl: cumLim,
+        monthly_balance_nat: monthBalNat,
+        cumulative_balance_nat: cumBalNat,
+        is_month_first_trade: isMonthFirst,
+      };
     });
 
     const eqCurve: Last30mEquityPoint[] = [];
@@ -422,19 +460,21 @@ export default function HistoricalThreeKChallengePage() {
       yearly,
       monthly,
       equityCurve: eqCurve,
-      trades: renumbered.reverse(),
+      tradesChrono: renumbered,
     };
   }, [btData, enabledRanks]);
 
   const filteredTrades = useMemo(() => {
     if (!derived) return [];
-    return derived.trades.filter((t) => {
+    const ordered =
+      sortOrder === "OLDEST" ? derived.tradesChrono : [...derived.tradesChrono].reverse();
+    return ordered.filter((t) => {
       if (selectedMonth && !t.date.startsWith(selectedMonth)) return false;
       if (tradeFilter === "WINS") return t.natural_pnl > 0;
       if (tradeFilter === "LOSSES") return t.natural_pnl <= 0;
       return true;
     });
-  }, [derived, tradeFilter, selectedMonth]);
+  }, [derived, tradeFilter, selectedMonth, sortOrder]);
 
   const visibleTrades = showAllTrades ? filteredTrades : filteredTrades.slice(0, 60);
 
@@ -877,21 +917,76 @@ export default function HistoricalThreeKChallengePage() {
                 )}
               </div>
 
-              <div className="flex items-center gap-1 text-[11px]">
-                {(["ALL", "WINS", "LOSSES"] as TradeFilter[]).map((f) => (
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                {/* Ledger Mode Toggle */}
+                <div className="flex items-center gap-1">
                   <button
-                    key={f}
                     type="button"
-                    onClick={() => setTradeFilter(f)}
+                    onClick={() => setLedgerMode("MONTHLY_RESET")}
                     className={`rounded border px-2 py-0.5 font-semibold ${
-                      tradeFilter === f
-                        ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                      ledgerMode === "MONTHLY_RESET"
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
                         : "border-slate-800 bg-[#060a10] text-slate-400 hover:text-white"
                     }`}
                   >
-                    {f}
+                    Monthly $3k Reset
                   </button>
-                ))}
+                  <button
+                    type="button"
+                    onClick={() => setLedgerMode("CUMULATIVE")}
+                    className={`rounded border px-2 py-0.5 font-semibold ${
+                      ledgerMode === "CUMULATIVE"
+                        ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                        : "border-slate-800 bg-[#060a10] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Cumulative
+                  </button>
+                </div>
+
+                {/* Date Sort Toggle */}
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setSortOrder("NEWEST")}
+                    className={`rounded border px-2 py-0.5 font-semibold ${
+                      sortOrder === "NEWEST"
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                        : "border-slate-800 bg-[#060a10] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Newest ↓
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSortOrder("OLDEST")}
+                    className={`rounded border px-2 py-0.5 font-semibold ${
+                      sortOrder === "OLDEST"
+                        ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                        : "border-slate-800 bg-[#060a10] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Oldest ↑
+                  </button>
+                </div>
+
+                {/* Outcome Filter */}
+                <div className="flex items-center gap-1">
+                  {(["ALL", "WINS", "LOSSES"] as TradeFilter[]).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setTradeFilter(f)}
+                      className={`rounded border px-2 py-0.5 font-semibold ${
+                        tradeFilter === f
+                          ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                          : "border-slate-800 bg-[#060a10] text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
 
@@ -907,6 +1002,7 @@ export default function HistoricalThreeKChallengePage() {
                     <th className="py-2 pr-3 text-right">Natural P&amp;L</th>
                     <th className="py-2 pr-3 text-right">Limit P&amp;L</th>
                     <th className="py-2 pr-3">Exit</th>
+                    <th className="py-2 pr-3 text-right">Account Balance</th>
                     <th className="py-2 text-right">Replay</th>
                   </tr>
                 </thead>
@@ -915,6 +1011,10 @@ export default function HistoricalThreeKChallengePage() {
                     const meta = isThreeKStrategyId(t.strategy_id)
                       ? THREE_K_DESK_META[t.strategy_id]
                       : null;
+                    const acctBal =
+                      ledgerMode === "MONTHLY_RESET"
+                        ? t.monthly_balance_nat
+                        : t.cumulative_balance_nat;
                     return (
                       <tr
                         key={t.id}
@@ -965,6 +1065,22 @@ export default function HistoricalThreeKChallengePage() {
                         <td className="py-2 pr-3 text-[11px] text-slate-400 whitespace-nowrap">
                           {t.exit_reason}
                         </td>
+                        <td className="py-2 pr-3 text-right font-mono-num whitespace-nowrap">
+                          <div
+                            className={`font-bold ${
+                              acctBal >= THREE_K_STARTING_CAPITAL
+                                ? "text-emerald-300"
+                                : "text-rose-300"
+                            }`}
+                          >
+                            {fmtBalance(acctBal)}
+                          </div>
+                          {ledgerMode === "MONTHLY_RESET" && t.is_month_first_trade && (
+                            <div className="text-[9px] font-semibold text-amber-300/80">
+                              from $3k
+                            </div>
+                          )}
+                        </td>
                         <td className="py-2 text-right whitespace-nowrap">
                           <Link
                             href={`/simulated-3k-challenge?date=${encodeURIComponent(t.date)}`}
@@ -989,7 +1105,9 @@ export default function HistoricalThreeKChallengePage() {
                   className="rounded border border-slate-700 bg-[#060a10] px-3 py-1 text-xs font-semibold text-slate-300 hover:text-white"
                 >
                   {showAllTrades
-                    ? "Show Latest 60 Trades"
+                    ? sortOrder === "OLDEST"
+                      ? "Show First 60 Trades"
+                      : "Show Latest 60 Trades"
                     : `Show All ${filteredTrades.length} Trades`}
                 </button>
               </div>
