@@ -5163,6 +5163,18 @@ export interface MidMorningSimResponse {
 export type ConvexCallTrancheId = "C1_VIX1D_INV" | "C2_DOWN3D_1030";
 export type ConvexCallTrancheMode = "BOTH" | "C1_ONLY" | "C2_ONLY";
 export type ConvexCallC1Variant = "CORE_25D_0930" | "FREEROLL_35D";
+export type ConvexCallLiveProfile = "CRO_V3" | "LEGACY_BASELINE" | "CUSTOM";
+
+export interface ConvexCallLiveConfig {
+  profile: ConvexCallLiveProfile;
+  c1_variant: ConvexCallC1Variant;
+  c1_ratio_gate: boolean;
+  c1_open_veto: boolean;
+  c1_ask_cap: boolean;
+  c2_sma50_gate: boolean;
+  no_concurrent: boolean;
+  updated_at?: string | null;
+}
 export type ConvexCallReadinessState =
   | "WAITING_WINDOW"
   | "SCANNING"
@@ -5267,11 +5279,23 @@ export interface ConvexCallLiveResponse {
   next_expiration: string | null;
   overall_state: ConvexCallReadinessState;
   spot: number;
+  day_open_spot?: number | null;
+  open_to_spot_pct?: number | null;
+  sma50?: number | null;
   vix: number;
   vix1d: number;
   vix1d_minus_vix: number;
+  vix1d_over_vix?: number;
   net_gex_0dte?: number;
+  c1_min_vix_ratio?: number;
+  c1_min_open_ret_pct?: number;
+  c1_max_ask_usd?: number;
   c2_max_ask_usd?: number;
+  c2_require_above_sma50?: boolean;
+  enforce_no_concurrent?: boolean;
+  config_profile?: ConvexCallLiveProfile;
+  last_c1_expiration?: string | null;
+  last_c2_expiration?: string | null;
   is_down_3d: boolean;
   prior_3d_rets_pct: number[];
   prior_3d_dates: string[];
@@ -5292,6 +5316,9 @@ export interface ConvexCallTradeRecord {
   exit_spot: number;
   vix: number;
   vix1d: number;
+  vix_ratio?: number | null;
+  open_to_entry_pct?: number | null;
+  sma50?: number | null;
   net_gex_0dte?: number;
   strike: number;
   delta: number;

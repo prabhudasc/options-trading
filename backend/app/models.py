@@ -5878,6 +5878,7 @@ class MidMorningSimResponse(BaseModel):
 ConvexCallTrancheId = Literal["C1_VIX1D_INV", "C2_DOWN3D_1030"]
 ConvexCallTrancheMode = Literal["BOTH", "C1_ONLY", "C2_ONLY"]
 ConvexCallC1Variant = Literal["CORE_25D_0930", "FREEROLL_35D"]
+ConvexCallLiveProfile = Literal["CRO_V3", "LEGACY_BASELINE", "CUSTOM"]
 ConvexCallReadinessState = Literal[
     "WAITING_WINDOW",
     "SCANNING",
@@ -5887,6 +5888,27 @@ ConvexCallReadinessState = Literal[
     "LOCKED_KILL_SWITCH",
     "CLOSED",
 ]
+
+
+class ConvexCallLiveConfig(BaseModel):
+    profile: ConvexCallLiveProfile = "CRO_V3"
+    c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    c1_ratio_gate: bool = True
+    c1_open_veto: bool = True
+    c1_ask_cap: bool = True
+    c2_sma50_gate: bool = True
+    no_concurrent: bool = True
+    updated_at: Optional[str] = None
+
+
+class ConvexCallLiveConfigUpdate(BaseModel):
+    preset: Optional[Literal["CRO_V3", "LEGACY_BASELINE"]] = None
+    c1_variant: Optional[ConvexCallC1Variant] = None
+    c1_ratio_gate: Optional[bool] = None
+    c1_open_veto: Optional[bool] = None
+    c1_ask_cap: Optional[bool] = None
+    c2_sma50_gate: Optional[bool] = None
+    no_concurrent: Optional[bool] = None
 
 
 class ConvexCallGateItem(BaseModel):
@@ -5984,11 +6006,23 @@ class ConvexCallLiveResponse(BaseModel):
     next_expiration: Optional[str] = None
     overall_state: ConvexCallReadinessState
     spot: float = 0.0
+    day_open_spot: Optional[float] = None
+    open_to_spot_pct: Optional[float] = None
+    sma50: Optional[float] = None
     vix: float = 0.0
     vix1d: float = 0.0
     vix1d_minus_vix: float = 0.0
+    vix1d_over_vix: float = 0.0
     net_gex_0dte: float = 0.0
+    c1_min_vix_ratio: float = 1.08
+    c1_min_open_ret_pct: float = -1.0
+    c1_max_ask_usd: float = 2500.0
     c2_max_ask_usd: float = 3500.0
+    c2_require_above_sma50: bool = True
+    enforce_no_concurrent: bool = True
+    config_profile: ConvexCallLiveProfile = "CRO_V3"
+    last_c1_expiration: Optional[str] = None
+    last_c2_expiration: Optional[str] = None
     is_down_3d: bool = False
     prior_3d_rets_pct: list[float] = Field(default_factory=list)
     prior_3d_dates: list[str] = Field(default_factory=list)
@@ -6009,6 +6043,9 @@ class ConvexCallTradeRecord(BaseModel):
     exit_spot: float
     vix: float
     vix1d: float
+    vix_ratio: Optional[float] = None
+    open_to_entry_pct: Optional[float] = None
+    sma50: Optional[float] = None
     net_gex_0dte: float = 0.0
     strike: float
     delta: float
@@ -6049,8 +6086,13 @@ class ConvexCallBacktestRequest(BaseModel):
     end_date: str = Field(default="2026-12-24")
     tranche_mode: ConvexCallTrancheMode = "BOTH"
     c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    c1_min_vix_ratio: float = Field(default=1.08, ge=1.0, le=2.0)
+    c1_min_open_ret_pct: float = Field(default=-1.0, ge=-20.0, le=5.0)
+    c1_max_ask_usd: float = Field(default=2500.0, ge=250.0, le=15000.0)
     c2_require_neg_gex: bool = True
+    c2_require_above_sma50: bool = True
     c2_max_ask_usd: float = Field(default=3500.0, ge=500.0, le=15000.0)
+    enforce_no_concurrent: bool = True
     enable_kill_switch: bool = False
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
@@ -6086,8 +6128,13 @@ class ConvexCallSimRequest(BaseModel):
     date: str = Field(description="Entry trading date YYYY-MM-DD (simulates Day T entry through Day T+1 exit)")
     tranche_mode: ConvexCallTrancheMode = "BOTH"
     c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    c1_min_vix_ratio: float = Field(default=1.08, ge=1.0, le=2.0)
+    c1_min_open_ret_pct: float = Field(default=-1.0, ge=-20.0, le=5.0)
+    c1_max_ask_usd: float = Field(default=2500.0, ge=250.0, le=15000.0)
     c2_require_neg_gex: bool = True
+    c2_require_above_sma50: bool = True
     c2_max_ask_usd: float = Field(default=3500.0, ge=500.0, le=15000.0)
+    enforce_no_concurrent: bool = True
     fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
 
 

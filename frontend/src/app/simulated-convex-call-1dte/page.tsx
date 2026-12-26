@@ -21,6 +21,7 @@ export default function SimulatedConvexCall1dtePage() {
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [trancheMode, setTrancheMode] = useState<ConvexCallTrancheMode>("BOTH");
   const [c1Variant, setC1Variant] = useState<ConvexCallC1Variant>("CORE_25D_0930");
+  const [croV3Gates, setCroV3Gates] = useState<boolean>(true);
   const [sim, setSim] = useState<ConvexCallSimResponse | null>(null);
   const [barIdx, setBarIdx] = useState(0);
   const [playing, setPlaying] = useState(false);
@@ -61,6 +62,13 @@ export default function SimulatedConvexCall1dtePage() {
           date: selectedDate,
           tranche_mode: trancheMode,
           c1_variant: c1Variant,
+          c1_min_vix_ratio: croV3Gates ? 1.08 : 1.0,
+          c1_min_open_ret_pct: croV3Gates ? -1.0 : -20.0,
+          c1_max_ask_usd: croV3Gates ? 2500.0 : 15000.0,
+          c2_require_neg_gex: true,
+          c2_require_above_sma50: croV3Gates,
+          c2_max_ask_usd: 3500.0,
+          enforce_no_concurrent: croV3Gates,
         }),
       });
       if (!res.ok) {
@@ -75,7 +83,7 @@ export default function SimulatedConvexCall1dtePage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, trancheMode, c1Variant]);
+  }, [selectedDate, trancheMode, c1Variant, croV3Gates]);
 
   useEffect(() => {
     if (selectedDate) runSim();
@@ -107,7 +115,7 @@ export default function SimulatedConvexCall1dtePage() {
             <h1 className="text-lg font-bold text-zinc-100">Simulated 1DTE Convex Call Replay</h1>
           </div>
           <p className="text-xs text-zinc-400">
-            Two-session 1-minute replay (Day T entry through Day T+1 real-bid trailing stop / 09:30 exit / cash settlement).
+            Two-session 1-minute replay (Day T hold-only entry through Day T+1 real-bid trailing stop / causal 09:30 exit / cash settlement).
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -165,6 +173,15 @@ export default function SimulatedConvexCall1dtePage() {
             <option value="FREEROLL_35D">35Δ Free-Roll (+100%)</option>
           </select>
         </div>
+        <label className="flex items-center gap-2 pb-1.5 text-xs text-zinc-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={croV3Gates}
+            onChange={(e) => setCroV3Gates(e.target.checked)}
+            className="accent-emerald-500"
+          />
+          CRO V3 Gates
+        </label>
         <div className="flex items-center gap-1.5">
           <button
             onClick={() => {

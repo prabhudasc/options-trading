@@ -17,9 +17,11 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  TrendingUp,
   Trophy,
   Volume2,
 } from "lucide-react";
+import type { ConvexCallC1Variant, ConvexCallLiveConfig } from "@/types/market";
 import {
   THREE_K_BALANCE_STORAGE_KEY,
   THREE_K_CHIME_STORAGE_KEY,
@@ -108,6 +110,11 @@ export default function AppSettingsPage() {
   const [testingEmail, setTestingEmail] = useState(false);
   const [emailToast, setEmailToast] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // 1B. 1DTE Convex Call live alert gate config
+  const [cc1Cfg, setCc1Cfg] = useState<ConvexCallLiveConfig | null>(null);
+  const [savingCc1, setSavingCc1] = useState(false);
+  const [cc1Toast, setCc1Toast] = useState<{ ok: boolean; text: string } | null>(null);
+
   // 2. Kill-switch center
   const [ksData, setKsData] = useState<KillSwitchesResponse | null>(null);
   const [resettingDesk, setResettingDesk] = useState<string | null>(null);
@@ -129,12 +136,14 @@ export default function AppSettingsPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [eRes, kRes, bRes] = await Promise.all([
+      const [eRes, cc1Res, kRes, bRes] = await Promise.all([
         fetch(`${API_BASE}/api/alerts/email-config`).catch(() => null),
+        fetch(`${API_BASE}/api/convex-call-1dte/config`).catch(() => null),
         fetch(`${API_BASE}/api/system/kill-switches`).catch(() => null),
         fetch(`${API_BASE}/api/system/eod-backfill/status`).catch(() => null),
       ]);
       if (eRes && eRes.ok) setEmailCfg((await eRes.json()) as EmailConfigData);
+      if (cc1Res && cc1Res.ok) setCc1Cfg((await cc1Res.json()) as ConvexCallLiveConfig);
       if (kRes && kRes.ok) setKsData((await kRes.json()) as KillSwitchesResponse);
       if (bRes && bRes.ok) setBackfill((await bRes.json()) as BackfillStatus);
     } catch {
@@ -183,6 +192,44 @@ export default function AppSettingsPage() {
       setEmailToast({ ok: false, text: err instanceof Error ? err.message : "Failed to save email settings" });
     } finally {
       setSavingEmail(false);
+    }
+  };
+
+  const updateCc1Config = async (patch: {
+    preset?: "CRO_V3" | "LEGACY_BASELINE";
+    c1_variant?: ConvexCallC1Variant;
+    c1_ratio_gate?: boolean;
+    c1_open_veto?: boolean;
+    c1_ask_cap?: boolean;
+    c2_sma50_gate?: boolean;
+    no_concurrent?: boolean;
+  }) => {
+    setSavingCc1(true);
+    setCc1Toast(null);
+    try {
+      const res = await fetch(`${API_BASE}/api/convex-call-1dte/config`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const json = (await res.json()) as ConvexCallLiveConfig & { detail?: string };
+      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      setCc1Cfg(json);
+      const profLbl =
+        json.profile === "CRO_V3"
+          ? "CRO V3 Gates"
+          : json.profile === "LEGACY_BASELINE"
+            ? "Legacy Baseline"
+            : "Custom Gates";
+      setCc1Toast({ ok: true, text: `Saved: ${profLbl} active on next live tick` });
+      window.setTimeout(() => setCc1Toast(null), 4000);
+    } catch (err) {
+      setCc1Toast({
+        ok: false,
+        text: err instanceof Error ? err.message : "Failed to save 1DTE Convex Call config",
+      });
+    } finally {
+      setSavingCc1(false);
     }
   };
 
@@ -416,7 +463,173 @@ export default function AppSettingsPage() {
         </div>
       </section>
 
-      {/* Section 2: Unified Kill-Switch Control Center */}
+      {/* Section 2: 1DTE Convex Call Live Alert Configuration */}
+      <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="h-4 w-4 text-sky-400" />
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              1DTE Convex Call Live Alert Gates
+            </h2>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold tracking-wide ${
+                !cc1Cfg
+                  ? "border-slate-700 bg-slate-800/70 text-slate-300"
+                  : cc1Cfg.profile === "CRO_V3"
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                    : cc1Cfg.profile === "LEGACY_BASELINE"
+                      ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                      : "border-sky-500/50 bg-sky-500/15 text-sky-200"
+              }`}
+            >
+              {!cc1Cfg
+                ? "LOADING..."
+                : cc1Cfg.profile === "CRO_V3"
+                  ? "ACTIVE: CRO V3 GATES (RECOMMENDED)"
+                  : cc1Cfg.profile === "LEGACY_BASELINE"
+                    ? "ACTIVE: LEGACY BASELINE"
+                    : "ACTIVE: CUSTOM MIX"}
+            </span>
+            <Link
+              href="/convex-call-1dte"
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Live Desk <ExternalLink className="h-3 w-3" />
+            </Link>
+          </div>
+        </div>
+
+        <p className="text-xs text-slate-400">
+          Applies immediately on the next live tick across background Auto-Alerts,{" "}
+          <code className="text-slate-300">/convex-call-1dte</code>, and Consolidated Alerts. Persisted across backend
+          restarts; taken entries are always recorded for cooldown accuracy even if No Overlap is temporarily OFF.
+        </p>
+
+        {/* Preset & C1 Variant Row */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#070b11] p-3.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 mr-1">Preset:</span>
+            <button
+              type="button"
+              disabled={savingCc1 || !cc1Cfg}
+              onClick={() => void updateCc1Config({ preset: "CRO_V3" })}
+              className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                cc1Cfg?.profile === "CRO_V3"
+                  ? "border-emerald-500/60 bg-emerald-500/20 text-emerald-200"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              CRO V3 Gates (Default · -$4.9K DD)
+            </button>
+            <button
+              type="button"
+              disabled={savingCc1 || !cc1Cfg}
+              onClick={() => void updateCc1Config({ preset: "LEGACY_BASELINE" })}
+              className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition disabled:opacity-50 ${
+                cc1Cfg?.profile === "LEGACY_BASELINE"
+                  ? "border-amber-500/60 bg-amber-500/20 text-amber-200"
+                  : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              Legacy Baseline (-$14.0K DD)
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">C1 Exit Mode:</span>
+            <div className="inline-flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-xs">
+              <button
+                type="button"
+                disabled={savingCc1 || !cc1Cfg}
+                onClick={() => void updateCc1Config({ c1_variant: "CORE_25D_0930" })}
+                className={`rounded px-2.5 py-1 font-medium transition disabled:opacity-50 ${
+                  cc1Cfg?.c1_variant === "CORE_25D_0930"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                25Δ Core (09:30)
+              </button>
+              <button
+                type="button"
+                disabled={savingCc1 || !cc1Cfg}
+                onClick={() => void updateCc1Config({ c1_variant: "FREEROLL_35D" })}
+                className={`rounded px-2.5 py-1 font-medium transition disabled:opacity-50 ${
+                  cc1Cfg?.c1_variant === "FREEROLL_35D"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                35Δ Free-Roll
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 5 Individual Gate Toggles */}
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          {(
+            [
+              {
+                key: "c1_ratio_gate" as const,
+                title: "C1 VIX1D/VIX ≥ 1.08",
+                desc: "Scale-invariant inversion depth floor; rejects shallow quote jitter (<1.08x).",
+                checked: Boolean(cc1Cfg?.c1_ratio_gate),
+              },
+              {
+                key: "c1_open_veto" as const,
+                title: "C1 Open→14:45 > -1%",
+                desc: "Intraday liquidation veto (fail-closed if 08:30 open is missing).",
+                checked: Boolean(cc1Cfg?.c1_open_veto),
+              },
+              {
+                key: "c1_ask_cap" as const,
+                title: "C1 Ask ≤ $2.5K",
+                desc: "Hard panic-IV ticket cap on SPX (≤$250 XSP) for both 25Δ & 35Δ variants.",
+                checked: Boolean(cc1Cfg?.c1_ask_cap),
+              },
+              {
+                key: "c2_sma50_gate" as const,
+                title: "C2 Spot ≥ SMA50",
+                desc: "Causal prior-50-session uptrend filter (fail-closed if <50 cached sessions).",
+                checked: Boolean(cc1Cfg?.c2_sma50_gate),
+              },
+              {
+                key: "no_concurrent" as const,
+                title: "No Overlap / Cooldown",
+                desc: "Blocks simultaneous C1+C2 overnight exposure and enforces 1-session cooldown.",
+                checked: Boolean(cc1Cfg?.no_concurrent),
+              },
+            ]
+          ).map((g) => (
+            <div
+              key={g.key}
+              className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-[#070b11] p-3.5"
+            >
+              <div className="space-y-0.5">
+                <div className="text-xs font-semibold text-white">{g.title}</div>
+                <p className="text-[11px] text-slate-400 leading-snug">{g.desc}</p>
+              </div>
+              <ToggleSwitch
+                label={`Toggle ${g.title}`}
+                checked={g.checked}
+                disabled={savingCc1 || !cc1Cfg}
+                onChange={(next) => void updateCc1Config({ [g.key]: next })}
+              />
+            </div>
+          ))}
+        </div>
+
+        {cc1Toast && (
+          <div className={`text-xs font-medium ${cc1Toast.ok ? "text-emerald-400" : "text-rose-400"}`}>
+            {cc1Toast.text}
+          </div>
+        )}
+      </section>
+
+      {/* Section 3: Unified Kill-Switch Control Center */}
       <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">

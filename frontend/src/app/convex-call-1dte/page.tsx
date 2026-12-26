@@ -30,12 +30,15 @@ export default function ConvexCall1dteLivePage() {
   const [data, setData] = useState<ConvexCallLiveResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [c1Variant, setC1Variant] = useState<ConvexCallC1Variant>("CORE_25D_0930");
+  const [c1VariantOverride, setC1VariantOverride] = useState<ConvexCallC1Variant | null>(null);
   const [resettingTarget, setResettingTarget] = useState<string | null>(null);
+
+  const c1Variant: ConvexCallC1Variant = c1VariantOverride ?? data?.c1_variant ?? "CORE_25D_0930";
 
   const fetchLive = useCallback(async () => {
     try {
-      const qs = new URLSearchParams({ ticker: "SPX", c1_variant: c1Variant });
+      const qs = new URLSearchParams({ ticker: "SPX" });
+      if (c1VariantOverride !== null) qs.set("c1_variant", c1VariantOverride);
       const res = await fetch(`${API_BASE}/api/convex-call-1dte/live?${qs.toString()}`);
       if (!res.ok) {
         const txt = await res.text();
@@ -50,7 +53,7 @@ export default function ConvexCall1dteLivePage() {
     } finally {
       setLoading(false);
     }
-  }, [c1Variant]);
+  }, [c1VariantOverride]);
 
   useEffect(() => {
     fetchLive();
@@ -180,23 +183,23 @@ export default function ConvexCall1dteLivePage() {
           </div>
         )}
 
-        {/* Per-Tranche Kill Switch */}
+        {/* Per-Tranche Kill Switch (Advisory Only — Off by Default) */}
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
             ks.active
-              ? "border-rose-500/40 bg-rose-950/30 text-rose-200"
+              ? "border-amber-500/40 bg-amber-950/25 text-amber-200"
               : "border-zinc-800 bg-zinc-950/50 text-zinc-400"
           }`}
         >
           <div className="flex items-center gap-2">
-            <ShieldAlert className={`h-3.5 w-3.5 ${ks.active ? "text-rose-400" : "text-emerald-400"}`} />
+            <ShieldAlert className={`h-3.5 w-3.5 ${ks.active ? "text-amber-400" : "text-emerald-400"}`} />
             <span>
-              KS ({ks.rolling_trades}/{ks.window_size}t):{" "}
+              Advisory KS ({ks.rolling_trades}/{ks.window_size}t · Off by default):{" "}
               <strong className="font-mono text-zinc-200">{fmtUsd(ks.rolling_natural_pnl)}</strong> ·{" "}
               <strong className="font-mono text-zinc-200">{ks.rolling_wr_pct.toFixed(0)}% WR</strong>
               {ks.active && ks.reason
-                ? ` — ${ks.reason}`
-                : ` (Floor ${fmtUsd(ks.pnl_floor_usd)} or <${ks.wr_floor_pct.toFixed(0)}% WR)`}
+                ? ` — Advisory only (${ks.reason})`
+                : ` (Monitor floor ${fmtUsd(ks.pnl_floor_usd)} or <${ks.wr_floor_pct.toFixed(0)}% WR)`}
             </span>
           </div>
           {ks.active && (
@@ -221,6 +224,23 @@ export default function ConvexCall1dteLivePage() {
           <div className="flex flex-wrap items-center gap-2">
             <TrendingUp className="h-5 w-5 text-sky-400" />
             <h1 className="text-lg font-bold text-zinc-100">1DTE Convex Call Desk</h1>
+            <Link
+              href="/app-settings"
+              title="Configure Live Alert Gates in Settings"
+              className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold transition hover:opacity-85 ${
+                (data?.config_profile ?? "CRO_V3") === "CRO_V3"
+                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                  : data?.config_profile === "LEGACY_BASELINE"
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                    : "border-sky-500/40 bg-sky-500/15 text-sky-200"
+              }`}
+            >
+              {(data?.config_profile ?? "CRO_V3") === "CRO_V3"
+                ? "V3 CRO-Hardened · Settings"
+                : data?.config_profile === "LEGACY_BASELINE"
+                  ? "Legacy Baseline · Settings"
+                  : "Custom Gates · Settings"}
+            </Link>
             <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-rose-300">
               $25K+ SPX / $3K+ XSP · NOT IN 3K CORE
             </span>
@@ -231,16 +251,16 @@ export default function ConvexCall1dteLivePage() {
             )}
           </div>
           <p className="text-xs text-zinc-400">
-            Two permutation-proven right-tail 1DTE Long Call tranches:{" "}
-            <strong className="text-emerald-300">C2 10:30 CST 3-Red-Days Sniper</strong> (50Δ Call · 0DTE Net GEX &le; 0 · Hard Ask &le; $3,500) &amp;{" "}
-            <strong className="text-sky-300">C1 14:45 CST VIX1D&gt;VIX Inversion</strong> (25Δ Call, T+1 09:30 exit).
+            Two CRO-hardened right-tail 1DTE Long Call tranches (fail-closed NO_CONCURRENT):{" "}
+            <strong className="text-emerald-300">C2 10:30 CST 3-Red-Days V3</strong> (50Δ · Spot &ge; SMA50 · 0DTE GEX &le; 0 · Ask &le; $3.5K · T+1-only Trail) &amp;{" "}
+            <strong className="text-sky-300">C1 14:45 CST VIX1D/VIX &ge; 1.08 V3</strong> (25Δ · Open&rarr;14:45 &gt; -1% · Ask &le; $2.5K · T+1 09:30 exit).
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-xs">
             <button
-              onClick={() => setC1Variant("CORE_25D_0930")}
+              onClick={() => setC1VariantOverride("CORE_25D_0930")}
               className={`rounded-md px-2.5 py-1 font-medium ${
                 c1Variant === "CORE_25D_0930" ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:text-zinc-200"
               }`}
@@ -248,7 +268,7 @@ export default function ConvexCall1dteLivePage() {
               C1 25Δ (09:30)
             </button>
             <button
-              onClick={() => setC1Variant("FREEROLL_35D")}
+              onClick={() => setC1VariantOverride("FREEROLL_35D")}
               className={`rounded-md px-2.5 py-1 font-medium ${
                 c1Variant === "FREEROLL_35D" ? "bg-sky-500/20 text-sky-300" : "text-zinc-400 hover:text-zinc-200"
               }`}
@@ -277,15 +297,37 @@ export default function ConvexCall1dteLivePage() {
         </div>
       </div>
 
+      {/* Non-V3 Risk Warning Banner when Legacy Baseline or Custom is active */}
+      {data && data.config_profile && data.config_profile !== "CRO_V3" && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/45 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div>
+            <strong>
+              {data.config_profile === "LEGACY_BASELINE"
+                ? "Legacy Baseline Active:"
+                : "Custom Gate Configuration Active:"}
+            </strong>{" "}
+            One or more CRO V3 gates are disabled in{" "}
+            <Link href="/app-settings" className="underline font-semibold hover:text-amber-100">
+              System → Settings
+            </Link>
+            . Full Legacy Baseline historically carried <strong>-$116,864</strong> gross losses and{" "}
+            <strong>-$14,000 (-56%)</strong> Max DD on $25K vs <strong>-$30,633</strong> gross losses and{" "}
+            <strong>-$4,877 (-19.5%)</strong> Max DD under CRO V3.
+          </div>
+        </div>
+      )}
+
       {/* Mandatory Capital / Sizing Guardrail Banner */}
       <div className="flex items-start gap-2.5 rounded-lg border border-rose-500/35 bg-rose-950/25 px-3.5 py-2.5 text-xs text-rose-200">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
         <div>
-          <strong>Capital &amp; Convexity Guardrail:</strong> Full 1-contract <strong>SPX</strong> tickets average{" "}
-          <strong>$1,136 (C1)</strong> to <strong>$2,816 (C2)</strong> with combined 5Y Max DD of <strong>-$17,091</strong>{" "}
-          (requires a <strong>$25,000+</strong> SPX account; 38%–53% ruin risk on $3K SPX). On a{" "}
+          <strong>Capital &amp; Convexity Guardrail (V3 CRO-Hardened):</strong> Full 1-contract <strong>SPX</strong> tickets
+          are capped at <strong>&le;$2,500 (C1)</strong> and <strong>&le;$3,500 (C2)</strong> with{" "}
+          <strong>NO_CONCURRENT</strong> overnight overlap and 5Y Max DD of <strong>-$4,877 (-19.5% on $25K)</strong>{" "}
+          (down from -$14,000 legacy; Gross Losses slashed -73.8% from -$116,864 to -$30,633). On a{" "}
           <strong>$3,000–$10,000</strong> account, trade the <strong>XSP (1/10th SPX)</strong> equivalent ticket shown on
-          each card (~$114–$282/ct, &lt;0.6% MC ruin). Audited{" "}
+          each card (~$100–$350/ct). Audited{" "}
           <Link href="/3k-challenge" className="underline hover:text-rose-100">
             3K Challenge Rank #1–#5
           </Link>{" "}
@@ -317,24 +359,20 @@ export default function ConvexCall1dteLivePage() {
             </div>
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
-            <div className="text-[11px] text-zinc-400">VIX1D / VIX</div>
+            <div className="text-[11px] text-zinc-400">VIX1D / VIX Ratio</div>
             <div
               className={`mt-0.5 font-mono text-sm font-semibold ${
-                data.vix1d > data.vix && data.vix > 0 ? "text-emerald-300" : "text-zinc-200"
+                (data.vix1d_over_vix ?? 0) >= (data.c1_min_vix_ratio ?? 1.08) ? "text-emerald-300" : "text-zinc-200"
               }`}
             >
-              {data.vix1d.toFixed(2)} / {data.vix.toFixed(2)}
+              {(data.vix1d_over_vix ?? 0).toFixed(3)}x ({data.vix1d.toFixed(1)}/{data.vix.toFixed(1)})
             </div>
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
-            <div className="text-[11px] text-zinc-400">VIX1D - VIX</div>
-            <div
-              className={`mt-0.5 font-mono text-sm font-semibold ${
-                data.vix1d_minus_vix > 0 ? "text-emerald-300" : "text-zinc-400"
-              }`}
-            >
-              {data.vix1d_minus_vix >= 0 ? "+" : ""}
-              {data.vix1d_minus_vix.toFixed(2)}
+            <div className="text-[11px] text-zinc-400">Open &rarr; Spot / SMA50</div>
+            <div className="mt-0.5 font-mono text-xs font-semibold text-zinc-200">
+              {data.open_to_spot_pct != null ? `${data.open_to_spot_pct >= 0 ? "+" : ""}${data.open_to_spot_pct.toFixed(2)}%` : "No Open"} ·{" "}
+              {data.sma50 != null ? data.sma50.toFixed(0) : "No SMA50"}
             </div>
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">

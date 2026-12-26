@@ -1,21 +1,33 @@
-"""1DTE Convex Call Desk — Live, Simulated & Historical Engine.
+"""1DTE Convex Call Desk — Live, Simulated & Historical Engine (V3 CRO-Hardened).
 
-Two strictly causal, permutation-proven right-tail 1DTE Long Call tranches
+Two strictly causal, right-tail 1DTE Long Call tranches
 ($25K+ SPX / $3K+ XSP Convex Sleeve — strictly outside audited 3K Challenge core):
 
   1. C1_VIX1D_INV (14:45–14:46 CST):
-     - Causal Gate: Live VIX1D > VIX > 0 at 14:45 CST (short-term vol panic inversion)
+     - Causal Gates:
+         * Deep Vol Inversion: Live VIX1D > VIX > 0 AND VIX1D / VIX >= 1.08 (scale-invariant)
+         * Intraday Liquidation Veto: Session Open (08:30 CST) -> 14:45 CST return > -1.0% (fail-closed)
+         * Hard Panic-IV Ask Cap: Ask <= $2,500 (SPX) / <= $250 (XSP) for both 25Δ & 35Δ variants
+         * No Concurrent / Chained Exposure: Blocked if C2 is open overnight or C1 fired prior session
      - Structure (CORE_25D_0930): Buy 1DTE ~25Δ Call -> Mechanical exit at T+1 09:30 CST
        (Optional FREEROLL_35D: Buy 1DTE ~35Δ Call -> Sell half at +100%, hold rest to T+1 15:00)
-     - 4Y Real Quotes (2023-2026): n=128, +$63,258 Strict Natural, PF 2.00, t=+2.23, 4/4 yrs green, p=0.0003
 
   2. C2_DOWN3D_1030 (10:30–10:31 CST, European Close):
-     - Causal Gate: Strictly 3 prior consecutive completed red SPX closes (T-3, T-2, T-1 all red)
-     - Structure: Buy 1DTE ~50Δ Call -> Uncapped Trailing Runner (arms at +100% bid, trails -40% from
-       peak bid, else holds to T+1 15:00 CST cash settlement)
-     - 5Y Real Quotes (2022-2026): n=114, +$102,061 Strict Natural, PF 1.81, t=+2.23, 5/5 yrs green, p=0.0059
+     - Causal Gates:
+         * Strictly 3 prior consecutive completed red SPX closes (T-3, T-2, T-1 all red)
+         * Structural Trend Filter: Spot >= causal prior-50-session close SMA (fail-closed if <50d)
+         * Short-Gamma Fuel: 0DTE Net GEX <= 0 (No Dealer Pin)
+         * Hard Panic-IV Ask Cap: Ask <= $3,500 (SPX) / <= $350 (XSP)
+         * No Overlapping Multi-Day Exposure: Blocked while prior taken C2 call is still open
+     - Structure: Buy 1DTE ~50Δ Call -> T+1 Uncapped Trailing Runner (Day T hold-only; on T+1 arms
+       at +100% bid, trails -40% from peak bid, else holds to T+1 15:00 CST cash settlement)
 
-Zero lookahead: chains[t] is snapped at t:00 aligned with bars.open[t].
+  V3 CRO-Hardened 5Y Real Quotes (2022–2026):
+     n=66 (C1=42, C2=24), WR 53.0%, +$86,357 Strict Natural, Gross Loss -$30,633 (-73.8% vs baseline),
+     PF 3.82, Max DD -$4,877 (-19.5% on $25K), 5/5 yrs green, Bootstrap p=0.0001.
+
+Zero lookahead: chains[t] is snapped at t:00 aligned with bars.open[t]; missing T+1 09:30 quotes
+fall back to nearest 09:30–09:40 bid else causal 09:30 intrinsic max(0, spot_0930 - strike).
 Plain Buy/Sell wording everywhere (never BTO/STO), with XSP (1/10th) sizing readout.
 """
 
@@ -44,6 +56,9 @@ from app.models import (
     ConvexCallCandidate,
     ConvexCallGateItem,
     ConvexCallKillSwitchStatus,
+    ConvexCallLiveConfig,
+    ConvexCallLiveConfigUpdate,
+    ConvexCallLiveProfile,
     ConvexCallLiveResponse,
     ConvexCallReadinessState,
     ConvexCallSimFrame,
@@ -76,10 +91,15 @@ KS_CONFIG: dict[ConvexCallTrancheId, tuple[float, float]] = {
 }
 
 DEFAULT_FEE_PER_LEG = 1.30
+C1_DEFAULT_MIN_VIX_RATIO = 1.08
+C1_DEFAULT_MIN_OPEN_RET_PCT = -1.0
+C1_DEFAULT_MAX_ASK_USD = 2500.0
 C2_DEFAULT_MAX_ASK_USD = 3500.0
+C2_SMA_LOOKBACK = 50
 _INDEX_LOCK = threading.Lock()
 _INDEX_MEM_CACHE: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
 _DOWN3D_MEM_CACHE: dict[tuple[str, str], tuple[bool, list[float], list[str]]] = {}
+_SMA50_MEM_CACHE: dict[tuple[str, str], tuple[Optional[float], int]] = {}
 
 
 def _fk(val: float) -> str:
@@ -139,6 +159,248 @@ def get_live_down_3d_context(
     res = (is_down_3d, rets_pct, last4[1:])
     _DOWN3D_MEM_CACHE[key] = res
     return res
+
+
+def get_live_sma50_context(
+    cache_dir: Path, session_date: str, ticker: str = "SPX", lookback: int = C2_SMA_LOOKBACK
+) -> tuple[Optional[float], int]:
+    """Return strictly causal (sma50, count_used) over prior trading-day closes < session_date.
+
+    Fail-closed: returns (None, available_count) whenever fewer than `lookback` prior closes exist.
+    """
+    t = (ticker or "SPX").strip().upper()
+    key = (str(cache_dir), f"{t}:{session_date}:{lookback}")
+    cached = _SMA50_MEM_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    dates = [d for d in list_convex_call_dates(t, cache_dir) if d < session_date]
+    if len(dates) < lookback:
+        res: tuple[Optional[float], int] = (None, len(dates))
+        _SMA50_MEM_CACHE[key] = res
+        return res
+
+    window_dates = dates[-lookback:]
+    closes: list[float] = []
+    for d in window_dates:
+        bp = cache_dir / f"{t}_{d}_1m" / "bars.parquet"
+        try:
+            df = pl.read_parquet(bp, columns=["bar_epoch", "close"]).sort("bar_epoch")
+            if df.is_empty():
+                return (None, len(closes))
+            closes.append(float(df["close"][-1]))
+        except Exception:
+            return (None, len(closes))
+
+    if len(closes) < lookback:
+        return (None, len(closes))
+    sma_val = round(float(np.mean(closes)), 2)
+    res = (sma_val, len(closes))
+    _SMA50_MEM_CACHE[key] = res
+    return res
+
+
+class ConvexCallConcurrencyManager:
+    """Disk-persisted cooldown & overnight concurrency tracker for taken C1/C2 entries.
+
+    Survives backend restarts so NO_CONCURRENT and per-tranche 1-session cooldowns never silently reset.
+    """
+
+    def __init__(self, state_path: Path) -> None:
+        self._path = state_path
+        self._lock = threading.Lock()
+        self._state: dict[str, Optional[str]] = {
+            "last_c1_session": None,
+            "last_c1_expiration": None,
+            "last_c2_session": None,
+            "last_c2_expiration": None,
+            "updated_at": None,
+        }
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in self._state:
+                    val = raw.get(k)
+                    self._state[k] = str(val) if val else None
+        except Exception:
+            pass
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def record_entry(self, tranche: ConvexCallTrancheId, session_date: str, expiration: str) -> None:
+        with self._lock:
+            if tranche == "C1_VIX1D_INV":
+                self._state["last_c1_session"] = session_date
+                self._state["last_c1_expiration"] = expiration
+            else:
+                self._state["last_c2_session"] = session_date
+                self._state["last_c2_expiration"] = expiration
+            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._save()
+
+    def get_last_expirations(self) -> tuple[Optional[str], Optional[str]]:
+        with self._lock:
+            return (self._state.get("last_c1_expiration"), self._state.get("last_c2_expiration"))
+
+    def reset(self) -> None:
+        with self._lock:
+            for k in self._state:
+                self._state[k] = None
+            self._state["updated_at"] = datetime.now(timezone.utc).isoformat()
+            self._save()
+
+
+def _compute_live_profile(
+    c1_ratio_gate: bool,
+    c1_open_veto: bool,
+    c1_ask_cap: bool,
+    c2_sma50_gate: bool,
+    no_concurrent: bool,
+) -> ConvexCallLiveProfile:
+    flags = (c1_ratio_gate, c1_open_veto, c1_ask_cap, c2_sma50_gate, no_concurrent)
+    if all(flags):
+        return "CRO_V3"
+    if not any(flags):
+        return "LEGACY_BASELINE"
+    return "CUSTOM"
+
+
+class ConvexCallLiveConfigManager:
+    """Disk-persisted Live Alert gate configuration for 1DTE Convex Call Desk.
+
+    Defaults to CRO_V3 (all 5 hardened gates ON, CORE_25D_0930).
+    """
+
+    def __init__(self, config_path: Path) -> None:
+        self._path = config_path
+        self._lock = threading.Lock()
+        self._cfg = ConvexCallLiveConfig()
+        self._load()
+
+    def _load(self) -> None:
+        if not self._path.exists():
+            return
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                c1_var = raw.get("c1_variant", "CORE_25D_0930")
+                if c1_var not in ("CORE_25D_0930", "FREEROLL_35D"):
+                    c1_var = "CORE_25D_0930"
+                r_gate = bool(raw.get("c1_ratio_gate", True))
+                o_veto = bool(raw.get("c1_open_veto", True))
+                a_cap = bool(raw.get("c1_ask_cap", True))
+                s_gate = bool(raw.get("c2_sma50_gate", True))
+                n_conc = bool(raw.get("no_concurrent", True))
+                self._cfg = ConvexCallLiveConfig(
+                    profile=_compute_live_profile(r_gate, o_veto, a_cap, s_gate, n_conc),
+                    c1_variant=c1_var,
+                    c1_ratio_gate=r_gate,
+                    c1_open_veto=o_veto,
+                    c1_ask_cap=a_cap,
+                    c2_sma50_gate=s_gate,
+                    no_concurrent=n_conc,
+                    updated_at=raw.get("updated_at"),
+                )
+        except Exception:
+            pass
+
+    def _save(self) -> None:
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            self._path.write_text(self._cfg.model_dump_json(indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    def get_config(self) -> ConvexCallLiveConfig:
+        with self._lock:
+            return self._cfg.model_copy()
+
+    def update_config(self, upd: ConvexCallLiveConfigUpdate) -> ConvexCallLiveConfig:
+        with self._lock:
+            r_gate = self._cfg.c1_ratio_gate
+            o_veto = self._cfg.c1_open_veto
+            a_cap = self._cfg.c1_ask_cap
+            s_gate = self._cfg.c2_sma50_gate
+            n_conc = self._cfg.no_concurrent
+            c1_var = self._cfg.c1_variant
+
+            if upd.preset == "CRO_V3":
+                r_gate = o_veto = a_cap = s_gate = n_conc = True
+            elif upd.preset == "LEGACY_BASELINE":
+                r_gate = o_veto = a_cap = s_gate = n_conc = False
+
+            if upd.c1_ratio_gate is not None:
+                r_gate = bool(upd.c1_ratio_gate)
+            if upd.c1_open_veto is not None:
+                o_veto = bool(upd.c1_open_veto)
+            if upd.c1_ask_cap is not None:
+                a_cap = bool(upd.c1_ask_cap)
+            if upd.c2_sma50_gate is not None:
+                s_gate = bool(upd.c2_sma50_gate)
+            if upd.no_concurrent is not None:
+                n_conc = bool(upd.no_concurrent)
+            if upd.c1_variant is not None:
+                c1_var = upd.c1_variant
+
+            self._cfg = ConvexCallLiveConfig(
+                profile=_compute_live_profile(r_gate, o_veto, a_cap, s_gate, n_conc),
+                c1_variant=c1_var,
+                c1_ratio_gate=r_gate,
+                c1_open_veto=o_veto,
+                c1_ask_cap=a_cap,
+                c2_sma50_gate=s_gate,
+                no_concurrent=n_conc,
+                updated_at=datetime.now(timezone.utc).isoformat(),
+            )
+            self._save()
+            return self._cfg.model_copy()
+
+    def to_eval_kwargs(self) -> dict[str, Any]:
+        cfg = self.get_config()
+        return {
+            "c1_variant": cfg.c1_variant,
+            "c1_min_vix_ratio": C1_DEFAULT_MIN_VIX_RATIO if cfg.c1_ratio_gate else 1.0,
+            "c1_min_open_ret_pct": C1_DEFAULT_MIN_OPEN_RET_PCT if cfg.c1_open_veto else -20.0,
+            "c1_max_ask_usd": C1_DEFAULT_MAX_ASK_USD if cfg.c1_ask_cap else 15000.0,
+            "c2_require_neg_gex": True,
+            "c2_require_above_sma50": cfg.c2_sma50_gate,
+            "c2_max_ask_usd": C2_DEFAULT_MAX_ASK_USD,
+            "enforce_no_concurrent": cfg.no_concurrent,
+        }
+
+
+def _check_concurrency_gate(
+    tranche: ConvexCallTrancheId,
+    session_date: str,
+    last_c1_expiration: Optional[str],
+    last_c2_expiration: Optional[str],
+    enforce_no_concurrent: bool,
+) -> tuple[bool, str]:
+    """Strictly causal NO_CONCURRENT + per-tranche cooldown check on taken trades."""
+    if not enforce_no_concurrent:
+        return (True, "Disabled")
+
+    if tranche == "C2_DOWN3D_1030":
+        if last_c2_expiration is not None and session_date <= last_c2_expiration:
+            return (False, f"Prior C2 open thru {last_c2_expiration}")
+        return (True, "Clear (no open C2)")
+
+    # C1_VIX1D_INV (14:45 CST)
+    if last_c2_expiration is not None and last_c2_expiration > session_date:
+        return (False, f"C2 open overnight ({last_c2_expiration})")
+    if last_c1_expiration is not None and session_date <= last_c1_expiration:
+        return (False, f"C1 cooldown thru {last_c1_expiration}")
+    return (True, "Clear (no overlap/cooldown)")
 
 
 class ConvexCallKillSwitchManager:
@@ -294,8 +556,8 @@ def _build_call_candidate(
             exit_lbl = "Mechanical Sell at T+1 09:30 CST (captures overnight/morning squeeze)"
     else:
         target_delta = 0.50
-        tr_label = "C2 10:30 3-Red-Days (50Δ Trailing Runner)"
-        exit_lbl = "Uncapped Runner: arm trail at +100% bid, Sell on -40% pullback from peak (else T+1 15:00)"
+        tr_label = "C2 10:30 3-Red-Days (50Δ T+1 Trailing Runner)"
+        exit_lbl = "T+1 Uncapped Runner (Day T hold-only): on T+1 arm trail at +100% bid, Sell on -40% pullback from peak (else T+1 15:00)"
 
     deltas = calls["delta"].to_numpy().astype(np.float64)
     idx = int(np.argmin(np.abs(deltas - target_delta)))
@@ -348,8 +610,18 @@ def evaluate_convex_call_1dte_live(
     kill_switch_status: ConvexCallKillSwitchStatus,
     triggered_by_tranche: Optional[dict[str, ConvexCallTriggeredAlert]] = None,
     c1_variant: ConvexCallC1Variant = "CORE_25D_0930",
+    day_open_spot: Optional[float] = None,
+    sma50: Optional[float] = None,
+    last_c1_expiration: Optional[str] = None,
+    last_c2_expiration: Optional[str] = None,
+    c1_min_vix_ratio: float = C1_DEFAULT_MIN_VIX_RATIO,
+    c1_min_open_ret_pct: float = C1_DEFAULT_MIN_OPEN_RET_PCT,
+    c1_max_ask_usd: float = C1_DEFAULT_MAX_ASK_USD,
     c2_require_neg_gex: bool = True,
+    c2_require_above_sma50: bool = True,
     c2_max_ask_usd: float = C2_DEFAULT_MAX_ASK_USD,
+    enforce_no_concurrent: bool = True,
+    enforce_kill_switch: bool = False,
 ) -> ConvexCallLiveResponse:
     dt_utc = snapshot.timestamp
     if dt_utc.tzinfo is None:
@@ -363,6 +635,12 @@ def evaluate_convex_call_1dte_live(
     vix = float(snapshot.vix or 0.0)
     vix1d = float(snapshot.vix1d or 0.0)
     vix_diff = round(vix1d - vix, 2)
+    vix_ratio = round(vix1d / vix, 3) if vix > 0.0 else 0.0
+    open_to_spot_pct: Optional[float] = (
+        round(((spot - day_open_spot) / day_open_spot) * 100.0, 2)
+        if (day_open_spot is not None and day_open_spot > 0.0 and spot > 0.0)
+        else None
+    )
     next_exp = _find_next_expiration(snapshot.chain, session_date)
     chain_0dte = (
         snapshot.chain.filter(pl.col("expiration").cast(pl.Utf8) == session_date)
@@ -377,6 +655,11 @@ def evaluate_convex_call_1dte_live(
         else pl.DataFrame()
     )
     trig_map = triggered_by_tranche or {}
+    # If C2 fired earlier today in this session, treat its expiration as active overnight for C1
+    eff_c2_exp = last_c2_expiration
+    c2_fired_today = trig_map.get("C2_DOWN3D_1030")
+    if c2_fired_today is not None and (eff_c2_exp is None or c2_fired_today.expiration > eff_c2_exp):
+        eff_c2_exp = c2_fired_today.expiration
 
     def _eval_tranche(
         tr_id: ConvexCallTrancheId,
@@ -395,18 +678,40 @@ def evaluate_convex_call_1dte_live(
         )
         fired = trig_map.get(tr_id)
         extra_gates: list[ConvexCallGateItem] = list(primary_gates)
-        if tr_id == "C2_DOWN3D_1030":
-            ask_ok = (cand is not None) and (cand.ask_usd <= c2_max_ask_usd)
-            extra_gates.append(
-                ConvexCallGateItem(
-                    key="max_ask_cap",
-                    label="Hard Panic-IV Ask Cap",
-                    passed=ask_ok,
-                    value=(f"${cand.ask_usd:,.0f} (XSP ${cand.xsp_est_cost_usd:,.0f})" if cand else "n/a"),
-                    requirement=f"<= ${c2_max_ask_usd:,.0f} (XSP <= ${c2_max_ask_usd / 10:,.0f})",
-                )
+        max_ask_cap = c1_max_ask_usd if tr_id == "C1_VIX1D_INV" else c2_max_ask_usd
+        ask_ok = (cand is not None) and (cand.ask_usd <= max_ask_cap)
+        extra_gates.append(
+            ConvexCallGateItem(
+                key="max_ask_cap",
+                label="Hard Panic-IV Ask Cap",
+                passed=ask_ok,
+                value=(f"${cand.ask_usd:,.0f} (XSP ${cand.xsp_est_cost_usd:,.0f})" if cand else "n/a"),
+                requirement=f"<= ${max_ask_cap:,.0f} (XSP <= ${max_ask_cap / 10:,.0f})",
             )
+        )
+        conc_ok, conc_val = _check_concurrency_gate(
+            tr_id,
+            session_date,
+            last_c1_expiration,
+            eff_c2_exp if tr_id == "C1_VIX1D_INV" else last_c2_expiration,
+            enforce_no_concurrent,
+        )
+        extra_gates.append(
+            ConvexCallGateItem(
+                key="no_concurrent",
+                label="No Overnight Overlap / Cooldown",
+                passed=conc_ok,
+                value=conc_val,
+                requirement="NO_CONCURRENT + 1-session cooldown",
+            )
+        )
         all_primary_passed = all(g.passed for g in extra_gates)
+        ks_blocks = enforce_kill_switch and ks.active
+        ks_val = (
+            ("HALTED" if ks_blocks else f"ADVISORY TRIP ({ks.rolling_trades}/{ks.window_size})")
+            if ks.active
+            else f"Advisory OK ({ks.rolling_trades}/{ks.window_size})"
+        )
         gates = [
             ConvexCallGateItem(key="window", label="Entry Window", passed=in_win, value=time_cst, requirement=win_label),
             ConvexCallGateItem(
@@ -419,10 +724,14 @@ def evaluate_convex_call_1dte_live(
             *extra_gates,
             ConvexCallGateItem(
                 key="kill_switch",
-                label="Rolling 10-Trade KS",
-                passed=not ks.active,
-                value=("HALTED" if ks.active else f"OK ({ks.rolling_trades}/{ks.window_size})"),
-                requirement=f">= ${ks.pnl_floor_usd:+,.0f} & >= {ks.wr_floor_pct:.0f}% WR",
+                label="Rolling 10-Trade KS (Advisory)" if not enforce_kill_switch else "Rolling 10-Trade KS",
+                passed=not ks_blocks,
+                value=ks_val,
+                requirement=(
+                    "Advisory only (off by default)"
+                    if not enforce_kill_switch
+                    else f">= ${ks.pnl_floor_usd:+,.0f} & >= {ks.wr_floor_pct:.0f}% WR"
+                ),
             ),
         ]
 
@@ -430,14 +739,14 @@ def evaluate_convex_call_1dte_live(
             st: ConvexCallReadinessState = "TRIGGERED"
             st_lbl = f"Triggered @ {fired.triggered_time_cst}"
             rat = fired.candidate.order_ticket_text
-        elif ks.active:
+        elif ks_blocks:
             st = "LOCKED_KILL_SWITCH"
             st_lbl = "Kill Switch Halted"
             rat = ks.reason or "Rolling 10-trade edge-decay kill switch active."
         elif cur_mins < win_start:
             st = "WAITING_WINDOW"
             st_lbl = f"Waiting for {win_label}"
-            rat = f"Monitoring causal gates ahead of {win_label}."
+            rat = f"Monitoring CRO V3 causal gates ahead of {win_label}."
         elif cur_mins > win_end:
             st = "CLOSED" if cur_mins >= 15 * 60 else "SKIPPED"
             st_lbl = "Session Closed" if st == "CLOSED" else "Window Passed — Skipped"
@@ -445,11 +754,11 @@ def evaluate_convex_call_1dte_live(
         elif all_primary_passed and cand is not None:
             st = "ARMED"
             st_lbl = "SIGNAL READY — Triggering"
-            rat = f"All causal gates passed at {time_cst}. {cand.order_ticket_text}."
+            rat = f"All CRO V3 causal gates passed at {time_cst}. {cand.order_ticket_text}."
         else:
             st = "SCANNING"
-            st_lbl = "Scanning (Gate Not Met)"
-            rat = f"Inside {win_label}, waiting for all Sniper gates."
+            st_lbl = "Scanning (Gate Not Met — NO TRADE)"
+            rat = f"Inside {win_label}, fail-closed NO TRADE until all CRO V3 gates pass."
 
         return ConvexCallTrancheLiveView(
             tranche=tr_id,
@@ -466,6 +775,12 @@ def evaluate_convex_call_1dte_live(
         )
 
     c2_rets_str = ", ".join(f"{r:+.2f}%" for r in prior_3d_rets_pct) if prior_3d_rets_pct else "n/a"
+    c2_sma_passed = (not c2_require_above_sma50) or (sma50 is not None and sma50 > 0.0 and spot >= sma50)
+    c2_sma_val = (
+        f"Spot {spot:,.1f} vs SMA50 {sma50:,.1f}"
+        if (sma50 is not None and sma50 > 0.0)
+        else "Missing SMA50 (<50d) — NO TRADE"
+    )
     c2_gates = [
         ConvexCallGateItem(
             key="down_3d",
@@ -473,6 +788,13 @@ def evaluate_convex_call_1dte_live(
             passed=is_down_3d,
             value=f"{'YES' if is_down_3d else 'NO'} ({c2_rets_str})",
             requirement="T-3, T-2, T-1 all < 0%",
+        ),
+        ConvexCallGateItem(
+            key="above_sma50",
+            label="Uptrend Regime (Spot >= SMA50)",
+            passed=c2_sma_passed,
+            value=c2_sma_val,
+            requirement="Spot >= 50-Session Close SMA" if c2_require_above_sma50 else "Disabled",
         ),
         ConvexCallGateItem(
             key="neg_gex_0dte",
@@ -484,7 +806,7 @@ def evaluate_convex_call_1dte_live(
     ]
     c2_view = _eval_tranche(
         "C2_DOWN3D_1030",
-        "C2 · 10:30 3-Red-Days Runner (50Δ · GEX<=0 · <=$3.5K)",
+        "C2 · 10:30 3-Red-Days V3 (50Δ · >=SMA50 · GEX<=0 · <=$3.5K)",
         C2_WINDOW_START_MINS,
         C2_WINDOW_END_MINS,
         "10:30–10:31 CST",
@@ -492,24 +814,42 @@ def evaluate_convex_call_1dte_live(
         c2_gates,
     )
 
-    c1_pass = vix1d > vix > 0.0
-    c1_gate = ConvexCallGateItem(
-        key="vix1d_inv",
-        label="Vol Term-Structure Inversion",
-        passed=c1_pass,
-        value=f"VIX1D {vix1d:.2f} vs VIX {vix:.2f} ({vix_diff:+.2f})",
-        requirement="VIX1D > VIX > 0",
+    c1_ratio_pass = (vix1d > vix > 0.0) and (vix_ratio >= c1_min_vix_ratio)
+    c1_open_veto_active = c1_min_open_ret_pct > -19.99
+    c1_open_pass = (not c1_open_veto_active) or (
+        open_to_spot_pct is not None and open_to_spot_pct > c1_min_open_ret_pct
     )
+    c1_open_val = (
+        f"{open_to_spot_pct:+.2f}% (Open {day_open_spot:,.1f})"
+        if (open_to_spot_pct is not None and day_open_spot is not None)
+        else "Missing 08:30 open — NO TRADE"
+    )
+    c1_gates = [
+        ConvexCallGateItem(
+            key="vix1d_inv",
+            label="Deep Vol Inversion (VIX1D / VIX)",
+            passed=c1_ratio_pass,
+            value=f"{vix_ratio:.3f}x (VIX1D {vix1d:.2f} / VIX {vix:.2f})",
+            requirement=f"VIX1D > VIX & Ratio >= {c1_min_vix_ratio:.2f}x",
+        ),
+        ConvexCallGateItem(
+            key="open_liquidation_veto",
+            label="Intraday Liquidation Veto (Open->Spot)",
+            passed=c1_open_pass,
+            value=c1_open_val,
+            requirement=f"> {c1_min_open_ret_pct:+.2f}% from 08:30 Open" if c1_open_veto_active else "Disabled",
+        ),
+    ]
     c1_view = _eval_tranche(
         "C1_VIX1D_INV",
-        "C1 · 14:45 VIX1D>VIX Inversion (25Δ Call)"
+        "C1 · 14:45 VIX1D/VIX>=1.08 V3 (25Δ · Open>-1% · <=$2.5K)"
         if c1_variant == "CORE_25D_0930"
-        else "C1 · 14:45 VIX1D>VIX Free-Roll (35Δ Call)",
+        else "C1 · 14:45 VIX1D/VIX>=1.08 V3 (35Δ Free-Roll · <=$2.5K)",
         C1_WINDOW_START_MINS,
         C1_WINDOW_END_MINS,
         "14:45–14:46 CST",
         kill_switch_status.c1,
-        [c1_gate],
+        c1_gates,
     )
 
     # Order chronologically: C2 (10:30) first, C1 (14:45) second
@@ -523,12 +863,20 @@ def evaluate_convex_call_1dte_live(
         overall = "SCANNING"
     elif "WAITING_WINDOW" in states:
         overall = "WAITING_WINDOW"
-    elif kill_switch_status.all_tripped:
+    elif enforce_kill_switch and kill_switch_status.all_tripped:
         overall = "LOCKED_KILL_SWITCH"
     elif "CLOSED" in states:
         overall = "CLOSED"
     else:
         overall = "SKIPPED"
+
+    config_profile = _compute_live_profile(
+        c1_min_vix_ratio >= C1_DEFAULT_MIN_VIX_RATIO,
+        c1_open_veto_active,
+        c1_max_ask_usd <= C1_DEFAULT_MAX_ASK_USD,
+        c2_require_above_sma50,
+        enforce_no_concurrent,
+    )
 
     return ConvexCallLiveResponse(
         ticker=snapshot.ticker.upper(),
@@ -538,11 +886,23 @@ def evaluate_convex_call_1dte_live(
         next_expiration=next_exp,
         overall_state=overall,
         spot=round(spot, 2),
+        day_open_spot=round(day_open_spot, 2) if (day_open_spot is not None and day_open_spot > 0.0) else None,
+        open_to_spot_pct=open_to_spot_pct,
+        sma50=round(sma50, 2) if (sma50 is not None and sma50 > 0.0) else None,
         vix=round(vix, 2),
         vix1d=round(vix1d, 2),
         vix1d_minus_vix=vix_diff,
+        vix1d_over_vix=vix_ratio,
         net_gex_0dte=round(net_gex_0dte, 2),
+        c1_min_vix_ratio=c1_min_vix_ratio,
+        c1_min_open_ret_pct=c1_min_open_ret_pct,
+        c1_max_ask_usd=c1_max_ask_usd,
         c2_max_ask_usd=c2_max_ask_usd,
+        c2_require_above_sma50=c2_require_above_sma50,
+        enforce_no_concurrent=enforce_no_concurrent,
+        config_profile=config_profile,
+        last_c1_expiration=last_c1_expiration,
+        last_c2_expiration=eff_c2_exp,
         is_down_3d=is_down_3d,
         prior_3d_rets_pct=prior_3d_rets_pct,
         prior_3d_dates=prior_3d_dates,
@@ -552,7 +912,11 @@ def evaluate_convex_call_1dte_live(
     )
 
 
-def format_convex_call_alert_event(triggered: ConvexCallTriggeredAlert, alert_id: int = 0) -> AlertEvent:
+def format_convex_call_alert_event(
+    triggered: ConvexCallTriggeredAlert,
+    alert_id: int = 0,
+    config_profile: ConvexCallLiveProfile = "CRO_V3",
+) -> AlertEvent:
     c = triggered.candidate
     return AlertEvent(
         id=alert_id,
@@ -564,6 +928,7 @@ def format_convex_call_alert_event(triggered: ConvexCallTriggeredAlert, alert_id
         message=f"{c.order_ticket_text} | {c.xsp_ticket_text} | {c.exit_rule_label}",
         details={
             "source_tag": "CONVEX_CALL_1DTE",
+            "config_profile": config_profile,
             "tranche": triggered.tranche,
             "tranche_label": c.tranche_label,
             "session_date": triggered.session_date,
@@ -591,7 +956,7 @@ def format_convex_call_alert_event(triggered: ConvexCallTriggeredAlert, alert_id
 
 
 def _index_path(cache_dir: Path, ticker: str) -> Path:
-    return cache_dir / f".convex_call_1dte_index_v2_{ticker.upper()}.pkl"
+    return cache_dir / f".convex_call_1dte_index_v3_{ticker.upper()}.pkl"
 
 
 def _pick_call_row(df_1dte: pl.DataFrame, target_delta: float) -> Optional[dict[str, float]]:
@@ -629,6 +994,12 @@ def _track_t1_call_path(
     strike: float,
     entry_ask: float,
 ) -> dict[str, Any]:
+    """Track strictly causal T+1 call bid path (Day T is hold-only for C2).
+
+    For C1 09:30 CST exit: uses exact 09:30 bid, else nearest quote in 09:30–09:40 CST,
+    else strictly causal 09:30 intrinsic max(0, spot_0930 - strike) — NEVER falls back to
+    15:00 settlement (zero 5.5-hour lookahead).
+    """
     settle_val = max(0.0, t1_close - strike)
     sub = t1_0dte_ch.filter(
         (pl.col("strike") == strike) & pl.col("right").is_in(["C", "CALL"])
@@ -638,8 +1009,8 @@ def _track_t1_call_path(
         for ep, b in zip(sub["bar_epoch"].to_list(), sub["bid"].to_list()):
             bid_by_ep[int(ep)] = float(b)
 
-    val_0930 = None
-    spot_0930 = t1_close
+    val_0930: Optional[float] = None
+    spot_0930: Optional[float] = None
     max_bid = 0.0
     trail_exit_val = None
     trail_exit_min = 900
@@ -651,10 +1022,12 @@ def _track_t1_call_path(
     freeroll_hit_min = 900
 
     for ep, m, sp in zip(t1_eps, t1_mins, t1_spots):
+        if m >= 570 and spot_0930 is None:
+            spot_0930 = sp
         b = bid_by_ep.get(ep)
         if b is None:
             continue
-        if m == 570 and val_0930 is None:
+        if 570 <= m <= 580 and val_0930 is None:
             val_0930 = b
             spot_0930 = sp
         if b > max_bid:
@@ -673,10 +1046,15 @@ def _track_t1_call_path(
                 trail_exit_min = m
                 trail_exit_spot = sp
 
+    resolved_spot_0930 = spot_0930 if spot_0930 is not None else (t1_spots[0] if t1_spots else t1_close)
+    val_0930_is_intrinsic = val_0930 is None
+    resolved_val_0930 = val_0930 if val_0930 is not None else max(0.0, resolved_spot_0930 - strike)
+
     return {
         "settle": round(settle_val, 3),
-        "val_0930": round(val_0930, 3) if val_0930 is not None else round(settle_val, 3),
-        "spot_0930": round(spot_0930, 2),
+        "val_0930": round(resolved_val_0930, 3),
+        "val_0930_is_intrinsic": val_0930_is_intrinsic,
+        "spot_0930": round(resolved_spot_0930, 2),
         "max_bid": round(max_bid, 3),
         "trail_exit": round(trail_exit_val, 3) if trail_exit_val is not None else round(settle_val, 3),
         "trail_exit_min": trail_exit_min,
@@ -762,6 +1140,7 @@ def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict
                 rec: dict[str, Any] = {
                     "date": d_str,
                     "next_date": nxt_str,
+                    "day_open": float(bars["open"][0]) if not bars.is_empty() else 0.0,
                     "close": float(bars["close"][-1]),
                     "next_close": t1_close,
                     "c1_slot": None,
@@ -845,10 +1224,11 @@ def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict
             last_d = dates[-1]
             if last_d not in existing:
                 try:
-                    b_last = pl.read_parquet(cache_dir / f"{t}_{last_d}_1m" / "bars.parquet", columns=["bar_epoch", "close"]).sort("bar_epoch")
+                    b_last = pl.read_parquet(cache_dir / f"{t}_{last_d}_1m" / "bars.parquet", columns=["bar_epoch", "open", "close"]).sort("bar_epoch")
                     existing[last_d] = {
                         "date": last_d,
                         "next_date": None,
+                        "day_open": float(b_last["open"][0]) if not b_last.is_empty() else 0.0,
                         "close": float(b_last["close"][-1]),
                         "next_close": 0.0,
                         "c1_slot": None,
@@ -882,9 +1262,10 @@ def run_convex_call_1dte_backtest(
             summary=ConvexCallBacktestSummary(),
         )
 
-    # Pre-compute strictly causal 3 prior red days across full date history
+    # Pre-compute strictly causal 3 prior red days & 50-session SMA across full date history
     closes = [float(index[d]["close"]) for d in all_dates]
     down_3d_by_date: dict[str, bool] = {}
+    sma50_by_date: dict[str, Optional[float]] = {}
     for i, d in enumerate(all_dates):
         if i >= 4:
             down_3d_by_date[d] = (
@@ -894,12 +1275,18 @@ def run_convex_call_1dte_backtest(
             )
         else:
             down_3d_by_date[d] = False
+        if i >= C2_SMA_LOOKBACK:
+            sma50_by_date[d] = round(float(np.mean(closes[i - C2_SMA_LOOKBACK : i])), 2)
+        else:
+            sma50_by_date[d] = None
 
     fee = float(req.fee_per_leg)
     trades: list[ConvexCallTradeRecord] = []
     ks_hist: dict[ConvexCallTrancheId, list[float]] = {"C1_VIX1D_INV": [], "C2_DOWN3D_1030": []}
     ks_halts = 0
     sessions_scanned = 0
+    last_c1_exp: Optional[str] = None
+    last_c2_exp: Optional[str] = None
 
     def _is_ks_halted(tr: ConvexCallTrancheId) -> bool:
         if not req.enable_kill_switch:
@@ -920,17 +1307,26 @@ def run_convex_call_1dte_backtest(
         if not nxt:
             continue
         sessions_scanned += 1
+        day_open = float(rec.get("day_open") or 0.0)
+        sma50_val = sma50_by_date.get(d_str)
 
-        # 1. Tranche C2 (10:30 CST — 3 Prior Red Days + 0DTE Net GEX <= 0 + Hard Ask <= $3,500)
+        # 1. Tranche C2 (10:30 CST — 3 Prior Red Days + Spot >= SMA50 + 0DTE Net GEX <= 0 + Ask <= $3.5K + No Overlap)
         if req.tranche_mode in ("BOTH", "C2_ONLY") and down_3d_by_date.get(d_str, False):
             sl2 = rec.get("c2_slot")
             if sl2 and sl2.get("c50"):
                 c50 = sl2["c50"]
+                spot_c2 = float(sl2["spot"])
                 gex0 = float(sl2.get("net_gex_0dte", 0.0))
                 ask_usd_c2 = float(c50["ask"]) * 100.0
                 passes_gex = (not req.c2_require_neg_gex) or (gex0 <= 0.0)
                 passes_ask = ask_usd_c2 <= float(req.c2_max_ask_usd)
-                if passes_gex and passes_ask:
+                passes_sma50 = (not req.c2_require_above_sma50) or (
+                    sma50_val is not None and sma50_val > 0.0 and spot_c2 >= sma50_val
+                )
+                passes_conc, _ = _check_concurrency_gate(
+                    "C2_DOWN3D_1030", d_str, last_c1_exp, last_c2_exp, req.enforce_no_concurrent
+                )
+                if passes_gex and passes_ask and passes_sma50 and passes_conc:
                     if _is_ks_halted("C2_DOWN3D_1030"):
                         ks_halts += 1
                     else:
@@ -941,19 +1337,25 @@ def run_convex_call_1dte_backtest(
                         nat_pnl = round((exit_val - c50["ask"]) * 100.0 - tot_fee, 2)
                         mid_pnl = round((exit_val - c50["mid"]) * 100.0 - tot_fee, 2)
                         d1_pnl = round((exit_val - c50["ask_d1"]) * 100.0 - tot_fee, 2)
+                        open_ret_c2 = round(((spot_c2 - day_open) / day_open) * 100.0, 2) if day_open > 0.0 else None
+                        vix_c2 = float(sl2["vix"])
+                        vix1d_c2 = float(sl2["vix1d"])
                         trades.append(
                             ConvexCallTradeRecord(
                                 date=d_str,
                                 expiration=nxt,
                                 tranche="C2_DOWN3D_1030",
-                                tranche_label="C2 10:30 3-Red-Days (50Δ · GEX<=0)",
+                                tranche_label="C2 10:30 3-Red-Days V3 (50Δ · >=SMA50 · GEX<=0)",
                                 entry_time_cst="10:30 CST",
                                 exit_time_cst="T+1 15:00 CST" if is_settle else f"T+1 {_fmt_mins_cst(int(p['trail_exit_min']))}",
                                 exit_reason="CASH_SETTLE" if is_settle else "TRAIL_STOP_40PCT",
-                                entry_spot=round(float(sl2["spot"]), 2),
+                                entry_spot=round(spot_c2, 2),
                                 exit_spot=round(float(rec["next_close"] if is_settle else p["trail_exit_spot"]), 2),
-                                vix=round(float(sl2["vix"]), 2),
-                                vix1d=round(float(sl2["vix1d"]), 2),
+                                vix=round(vix_c2, 2),
+                                vix1d=round(vix1d_c2, 2),
+                                vix_ratio=round(vix1d_c2 / vix_c2, 3) if vix_c2 > 0.0 else None,
+                                open_to_entry_pct=open_ret_c2,
+                                sma50=sma50_val,
                                 net_gex_0dte=round(gex0, 2),
                                 strike=float(c50["strike"]),
                                 delta=float(c50["delta"]),
@@ -968,66 +1370,90 @@ def run_convex_call_1dte_backtest(
                             )
                         )
                         ks_hist["C2_DOWN3D_1030"].append(nat_pnl)
+                        last_c2_exp = nxt
 
-        # 2. Tranche C1 (14:45 CST — VIX1D > VIX Inversion)
+        # 2. Tranche C1 (14:45 CST — VIX1D/VIX >= 1.08 + Open->14:45 > -1.0% + Ask <= $2.5K + No Concurrent/Cooldown)
         if req.tranche_mode in ("BOTH", "C1_ONLY"):
             sl1 = rec.get("c1_slot")
-            if sl1 and float(sl1.get("vix1d", 0.0)) > float(sl1.get("vix", 0.0)) > 0.0:
+            vix_c1 = float(sl1.get("vix", 0.0)) if sl1 else 0.0
+            vix1d_c1 = float(sl1.get("vix1d", 0.0)) if sl1 else 0.0
+            vix_ratio_c1 = (vix1d_c1 / vix_c1) if vix_c1 > 0.0 else 0.0
+            if sl1 and vix1d_c1 > vix_c1 > 0.0 and vix_ratio_c1 >= float(req.c1_min_vix_ratio):
                 if req.c1_variant == "FREEROLL_35D":
                     ck = sl1.get("c35")
-                    tr_lbl = "C1 14:45 VIX1D>VIX (35Δ Free-Roll)"
+                    tr_lbl = "C1 14:45 VIX1D/VIX V3 (35Δ Free-Roll)"
                 else:
                     ck = sl1.get("c25")
-                    tr_lbl = "C1 14:45 VIX1D>VIX (25Δ 09:30 Exit)"
+                    tr_lbl = "C1 14:45 VIX1D/VIX V3 (25Δ 09:30 Exit)"
 
                 if ck is not None:
-                    if _is_ks_halted("C1_VIX1D_INV"):
-                        ks_halts += 1
-                    else:
-                        p = ck["path"]
-                        if req.c1_variant == "FREEROLL_35D":
-                            exit_val = float(p["freeroll_val"])
-                            hit = bool(p["freeroll_hit"])
-                            tot_fee = 1.5 * fee if hit else fee
-                            ex_time = "T+1 15:00 CST"
-                            ex_reason = "FREEROLL_100_SETTLE" if hit else "CASH_SETTLE"
-                            ex_spot = float(rec["next_close"])
+                    spot_c1 = float(sl1["spot"])
+                    ask_usd_c1 = float(ck["ask"]) * 100.0
+                    open_ret_c1 = (
+                        ((spot_c1 - day_open) / day_open) * 100.0
+                        if (day_open > 0.0 and spot_c1 > 0.0)
+                        else None
+                    )
+                    open_veto_active = float(req.c1_min_open_ret_pct) > -19.99
+                    passes_open = (not open_veto_active) or (
+                        open_ret_c1 is not None and open_ret_c1 > float(req.c1_min_open_ret_pct)
+                    )
+                    passes_ask_c1 = ask_usd_c1 <= float(req.c1_max_ask_usd)
+                    passes_conc_c1, _ = _check_concurrency_gate(
+                        "C1_VIX1D_INV", d_str, last_c1_exp, last_c2_exp, req.enforce_no_concurrent
+                    )
+                    if passes_open and passes_ask_c1 and passes_conc_c1:
+                        if _is_ks_halted("C1_VIX1D_INV"):
+                            ks_halts += 1
                         else:
-                            exit_val = float(p["val_0930"])
-                            tot_fee = 2.0 * fee
-                            ex_time = "T+1 09:30 CST"
-                            ex_reason = "MORN_0930_EXIT"
-                            ex_spot = float(p["spot_0930"])
+                            p = ck["path"]
+                            if req.c1_variant == "FREEROLL_35D":
+                                exit_val = float(p["freeroll_val"])
+                                hit = bool(p["freeroll_hit"])
+                                tot_fee = 1.5 * fee if hit else fee
+                                ex_time = "T+1 15:00 CST"
+                                ex_reason = "FREEROLL_100_SETTLE" if hit else "CASH_SETTLE"
+                                ex_spot = float(rec["next_close"])
+                            else:
+                                exit_val = float(p["val_0930"])
+                                tot_fee = 2.0 * fee
+                                ex_time = "T+1 09:30 CST"
+                                ex_reason = "MORN_0930_EXIT"
+                                ex_spot = float(p["spot_0930"])
 
-                        nat_pnl = round((exit_val - ck["ask"]) * 100.0 - tot_fee, 2)
-                        mid_pnl = round((exit_val - ck["mid"]) * 100.0 - tot_fee, 2)
-                        d1_pnl = round((exit_val - ck["ask_d1"]) * 100.0 - tot_fee, 2)
-                        trades.append(
-                            ConvexCallTradeRecord(
-                                date=d_str,
-                                expiration=nxt,
-                                tranche="C1_VIX1D_INV",
-                                tranche_label=tr_lbl,
-                                entry_time_cst="14:45 CST",
-                                exit_time_cst=ex_time,
-                                exit_reason=ex_reason,
-                                entry_spot=round(float(sl1["spot"]), 2),
-                                exit_spot=round(ex_spot, 2),
-                                vix=round(float(sl1["vix"]), 2),
-                                vix1d=round(float(sl1["vix1d"]), 2),
-                                strike=float(ck["strike"]),
-                                delta=float(ck["delta"]),
-                                entry_ask_usd=round(ck["ask"] * 100.0, 2),
-                                entry_mid_usd=round(ck["mid"] * 100.0, 2),
-                                xsp_est_cost_usd=round(ck["ask"] * 10.0, 2),
-                                exit_val_usd=round(exit_val * 100.0, 2),
-                                peak_mult=round(float(p["max_bid"]) / max(ck["ask"], 0.05), 2),
-                                natural_pnl=nat_pnl,
-                                mid_pnl=mid_pnl,
-                                delay1m_natural_pnl=d1_pnl,
+                            nat_pnl = round((exit_val - ck["ask"]) * 100.0 - tot_fee, 2)
+                            mid_pnl = round((exit_val - ck["mid"]) * 100.0 - tot_fee, 2)
+                            d1_pnl = round((exit_val - ck["ask_d1"]) * 100.0 - tot_fee, 2)
+                            trades.append(
+                                ConvexCallTradeRecord(
+                                    date=d_str,
+                                    expiration=nxt,
+                                    tranche="C1_VIX1D_INV",
+                                    tranche_label=tr_lbl,
+                                    entry_time_cst="14:45 CST",
+                                    exit_time_cst=ex_time,
+                                    exit_reason=ex_reason,
+                                    entry_spot=round(spot_c1, 2),
+                                    exit_spot=round(ex_spot, 2),
+                                    vix=round(vix_c1, 2),
+                                    vix1d=round(vix1d_c1, 2),
+                                    vix_ratio=round(vix_ratio_c1, 3),
+                                    open_to_entry_pct=round(open_ret_c1, 2) if open_ret_c1 is not None else None,
+                                    sma50=sma50_val,
+                                    strike=float(ck["strike"]),
+                                    delta=float(ck["delta"]),
+                                    entry_ask_usd=round(ask_usd_c1, 2),
+                                    entry_mid_usd=round(ck["mid"] * 100.0, 2),
+                                    xsp_est_cost_usd=round(ck["ask"] * 10.0, 2),
+                                    exit_val_usd=round(exit_val * 100.0, 2),
+                                    peak_mult=round(float(p["max_bid"]) / max(ck["ask"], 0.05), 2),
+                                    natural_pnl=nat_pnl,
+                                    mid_pnl=mid_pnl,
+                                    delay1m_natural_pnl=d1_pnl,
+                                )
                             )
-                        )
-                        ks_hist["C1_VIX1D_INV"].append(nat_pnl)
+                            ks_hist["C1_VIX1D_INV"].append(nat_pnl)
+                            last_c1_exp = nxt
 
     # Aggregate summary, equity curve, yearly & monthly
     n = len(trades)
@@ -1161,21 +1587,27 @@ def simulate_convex_call_1dte_day(
     bt = run_convex_call_1dte_backtest(
         ConvexCallBacktestRequest(
             ticker=t,
-            start_date=req.date,
+            start_date=(avail[0] if req.enforce_no_concurrent else req.date),
             end_date=req.date,
             tranche_mode=req.tranche_mode,
             c1_variant=req.c1_variant,
+            c1_min_vix_ratio=req.c1_min_vix_ratio,
+            c1_min_open_ret_pct=req.c1_min_open_ret_pct,
+            c1_max_ask_usd=req.c1_max_ask_usd,
             c2_require_neg_gex=req.c2_require_neg_gex,
+            c2_require_above_sma50=req.c2_require_above_sma50,
             c2_max_ask_usd=req.c2_max_ask_usd,
+            enforce_no_concurrent=req.enforce_no_concurrent,
             enable_kill_switch=False,
             fee_per_leg=req.fee_per_leg,
         ),
         cache_dir=cache_dir,
     )
+    day_trades = [tr for tr in bt.trades if tr.date == req.date]
 
     # Build 2-session timeline frames (Day T + Day T+1 if available)
     frames: list[ConvexCallSimFrame] = []
-    trades_by_entry = {tr.entry_time_cst: tr for tr in bt.trades}
+    trades_by_entry = {tr.entry_time_cst: tr for tr in day_trades}
     bar_idx = 0
 
     # Day T bars
@@ -1217,18 +1649,18 @@ def simulate_convex_call_1dte_day(
         c1_0dte = c1.filter((pl.col("expiration").cast(pl.Utf8) == next_date) & pl.col("right").is_in(["C", "CALL"]))
 
         bid_lookup: dict[tuple[int, float], float] = {}
-        if bt.trades and not c1_0dte.is_empty():
-            strikes_needed = {tr.strike for tr in bt.trades}
+        if day_trades and not c1_0dte.is_empty():
+            strikes_needed = {tr.strike for tr in day_trades}
             sub = c1_0dte.filter(pl.col("strike").is_in(list(strikes_needed)))
             for ep_v, k_v, b_v in zip(sub["bar_epoch"].to_list(), sub["strike"].to_list(), sub["bid"].to_list()):
                 bid_lookup[(int(ep_v), float(k_v))] = float(b_v)
 
         exits_by_time: dict[str, list[ConvexCallTradeRecord]] = defaultdict(list)
-        for tr in bt.trades:
+        for tr in day_trades:
             ex_t = tr.exit_time_cst.replace("T+1 ", "")
             exits_by_time[ex_t].append(tr)
 
-        open_set = {tr.tranche: tr for tr in bt.trades}
+        open_set = {tr.tranche: tr for tr in day_trades}
         realized_so_far = 0.0
 
         for row in b1.iter_rows(named=True):
@@ -1280,8 +1712,8 @@ def simulate_convex_call_1dte_day(
         is_down_3d=is_down_3d,
         prior_3d_rets_pct=prior_rets,
         total_bars=len(frames),
-        total_settled_nat_pnl=round(sum(tr.natural_pnl for tr in bt.trades), 2),
-        total_settled_mid_pnl=round(sum(tr.mid_pnl for tr in bt.trades), 2),
-        trades=bt.trades,
+        total_settled_nat_pnl=round(sum(tr.natural_pnl for tr in day_trades), 2),
+        total_settled_mid_pnl=round(sum(tr.mid_pnl for tr in day_trades), 2),
+        trades=day_trades,
         frames=frames,
     )

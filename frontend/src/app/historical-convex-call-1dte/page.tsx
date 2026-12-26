@@ -57,6 +57,7 @@ interface AttributionStats {
   wins: number;
   wr: number;
   natPnl: number;
+  grossLoss: number;
   midPnl: number;
   pf: number;
   maxDd: number;
@@ -67,7 +68,7 @@ interface AttributionStats {
 function computeAttribution(trades: ConvexCallTradeRecord[], scale: number): AttributionStats {
   const n = trades.length;
   if (n === 0) {
-    return { trades: 0, wins: 0, wr: 0, natPnl: 0, midPnl: 0, pf: 0, maxDd: 0, bestWin: 0, avgAsk: 0 };
+    return { trades: 0, wins: 0, wr: 0, natPnl: 0, grossLoss: 0, midPnl: 0, pf: 0, maxDd: 0, bestWin: 0, avgAsk: 0 };
   }
   let wins = 0;
   let gp = 0;
@@ -101,6 +102,7 @@ function computeAttribution(trades: ConvexCallTradeRecord[], scale: number): Att
     wins,
     wr: (wins / n) * 100,
     natPnl: nat,
+    grossLoss: -gl,
     midPnl: mid,
     pf: gl > 1e-6 ? gp / gl : gp > 0 ? 99 : 0,
     maxDd: dd,
@@ -115,6 +117,12 @@ export default function HistoricalConvexCall1dtePage() {
   const [endDate, setEndDate] = useState("2026-12-24");
   const [trancheMode, setTrancheMode] = useState<ConvexCallTrancheMode>("BOTH");
   const [c1Variant, setC1Variant] = useState<ConvexCallC1Variant>("CORE_25D_0930");
+  // CRO V3 Hardened Gates (all ON by default; toggleable to audit against legacy baseline)
+  const [c1RatioGate, setC1RatioGate] = useState<boolean>(true);
+  const [c1OpenVeto, setC1OpenVeto] = useState<boolean>(true);
+  const [c1AskCap, setC1AskCap] = useState<boolean>(true);
+  const [c2Sma50Gate, setC2Sma50Gate] = useState<boolean>(true);
+  const [noConcurrent, setNoConcurrent] = useState<boolean>(true);
   const [enableKs, setEnableKs] = useState<boolean>(false);
 
   // Interactive UI controls (client-side, zero extra API calls)
@@ -152,6 +160,18 @@ export default function HistoricalConvexCall1dtePage() {
     }
   };
 
+  const isCroV3Preset = c1RatioGate && c1OpenVeto && c1AskCap && c2Sma50Gate && noConcurrent;
+  const isLegacyBaseline = !c1RatioGate && !c1OpenVeto && !c1AskCap && !c2Sma50Gate && !noConcurrent;
+
+  const applyGatePreset = (mode: "CRO_V3" | "LEGACY") => {
+    const on = mode === "CRO_V3";
+    setC1RatioGate(on);
+    setC1OpenVeto(on);
+    setC1AskCap(on);
+    setC2Sma50Gate(on);
+    setNoConcurrent(on);
+  };
+
   const runBacktest = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -165,6 +185,13 @@ export default function HistoricalConvexCall1dtePage() {
           end_date: endDate,
           tranche_mode: trancheMode,
           c1_variant: c1Variant,
+          c1_min_vix_ratio: c1RatioGate ? 1.08 : 1.0,
+          c1_min_open_ret_pct: c1OpenVeto ? -1.0 : -20.0,
+          c1_max_ask_usd: c1AskCap ? 2500.0 : 15000.0,
+          c2_require_neg_gex: true,
+          c2_require_above_sma50: c2Sma50Gate,
+          c2_max_ask_usd: 3500.0,
+          enforce_no_concurrent: noConcurrent,
           enable_kill_switch: enableKs,
         }),
       });
@@ -178,7 +205,7 @@ export default function HistoricalConvexCall1dtePage() {
     } finally {
       setLoading(false);
     }
-  }, [startDate, endDate, trancheMode, c1Variant, enableKs]);
+  }, [startDate, endDate, trancheMode, c1Variant, c1RatioGate, c1OpenVeto, c1AskCap, c2Sma50Gate, noConcurrent, enableKs]);
 
   useEffect(() => {
     runBacktest();
@@ -304,6 +331,10 @@ export default function HistoricalConvexCall1dtePage() {
   };
 
   const s = data?.summary;
+  const totalGrossLossScaled = useMemo(
+    () => (data?.trades ?? []).filter((t) => t.natural_pnl <= 0).reduce((acc, t) => acc + t.natural_pnl * scale, 0),
+    [data, scale]
+  );
   const greenMonthsCount = useMemo(
     () => (data?.monthly ?? []).filter((m) => m.natural_pnl > 0).length,
     [data]
@@ -317,12 +348,15 @@ export default function HistoricalConvexCall1dtePage() {
           <div className="flex flex-wrap items-center gap-2">
             <LineChart className="h-5 w-5 text-sky-400" />
             <h1 className="text-lg font-bold text-zinc-100">Historical 1DTE Convex Call Backtest</h1>
+            <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+              V3 CRO-Hardened
+            </span>
             <span className="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-rose-300">
               $25K+ SPX / $3K+ XSP
             </span>
           </div>
           <p className="mt-0.5 text-xs text-zinc-400">
-            5-Year Strict Natural (Buy Ask, Sell Real T+1 Bid) vs Mid/Limit audit across C1 (14:45 VIX1D&gt;VIX) &amp; C2 (10:30 3-Red-Days Runner).
+            5-Year Strict Natural (Buy Ask, Sell Real T+1 Bid) audit across C1 (VIX1D/VIX&ge;1.08 · Open&gt;-1% · Ask&le;$2.5K) &amp; C2 (3-Red-Days · &ge;SMA50 · GEX&le;0 · T+1-only Trail).
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -437,14 +471,14 @@ export default function HistoricalConvexCall1dtePage() {
               <option value="FREEROLL_35D">35Δ Free-Roll (+100%)</option>
             </select>
           </div>
-          <label className="flex items-center gap-2 pb-1.5 text-xs text-zinc-300">
+          <label className="flex items-center gap-2 pb-1.5 text-xs text-zinc-400" title="Advisory only — off by default because rolling 10-trade KS destroys -$49.3K on baseline right-tail payouts">
             <input
               type="checkbox"
               checked={enableKs}
               onChange={(e) => setEnableKs(e.target.checked)}
               className="accent-sky-500"
             />
-            Enforce Rolling 10t KS
+            Enforce 10t KS (Advisory / Off)
           </label>
         </div>
 
@@ -455,6 +489,51 @@ export default function HistoricalConvexCall1dtePage() {
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Run
         </button>
+
+        {/* CRO V3 Gate Audit Controls */}
+        <div className="w-full border-t border-zinc-800 pt-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">CRO V3 Gates:</span>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={c1RatioGate} onChange={(e) => setC1RatioGate(e.target.checked)} className="accent-emerald-500" />
+              C1 VIX1D/VIX &ge; 1.08
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={c1OpenVeto} onChange={(e) => setC1OpenVeto(e.target.checked)} className="accent-emerald-500" />
+              C1 Open&rarr;14:45 &gt; -1%
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={c1AskCap} onChange={(e) => setC1AskCap(e.target.checked)} className="accent-emerald-500" />
+              C1 Ask &le; $2.5K
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={c2Sma50Gate} onChange={(e) => setC2Sma50Gate(e.target.checked)} className="accent-emerald-500" />
+              C2 Spot &ge; SMA50
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer">
+              <input type="checkbox" checked={noConcurrent} onChange={(e) => setNoConcurrent(e.target.checked)} className="accent-emerald-500" />
+              No Overlap / Cooldown
+            </label>
+          </div>
+          <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-[11px]">
+            <button
+              onClick={() => applyGatePreset("CRO_V3")}
+              className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                isCroV3Preset ? "bg-emerald-500/20 text-emerald-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              CRO V3 (Default)
+            </button>
+            <button
+              onClick={() => applyGatePreset("LEGACY")}
+              className={`rounded-md px-2.5 py-1 font-semibold transition ${
+                isLegacyBaseline ? "bg-amber-500/20 text-amber-300" : "text-zinc-400 hover:text-zinc-200"
+              }`}
+            >
+              Legacy Baseline
+            </button>
+          </div>
+        </div>
       </div>
 
       {error && (
@@ -479,10 +558,8 @@ export default function HistoricalConvexCall1dtePage() {
             </div>
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
-            <div className="text-[11px] text-zinc-400">Mid/Limit P&amp;L</div>
-            <div className={`font-mono text-sm font-bold ${s.total_mid_pnl >= 0 ? "text-sky-300" : "text-rose-300"}`}>
-              {fmtUsd(s.total_mid_pnl * scale)}
-            </div>
+            <div className="text-[11px] text-zinc-400">Gross Losses (Nat)</div>
+            <div className="font-mono text-sm font-bold text-rose-300">{fmtUsd(totalGrossLossScaled)}</div>
           </div>
           <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
             <div className="text-[11px] text-zinc-400">Win Rate (Nat)</div>
@@ -515,14 +592,16 @@ export default function HistoricalConvexCall1dtePage() {
           {[
             {
               id: "C1_VIX1D_INV" as TrancheFilter,
-              title: c1Variant === "CORE_25D_0930" ? "C1 · 14:45 VIX1D>VIX (25Δ · T+1 09:30)" : "C1 · 14:45 VIX1D>VIX (35Δ · Free-Roll)",
+              title: c1Variant === "CORE_25D_0930"
+                ? "C1 · 14:45 VIX1D/VIX≥1.08 V3 (25Δ · Open>-1% · ≤$2.5K)"
+                : "C1 · 14:45 VIX1D/VIX≥1.08 V3 (35Δ Free-Roll · ≤$2.5K)",
               accent: "text-sky-300",
               border: "border-sky-500/30",
               st: attribution.c1,
             },
             {
               id: "C2_DOWN3D_1030" as TrancheFilter,
-              title: "C2 · 10:30 3-Red-Days Sniper (50Δ · GEX≤0 · Ask≤$3.5K)",
+              title: "C2 · 10:30 3-Red-Days V3 (50Δ · ≥SMA50 · GEX≤0 · T+1 Trail)",
               accent: "text-emerald-300",
               border: "border-emerald-500/30",
               st: attribution.c2,
@@ -543,8 +622,8 @@ export default function HistoricalConvexCall1dtePage() {
                   </div>
                 </div>
                 <div>
-                  <div className="text-[10px] text-zinc-500">Mid/Limit</div>
-                  <div className="text-sky-300">{fmtUsd(card.st.midPnl)}</div>
+                  <div className="text-[10px] text-zinc-500">Gross Loss</div>
+                  <div className="text-rose-300">{fmtUsd(card.st.grossLoss)}</div>
                 </div>
                 <div>
                   <div className="text-[10px] text-zinc-500">PF</div>

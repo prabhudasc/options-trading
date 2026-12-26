@@ -178,10 +178,13 @@ from app.mid_morning_gex import (
     simulate_mid_morning_gex_day,
 )
 from app.convex_call_1dte import (
+    ConvexCallConcurrencyManager,
     ConvexCallKillSwitchManager,
+    ConvexCallLiveConfigManager,
     evaluate_convex_call_1dte_live,
     format_convex_call_alert_event,
     get_live_down_3d_context,
+    get_live_sma50_context,
     list_convex_call_dates,
     run_convex_call_1dte_backtest,
     simulate_convex_call_1dte_day,
@@ -340,6 +343,8 @@ from app.models import (
     ConvexCallBacktestResponse,
     ConvexCallC1Variant,
     ConvexCallKillSwitchStatus,
+    ConvexCallLiveConfig,
+    ConvexCallLiveConfigUpdate,
     ConvexCallLiveResponse,
     ConvexCallSimRequest,
     ConvexCallSimResponse,
@@ -575,6 +580,13 @@ class EngineRuntime:
         self._convex_call_1dte_ks = ConvexCallKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "convex_call_1dte_kill_switch_state.json",
         )
+        self._convex_call_1dte_conc = ConvexCallConcurrencyManager(
+            state_path=self.settings.resolved_database_path.parent / "convex_call_1dte_state.json",
+        )
+        self._convex_call_1dte_cfg = ConvexCallLiveConfigManager(
+            config_path=self.settings.resolved_database_path.parent / "convex_call_1dte_config.json",
+        )
+        self._convex_call_1dte_open_spot_by_date: dict[str, float] = {}
         self._convex_call_1dte_fired_by_date: dict[str, dict[str, ConvexCallTriggeredAlert]] = {}
         self._convex_call_1dte_open_overnight: list[ConvexCallTriggeredAlert] = []
         self._seeded_intraday_dates: set[str] = set()
@@ -986,6 +998,9 @@ class EngineRuntime:
         session_date = dt_cst.date().isoformat()
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         spot = float(snapshot.spot or 0.0)
+        # Capture authentic 08:30–08:35 CST open only (midday restarts rely on _seed_new_desk_trackers_if_needed; fail-closed if absent)
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._convex_call_1dte_open_spot_by_date:
+            self._convex_call_1dte_open_spot_by_date[session_date] = spot
         if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._opening_dip_fade_open_spot_by_date:
             self._opening_dip_fade_open_spot_by_date[session_date] = spot
 
@@ -1046,6 +1061,9 @@ class EngineRuntime:
         session_date = dt_cst.date().isoformat()
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         spot = float(snapshot.spot or 0.0)
+        # Capture authentic 08:30–08:35 CST open only (midday restarts rely on _seed_new_desk_trackers_if_needed; fail-closed if absent)
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._convex_call_1dte_open_spot_by_date:
+            self._convex_call_1dte_open_spot_by_date[session_date] = spot
         if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._mid_morning_gex_open_spot_by_date:
             self._mid_morning_gex_open_spot_by_date[session_date] = spot
 
@@ -1123,6 +1141,9 @@ class EngineRuntime:
         session_date = dt_cst.date().isoformat()
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         spot = float(snapshot.spot or 0.0)
+        # Capture authentic 08:30–08:35 CST open only (midday restarts rely on _seed_new_desk_trackers_if_needed; fail-closed if absent)
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._convex_call_1dte_open_spot_by_date:
+            self._convex_call_1dte_open_spot_by_date[session_date] = spot
 
         # 1. Manage any open 1DTE position whose expiration == today (Day T+1)
         remaining_open: list[ConvexCallTriggeredAlert] = []
@@ -1150,10 +1171,15 @@ class EngineRuntime:
             exit_reason = ""
             tot_fee = 2.60
 
-            if pos.tranche == "C1_VIX1D_INV" and cur_mins >= 9 * 60 + 30 and live_bid is not None:
-                exited = True
-                exit_val = live_bid
-                exit_reason = "MORN_0930_EXIT"
+            if pos.tranche == "C1_VIX1D_INV" and cur_mins >= 9 * 60 + 30:
+                if live_bid is not None:
+                    exited = True
+                    exit_val = live_bid
+                    exit_reason = "MORN_0930_EXIT"
+                elif cur_mins >= 9 * 60 + 40 and spot > 0.0:
+                    exited = True
+                    exit_val = max(0.0, spot - pos.candidate.strike)
+                    exit_reason = "MORN_0930_EXIT"
             elif pos.tranche == "C2_DOWN3D_1030" and live_bid is not None:
                 if live_bid > pos.peak_bid:
                     pos.peak_bid = live_bid
@@ -1194,6 +1220,15 @@ class EngineRuntime:
             session_date,
             "SPX",
         )
+        sma50, _ = await asyncio.to_thread(
+            get_live_sma50_context,
+            self.settings.resolved_cache_dir,
+            session_date,
+            "SPX",
+        )
+        last_c1_exp, last_c2_exp = self._convex_call_1dte_conc.get_last_expirations()
+        cfg_obj = self._convex_call_1dte_cfg.get_config()
+        eval_kw = self._convex_call_1dte_cfg.to_eval_kwargs()
         resp = await asyncio.to_thread(
             evaluate_convex_call_1dte_live,
             snapshot,
@@ -1202,11 +1237,16 @@ class EngineRuntime:
             dates3,
             self._convex_call_1dte_ks.get_status(),
             fired_map,
+            day_open_spot=self._convex_call_1dte_open_spot_by_date.get(session_date),
+            sma50=sma50,
+            last_c1_expiration=last_c1_exp,
+            last_c2_expiration=last_c2_exp,
+            **eval_kw,
         )
         for tv in resp.tranches:
             if tv.tranche in fired_map:
                 continue
-            if tv.state == "ARMED" and tv.candidate is not None and not tv.kill_switch.active:
+            if tv.state == "ARMED" and tv.candidate is not None:
                 triggered = ConvexCallTriggeredAlert(
                     tranche=tv.tranche,
                     session_date=session_date,
@@ -1222,7 +1262,8 @@ class EngineRuntime:
                 )
                 fired_map[tv.tranche] = triggered
                 self._convex_call_1dte_open_overnight.append(triggered)
-                ev = format_convex_call_alert_event(triggered)
+                self._convex_call_1dte_conc.record_entry(tv.tranche, session_date, tv.candidate.expiration)
+                ev = format_convex_call_alert_event(triggered, config_profile=cfg_obj.profile)
                 persisted = await self.alerts.emit(ev)
                 triggered.alert_id = persisted.id or 0
 
@@ -1296,6 +1337,7 @@ class EngineRuntime:
                 open_vix = 0.0
 
             if open_px > 0.0:
+                self._convex_call_1dte_open_spot_by_date.setdefault(session_date, open_px)
                 self._diagonal_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._bwb_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._non_me_strangle_tracker.seed_intraday_context(session_date, open_px, hi_1400, lo_1400)
@@ -3670,10 +3712,22 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
+    async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._convex_call_1dte_cfg.get_config()
+
+    @app.put("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
+    async def put_convex_call_1dte_config(
+        payload: ConvexCallLiveConfigUpdate,
+    ) -> ConvexCallLiveConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._convex_call_1dte_cfg.update_config(payload)
+
     @app.get("/api/convex-call-1dte/live", response_model=ConvexCallLiveResponse)
     async def get_convex_call_1dte_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
-        c1_variant: ConvexCallC1Variant = Query(default="CORE_25D_0930"),
+        c1_variant: Optional[ConvexCallC1Variant] = Query(default=None),
     ) -> ConvexCallLiveResponse:
         rt: EngineRuntime = app.state.runtime
         t_upper = ticker.strip().upper() or "SPX"
@@ -3687,6 +3741,13 @@ def create_app(
         is_d3, rets3, dates3 = await asyncio.to_thread(
             get_live_down_3d_context, rt.settings.resolved_cache_dir, today_cst, t_upper
         )
+        sma50, _ = await asyncio.to_thread(
+            get_live_sma50_context, rt.settings.resolved_cache_dir, today_cst, t_upper
+        )
+        last_c1_exp, last_c2_exp = rt._convex_call_1dte_conc.get_last_expirations()
+        eval_kw = rt._convex_call_1dte_cfg.to_eval_kwargs()
+        if c1_variant is not None:
+            eval_kw["c1_variant"] = c1_variant
         return await asyncio.to_thread(
             evaluate_convex_call_1dte_live,
             snap,
@@ -3695,7 +3756,11 @@ def create_app(
             dates3,
             rt._convex_call_1dte_ks.get_status(),
             rt._convex_call_1dte_fired_by_date.get(today_cst, {}),
-            c1_variant,
+            day_open_spot=rt._convex_call_1dte_open_spot_by_date.get(today_cst),
+            sma50=sma50,
+            last_c1_expiration=last_c1_exp,
+            last_c2_expiration=last_c2_exp,
+            **eval_kw,
         )
 
     @app.post("/api/convex-call-1dte/kill-switch/reset", response_model=ConvexCallKillSwitchStatus)
@@ -5218,6 +5283,11 @@ def create_app(
                 is_d3, rets3, dates3 = await asyncio.to_thread(
                     get_live_down_3d_context, rt.settings.resolved_cache_dir, today_cst, "SPX"
                 )
+                sma50, _ = await asyncio.to_thread(
+                    get_live_sma50_context, rt.settings.resolved_cache_dir, today_cst, "SPX"
+                )
+                last_c1_exp, last_c2_exp = rt._convex_call_1dte_conc.get_last_expirations()
+                cc1_eval_kw = rt._convex_call_1dte_cfg.to_eval_kwargs()
                 cc1_live = await asyncio.to_thread(
                     evaluate_convex_call_1dte_live,
                     snap,
@@ -5226,6 +5296,11 @@ def create_app(
                     dates3,
                     rt._convex_call_1dte_ks.get_status(),
                     rt._convex_call_1dte_fired_by_date.get(today_cst, {}),
+                    day_open_spot=rt._convex_call_1dte_open_spot_by_date.get(today_cst),
+                    sma50=sma50,
+                    last_c1_expiration=last_c1_exp,
+                    last_c2_expiration=last_c2_exp,
+                    **cc1_eval_kw,
                 )
             except Exception:
                 cc1_live = None
