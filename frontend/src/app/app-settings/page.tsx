@@ -30,6 +30,9 @@ import {
   THREE_K_STARTING_CAPITAL,
   playThreeKChime,
 } from "@/lib/threeKChallenge";
+import { CHALLENGE_PROFILES } from "@/lib/challengeProfiles";
+
+const FIVE_K_PROFILE = CHALLENGE_PROFILES["5K"];
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const PUSH_PREF_KEY = "zero_dte_3k_challenge_push_v1";
@@ -40,6 +43,7 @@ interface EmailConfigData {
   gmail_configured: boolean;
   gmail_alert_scope: string;
   three_k_alerts_mail: boolean;
+  five_k_alerts_mail: boolean;
   consolidated_alerts_mail: boolean;
   recipients_count: number;
   recipient_hint: string;
@@ -52,6 +56,7 @@ interface KillSwitchRow {
   active: boolean;
   detail: string;
   rank_3k: number | null;
+  rank_5k?: number | null;
 }
 
 interface KillSwitchesResponse {
@@ -125,6 +130,12 @@ export default function AppSettingsPage() {
   const [maxDepStr, setMaxDepStr] = useState(String(THREE_K_MAX_DEPLOYED_USD));
   const [savedGuardrails, setSavedGuardrails] = useState(false);
 
+  // 3B. 5K Challenge Guardrails (localStorage synced)
+  const [balance5kStr, setBalance5kStr] = useState(String(FIVE_K_PROFILE.startingCapital));
+  const [maxConc5kStr, setMaxConc5kStr] = useState(String(FIVE_K_PROFILE.maxConcurrent));
+  const [maxDep5kStr, setMaxDep5kStr] = useState(String(FIVE_K_PROFILE.maxDeployedUsd));
+  const [saved5kGuardrails, setSaved5kGuardrails] = useState(false);
+
   // 4. Audio & Push prefs
   const [chimeOn, setChimeOn] = useState(true);
   const [pushOn, setPushOn] = useState(false);
@@ -160,6 +171,12 @@ export default function AppSettingsPage() {
       if (mc) setMaxConcStr(mc);
       const md = window.localStorage.getItem(MAX_DEPLOYED_KEY);
       if (md) setMaxDepStr(md);
+      const b5 = window.localStorage.getItem(FIVE_K_PROFILE.storageKeys.balance);
+      if (b5) setBalance5kStr(b5);
+      const mc5 = window.localStorage.getItem(FIVE_K_PROFILE.storageKeys.maxConcurrent);
+      if (mc5) setMaxConc5kStr(mc5);
+      const md5 = window.localStorage.getItem(FIVE_K_PROFILE.storageKeys.maxDeployed);
+      if (md5) setMaxDep5kStr(md5);
       const ch = window.localStorage.getItem(THREE_K_CHIME_STORAGE_KEY);
       if (ch === "false") setChimeOn(false);
       const pu = window.localStorage.getItem(PUSH_PREF_KEY);
@@ -171,7 +188,7 @@ export default function AppSettingsPage() {
     }
   }, [loadAll]);
 
-  const updateEmailToggles = async (next3k: boolean, nextCons: boolean) => {
+  const updateEmailToggles = async (next3k: boolean, next5k: boolean, nextCons: boolean) => {
     setSavingEmail(true);
     setEmailToast(null);
     try {
@@ -180,6 +197,7 @@ export default function AppSettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           three_k_alerts_mail: next3k,
+          five_k_alerts_mail: next5k,
           consolidated_alerts_mail: nextCons,
         }),
       });
@@ -277,6 +295,24 @@ export default function AppSettingsPage() {
     window.setTimeout(() => setSavedGuardrails(false), 2500);
   };
 
+  const handleSave5kGuardrails = () => {
+    const bal = Math.max(0, Math.round(Number(balance5kStr) || FIVE_K_PROFILE.startingCapital));
+    const mc = Math.max(1, Math.min(5, Math.round(Number(maxConc5kStr) || FIVE_K_PROFILE.maxConcurrent)));
+    const md = Math.max(500, Math.round(Number(maxDep5kStr) || FIVE_K_PROFILE.maxDeployedUsd));
+    setBalance5kStr(String(bal));
+    setMaxConc5kStr(String(mc));
+    setMaxDep5kStr(String(md));
+    try {
+      window.localStorage.setItem(FIVE_K_PROFILE.storageKeys.balance, String(bal));
+      window.localStorage.setItem(FIVE_K_PROFILE.storageKeys.maxConcurrent, String(mc));
+      window.localStorage.setItem(FIVE_K_PROFILE.storageKeys.maxDeployed, String(md));
+    } catch {
+      // ignore
+    }
+    setSaved5kGuardrails(true);
+    window.setTimeout(() => setSaved5kGuardrails(false), 2500);
+  };
+
   const handleToggleChime = (next: boolean) => {
     setChimeOn(next);
     try {
@@ -325,19 +361,40 @@ export default function AppSettingsPage() {
 
   const routingSummary = (() => {
     if (!emailCfg) return { label: "Loading...", cls: "border-slate-700 bg-slate-800/70 text-slate-300" };
-    if (emailCfg.three_k_alerts_mail && emailCfg.consolidated_alerts_mail) {
+    const k3 = Boolean(emailCfg.three_k_alerts_mail);
+    const k5 = Boolean(emailCfg.five_k_alerts_mail);
+    const cons = Boolean(emailCfg.consolidated_alerts_mail);
+    if (k3 && cons) {
       return {
         label: "ALL DESKS (DEDUPED — 1 EMAIL PER ALERT)",
         cls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-300",
       };
     }
-    if (emailCfg.three_k_alerts_mail && !emailCfg.consolidated_alerts_mail) {
+    if (k3 && k5 && !cons) {
+      return {
+        label: "3K + 5K CHALLENGES (6 DESKS · DEDUPED)",
+        cls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-200",
+      };
+    }
+    if (k5 && !k3 && !cons) {
+      return {
+        label: "5K CHALLENGE ONLY (P1 RANK #1–#5)",
+        cls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-200",
+      };
+    }
+    if (k5 && cons && !k3) {
+      return {
+        label: "5K + CONSOLIDATED DESKS (DEDUPED)",
+        cls: "border-sky-500/50 bg-sky-500/15 text-sky-200",
+      };
+    }
+    if (k3 && !k5 && !cons) {
       return {
         label: "3K CHALLENGE ONLY (RANK #1–#5 · LAST 30M #4)",
         cls: "border-amber-500/50 bg-amber-500/15 text-amber-200",
       };
     }
-    if (!emailCfg.three_k_alerts_mail && emailCfg.consolidated_alerts_mail) {
+    if (!k3 && !k5 && cons) {
       return {
         label: "CONSOLIDATED NON-3K DESKS ONLY (RANK #1–#5 MUTED)",
         cls: "border-sky-500/50 bg-sky-500/15 text-sky-200",
@@ -359,7 +416,7 @@ export default function AppSettingsPage() {
             <h1 className="text-xl font-bold tracking-tight">Settings</h1>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            App-wide email alert routing, unified kill-switch controls, 3K Challenge guardrails, notifications &amp; EOD data automation.
+            App-wide email alert routing, unified kill-switch controls, 3K &amp; 5K Challenge guardrails, notifications &amp; EOD data automation.
           </p>
         </div>
         <button
@@ -375,7 +432,9 @@ export default function AppSettingsPage() {
       <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {emailCfg?.three_k_alerts_mail || emailCfg?.consolidated_alerts_mail ? (
+            {emailCfg?.three_k_alerts_mail ||
+            emailCfg?.five_k_alerts_mail ||
+            emailCfg?.consolidated_alerts_mail ? (
               <MailCheck className="h-4 w-4 text-emerald-400" />
             ) : (
               <MailX className="h-4 w-4 text-rose-400" />
@@ -389,7 +448,7 @@ export default function AppSettingsPage() {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {/* Toggle 1: 3K Challenge Alerts Mail */}
           <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-[#070b11] p-4">
             <div className="space-y-1">
@@ -398,18 +457,49 @@ export default function AppSettingsPage() {
                 <span className="text-sm font-semibold text-white">3K Challenge Alerts Mail</span>
               </div>
               <p className="text-xs text-slate-400">
-                Send Gmail alerts for Rank #1–#5 live desks (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).
+                Rank #1–#5 live desks (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).
               </p>
             </div>
             <ToggleSwitch
               label="Toggle 3K Challenge Alerts Mail"
               checked={Boolean(emailCfg?.three_k_alerts_mail)}
               disabled={savingEmail || !emailCfg}
-              onChange={(next) => void updateEmailToggles(next, Boolean(emailCfg?.consolidated_alerts_mail))}
+              onChange={(next) =>
+                void updateEmailToggles(
+                  next,
+                  Boolean(emailCfg?.five_k_alerts_mail),
+                  Boolean(emailCfg?.consolidated_alerts_mail)
+                )
+              }
             />
           </div>
 
-          {/* Toggle 2: Consolidated Alerts Mail */}
+          {/* Toggle 2: 5K Challenge Alerts Mail */}
+          <div className="flex items-center justify-between gap-4 rounded-lg border border-emerald-500/25 bg-[#070b11] p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Trophy className="h-4 w-4 text-emerald-400" />
+                <span className="text-sm font-semibold text-white">5K Challenge Alerts Mail</span>
+              </div>
+              <p className="text-xs text-slate-400">
+                P1 Top-5 desks (Midday Butterfly, Long Strangles ME Full, Vertical Desk, Wall-Break, Last 30 Mins). Deduped with 3K/Consolidated.
+              </p>
+            </div>
+            <ToggleSwitch
+              label="Toggle 5K Challenge Alerts Mail"
+              checked={Boolean(emailCfg?.five_k_alerts_mail)}
+              disabled={savingEmail || !emailCfg}
+              onChange={(next) =>
+                void updateEmailToggles(
+                  Boolean(emailCfg?.three_k_alerts_mail),
+                  next,
+                  Boolean(emailCfg?.consolidated_alerts_mail)
+                )
+              }
+            />
+          </div>
+
+          {/* Toggle 3: Consolidated Alerts Mail */}
           <div className="flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-[#070b11] p-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2">
@@ -417,14 +507,20 @@ export default function AppSettingsPage() {
                 <span className="text-sm font-semibold text-white">Consolidated Alerts Mail</span>
               </div>
               <p className="text-xs text-slate-400">
-                Send Gmail alerts for all other live Consolidated desks (Opening Dip Fade, Long OTM, Iron Condor, Long Strangles ME, Non-ME Strangle, BWB, Call Condor, Calendar, Post-MOC 10m / Last 5m). Deduped when both switches are ON.
+                All other live Consolidated desks (ODF, Long OTM, IC, ME Strangles, Non-ME, BWB, Call Condor, Calendar, Post-MOC). Deduped when multiple switches are ON.
               </p>
             </div>
             <ToggleSwitch
               label="Toggle Consolidated Alerts Mail"
               checked={Boolean(emailCfg?.consolidated_alerts_mail)}
               disabled={savingEmail || !emailCfg}
-              onChange={(next) => void updateEmailToggles(Boolean(emailCfg?.three_k_alerts_mail), next)}
+              onChange={(next) =>
+                void updateEmailToggles(
+                  Boolean(emailCfg?.three_k_alerts_mail),
+                  Boolean(emailCfg?.five_k_alerts_mail),
+                  next
+                )
+              }
             />
           </div>
         </div>
@@ -668,6 +764,11 @@ export default function AppSettingsPage() {
                             3K #{row.rank_3k}
                           </span>
                         )}
+                        {row.rank_5k !== null && row.rank_5k !== undefined && (
+                          <span className="rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                            5K #{row.rank_5k}
+                          </span>
+                        )}
                         <span>{row.label}</span>
                       </div>
                     </td>
@@ -710,7 +811,7 @@ export default function AppSettingsPage() {
         )}
       </section>
 
-      {/* Section 3 & 4: 3K Guardrails + Audio/Push */}
+      {/* Section 3 & 4: 3K & 5K Guardrails + Audio/Push */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
           <div className="flex items-center gap-2">
@@ -758,7 +859,7 @@ export default function AppSettingsPage() {
               }}
               className="text-xs text-slate-400 hover:text-slate-200 underline"
             >
-              Restore Defaults ($3,000 / 2 / $2,000)
+              Restore Defaults ($3,000 / 2 / $1,800)
             </button>
             <button
               type="button"
@@ -771,7 +872,68 @@ export default function AppSettingsPage() {
           </div>
         </section>
 
-        <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
+        <section className="rounded-xl border border-emerald-500/25 bg-[#0b111b] p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Trophy className="h-4 w-4 text-emerald-400" />
+            <h2 className="text-sm font-bold uppercase tracking-wider text-white">
+              5K Challenge Account &amp; Risk Guardrails
+            </h2>
+          </div>
+          <div className="grid grid-cols-3 gap-2.5 text-xs">
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Challenge Balance ($)</span>
+              <input
+                type="number"
+                value={balance5kStr}
+                onChange={(e) => setBalance5kStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Max Concurrent</span>
+              <input
+                type="number"
+                value={maxConc5kStr}
+                onChange={(e) => setMaxConc5kStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] text-slate-400 block">Max Deployed ($)</span>
+              <input
+                type="number"
+                value={maxDep5kStr}
+                onChange={(e) => setMaxDep5kStr(e.target.value)}
+                className="w-full rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+              />
+            </label>
+          </div>
+          <div className="flex items-center justify-between pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setBalance5kStr(String(FIVE_K_PROFILE.startingCapital));
+                setMaxConc5kStr(String(FIVE_K_PROFILE.maxConcurrent));
+                setMaxDep5kStr(String(FIVE_K_PROFILE.maxDeployedUsd));
+              }}
+              className="text-xs text-slate-400 hover:text-slate-200 underline"
+            >
+              Restore Defaults ($5,000 / 3 / $3,000)
+            </button>
+            <button
+              type="button"
+              onClick={handleSave5kGuardrails}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+            >
+              {saved5kGuardrails ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : null}
+              {saved5kGuardrails ? "Saved" : "Save 5K Guardrails"}
+            </button>
+          </div>
+        </section>
+      </div>
+
+      {/* Audio & Push Notifications */}
+      <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 space-y-3">
           <div className="flex items-center gap-2">
             <Bell className="h-4 w-4 text-sky-400" />
             <h2 className="text-sm font-bold uppercase tracking-wider text-white">
@@ -810,7 +972,6 @@ export default function AppSettingsPage() {
             </div>
           </div>
         </section>
-      </div>
 
       {/* Section 5: EOD ThetaData Auto-Backfill */}
       <section className="rounded-xl border border-slate-800 bg-[#0b111b] p-5 flex flex-wrap items-center justify-between gap-4">

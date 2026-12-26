@@ -32,6 +32,7 @@ export type NavBadgeKey =
   | "breakerActive"
   | "consolidatedAlerts"
   | "threeKChallenge"
+  | "fiveKChallenge"
   | "predictedCloseLive";
 export type NavItemTone = "live" | "simulated" | "historical" | "default";
 export type NavSessionPhase = "MORNING" | "MIDDAY" | "CLOSING_BELL";
@@ -163,7 +164,7 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: Trophy,
         tone: "live",
         badgeKey: "threeKChallenge",
-        description: "Rank 1–5 live alerts only: Vertical Desk, Midday Butterfly, Wall-Break, ME Strangle (14:45), Gamma-Flip",
+        description: "Rank 1–5 live alerts only: Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip",
       },
       {
         id: "simulated-three-k-challenge",
@@ -184,6 +185,52 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: LineChart,
         tone: "historical",
         description: "Multi-year $3,000 portfolio equity curve, drawdown, and blotter strictly for Rank 1–5 desks",
+      },
+    ],
+  },
+  {
+    id: "five-k-challenge",
+    title: "5K Challenge",
+    icon: Trophy,
+    collapsible: true,
+    defaultOpen: true,
+    dividerAfter: true,
+    timeTag: "P1 Top 5",
+    activeWindowsCst: [
+      [9 * 60 + 30, 11 * 60],
+      [12 * 60, 14 * 60 + 50],
+    ],
+    items: [
+      {
+        id: "five-k-challenge-live",
+        label: "Live",
+        fullLabel: "5K Challenge — Live P1 Top-5 Alerts",
+        shortLabel: "5K Live",
+        href: "/5k-challenge",
+        icon: Trophy,
+        tone: "live",
+        badgeKey: "fiveKChallenge",
+        description: "P1 Top-5 live alerts only: Midday Butterfly, Long Strangles ME (Full), Vertical Desk, Wall-Break, Last 30 Mins",
+      },
+      {
+        id: "simulated-five-k-challenge",
+        label: "Simulated",
+        fullLabel: "5K Challenge — Simulated Replay (P1 Top 5)",
+        shortLabel: "5K Sim",
+        href: "/simulated-5k-challenge",
+        icon: FastForward,
+        tone: "simulated",
+        description: "08:30–15:00 CST chronological replay filtered strictly to 5K P1 Top-5 desks",
+      },
+      {
+        id: "historical-five-k-challenge",
+        label: "Historical",
+        fullLabel: "5K Challenge — Historical Backtest (P1 Top 5)",
+        shortLabel: "5K Hist",
+        href: "/historical-5k-challenge",
+        icon: LineChart,
+        tone: "historical",
+        description: "Multi-year $5,000 P1 portfolio equity curve, drawdown, and blotter (Calmar 16.5 · 56/60 green months)",
       },
     ],
   },

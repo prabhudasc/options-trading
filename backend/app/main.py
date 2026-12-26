@@ -4175,6 +4175,7 @@ def create_app(
             "gmail_configured": rt.settings.gmail_configured,
             "gmail_alert_scope": rt.alerts.gmail_alert_scope,
             "three_k_alerts_mail": rt.alerts.three_k_alerts_mail,
+            "five_k_alerts_mail": rt.alerts.five_k_alerts_mail,
             "consolidated_alerts_mail": rt.alerts.consolidated_alerts_mail,
             "recipients_count": len(recipients),
             "recipient_hint": recipients[0] if recipients else "",
@@ -4184,14 +4185,21 @@ def create_app(
     async def update_alert_email_config(payload: dict) -> dict:
         rt: EngineRuntime = app.state.runtime
         try:
-            if "three_k_alerts_mail" in payload or "consolidated_alerts_mail" in payload:
+            if (
+                "three_k_alerts_mail" in payload
+                or "five_k_alerts_mail" in payload
+                or "consolidated_alerts_mail" in payload
+            ):
                 tk_on = bool(
                     payload.get("three_k_alerts_mail", rt.alerts.three_k_alerts_mail)
+                )
+                fk_on = bool(
+                    payload.get("five_k_alerts_mail", rt.alerts.five_k_alerts_mail)
                 )
                 cons_on = bool(
                     payload.get("consolidated_alerts_mail", rt.alerts.consolidated_alerts_mail)
                 )
-                updated = await rt.alerts.set_email_toggles(tk_on, cons_on)
+                updated = await rt.alerts.set_email_toggles(tk_on, cons_on, fk_on)
             else:
                 raw_scope = str(payload.get("gmail_alert_scope") or "").strip().upper()
                 updated = await rt.alerts.set_gmail_alert_scope(raw_scope)
@@ -4203,6 +4211,7 @@ def create_app(
             "gmail_configured": rt.settings.gmail_configured,
             "gmail_alert_scope": updated,
             "three_k_alerts_mail": rt.alerts.three_k_alerts_mail,
+            "five_k_alerts_mail": rt.alerts.five_k_alerts_mail,
             "consolidated_alerts_mail": rt.alerts.consolidated_alerts_mail,
             "recipients_count": len(recipients),
             "recipient_hint": recipients[0] if recipients else "",
@@ -4216,7 +4225,15 @@ def create_app(
         def _collect() -> list[dict]:
             rows: list[dict] = []
 
-            def _add(desk_id: str, label: str, href: str, active: bool, detail: str, rank_3k: Optional[int] = None):
+            def _add(
+                desk_id: str,
+                label: str,
+                href: str,
+                active: bool,
+                detail: str,
+                rank_3k: Optional[int] = None,
+                rank_5k: Optional[int] = None,
+            ):
                 rows.append(
                     {
                         "desk_id": desk_id,
@@ -4225,6 +4242,7 @@ def create_app(
                         "active": bool(active),
                         "detail": detail,
                         "rank_3k": rank_3k,
+                        "rank_5k": rank_5k,
                     }
                 )
 
@@ -4237,6 +4255,7 @@ def create_app(
                     bool(vk.desk_tripped or vk.any_tripped),
                     vk.desk_reason if vk.desk_tripped else ("Tranche tripped" if vk.any_tripped else "All active tranches OK"),
                     rank_3k=1,
+                    rank_5k=3,
                 )
             except Exception:
                 pass
@@ -4250,6 +4269,7 @@ def create_app(
                     bool(getattr(mb, "active", False) or getattr(mb, "tripped", False)),
                     getattr(mb, "reason", None) or f"Rolling {getattr(mb, 'rolling_trades', 0)}t · WR {getattr(mb, 'rolling_wr_pct', 0.0):.0f}%",
                     rank_3k=2,
+                    rank_5k=1,
                 )
             except Exception:
                 pass
@@ -4263,6 +4283,7 @@ def create_app(
                     bool(getattr(wb, "active", False) or getattr(wb, "tripped", False)),
                     getattr(wb, "reason", None) or f"Rolling {getattr(wb, 'rolling_trades', 0)}t · WR {getattr(wb, 'rolling_wr_pct', 0.0):.0f}%",
                     rank_3k=3,
+                    rank_5k=4,
                 )
             except Exception:
                 pass
@@ -4275,6 +4296,7 @@ def create_app(
                     "/long-strangles",
                     bool(getattr(ls, "any_tripped", False)),
                     "Tranche tripped" if getattr(ls, "any_tripped", False) else "All tranches OK",
+                    rank_5k=2,
                 )
             except Exception:
                 pass
@@ -4357,6 +4379,7 @@ def create_app(
                     bool(getattr(l30, "active", False) or getattr(l30, "tripped", False)),
                     getattr(l30, "reason", None) or "Kill switch armed & OK",
                     rank_3k=4,
+                    rank_5k=5,
                 )
             except Exception:
                 pass

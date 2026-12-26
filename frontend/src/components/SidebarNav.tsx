@@ -25,6 +25,7 @@ import {
 } from "@/config/navigation";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 import { isThreeKLiveAlert } from "@/lib/threeKChallenge";
+import { CHALLENGE_PROFILES, isProfileLiveAlert } from "@/lib/challengeProfiles";
 import type { ConsolidatedAlertItem } from "@/types/market";
 
 export const SIDEBAR_GROUPS_STORAGE_KEY = "zero_dte_sidebar_groups_v1";
@@ -160,6 +161,10 @@ export function SidebarNav({
     active: 0,
     total: 0,
   });
+  const [fiveKCounts, setFiveKCounts] = useState<{ active: number; total: number }>({
+    active: 0,
+    total: 0,
+  });
   const [inPredictedCloseWindow, setInPredictedCloseWindow] = useState(false);
   const [cstClock, setCstClock] = useState<{ mins: number; isWeekday: boolean }>({
     mins: -1,
@@ -212,6 +217,11 @@ export function SidebarNav({
         const tkAlerts = (data?.alerts ?? []).filter(isThreeKLiveAlert);
         const tkActive = tkAlerts.filter((a) => a.status === "ACTIVE" || a.status === "OPEN").length;
         setThreeKCounts({ active: tkActive, total: tkAlerts.length });
+        const fkAlerts = (data?.alerts ?? []).filter((a) =>
+          isProfileLiveAlert(CHALLENGE_PROFILES["5K"], a)
+        );
+        const fkActive = fkAlerts.filter((a) => a.status === "ACTIVE" || a.status === "OPEN").length;
+        setFiveKCounts({ active: fkActive, total: fkAlerts.length });
       } catch {
         // Ignore network errors in sidebar badge poll
       }
@@ -258,6 +268,33 @@ export function SidebarNav({
       ) : (
         <span
           data-testid="three-k-challenge-badge"
+          className="font-mono-num rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/35"
+        >
+          {total}
+        </span>
+      );
+    }
+    if (key === "fiveKChallenge") {
+      const { active, total } = fiveKCounts;
+      if (total === 0) return null;
+      if (active > 0) {
+        return compact ? (
+          <span className="absolute top-1.5 right-1.5 h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+        ) : (
+          <span
+            data-testid="five-k-challenge-badge"
+            className="inline-flex items-center gap-1 font-mono-num rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 border border-emerald-500/45"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
+            {active}
+          </span>
+        );
+      }
+      return compact ? (
+        <span className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400" />
+      ) : (
+        <span
+          data-testid="five-k-challenge-badge"
           className="font-mono-num rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 border border-emerald-500/35"
         >
           {total}

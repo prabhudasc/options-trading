@@ -200,6 +200,7 @@ def test_gmail_config_secret_redaction_and_test_email_endpoint(tmp_path: Path) -
     settings_off = Settings(
         mock_mode=True,
         database_path=str(tmp_path / "gmail_off.db"),
+        thetadata_cache_dir=str(tmp_path / "empty_cache"),
         gmail_smtp_user="",
         gmail_app_password="",
         gmail_alert_to="",
@@ -215,6 +216,7 @@ def test_gmail_config_secret_redaction_and_test_email_endpoint(tmp_path: Path) -
     settings_on = Settings(
         mock_mode=True,
         database_path=str(tmp_path / "gmail_on.db"),
+        thetadata_cache_dir=str(tmp_path / "empty_cache"),
         gmail_smtp_user="trader@gmail.com",
         gmail_app_password="secret app pass",
         gmail_alert_scope="ALL",
@@ -350,6 +352,7 @@ def test_email_config_api_persists_scope(tmp_path: Path) -> None:
     settings = Settings(
         mock_mode=True,
         database_path=db_file,
+        thetadata_cache_dir=str(tmp_path / "empty_cache"),
         gmail_smtp_user="trader@gmail.com",
         gmail_app_password="secret app pass",
         gmail_alert_scope="THREE_K_CHALLENGE",
@@ -372,3 +375,155 @@ def test_email_config_api_persists_scope(tmp_path: Path) -> None:
         r2 = client2.get("/api/alerts/email-config")
         assert r2.status_code == 200
         assert r2.json()["gmail_alert_scope"] == "OFF"
+
+
+async def test_five_k_challenge_gmail_scope_and_shared_3k_5k_dedupe(tmp_path: Path) -> None:
+    settings = Settings(
+        mock_mode=False,
+        database_path=str(tmp_path / "gmail_5k.db"),
+        gmail_smtp_user="trader@gmail.com",
+        gmail_app_password="abcd efgh ijkl mnop",
+        gmail_alert_scope="THREE_K_CHALLENGE",
+    )
+    db = Database(settings.resolved_database_path)
+    await db.init()
+    live_now = datetime(2026, 12, 7, 13, 30, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+    live_ts = live_now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    disp = AlertDispatcher(settings, db, now_fn=lambda: live_now)
+
+    try:
+        # Opt-in default: five_k_alerts_mail is False
+        assert disp.five_k_alerts_mail is False
+
+        # 1. 5K ONLY (3K=OFF, 5K=ON, Cons=OFF) -> FIVE_K_CHALLENGE
+        scope = await disp.set_email_toggles(False, False, True)
+        assert scope == "FIVE_K_CHALLENGE"
+        assert disp.three_k_alerts_mail is False
+        assert disp.five_k_alerts_mail is True
+        assert disp.consolidated_alerts_mail is False
+
+        five_k_cases = [
+            ("MIDDAY_BUTTERFLY", {"source_tag": "MIDDAY_BUTTERFLY"}, "[5K #1 FLY]"),
+            ("LONG_STRANGLE_ME", {"source_tag": "LONG_STRANGLE_ME", "tranche": "PRIMARY_1030"}, "[5K #2 ME-STRANGLE]"),
+            ("LONG_STRANGLE_ME", {"source_tag": "LONG_STRANGLE_ME", "tranche": "BONUS_1445"}, "[5K #2 ME-STRANGLE]"),
+            ("VERTICAL_DESK", {"source_tag": "VERTICAL_DESK"}, "[5K #3 VERTICAL]"),
+            ("WALL_BREAK", {"source_tag": "WALL_BREAK"}, "[5K #4 WALL-BREAK]"),
+            ("LAST_30_MINS", {"source_tag": "LAST_30_MINS"}, "[5K #5 LAST-30M]"),
+        ]
+        for tag, details, expected_prefix in five_k_cases:
+            ev = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title=f"5K {tag}",
+                message="Live 5K alert",
+                details=details,
+            )
+            assert disp._should_send_gmail(ev) is True, f"Expected {tag} to pass FIVE_K_CHALLENGE"
+            msg = disp._build_gmail_message(ev)
+            assert msg["Subject"].startswith(expected_prefix), f"Unexpected subject: {msg['Subject']}"
+
+        # Gamma-Flip & other non-5K desks MUST BE BLOCKED in FIVE_K_CHALLENGE mode
+        for blocked_tag in ("GAMMA_FLIP", "IRON_CONDOR", "OPENING_DIP_FADE", "POST_MOC"):
+            ev_blk = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="LONG_CALL",
+                title=f"Blocked {blocked_tag}",
+                message="Should be blocked",
+                details={"source_tag": blocked_tag},
+            )
+            assert disp._should_send_gmail(ev_blk) is False
+
+        # 2. Both 3K=ON and 5K=ON (Cons=OFF) -> union of 6 desks with combined [3K/5K ...] subjects & 1 deduped email
+        await disp.set_email_toggles(True, False, True)
+        assert disp.three_k_alerts_mail is True
+        assert disp.five_k_alerts_mail is True
+
+        shared_cases = [
+            ("MIDDAY_BUTTERFLY", "[3K/5K #1 FLY]"),
+            ("VERTICAL_DESK", "[3K/5K #3 VERTICAL]"),
+            ("WALL_BREAK", "[3K/5K #4 WALL-BREAK]"),
+            ("LAST_30_MINS", "[3K/5K #5 LAST-30M]"),
+            ("GAMMA_FLIP", "[3K #5 GAMMA-FLIP]"),
+            ("LONG_STRANGLE_ME", "[5K #2 ME-STRANGLE]"),
+        ]
+        for tag, expected_prefix in shared_cases:
+            ev = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="BEAR_CALL_SPREAD",
+                title=f"Shared {tag}",
+                message="Deduped alert",
+                details={"source_tag": tag},
+            )
+            assert disp._should_send_gmail(ev) is True
+            msg = disp._build_gmail_message(ev)
+            assert msg["Subject"].startswith(expected_prefix), f"Unexpected subject for {tag}: {msg['Subject']}"
+
+        # Verify strictly 1 SMTP send_message call when both 3K and 5K are ON
+        mock_smtp = MagicMock()
+        mock_smtp_cm = MagicMock()
+        mock_smtp_cm.__enter__.return_value = mock_smtp
+        ev_shared_fly = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="IRON_BUTTERFLY",
+            title="Midday Fly",
+            message="Shared",
+            details={"source_tag": "MIDDAY_BUTTERFLY"},
+        )
+        with patch("app.alerts.smtplib.SMTP_SSL", return_value=mock_smtp_cm):
+            sent = await disp._send_all(ev_shared_fly)
+            assert sent is True
+            mock_smtp.send_message.assert_called_once()
+
+        # 3. Persistence across restart
+        disp_restarted = AlertDispatcher(settings, db, now_fn=lambda: live_now)
+        await disp_restarted.start()
+        try:
+            assert disp_restarted.three_k_alerts_mail is True
+            assert disp_restarted.five_k_alerts_mail is True
+        finally:
+            await disp_restarted.stop()
+    finally:
+        await db.close()
+
+
+def test_kill_switches_include_rank_5k_and_email_config_api(tmp_path: Path) -> None:
+    db_file = str(tmp_path / "five_k_api.db")
+    settings = Settings(
+        mock_mode=True,
+        database_path=db_file,
+        thetadata_cache_dir=str(tmp_path / "empty_cache"),
+        gmail_smtp_user="trader@gmail.com",
+        gmail_app_password="secret app pass",
+        gmail_alert_scope="THREE_K_CHALLENGE",
+    )
+    with TestClient(create_app(settings)) as client:
+        ks = client.get("/api/system/kill-switches")
+        assert ks.status_code == 200
+        by_id = {row["desk_id"]: row for row in ks.json()["items"]}
+        assert by_id["MIDDAY_BUTTERFLY"]["rank_5k"] == 1
+        assert by_id["LONG_STRANGLE_ME"]["rank_5k"] == 2
+        assert by_id["VERTICAL_DESK"]["rank_5k"] == 3
+        assert by_id["WALL_BREAK"]["rank_5k"] == 4
+        assert by_id["LAST_30_MINS"]["rank_5k"] == 5
+        assert by_id["GAMMA_FLIP"]["rank_5k"] is None
+
+        cfg0 = client.get("/api/alerts/email-config").json()
+        assert cfg0["five_k_alerts_mail"] is False
+
+        r1 = client.put(
+            "/api/alerts/email-config",
+            json={"three_k_alerts_mail": False, "five_k_alerts_mail": True, "consolidated_alerts_mail": False},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["gmail_alert_scope"] == "FIVE_K_CHALLENGE"
+        assert r1.json()["five_k_alerts_mail"] is True
+        assert r1.json()["three_k_alerts_mail"] is False
+

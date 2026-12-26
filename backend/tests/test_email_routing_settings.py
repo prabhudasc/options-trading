@@ -86,4 +86,21 @@ async def test_independent_3k_and_consolidated_email_toggles(tmp_path: Path):
     assert disp._should_send_gmail(ev_3k) is False
     assert disp._should_send_gmail(ev_non3k) is False
 
+    # 5. 3K=OFF, 5K=ON, Consolidated=OFF -> FIVE_K_CHALLENGE
+    scope = await disp.set_email_toggles(False, False, True)
+    assert scope == "FIVE_K_CHALLENGE"
+    assert disp.three_k_alerts_mail is False
+    assert disp.five_k_alerts_mail is True
+    assert disp.consolidated_alerts_mail is False
+    assert disp._should_send_gmail(ev_3k) is True
+    assert disp._should_send_gmail(ev_last30) is True
+    assert disp._should_send_gmail(ev_me_bonus) is True
+    assert disp._should_send_gmail(ev_non3k) is False
+
+    # 6. Switching directly to THREE_K_CHALLENGE clears 5K toggle
+    scope = await disp.set_gmail_alert_scope("THREE_K_CHALLENGE")
+    assert scope == "THREE_K_CHALLENGE"
+    assert disp.five_k_alerts_mail is False
+    assert disp._should_send_gmail(ev_me_bonus) is False
+
     await db.close()

@@ -67,10 +67,45 @@ THREE_K_SUBJECT_TAGS: dict[str, str] = {
     "GAMMA_FLIP": "3K #5 GAMMA-FLIP",
 }
 
+# Strict Rank #1-#5 desks for the $5,000 Account Challenge (P1: 5Y Pure SPX Compounder)
+FIVE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
+    {
+        "MIDDAY_BUTTERFLY",
+        "LONG_STRANGLE_ME",
+        "VERTICAL_DESK",
+        "WALL_BREAK",
+        "LAST_30_MINS",
+    }
+)
+
+FIVE_K_SUBJECT_TAGS: dict[str, str] = {
+    "MIDDAY_BUTTERFLY": "5K #1 FLY",
+    "LONG_STRANGLE_ME": "5K #2 ME-STRANGLE",
+    "VERTICAL_DESK": "5K #3 VERTICAL",
+    "WALL_BREAK": "5K #4 WALL-BREAK",
+    "LAST_30_MINS": "5K #5 LAST-30M",
+}
+
+SHARED_3K_5K_SUBJECT_TAGS: dict[str, str] = {
+    "MIDDAY_BUTTERFLY": "3K/5K #1 FLY",
+    "VERTICAL_DESK": "3K/5K #3 VERTICAL",
+    "WALL_BREAK": "3K/5K #4 WALL-BREAK",
+    "LAST_30_MINS": "3K/5K #5 LAST-30M",
+}
+
 VALID_GMAIL_ALERT_SCOPES: frozenset[str] = frozenset(
-    {"THREE_K_CHALLENGE", "CONSOLIDATED_NON_3K", "ALL", "OFF", "LAST_30_MINS", "ENTRIES_ONLY"}
+    {
+        "THREE_K_CHALLENGE",
+        "FIVE_K_CHALLENGE",
+        "CONSOLIDATED_NON_3K",
+        "ALL",
+        "OFF",
+        "LAST_30_MINS",
+        "ENTRIES_ONLY",
+    }
 )
 GMAIL_SCOPE_SETTING_KEY = "gmail_alert_scope"
+FIVE_K_MAIL_SETTING_KEY = "five_k_alerts_mail"
 _SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")
 _RTH_GMAIL_START_SECS = 8 * 3600 + 30 * 60   # 08:30:00 CST
 _RTH_GMAIL_END_SECS = 15 * 3600 + 5 * 60     # 15:05:00 CST (5m buffer for 15:00 CST close)
@@ -93,6 +128,7 @@ class AlertDispatcher:
         self._client: Optional[httpx.AsyncClient] = None
         self._worker_task: Optional[asyncio.Task[None]] = None
         self._gmail_alert_scope: str = settings.gmail_alert_scope
+        self._five_k_alerts_mail: bool = settings.gmail_alert_scope == "FIVE_K_CHALLENGE"
 
     @property
     def gmail_alert_scope(self) -> str:
@@ -103,6 +139,10 @@ class AlertDispatcher:
         return self._gmail_alert_scope in {"THREE_K_CHALLENGE", "ALL", "ENTRIES_ONLY"}
 
     @property
+    def five_k_alerts_mail(self) -> bool:
+        return self._five_k_alerts_mail or self._gmail_alert_scope == "FIVE_K_CHALLENGE"
+
+    @property
     def consolidated_alerts_mail(self) -> bool:
         return self._gmail_alert_scope in {"ALL", "CONSOLIDATED_NON_3K", "LAST_30_MINS", "ENTRIES_ONLY"}
 
@@ -110,27 +150,44 @@ class AlertDispatcher:
         self,
         three_k_alerts_mail: bool,
         consolidated_alerts_mail: bool,
+        five_k_alerts_mail: Optional[bool] = None,
     ) -> str:
+        fk = self._five_k_alerts_mail if five_k_alerts_mail is None else bool(five_k_alerts_mail)
+        self._five_k_alerts_mail = fk
         if three_k_alerts_mail and consolidated_alerts_mail:
             target = "ALL"
         elif three_k_alerts_mail and not consolidated_alerts_mail:
             target = "THREE_K_CHALLENGE"
         elif not three_k_alerts_mail and consolidated_alerts_mail:
             target = "CONSOLIDATED_NON_3K"
+        elif fk:
+            target = "FIVE_K_CHALLENGE"
         else:
             target = "OFF"
-        return await self.set_gmail_alert_scope(target)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self._db.set_app_setting(FIVE_K_MAIL_SETTING_KEY, "true" if fk else "false", ts)
+        return await self.set_gmail_alert_scope(target, _preserve_five_k=True)
 
-    async def set_gmail_alert_scope(self, scope: str) -> str:
+    async def set_gmail_alert_scope(self, scope: str, _preserve_five_k: bool = False) -> str:
         normalized = scope.strip().upper()
         if normalized not in VALID_GMAIL_ALERT_SCOPES:
             raise ValueError(
                 f"Invalid gmail_alert_scope '{scope}'. Expected one of: {sorted(VALID_GMAIL_ALERT_SCOPES)}"
             )
         self._gmail_alert_scope = normalized
+        if not _preserve_five_k:
+            if normalized == "FIVE_K_CHALLENGE":
+                self._five_k_alerts_mail = True
+            elif normalized in {"THREE_K_CHALLENGE", "CONSOLIDATED_NON_3K", "OFF"}:
+                self._five_k_alerts_mail = False
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         await self._db.set_app_setting(GMAIL_SCOPE_SETTING_KEY, normalized, ts)
-        logger.info("Updated live Gmail alert scope to %s (persisted in SQLite)", normalized)
+        await self._db.set_app_setting(FIVE_K_MAIL_SETTING_KEY, "true" if self._five_k_alerts_mail else "false", ts)
+        logger.info(
+            "Updated live Gmail alert scope to %s (five_k=%s, persisted in SQLite)",
+            normalized,
+            self._five_k_alerts_mail,
+        )
         return normalized
 
     @property
@@ -147,6 +204,11 @@ class AlertDispatcher:
             if saved_scope and saved_scope.strip().upper() in VALID_GMAIL_ALERT_SCOPES:
                 self._gmail_alert_scope = saved_scope.strip().upper()
                 logger.info("Restored persisted Gmail alert scope from SQLite: %s", self._gmail_alert_scope)
+            saved_5k = await self._db.get_app_setting(FIVE_K_MAIL_SETTING_KEY)
+            if saved_5k is not None:
+                self._five_k_alerts_mail = saved_5k.strip().lower() == "true"
+            elif self._gmail_alert_scope == "FIVE_K_CHALLENGE":
+                self._five_k_alerts_mail = True
         except Exception as exc:
             logger.warning("Failed to load persisted Gmail alert scope: %s", exc)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0))
@@ -248,32 +310,43 @@ class AlertDispatcher:
         return True
 
     def _is_three_k_challenge_event(self, event: AlertEvent) -> bool:
-        """True iff event belongs strictly to Rank #1-#5 (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)."""
+        """True iff event belongs strictly to 3K Rank #1-#5 (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)."""
         details = event.details or {}
         source_tag = str(details.get("source_tag") or "").strip().upper()
         return source_tag in THREE_K_GMAIL_SOURCE_TAGS
+
+    def _is_five_k_challenge_event(self, event: AlertEvent) -> bool:
+        """True iff event belongs strictly to 5K Rank #1-#5 (Midday Fly, Long Strangle ME Full, Vertical, Wall-Break, Last 30m)."""
+        details = event.details or {}
+        source_tag = str(details.get("source_tag") or "").strip().upper()
+        return source_tag in FIVE_K_GMAIL_SOURCE_TAGS
 
     def _should_send_gmail(self, event: AlertEvent) -> bool:
         if not self._is_live_desk_event(event):
             return False
         scope = self._gmail_alert_scope
-        if scope == "OFF":
-            return False
-        if scope == "THREE_K_CHALLENGE":
-            return self._is_three_k_challenge_event(event)
-        if scope == "CONSOLIDATED_NON_3K":
-            return not self._is_three_k_challenge_event(event)
         if scope == "LAST_30_MINS":
             return str(event.details.get("source_tag", "")).upper() == "LAST_30_MINS"
         if scope == "ENTRIES_ONLY":
             return event.event_type == "NEW_TICKET"
-        return True
+        if scope == "ALL":
+            return True
+        allow_3k = self.three_k_alerts_mail and self._is_three_k_challenge_event(event)
+        allow_5k = self.five_k_alerts_mail and self._is_five_k_challenge_event(event)
+        allow_cons = self.consolidated_alerts_mail and (not self._is_three_k_challenge_event(event))
+        return allow_3k or allow_5k or allow_cons
 
     def _build_gmail_message(self, event: AlertEvent) -> EmailMessage:
         sender = self._settings.gmail_smtp_user.strip()
         recipients = self._settings.gmail_recipients
         source_tag = str((event.details or {}).get("source_tag") or "").strip().upper()
-        if self._is_three_k_challenge_event(event) and source_tag in THREE_K_SUBJECT_TAGS:
+        is_3k = self._is_three_k_challenge_event(event)
+        is_5k = self._is_five_k_challenge_event(event)
+        if is_3k and is_5k and self.three_k_alerts_mail and self.five_k_alerts_mail and source_tag in SHARED_3K_5K_SUBJECT_TAGS:
+            subject = f"[{SHARED_3K_5K_SUBJECT_TAGS[source_tag]}] [{event.ticker}] {event.title}"
+        elif is_5k and self.five_k_alerts_mail and not (is_3k and self.three_k_alerts_mail) and source_tag in FIVE_K_SUBJECT_TAGS:
+            subject = f"[{FIVE_K_SUBJECT_TAGS[source_tag]}] [{event.ticker}] {event.title}"
+        elif is_3k and source_tag in THREE_K_SUBJECT_TAGS:
             subject = f"[{THREE_K_SUBJECT_TAGS[source_tag]}] [{event.ticker}] {event.title}"
         else:
             subject = f"[{event.ticker}] {event.title}"
@@ -356,11 +429,14 @@ class AlertDispatcher:
         scope = self._gmail_alert_scope
         scope_desc = (
             "3K Challenge Only (Rank #1–#5: Vertical Desk, Midday Butterfly, Wall-Break, "
-            "Month-End Strangle BONUS 14:45 Only, Gamma-Flip — Entries + Intraday Exits)"
-            if scope == "THREE_K_CHALLENGE"
+            "Last 30 Mins, Gamma-Flip — Entries + Intraday Exits)"
+            if scope == "THREE_K_CHALLENGE" and not self.five_k_alerts_mail
+            else "5K Challenge Only (Rank #1–#5: Midday Butterfly, Long Strangles ME Full, "
+            "Vertical Desk, Wall-Break, Last 30 Mins)"
+            if scope == "FIVE_K_CHALLENGE"
             else "Paused (OFF — live alert emails muted)"
-            if scope == "OFF"
-            else f"Scope: {scope}"
+            if scope == "OFF" and not self.five_k_alerts_mail
+            else f"Scope: {scope} (3K={self.three_k_alerts_mail}, 5K={self.five_k_alerts_mail}, Cons={self.consolidated_alerts_mail})"
         )
         test_event = AlertEvent(
             timestamp=ts_iso,

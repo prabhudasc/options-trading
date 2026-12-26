@@ -8,6 +8,7 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export type GmailAlertScope =
   | "THREE_K_CHALLENGE"
+  | "FIVE_K_CHALLENGE"
   | "CONSOLIDATED_NON_3K"
   | "ALL"
   | "OFF"
@@ -18,6 +19,7 @@ interface EmailConfigResponse {
   gmail_configured: boolean;
   gmail_alert_scope: GmailAlertScope;
   three_k_alerts_mail?: boolean;
+  five_k_alerts_mail?: boolean;
   consolidated_alerts_mail?: boolean;
   recipients_count: number;
   recipient_hint: string;
@@ -25,10 +27,18 @@ interface EmailConfigResponse {
 
 interface GmailRoutingToggleProps {
   variant?: "full" | "compact";
+  challengeProfile?: "3K" | "5K";
 }
 
-const SCOPE_OPTIONS: Array<{
-  value: "THREE_K_CHALLENGE" | "CONSOLIDATED_NON_3K" | "ALL" | "OFF";
+type SelectableScope =
+  | "THREE_K_CHALLENGE"
+  | "FIVE_K_CHALLENGE"
+  | "CONSOLIDATED_NON_3K"
+  | "ALL"
+  | "OFF";
+
+const THREE_K_OPTIONS: Array<{
+  value: SelectableScope;
   label: string;
   activeCls: string;
   title: string;
@@ -37,33 +47,52 @@ const SCOPE_OPTIONS: Array<{
     value: "THREE_K_CHALLENGE",
     label: "3K Only",
     activeCls: "border-amber-500/60 bg-amber-500/20 text-amber-200",
-    title: "3K Alerts Mail ON / Consolidated Mail OFF — emails ONLY Rank #1–#5 (ME BONUS 14:45 only)",
+    title: "3K Alerts Mail ON / 5K & Consolidated OFF — emails ONLY 3K Rank #1–#5",
+  },
+  {
+    value: "FIVE_K_CHALLENGE",
+    label: "5K Only",
+    activeCls: "border-emerald-500/60 bg-emerald-500/20 text-emerald-200",
+    title: "5K Alerts Mail ON / 3K & Consolidated OFF — emails ONLY 5K P1 Rank #1–#5",
   },
   {
     value: "CONSOLIDATED_NON_3K",
     label: "Non-3K",
     activeCls: "border-sky-500/60 bg-sky-500/20 text-sky-200",
-    title: "3K Alerts Mail OFF / Consolidated Mail ON — emails non-3K desks only",
+    title: "3K & 5K Mail OFF / Consolidated Mail ON — emails non-3K desks only",
   },
   {
     value: "ALL",
     label: "All Desks",
     activeCls: "border-emerald-500/50 bg-emerald-500/15 text-emerald-200",
-    title: "Both ON — emails all live desks (deduped, 1 email per alert)",
+    title: "Emails all live desks (deduped, 1 email per alert)",
   },
   {
     value: "OFF",
     label: "Email Off",
     activeCls: "border-rose-500/50 bg-rose-500/15 text-rose-200",
-    title: "Both OFF — pauses all outbound Gmail alert emails",
+    title: "Pauses all outbound Gmail alert emails",
   },
 ];
 
-export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps) {
+export function GmailRoutingToggle({
+  variant = "full",
+  challengeProfile = "3K",
+}: GmailRoutingToggleProps) {
   const [config, setConfig] = useState<EmailConfigResponse | null>(null);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const scopeOptions =
+    challengeProfile === "5K"
+      ? [
+          THREE_K_OPTIONS[1],
+          THREE_K_OPTIONS[0],
+          THREE_K_OPTIONS[3],
+          THREE_K_OPTIONS[4],
+        ]
+      : THREE_K_OPTIONS;
 
   const loadConfig = useCallback(async () => {
     try {
@@ -80,10 +109,15 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
     void loadConfig();
   }, [loadConfig]);
 
-  const handleSetScope = async (
-    nextScope: "THREE_K_CHALLENGE" | "CONSOLIDATED_NON_3K" | "ALL" | "OFF"
-  ) => {
-    if (saving || config?.gmail_alert_scope === nextScope) return;
+  const currentScope = config?.gmail_alert_scope ?? "THREE_K_CHALLENGE";
+  const both3kAnd5k =
+    Boolean(config?.three_k_alerts_mail) &&
+    Boolean(config?.five_k_alerts_mail) &&
+    !config?.consolidated_alerts_mail;
+  const gmailReady = config?.gmail_configured ?? false;
+
+  const handleSetScope = async (nextScope: SelectableScope) => {
+    if (saving || (!both3kAnd5k && config?.gmail_alert_scope === nextScope)) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -102,6 +136,8 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
         text:
           nextScope === "THREE_K_CHALLENGE"
             ? "Gmail routed to 3K Challenge (Rank #1–#5) ONLY."
+            : nextScope === "FIVE_K_CHALLENGE"
+            ? "Gmail routed to 5K Challenge (P1 Rank #1–#5) ONLY."
             : nextScope === "CONSOLIDATED_NON_3K"
             ? "Gmail routed to Non-3K Consolidated desks ONLY."
             : nextScope === "ALL"
@@ -141,9 +177,6 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
     }
   };
 
-  const currentScope = config?.gmail_alert_scope ?? "THREE_K_CHALLENGE";
-  const gmailReady = config?.gmail_configured ?? false;
-
   if (variant === "compact") {
     return (
       <div className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-slate-800 bg-[#0b111b] px-2.5 py-1 text-[11px]">
@@ -157,8 +190,8 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
           />
         )}
         <span className="text-slate-400 font-semibold">Gmail:</span>
-        {SCOPE_OPTIONS.map((opt) => {
-          const isActive = currentScope === opt.value;
+        {scopeOptions.map((opt) => {
+          const isActive = !both3kAnd5k && currentScope === opt.value;
           return (
             <button
               key={opt.value}
@@ -176,9 +209,19 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
             </button>
           );
         })}
-        {currentScope === "THREE_K_CHALLENGE" && (
+        {both3kAnd5k && (
+          <span className="text-[10px] text-emerald-300/90 hidden sm:inline">
+            (3K + 5K deduped)
+          </span>
+        )}
+        {!both3kAnd5k && currentScope === "THREE_K_CHALLENGE" && (
           <span className="text-[10px] text-amber-300/90 hidden sm:inline">
             (Non-3K desks muted)
+          </span>
+        )}
+        {currentScope === "FIVE_K_CHALLENGE" && (
+          <span className="text-[10px] text-emerald-300/90 hidden sm:inline">
+            (Non-5K desks muted)
           </span>
         )}
         <Link
@@ -199,14 +242,18 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
           {currentScope === "OFF" ? (
             <MailX className="h-4 w-4 text-rose-400" />
           ) : (
-            <Mail className="h-4 w-4 text-amber-400" />
+            <Mail
+              className={`h-4 w-4 ${
+                challengeProfile === "5K" ? "text-emerald-400" : "text-amber-400"
+              }`}
+            />
           )}
           <span>Gmail Alert Routing:</span>
         </div>
 
         <div className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-[#060a10] p-0.5">
-          {SCOPE_OPTIONS.map((opt) => {
-            const isActive = currentScope === opt.value;
+          {scopeOptions.map((opt) => {
+            const isActive = !both3kAnd5k && currentScope === opt.value;
             return (
               <button
                 key={opt.value}
@@ -229,8 +276,12 @@ export function GmailRoutingToggle({ variant = "full" }: GmailRoutingToggleProps
         <span className="text-[11px] text-slate-400">
           {!gmailReady
             ? "SMTP not configured in backend/.env"
+            : both3kAnd5k
+            ? `3K + 5K Challenge desks active (deduped 1 email/alert) · ${config?.recipient_hint}`
+            : currentScope === "FIVE_K_CHALLENGE"
+            ? `5K P1 Rank #1–#5 Entries + Exits only (Fly, ME Strangle Full, Vertical, Wall-Break, Last 30m) · ${config?.recipient_hint}`
             : currentScope === "THREE_K_CHALLENGE"
-            ? `Rank #1–#5 Entries + Exits only (other desks & 10:30 ME muted) · ${config?.recipient_hint}`
+            ? `3K Rank #1–#5 Entries + Exits only (other desks muted) · ${config?.recipient_hint}`
             : currentScope === "CONSOLIDATED_NON_3K"
             ? `Non-3K Consolidated desks only (Rank #1–#5 muted) · ${config?.recipient_hint}`
             : currentScope === "ALL"
