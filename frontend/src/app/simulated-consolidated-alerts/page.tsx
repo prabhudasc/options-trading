@@ -103,6 +103,16 @@ const STRATEGY_STYLE: Record<
     badge: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
     dotColor: "#34d399",
   },
+  MID_MORNING_GEX: {
+    short: "Mid-Morning GEX",
+    badge: "border-cyan-400/45 bg-cyan-500/15 text-cyan-200",
+    dotColor: "#22d3ee",
+  },
+  CONVEX_CALL_1DTE: {
+    short: "1DTE Convex",
+    badge: "border-sky-400/45 bg-sky-500/15 text-sky-200",
+    dotColor: "#38bdf8",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

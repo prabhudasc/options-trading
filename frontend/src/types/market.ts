@@ -1819,6 +1819,8 @@ export type ConsolidatedStrategyId =
   | "CALENDAR_DESK"
   | "VERTICAL_DESK"
   | "OPENING_DIP_FADE"
+  | "MID_MORNING_GEX"
+  | "CONVEX_CALL_1DTE"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"
@@ -4932,4 +4934,437 @@ export interface OpeningDipFadeSimResponse {
   triggered: boolean;
   trade: OpeningDipFadeTradeRecord | null;
   frames: OpeningDipFadeSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// Mid-Morning GEX Desk (M1 10:00 Pos-GEX Bear Call + M2 10:30 3d-VIX-Crush Bull Put)
+// ---------------------------------------------------------------------------
+
+export type MidMorningTrancheId = "M1_1000_BCS" | "M2_1030_BPS";
+export type MidMorningTrancheMode = "BOTH" | "M1_ONLY" | "M2_ONLY";
+export type MidMorningReadinessState =
+  | "WAITING_WINDOW"
+  | "SCANNING"
+  | "ARMED"
+  | "TRIGGERED"
+  | "SKIPPED"
+  | "LOCKED_KILL_SWITCH"
+  | "CLOSED";
+
+export interface MidMorningGateItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  value: string;
+  requirement: string;
+}
+
+export interface MidMorningTrancheKillSwitch {
+  tranche: MidMorningTrancheId;
+  active: boolean;
+  reason: string | null;
+  window_size: number;
+  min_trades: number;
+  pnl_floor_usd: number;
+  wr_floor_pct: number;
+  rolling_trades: number;
+  rolling_wins: number;
+  rolling_wr_pct: number;
+  rolling_natural_pnl: number;
+  recent_pnls: number[];
+  updated_at: string | null;
+}
+
+export interface MidMorningKillSwitchStatus {
+  any_tripped: boolean;
+  all_tripped: boolean;
+  m1: MidMorningTrancheKillSwitch;
+  m2: MidMorningTrancheKillSwitch;
+}
+
+export interface MidMorningCandidate {
+  tranche: MidMorningTrancheId;
+  tranche_label: string;
+  option_type: "CALL" | "PUT";
+  direction: "BEARISH" | "BULLISH";
+  expiration: string;
+  short_strike: number;
+  long_strike: number;
+  width_pts: number;
+  short_delta: number;
+  short_bid: number;
+  short_ask: number;
+  short_mid: number;
+  long_bid: number;
+  long_ask: number;
+  long_mid: number;
+  credit_mid: number;
+  credit_cob: number;
+  credit_harsh: number;
+  credit_nat: number;
+  credit_cob_usd: number;
+  credit_nat_usd: number;
+  max_risk_cob_usd: number;
+  max_risk_nat_usd: number;
+  order_ticket_text: string;
+}
+
+export interface MidMorningTriggeredAlert {
+  alert_id: number;
+  tranche: MidMorningTrancheId;
+  session_date: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  open_spot: number;
+  spot_at_trigger: number;
+  ret_open_pct: number;
+  dvix_3d: number | null;
+  net_gex: number;
+  vix: number;
+  candidate: MidMorningCandidate;
+  exit_reason: string | null;
+  settled_cob_pnl: number | null;
+  settled_nat_pnl: number | null;
+}
+
+export interface MidMorningTrancheLiveView {
+  tranche: MidMorningTrancheId;
+  label: string;
+  window_label: string;
+  state: MidMorningReadinessState;
+  state_label: string;
+  in_window: boolean;
+  gates: MidMorningGateItem[];
+  candidate: MidMorningCandidate | null;
+  triggered_today: MidMorningTriggeredAlert | null;
+  kill_switch: MidMorningTrancheKillSwitch;
+  rationale: string;
+}
+
+export interface MidMorningGexLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  overall_state: MidMorningReadinessState;
+  open_spot: number;
+  spot: number;
+  ret_open_pct: number;
+  dvix_3d: number | null;
+  net_gex: number;
+  vix: number;
+  m1_dip_threshold_pct: number;
+  m1_target_delta: number;
+  m2_dvix3d_threshold: number;
+  m2_target_delta: number;
+  width_pts: number;
+  tranches: MidMorningTrancheLiveView[];
+  kill_switch: MidMorningKillSwitchStatus;
+}
+
+export interface MidMorningTradeRecord {
+  date: string;
+  tranche: MidMorningTrancheId;
+  tranche_label: string;
+  option_type: "CALL" | "PUT";
+  direction: "BEARISH" | "BULLISH";
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  open_spot: number;
+  entry_spot: number;
+  eod_spot: number;
+  ret_open_pct: number;
+  dvix_3d: number | null;
+  net_gex: number;
+  vix: number;
+  short_strike: number;
+  long_strike: number;
+  width_pts: number;
+  short_delta: number;
+  credit_cob_usd: number;
+  credit_nat_usd: number;
+  max_risk_nat_usd: number;
+  cob_pnl: number;
+  harsh_pnl: number;
+  natural_pnl: number;
+  delay1m_natural_pnl: number | null;
+}
+
+export interface MidMorningBacktestSummary {
+  total_sessions: number;
+  total_trades: number;
+  m1_trades: number;
+  m2_trades: number;
+  wins_nat: number;
+  losses_nat: number;
+  win_rate_nat: number;
+  total_cob_pnl: number;
+  total_harsh_pnl: number;
+  total_natural_pnl: number;
+  avg_cob_pnl: number;
+  avg_natural_pnl: number;
+  avg_delay1m_natural_pnl: number;
+  profit_factor_cob: number;
+  profit_factor_nat: number;
+  max_drawdown_nat: number;
+  worst_day_nat: number;
+  avg_max_risk_nat_usd: number;
+  kill_switch_halts: number;
+}
+
+export interface MidMorningBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: MidMorningTrancheMode;
+  summary: MidMorningBacktestSummary;
+  equity_curve: Last30mEquityPoint[];
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  trades: MidMorningTradeRecord[];
+}
+
+export interface MidMorningSimFrame {
+  bar_index: number;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  open_spot: number;
+  ret_open_pct: number;
+  net_gex: number;
+  vix: number;
+  active_tranches: string[];
+  unrealized_cob_pnl: number;
+  event_note: string | null;
+}
+
+export interface MidMorningSimResponse {
+  ticker: string;
+  date: string;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: MidMorningTrancheMode;
+  open_spot: number;
+  eod_spot: number;
+  dvix_3d: number | null;
+  total_bars: number;
+  total_settled_cob_pnl: number;
+  total_settled_nat_pnl: number;
+  trades: MidMorningTradeRecord[];
+  frames: MidMorningSimFrame[];
+}
+
+// ---------------------------------------------------------------------------
+// 1DTE Convex Call Desk (C1 14:45 VIX1D>VIX + C2 10:30 3-Red-Days Runner)
+// ---------------------------------------------------------------------------
+
+export type ConvexCallTrancheId = "C1_VIX1D_INV" | "C2_DOWN3D_1030";
+export type ConvexCallTrancheMode = "BOTH" | "C1_ONLY" | "C2_ONLY";
+export type ConvexCallC1Variant = "CORE_25D_0930" | "FREEROLL_35D";
+export type ConvexCallReadinessState =
+  | "WAITING_WINDOW"
+  | "SCANNING"
+  | "ARMED"
+  | "TRIGGERED"
+  | "SKIPPED"
+  | "LOCKED_KILL_SWITCH"
+  | "CLOSED";
+
+export interface ConvexCallGateItem {
+  key: string;
+  label: string;
+  passed: boolean;
+  value: string;
+  requirement: string;
+}
+
+export interface ConvexCallTrancheKillSwitch {
+  tranche: ConvexCallTrancheId;
+  active: boolean;
+  reason: string | null;
+  window_size: number;
+  min_trades: number;
+  pnl_floor_usd: number;
+  wr_floor_pct: number;
+  rolling_trades: number;
+  rolling_wins: number;
+  rolling_wr_pct: number;
+  rolling_natural_pnl: number;
+  recent_pnls: number[];
+  updated_at: string | null;
+}
+
+export interface ConvexCallKillSwitchStatus {
+  any_tripped: boolean;
+  all_tripped: boolean;
+  c1: ConvexCallTrancheKillSwitch;
+  c2: ConvexCallTrancheKillSwitch;
+}
+
+export interface ConvexCallCandidate {
+  tranche: ConvexCallTrancheId;
+  tranche_label: string;
+  expiration: string;
+  strike: number;
+  delta: number;
+  bid: number;
+  ask: number;
+  mid: number;
+  ask_usd: number;
+  mid_usd: number;
+  spread_pct: number;
+  iv_pct: number;
+  xsp_strike_ref: number;
+  xsp_est_cost_usd: number;
+  exit_rule_label: string;
+  order_ticket_text: string;
+  xsp_ticket_text: string;
+}
+
+export interface ConvexCallTriggeredAlert {
+  alert_id: number;
+  tranche: ConvexCallTrancheId;
+  session_date: string;
+  expiration: string;
+  triggered_at: string;
+  triggered_time_cst: string;
+  ticker: string;
+  spot_at_trigger: number;
+  vix: number;
+  vix1d: number;
+  prior_3d_rets_pct: number[];
+  candidate: ConvexCallCandidate;
+  status: "OPEN" | "EXITED" | "SETTLED";
+  peak_bid: number;
+  trail_armed: boolean;
+  exit_time_cst: string | null;
+  exit_reason: string | null;
+  settled_nat_pnl: number | null;
+  settled_mid_pnl: number | null;
+}
+
+export interface ConvexCallTrancheLiveView {
+  tranche: ConvexCallTrancheId;
+  label: string;
+  window_label: string;
+  state: ConvexCallReadinessState;
+  state_label: string;
+  in_window: boolean;
+  gates: ConvexCallGateItem[];
+  candidate: ConvexCallCandidate | null;
+  triggered_today: ConvexCallTriggeredAlert | null;
+  kill_switch: ConvexCallTrancheKillSwitch;
+  rationale: string;
+}
+
+export interface ConvexCallLiveResponse {
+  ticker: string;
+  timestamp: string;
+  time_cst: string;
+  session_date: string;
+  next_expiration: string | null;
+  overall_state: ConvexCallReadinessState;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  vix1d_minus_vix: number;
+  net_gex_0dte?: number;
+  c2_max_ask_usd?: number;
+  is_down_3d: boolean;
+  prior_3d_rets_pct: number[];
+  prior_3d_dates: string[];
+  c1_variant: ConvexCallC1Variant;
+  tranches: ConvexCallTrancheLiveView[];
+  kill_switch: ConvexCallKillSwitchStatus;
+}
+
+export interface ConvexCallTradeRecord {
+  date: string;
+  expiration: string;
+  tranche: ConvexCallTrancheId;
+  tranche_label: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  entry_spot: number;
+  exit_spot: number;
+  vix: number;
+  vix1d: number;
+  net_gex_0dte?: number;
+  strike: number;
+  delta: number;
+  entry_ask_usd: number;
+  entry_mid_usd: number;
+  xsp_est_cost_usd: number;
+  exit_val_usd: number;
+  peak_mult: number;
+  natural_pnl: number;
+  mid_pnl: number;
+  delay1m_natural_pnl: number | null;
+}
+
+export interface ConvexCallBacktestSummary {
+  total_sessions: number;
+  total_trades: number;
+  c1_trades: number;
+  c2_trades: number;
+  wins_nat: number;
+  losses_nat: number;
+  win_rate_nat: number;
+  total_natural_pnl: number;
+  total_mid_pnl: number;
+  avg_natural_pnl: number;
+  avg_delay1m_natural_pnl: number;
+  profit_factor_nat: number;
+  max_drawdown_nat: number;
+  worst_trade_nat: number;
+  best_trade_nat: number;
+  avg_entry_ask_usd: number;
+  avg_xsp_cost_usd: number;
+  kill_switch_halts: number;
+}
+
+export interface ConvexCallBacktestResponse {
+  ticker: string;
+  start_date: string;
+  end_date: string;
+  tranche_mode: ConvexCallTrancheMode;
+  c1_variant: ConvexCallC1Variant;
+  summary: ConvexCallBacktestSummary;
+  equity_curve: Last30mEquityPoint[];
+  yearly: Last30mPeriodPnl[];
+  monthly: Last30mPeriodPnl[];
+  trades: ConvexCallTradeRecord[];
+}
+
+export interface ConvexCallSimFrame {
+  bar_index: number;
+  day_label: string;
+  timestamp: string;
+  time_cst: string;
+  spot: number;
+  vix: number;
+  vix1d: number;
+  active_tranches: string[];
+  unrealized_nat_pnl: number;
+  event_note: string | null;
+}
+
+export interface ConvexCallSimResponse {
+  ticker: string;
+  date: string;
+  next_date: string | null;
+  source: Last30mDataSource;
+  available_dates: string[];
+  tranche_mode: ConvexCallTrancheMode;
+  c1_variant: ConvexCallC1Variant;
+  is_down_3d: boolean;
+  prior_3d_rets_pct: number[];
+  total_bars: number;
+  total_settled_nat_pnl: number;
+  total_settled_mid_pnl: number;
+  trades: ConvexCallTradeRecord[];
+  frames: ConvexCallSimFrame[];
 }

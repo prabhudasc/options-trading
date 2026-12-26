@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Target,
   Timer,
+  TrendingUp,
   Volume2,
   VolumeX,
   Waves,
@@ -182,6 +183,18 @@ const STRATEGY_META: Record<
     badgeCls: "border-emerald-400/45 bg-emerald-500/15 text-emerald-200",
     accentBorder: "border-l-emerald-300",
     Icon: Zap,
+  },
+  MID_MORNING_GEX: {
+    shortLabel: "Mid-Morning GEX",
+    badgeCls: "border-cyan-400/45 bg-cyan-500/15 text-cyan-200",
+    accentBorder: "border-l-cyan-400",
+    Icon: Target,
+  },
+  CONVEX_CALL_1DTE: {
+    shortLabel: "1DTE Convex",
+    badgeCls: "border-sky-400/45 bg-sky-500/15 text-sky-200",
+    accentBorder: "border-l-sky-400",
+    Icon: TrendingUp,
   },
   WALL_BREAK: {
     shortLabel: "Wall-Break",

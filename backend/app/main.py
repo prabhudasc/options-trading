@@ -12,11 +12,13 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+import polars as pl
 from pydantic import BaseModel
 
 from app.alerts import AlertDispatcher
 from app.config import Settings, get_settings
 from app.db import Database
+from app.market_calendar import has_live_0dte_expiration, is_us_market_open, market_closed_reason
 from app.ingestion import CandleStore, IngestionWorker
 from app.iron_condor import (
     IronCondorKillSwitchManager,
@@ -166,6 +168,24 @@ from app.opening_dip_fade import (
     run_opening_dip_fade_backtest,
     simulate_opening_dip_fade_day,
 )
+from app.mid_morning_gex import (
+    MidMorningGexKillSwitchManager,
+    evaluate_mid_morning_gex_live,
+    format_mid_morning_alert_event,
+    get_live_dvix_3d,
+    list_mid_morning_dates,
+    run_mid_morning_gex_backtest,
+    simulate_mid_morning_gex_day,
+)
+from app.convex_call_1dte import (
+    ConvexCallKillSwitchManager,
+    evaluate_convex_call_1dte_live,
+    format_convex_call_alert_event,
+    get_live_down_3d_context,
+    list_convex_call_dates,
+    run_convex_call_1dte_backtest,
+    simulate_convex_call_1dte_day,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -309,6 +329,21 @@ from app.models import (
     OpeningDipFadeSimRequest,
     OpeningDipFadeSimResponse,
     OpeningDipFadeTriggeredAlert,
+    MidMorningBacktestRequest,
+    MidMorningBacktestResponse,
+    MidMorningGexLiveResponse,
+    MidMorningKillSwitchStatus,
+    MidMorningSimRequest,
+    MidMorningSimResponse,
+    MidMorningTriggeredAlert,
+    ConvexCallBacktestRequest,
+    ConvexCallBacktestResponse,
+    ConvexCallC1Variant,
+    ConvexCallKillSwitchStatus,
+    ConvexCallLiveResponse,
+    ConvexCallSimRequest,
+    ConvexCallSimResponse,
+    ConvexCallTriggeredAlert,
     BwbBacktestRequest,
     BwbBacktestResponse,
     BwbLiveResponse,
@@ -531,6 +566,17 @@ class EngineRuntime:
         self._opening_dip_fade_open_spot_by_date: dict[str, float] = {}
         self._opening_dip_fade_fired_by_date: dict[str, OpeningDipFadeTriggeredAlert] = {}
         self._opening_dip_fade_settled_dates: set[str] = set()
+        self._mid_morning_gex_ks = MidMorningGexKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "mid_morning_gex_kill_switch_state.json",
+        )
+        self._mid_morning_gex_open_spot_by_date: dict[str, float] = {}
+        self._mid_morning_gex_fired_by_date: dict[str, dict[str, MidMorningTriggeredAlert]] = {}
+        self._mid_morning_gex_settled_keys: set[tuple[str, str]] = set()
+        self._convex_call_1dte_ks = ConvexCallKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "convex_call_1dte_kill_switch_state.json",
+        )
+        self._convex_call_1dte_fired_by_date: dict[str, dict[str, ConvexCallTriggeredAlert]] = {}
+        self._convex_call_1dte_open_overnight: list[ConvexCallTriggeredAlert] = []
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -747,9 +793,19 @@ class EngineRuntime:
         #    - In MEAN_REVERSION (POS_GEX + CALM_CONTANGO), fall back to 10-15 delta Credit Spreads
         #      whenever no high-conviction OTM breakout triggers.
         et_date_str = snap_utc.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+        cst_date_str = snap_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        live_market_open = True
+        if snapshot.source == "THETADATA":
+            closed_msg = market_closed_reason(snap_utc, grace_after_close_mins=5)
+            if closed_msg is not None:
+                live_market_open = False
+            elif snapshot.ticker.upper() == "SPX" and not has_live_0dte_expiration(snapshot.chain, cst_date_str):
+                # Defense-in-depth: unscheduled closure or stale prior-day chain
+                live_market_open = False
+
         daily_key = (snapshot.ticker, et_date_str)
         active_ticket = None
-        if not time_cb.active:
+        if not time_cb.active and live_market_open:
             if is_long_otm_regime_allowed(
                 self.settings.long_otm_default_regime_mode,
                 regime,
@@ -892,8 +948,8 @@ class EngineRuntime:
         self.latest_snapshots[snapshot.ticker.upper()] = snapshot
         await self.ws_hub.broadcast(payload)
 
-        # 7. Real-time ThetaData Live Alerts tracker (strictly non-mock snapshots)
-        if snapshot.source == "THETADATA":
+        # 7. Real-time ThetaData Live Alerts tracker (strictly non-mock snapshots on OPEN US market sessions)
+        if snapshot.source == "THETADATA" and live_market_open:
             await self.live_alerts.process_snapshot(
                 snapshot,
                 blackout_windows=blackout_windows,
@@ -901,6 +957,8 @@ class EngineRuntime:
                 warmup_feed=self.ingestion.live_feed,
             )
             await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
+            await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
+            await self._evaluate_convex_call_1dte_auto_alert(snapshot, snap_utc)
             await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_diagonal_auto_alert(snapshot, snap_utc)
@@ -976,6 +1034,197 @@ class EngineRuntime:
             ev = format_opening_dip_fade_alert_event(triggered)
             persisted = await self.alerts.emit(ev)
             triggered.alert_id = persisted.id or 0
+
+    async def _evaluate_mid_morning_gex_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        spot = float(snapshot.spot or 0.0)
+        if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._mid_morning_gex_open_spot_by_date:
+            self._mid_morning_gex_open_spot_by_date[session_date] = spot
+
+        open_spot = self._mid_morning_gex_open_spot_by_date.get(session_date, spot)
+        fired_map = self._mid_morning_gex_fired_by_date.setdefault(session_date, {})
+
+        # Cash-settle any fired tranche into its independent rolling 8-trade KS at >= 15:00 CST
+        if cur_mins >= 15 * 60 and spot > 0.0 and fired_map:
+            for tr_id, tr_alert in list(fired_map.items()):
+                key = (session_date, tr_id)
+                if key in self._mid_morning_gex_settled_keys:
+                    continue
+                c = tr_alert.candidate
+                if c.option_type == "CALL":
+                    settle_db = max(0.0, spot - c.short_strike) - max(0.0, spot - c.long_strike)
+                else:
+                    settle_db = max(0.0, c.short_strike - spot) - max(0.0, c.long_strike - spot)
+                cob_pnl = round((c.credit_cob - settle_db) * 100.0 - 2.60, 2)
+                nat_pnl = round((c.credit_nat - settle_db) * 100.0 - 2.60, 2)
+                tr_alert.exit_reason = "CASH_SETTLE"
+                tr_alert.settled_cob_pnl = cob_pnl
+                tr_alert.settled_nat_pnl = nat_pnl
+                self._mid_morning_gex_ks.record_trade(tr_alert.tranche, session_date, nat_pnl)
+                self._mid_morning_gex_settled_keys.add(key)
+            return
+
+        if len(fired_map) >= 2:
+            return
+
+        dvix_3d = await asyncio.to_thread(
+            get_live_dvix_3d,
+            self.settings.resolved_cache_dir,
+            session_date,
+            "SPX",
+        )
+        resp = await asyncio.to_thread(
+            evaluate_mid_morning_gex_live,
+            snapshot,
+            open_spot,
+            dvix_3d,
+            self._mid_morning_gex_ks.get_status(),
+            fired_map,
+        )
+        for tv in resp.tranches:
+            if tv.tranche in fired_map:
+                continue
+            if tv.state == "ARMED" and tv.candidate is not None and not tv.kill_switch.active:
+                triggered = MidMorningTriggeredAlert(
+                    tranche=tv.tranche,
+                    session_date=session_date,
+                    triggered_at=snap_utc.isoformat(),
+                    triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
+                    ticker=snapshot.ticker.upper(),
+                    open_spot=resp.open_spot,
+                    spot_at_trigger=resp.spot,
+                    ret_open_pct=resp.ret_open_pct,
+                    dvix_3d=resp.dvix_3d,
+                    net_gex=resp.net_gex,
+                    vix=resp.vix,
+                    candidate=tv.candidate,
+                )
+                fired_map[tv.tranche] = triggered
+                ev = format_mid_morning_alert_event(triggered)
+                persisted = await self.alerts.emit(ev)
+                triggered.alert_id = persisted.id or 0
+
+    async def _evaluate_convex_call_1dte_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        spot = float(snapshot.spot or 0.0)
+
+        # 1. Manage any open 1DTE position whose expiration == today (Day T+1)
+        remaining_open: list[ConvexCallTriggeredAlert] = []
+        for pos in self._convex_call_1dte_open_overnight:
+            if pos.status != "OPEN":
+                continue
+            if pos.expiration != session_date:
+                if pos.expiration > session_date:
+                    remaining_open.append(pos)
+                continue
+
+            # Look up live 0DTE bid for the held call strike
+            live_bid: Optional[float] = None
+            if not snapshot.chain.is_empty():
+                sub = snapshot.chain.filter(
+                    (pl.col("expiration").cast(pl.Utf8) == session_date)
+                    & (pl.col("strike") == pos.candidate.strike)
+                    & pl.col("right").is_in(["C", "CALL"])
+                )
+                if not sub.is_empty():
+                    live_bid = float(sub["bid"][0] or 0.0)
+
+            exited = False
+            exit_val = 0.0
+            exit_reason = ""
+            tot_fee = 2.60
+
+            if pos.tranche == "C1_VIX1D_INV" and cur_mins >= 9 * 60 + 30 and live_bid is not None:
+                exited = True
+                exit_val = live_bid
+                exit_reason = "MORN_0930_EXIT"
+            elif pos.tranche == "C2_DOWN3D_1030" and live_bid is not None:
+                if live_bid > pos.peak_bid:
+                    pos.peak_bid = live_bid
+                if pos.peak_bid >= 2.0 * pos.candidate.ask:
+                    pos.trail_armed = True
+                if pos.trail_armed and live_bid <= 0.60 * pos.peak_bid:
+                    exited = True
+                    exit_val = live_bid
+                    exit_reason = "TRAIL_STOP_40PCT"
+
+            if (not exited) and cur_mins >= 15 * 60 and spot > 0.0:
+                exited = True
+                exit_val = max(0.0, spot - pos.candidate.strike)
+                exit_reason = "CASH_SETTLE"
+                tot_fee = 1.30
+
+            if exited:
+                nat_pnl = round((exit_val - pos.candidate.ask) * 100.0 - tot_fee, 2)
+                mid_pnl = round((exit_val - pos.candidate.mid) * 100.0 - tot_fee, 2)
+                pos.status = "SETTLED" if exit_reason == "CASH_SETTLE" else "EXITED"
+                pos.exit_time_cst = dt_cst.strftime("%H:%M:%S CST")
+                pos.exit_reason = exit_reason
+                pos.settled_nat_pnl = nat_pnl
+                pos.settled_mid_pnl = mid_pnl
+                self._convex_call_1dte_ks.record_trade(pos.tranche, pos.session_date, nat_pnl)
+            else:
+                remaining_open.append(pos)
+        self._convex_call_1dte_open_overnight = remaining_open
+
+        # 2. Evaluate new Day T entries (C2 @ 10:30, C1 @ 14:45)
+        fired_map = self._convex_call_1dte_fired_by_date.setdefault(session_date, {})
+        if len(fired_map) >= 2:
+            return
+
+        is_d3, rets3, dates3 = await asyncio.to_thread(
+            get_live_down_3d_context,
+            self.settings.resolved_cache_dir,
+            session_date,
+            "SPX",
+        )
+        resp = await asyncio.to_thread(
+            evaluate_convex_call_1dte_live,
+            snapshot,
+            is_d3,
+            rets3,
+            dates3,
+            self._convex_call_1dte_ks.get_status(),
+            fired_map,
+        )
+        for tv in resp.tranches:
+            if tv.tranche in fired_map:
+                continue
+            if tv.state == "ARMED" and tv.candidate is not None and not tv.kill_switch.active:
+                triggered = ConvexCallTriggeredAlert(
+                    tranche=tv.tranche,
+                    session_date=session_date,
+                    expiration=tv.candidate.expiration,
+                    triggered_at=snap_utc.isoformat(),
+                    triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
+                    ticker=snapshot.ticker.upper(),
+                    spot_at_trigger=resp.spot,
+                    vix=resp.vix,
+                    vix1d=resp.vix1d,
+                    prior_3d_rets_pct=rets3,
+                    candidate=tv.candidate,
+                )
+                fired_map[tv.tranche] = triggered
+                self._convex_call_1dte_open_overnight.append(triggered)
+                ev = format_convex_call_alert_event(triggered)
+                persisted = await self.alerts.emit(ev)
+                triggered.alert_id = persisted.id or 0
 
     async def _evaluate_midday_diagonal_auto_alert(
         self,
@@ -3350,6 +3599,142 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.get("/api/mid-morning-gex/live", response_model=MidMorningGexLiveResponse)
+    async def get_mid_morning_gex_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        m1_dip_threshold_pct: float = Query(default=-0.20, ge=-1.0, le=-0.05),
+        m1_target_delta: float = Query(default=0.25, ge=0.12, le=0.35),
+        m2_dvix3d_threshold: float = Query(default=-2.0, ge=-8.0, le=-0.5),
+        m2_target_delta: float = Query(default=0.25, ge=0.12, le=0.35),
+        width_pts: float = Query(default=10.0, ge=5.0, le=20.0),
+    ) -> MidMorningGexLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE chain for {t_upper}.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        open_spot = rt._mid_morning_gex_open_spot_by_date.get(today_cst, float(snap.spot or 0.0))
+        dvix_3d = await asyncio.to_thread(get_live_dvix_3d, rt.settings.resolved_cache_dir, today_cst, t_upper)
+        return await asyncio.to_thread(
+            evaluate_mid_morning_gex_live,
+            snap,
+            open_spot,
+            dvix_3d,
+            rt._mid_morning_gex_ks.get_status(),
+            rt._mid_morning_gex_fired_by_date.get(today_cst, {}),
+            m1_dip_threshold_pct,
+            m1_target_delta,
+            m2_dvix3d_threshold,
+            m2_target_delta,
+            width_pts,
+        )
+
+    @app.post("/api/mid-morning-gex/kill-switch/reset", response_model=MidMorningKillSwitchStatus)
+    async def post_mid_morning_gex_ks_reset(
+        target: str = Query(default="ALL", min_length=1, max_length=32),
+    ) -> MidMorningKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._mid_morning_gex_ks.reset(target)
+
+    @app.post("/api/mid-morning-gex/backtest", response_model=MidMorningBacktestResponse)
+    async def post_mid_morning_gex_backtest(
+        req: MidMorningBacktestRequest,
+    ) -> MidMorningBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_mid_morning_gex_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/mid-morning-gex/simulate/dates")
+    async def get_mid_morning_gex_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_mid_morning_dates, t_upper, rt.settings.resolved_cache_dir)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/mid-morning-gex/simulate", response_model=MidMorningSimResponse)
+    async def post_mid_morning_gex_simulate(req: MidMorningSimRequest) -> MidMorningSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(simulate_mid_morning_gex_day, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/convex-call-1dte/live", response_model=ConvexCallLiveResponse)
+    async def get_convex_call_1dte_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        c1_variant: ConvexCallC1Variant = Query(default="CORE_25D_0930"),
+    ) -> ConvexCallLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 1DTE chain for {t_upper}.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        is_d3, rets3, dates3 = await asyncio.to_thread(
+            get_live_down_3d_context, rt.settings.resolved_cache_dir, today_cst, t_upper
+        )
+        return await asyncio.to_thread(
+            evaluate_convex_call_1dte_live,
+            snap,
+            is_d3,
+            rets3,
+            dates3,
+            rt._convex_call_1dte_ks.get_status(),
+            rt._convex_call_1dte_fired_by_date.get(today_cst, {}),
+            c1_variant,
+        )
+
+    @app.post("/api/convex-call-1dte/kill-switch/reset", response_model=ConvexCallKillSwitchStatus)
+    async def post_convex_call_1dte_ks_reset(
+        target: str = Query(default="ALL", min_length=1, max_length=32),
+    ) -> ConvexCallKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._convex_call_1dte_ks.reset(target)
+
+    @app.post("/api/convex-call-1dte/backtest", response_model=ConvexCallBacktestResponse)
+    async def post_convex_call_1dte_backtest(
+        req: ConvexCallBacktestRequest,
+    ) -> ConvexCallBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(run_convex_call_1dte_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/convex-call-1dte/simulate/dates")
+    async def get_convex_call_1dte_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_convex_call_dates, t_upper, rt.settings.resolved_cache_dir)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/convex-call-1dte/simulate", response_model=ConvexCallSimResponse)
+    async def post_convex_call_1dte_simulate(req: ConvexCallSimRequest) -> ConvexCallSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await asyncio.to_thread(simulate_convex_call_1dte_day, req, rt.settings.resolved_cache_dir)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/calendar-desk/live", response_model=CalendarDeskLiveResponse)
     async def get_calendar_desk_live(
         ticker: str = Query(default="SPX", min_length=1, max_length=12),
@@ -3856,6 +4241,38 @@ def create_app(
                 pass
 
             try:
+                mm = rt._mid_morning_gex_ks.get_status()
+                mm_detail = (
+                    f"M1: {'TRIPPED' if mm.m1.active else f'{mm.m1.rolling_trades}/{mm.m1.window_size}t ${mm.m1.rolling_natural_pnl:+,.0f}'} · "
+                    f"M2: {'TRIPPED' if mm.m2.active else f'{mm.m2.rolling_trades}/{mm.m2.window_size}t ${mm.m2.rolling_natural_pnl:+,.0f}'}"
+                )
+                _add(
+                    "MID_MORNING_GEX",
+                    "Mid-Morning GEX (Incubation)",
+                    "/mid-morning-gex",
+                    bool(mm.any_tripped),
+                    mm_detail,
+                )
+            except Exception:
+                pass
+
+            try:
+                cc1 = rt._convex_call_1dte_ks.get_status()
+                cc1_detail = (
+                    f"C1: {'TRIPPED' if cc1.c1.active else f'{cc1.c1.rolling_trades}/{cc1.c1.window_size}t ${cc1.c1.rolling_natural_pnl:+,.0f}'} · "
+                    f"C2: {'TRIPPED' if cc1.c2.active else f'{cc1.c2.rolling_trades}/{cc1.c2.window_size}t ${cc1.c2.rolling_natural_pnl:+,.0f}'}"
+                )
+                _add(
+                    "CONVEX_CALL_1DTE",
+                    "1DTE Convex Calls ($25K+ SPX / XSP)",
+                    "/convex-call-1dte",
+                    bool(cc1.any_tripped),
+                    cc1_detail,
+                )
+            except Exception:
+                pass
+
+            try:
                 nms = rt._non_me_strangle_ks.get_state("RETAIL_CAP")
                 _add(
                     "NON_ME_STRANGLE",
@@ -3941,6 +4358,10 @@ def create_app(
             await asyncio.to_thread(rt._gamma_flip_ks.rearm)
         elif did == "OPENING_DIP_FADE":
             rt._opening_dip_fade_ks.reset()
+        elif did == "MID_MORNING_GEX":
+            rt._mid_morning_gex_ks.reset("ALL")
+        elif did == "CONVEX_CALL_1DTE":
+            rt._convex_call_1dte_ks.reset("ALL")
         elif did == "NON_ME_STRANGLE":
             await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
         elif did == "LAST_30_MINS":
@@ -4775,6 +5196,40 @@ def create_app(
             except Exception:
                 odf_live = None
 
+        mm_live: Optional[MidMorningGexLiveResponse] = None
+        if snap is not None:
+            try:
+                mm_open = rt._mid_morning_gex_open_spot_by_date.get(today_cst, float(snap.spot or 0.0))
+                mm_dvix = await asyncio.to_thread(get_live_dvix_3d, rt.settings.resolved_cache_dir, today_cst, "SPX")
+                mm_live = await asyncio.to_thread(
+                    evaluate_mid_morning_gex_live,
+                    snap,
+                    mm_open,
+                    mm_dvix,
+                    rt._mid_morning_gex_ks.get_status(),
+                    rt._mid_morning_gex_fired_by_date.get(today_cst, {}),
+                )
+            except Exception:
+                mm_live = None
+
+        cc1_live: Optional[ConvexCallLiveResponse] = None
+        if snap is not None:
+            try:
+                is_d3, rets3, dates3 = await asyncio.to_thread(
+                    get_live_down_3d_context, rt.settings.resolved_cache_dir, today_cst, "SPX"
+                )
+                cc1_live = await asyncio.to_thread(
+                    evaluate_convex_call_1dte_live,
+                    snap,
+                    is_d3,
+                    rets3,
+                    dates3,
+                    rt._convex_call_1dte_ks.get_status(),
+                    rt._convex_call_1dte_fired_by_date.get(today_cst, {}),
+                )
+            except Exception:
+                cc1_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -4817,6 +5272,10 @@ def create_app(
             vertical_desk_fired=rt._vertical_desk_fired_by_date.get(today_cst, []),
             opening_dip_fade_live=odf_live,
             opening_dip_fade_fired=rt._opening_dip_fade_fired_by_date.get(today_cst),
+            mid_morning_gex_live=mm_live,
+            mid_morning_gex_fired=list(rt._mid_morning_gex_fired_by_date.get(today_cst, {}).values()),
+            convex_call_1dte_live=cc1_live,
+            convex_call_1dte_fired=list(rt._convex_call_1dte_fired_by_date.get(today_cst, {}).values()),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

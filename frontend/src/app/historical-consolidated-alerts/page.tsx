@@ -30,6 +30,8 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "GAMMA_FLIP",
   "LIVE_ALERTS",
   "IRON_CONDOR",
+  "MID_MORNING_GEX",
+  "CONVEX_CALL_1DTE",
   "LONG_STRANGLE_ME",
   "MIDDAY_BUTTERFLY",
   "MIDDAY_DIAGONAL",
@@ -64,6 +66,14 @@ const STRATEGY_STYLE: Record<
   IRON_CONDOR: {
     short: "Iron Condor",
     badge: "border-indigo-500/40 bg-indigo-500/15 text-indigo-300",
+  },
+  MID_MORNING_GEX: {
+    short: "Mid-Morning GEX",
+    badge: "border-cyan-400/45 bg-cyan-500/15 text-cyan-200",
+  },
+  CONVEX_CALL_1DTE: {
+    short: "1DTE Convex",
+    badge: "border-sky-400/45 bg-sky-500/15 text-sky-200",
   },
   LONG_STRANGLE_ME: {
     short: "Strangle ME",

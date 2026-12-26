@@ -29,13 +29,16 @@ _SHARED_THETA_API_KEY: Optional[str] = None
 
 
 def is_live_market_hours(now_utc: Optional[datetime] = None) -> bool:
-    """Return True during Mon-Fri 08:25-15:05 CST live ThetaData polling window."""
+    """Return True during official US trading days' live ThetaData polling window (08:25-15:05 CST, or 12:05 CST half-days)."""
+    from app.market_calendar import is_us_half_day, is_us_trading_day
+
     ref = now_utc or datetime.now(timezone.utc)
     aware = ref.replace(tzinfo=timezone.utc) if ref.tzinfo is None else ref.astimezone(timezone.utc)
     local = aware.astimezone(CENTRAL_TZ)
-    if local.weekday() >= 5:
+    if not is_us_trading_day(local.date()):
         return False
-    return MARKET_POLL_START_CST <= local.time() <= MARKET_POLL_END_CST
+    end_t = time(12, 5, 0) if is_us_half_day(local.date()) else MARKET_POLL_END_CST
+    return MARKET_POLL_START_CST <= local.time() <= end_t
 
 
 def is_thetadata_session_error(exc: Exception) -> bool:

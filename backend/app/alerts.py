@@ -14,6 +14,7 @@ import httpx
 
 from app.config import Settings
 from app.db import Database
+from app.market_calendar import is_us_market_open
 from app.models import AlertEvent
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "LAST_5_MINS",
         "LONG_STRANGLE_ME",
         "OPENING_DIP_FADE",
+        "MID_MORNING_GEX",
+        "CONVEX_CALL_1DTE",
     }
 )
 
@@ -216,15 +219,13 @@ class AlertDispatcher:
         if not is_official_desk:
             return False
 
-        # Must occur during today's live Mon–Fri RTH trading window (08:30–15:05 CST)
+        # Must occur during an official open US stock market session (blocks weekends,
+        # NYSE holidays, outside 08:30–15:05 CST, and after 12:05 CST on NYSE half-days)
         now_utc = self._now_fn()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=timezone.utc)
         now_cst = now_utc.astimezone(CENTRAL_TZ)
-        if now_cst.weekday() >= 5:
-            return False
-        now_secs = now_cst.hour * 3600 + now_cst.minute * 60 + now_cst.second
-        if not (_RTH_GMAIL_START_SECS <= now_secs <= _RTH_GMAIL_END_SECS):
+        if not is_us_market_open(now_utc, grace_after_close_mins=5):
             return False
 
         try:
@@ -237,8 +238,7 @@ class AlertDispatcher:
 
         if ev_cst.date() != now_cst.date():
             return False
-        ev_secs = ev_cst.hour * 3600 + ev_cst.minute * 60 + ev_cst.second
-        if not (_RTH_GMAIL_START_SECS <= ev_secs <= _RTH_GMAIL_END_SECS):
+        if not is_us_market_open(ev_dt, grace_after_close_mins=5):
             return False
 
         session_date = str(details.get("session_date") or "").strip()

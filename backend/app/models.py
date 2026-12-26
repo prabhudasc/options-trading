@@ -2031,6 +2031,8 @@ ConsolidatedStrategyId = Literal[
     "CALENDAR_DESK",
     "VERTICAL_DESK",
     "OPENING_DIP_FADE",
+    "MID_MORNING_GEX",
+    "CONVEX_CALL_1DTE",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -5619,6 +5621,492 @@ class OpeningDipFadeSimResponse(BaseModel):
     triggered: bool = False
     trade: Optional[OpeningDipFadeTradeRecord] = None
     frames: list[OpeningDipFadeSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Mid-Morning GEX Desk (M1 10:00 Pos-GEX Bear Call + M2 10:30 3d-VIX-Crush Bull Put)
+# ---------------------------------------------------------------------------
+
+MidMorningTrancheId = Literal["M1_1000_BCS", "M2_1030_BPS"]
+MidMorningTrancheMode = Literal["BOTH", "M1_ONLY", "M2_ONLY"]
+MidMorningReadinessState = Literal[
+    "WAITING_WINDOW",
+    "SCANNING",
+    "ARMED",
+    "TRIGGERED",
+    "SKIPPED",
+    "LOCKED_KILL_SWITCH",
+    "CLOSED",
+]
+
+
+class MidMorningGateItem(BaseModel):
+    key: str
+    label: str
+    passed: bool
+    value: str
+    requirement: str
+
+
+class MidMorningTrancheKillSwitch(BaseModel):
+    tranche: MidMorningTrancheId
+    active: bool = False
+    reason: Optional[str] = None
+    window_size: int = 8
+    min_trades: int = 4
+    pnl_floor_usd: float = -1200.0
+    wr_floor_pct: float = 65.0
+    rolling_trades: int = 0
+    rolling_wins: int = 0
+    rolling_wr_pct: float = 0.0
+    rolling_natural_pnl: float = 0.0
+    recent_pnls: list[float] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+
+class MidMorningKillSwitchStatus(BaseModel):
+    any_tripped: bool = False
+    all_tripped: bool = False
+    m1: MidMorningTrancheKillSwitch
+    m2: MidMorningTrancheKillSwitch
+
+
+class MidMorningCandidate(BaseModel):
+    tranche: MidMorningTrancheId
+    tranche_label: str
+    option_type: Literal["CALL", "PUT"]
+    direction: Literal["BEARISH", "BULLISH"]
+    expiration: str
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    short_bid: float
+    short_ask: float
+    short_mid: float
+    long_bid: float
+    long_ask: float
+    long_mid: float
+    credit_mid: float
+    credit_cob: float
+    credit_harsh: float
+    credit_nat: float
+    credit_cob_usd: float
+    credit_nat_usd: float
+    max_risk_cob_usd: float
+    max_risk_nat_usd: float
+    order_ticket_text: str
+
+
+class MidMorningTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    tranche: MidMorningTrancheId
+    session_date: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    open_spot: float
+    spot_at_trigger: float
+    ret_open_pct: float
+    dvix_3d: Optional[float] = None
+    net_gex: float
+    vix: float
+    candidate: MidMorningCandidate
+    exit_reason: Optional[str] = None
+    settled_cob_pnl: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+
+
+class MidMorningTrancheLiveView(BaseModel):
+    tranche: MidMorningTrancheId
+    label: str
+    window_label: str
+    state: MidMorningReadinessState
+    state_label: str
+    in_window: bool
+    gates: list[MidMorningGateItem] = Field(default_factory=list)
+    candidate: Optional[MidMorningCandidate] = None
+    triggered_today: Optional[MidMorningTriggeredAlert] = None
+    kill_switch: MidMorningTrancheKillSwitch
+    rationale: str = ""
+
+
+class MidMorningGexLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    overall_state: MidMorningReadinessState
+    open_spot: float = 0.0
+    spot: float = 0.0
+    ret_open_pct: float = 0.0
+    dvix_3d: Optional[float] = None
+    net_gex: float = 0.0
+    vix: float = 0.0
+    m1_dip_threshold_pct: float = -0.20
+    m1_target_delta: float = 0.25
+    m2_dvix3d_threshold: float = -2.0
+    m2_target_delta: float = 0.25
+    width_pts: float = 10.0
+    tranches: list[MidMorningTrancheLiveView] = Field(default_factory=list)
+    kill_switch: MidMorningKillSwitchStatus
+
+
+class MidMorningTradeRecord(BaseModel):
+    date: str
+    tranche: MidMorningTrancheId
+    tranche_label: str
+    option_type: Literal["CALL", "PUT"]
+    direction: Literal["BEARISH", "BULLISH"]
+    entry_time_cst: str
+    exit_time_cst: str = "15:00 CST"
+    exit_reason: str = "CASH_SETTLE"
+    open_spot: float
+    entry_spot: float
+    eod_spot: float
+    ret_open_pct: float
+    dvix_3d: Optional[float] = None
+    net_gex: float
+    vix: float
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    credit_cob_usd: float
+    credit_nat_usd: float
+    max_risk_nat_usd: float
+    cob_pnl: float
+    harsh_pnl: float
+    natural_pnl: float
+    delay1m_natural_pnl: Optional[float] = None
+
+
+class MidMorningBacktestSummary(BaseModel):
+    total_sessions: int = 0
+    total_trades: int = 0
+    m1_trades: int = 0
+    m2_trades: int = 0
+    wins_nat: int = 0
+    losses_nat: int = 0
+    win_rate_nat: float = 0.0
+    total_cob_pnl: float = 0.0
+    total_harsh_pnl: float = 0.0
+    total_natural_pnl: float = 0.0
+    avg_cob_pnl: float = 0.0
+    avg_natural_pnl: float = 0.0
+    avg_delay1m_natural_pnl: float = 0.0
+    profit_factor_cob: float = 0.0
+    profit_factor_nat: float = 0.0
+    max_drawdown_nat: float = 0.0
+    worst_day_nat: float = 0.0
+    avg_max_risk_nat_usd: float = 0.0
+    kill_switch_halts: int = 0
+
+
+class MidMorningBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: str = Field(default="2022-01-03")
+    end_date: str = Field(default="2026-12-24")
+    tranche_mode: MidMorningTrancheMode = "BOTH"
+    m1_dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
+    m1_target_delta: float = Field(default=0.25, ge=0.12, le=0.35)
+    m2_dvix3d_threshold: float = Field(default=-2.0, ge=-8.0, le=-0.5)
+    m2_target_delta: float = Field(default=0.25, ge=0.12, le=0.35)
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    enable_kill_switch: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class MidMorningBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: MidMorningTrancheMode
+    summary: MidMorningBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[MidMorningTradeRecord] = Field(default_factory=list)
+
+
+class MidMorningSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    open_spot: float
+    ret_open_pct: float
+    net_gex: float
+    vix: float
+    active_tranches: list[str] = Field(default_factory=list)
+    unrealized_cob_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class MidMorningSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Trading date YYYY-MM-DD")
+    tranche_mode: MidMorningTrancheMode = "BOTH"
+    m1_dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
+    m1_target_delta: float = Field(default=0.25, ge=0.12, le=0.35)
+    m2_dvix3d_threshold: float = Field(default=-2.0, ge=-8.0, le=-0.5)
+    m2_target_delta: float = Field(default=0.25, ge=0.12, le=0.35)
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class MidMorningSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: MidMorningTrancheMode
+    open_spot: float = 0.0
+    eod_spot: float = 0.0
+    dvix_3d: Optional[float] = None
+    total_bars: int = 0
+    total_settled_cob_pnl: float = 0.0
+    total_settled_nat_pnl: float = 0.0
+    trades: list[MidMorningTradeRecord] = Field(default_factory=list)
+    frames: list[MidMorningSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 1DTE Convex Call Desk (C1 14:45 VIX1D>VIX + C2 10:30 3-Red-Days Trailing Runner)
+# ---------------------------------------------------------------------------
+
+ConvexCallTrancheId = Literal["C1_VIX1D_INV", "C2_DOWN3D_1030"]
+ConvexCallTrancheMode = Literal["BOTH", "C1_ONLY", "C2_ONLY"]
+ConvexCallC1Variant = Literal["CORE_25D_0930", "FREEROLL_35D"]
+ConvexCallReadinessState = Literal[
+    "WAITING_WINDOW",
+    "SCANNING",
+    "ARMED",
+    "TRIGGERED",
+    "SKIPPED",
+    "LOCKED_KILL_SWITCH",
+    "CLOSED",
+]
+
+
+class ConvexCallGateItem(BaseModel):
+    key: str
+    label: str
+    passed: bool
+    value: str
+    requirement: str
+
+
+class ConvexCallTrancheKillSwitch(BaseModel):
+    tranche: ConvexCallTrancheId
+    active: bool = False
+    reason: Optional[str] = None
+    window_size: int = 10
+    min_trades: int = 6
+    pnl_floor_usd: float = -8000.0
+    wr_floor_pct: float = 15.0
+    rolling_trades: int = 0
+    rolling_wins: int = 0
+    rolling_wr_pct: float = 0.0
+    rolling_natural_pnl: float = 0.0
+    recent_pnls: list[float] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+
+class ConvexCallKillSwitchStatus(BaseModel):
+    any_tripped: bool = False
+    all_tripped: bool = False
+    c1: ConvexCallTrancheKillSwitch
+    c2: ConvexCallTrancheKillSwitch
+
+
+class ConvexCallCandidate(BaseModel):
+    tranche: ConvexCallTrancheId
+    tranche_label: str
+    expiration: str
+    strike: float
+    delta: float
+    bid: float
+    ask: float
+    mid: float
+    ask_usd: float
+    mid_usd: float
+    spread_pct: float
+    iv_pct: float
+    xsp_strike_ref: float
+    xsp_est_cost_usd: float
+    exit_rule_label: str
+    order_ticket_text: str
+    xsp_ticket_text: str
+
+
+class ConvexCallTriggeredAlert(BaseModel):
+    alert_id: int = 0
+    tranche: ConvexCallTrancheId
+    session_date: str
+    expiration: str
+    triggered_at: str
+    triggered_time_cst: str
+    ticker: str
+    spot_at_trigger: float
+    vix: float
+    vix1d: float
+    prior_3d_rets_pct: list[float] = Field(default_factory=list)
+    candidate: ConvexCallCandidate
+    status: Literal["OPEN", "EXITED", "SETTLED"] = "OPEN"
+    peak_bid: float = 0.0
+    trail_armed: bool = False
+    exit_time_cst: Optional[str] = None
+    exit_reason: Optional[str] = None
+    settled_nat_pnl: Optional[float] = None
+    settled_mid_pnl: Optional[float] = None
+
+
+class ConvexCallTrancheLiveView(BaseModel):
+    tranche: ConvexCallTrancheId
+    label: str
+    window_label: str
+    state: ConvexCallReadinessState
+    state_label: str
+    in_window: bool
+    gates: list[ConvexCallGateItem] = Field(default_factory=list)
+    candidate: Optional[ConvexCallCandidate] = None
+    triggered_today: Optional[ConvexCallTriggeredAlert] = None
+    kill_switch: ConvexCallTrancheKillSwitch
+    rationale: str = ""
+
+
+class ConvexCallLiveResponse(BaseModel):
+    ticker: str
+    timestamp: str
+    time_cst: str
+    session_date: str
+    next_expiration: Optional[str] = None
+    overall_state: ConvexCallReadinessState
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    vix1d_minus_vix: float = 0.0
+    net_gex_0dte: float = 0.0
+    c2_max_ask_usd: float = 3500.0
+    is_down_3d: bool = False
+    prior_3d_rets_pct: list[float] = Field(default_factory=list)
+    prior_3d_dates: list[str] = Field(default_factory=list)
+    c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    tranches: list[ConvexCallTrancheLiveView] = Field(default_factory=list)
+    kill_switch: ConvexCallKillSwitchStatus
+
+
+class ConvexCallTradeRecord(BaseModel):
+    date: str
+    expiration: str
+    tranche: ConvexCallTrancheId
+    tranche_label: str
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    entry_spot: float
+    exit_spot: float
+    vix: float
+    vix1d: float
+    net_gex_0dte: float = 0.0
+    strike: float
+    delta: float
+    entry_ask_usd: float
+    entry_mid_usd: float
+    xsp_est_cost_usd: float
+    exit_val_usd: float
+    peak_mult: float
+    natural_pnl: float
+    mid_pnl: float
+    delay1m_natural_pnl: Optional[float] = None
+
+
+class ConvexCallBacktestSummary(BaseModel):
+    total_sessions: int = 0
+    total_trades: int = 0
+    c1_trades: int = 0
+    c2_trades: int = 0
+    wins_nat: int = 0
+    losses_nat: int = 0
+    win_rate_nat: float = 0.0
+    total_natural_pnl: float = 0.0
+    total_mid_pnl: float = 0.0
+    avg_natural_pnl: float = 0.0
+    avg_delay1m_natural_pnl: float = 0.0
+    profit_factor_nat: float = 0.0
+    max_drawdown_nat: float = 0.0
+    worst_trade_nat: float = 0.0
+    best_trade_nat: float = 0.0
+    avg_entry_ask_usd: float = 0.0
+    avg_xsp_cost_usd: float = 0.0
+    kill_switch_halts: int = 0
+
+
+class ConvexCallBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: str = Field(default="2022-01-03")
+    end_date: str = Field(default="2026-12-24")
+    tranche_mode: ConvexCallTrancheMode = "BOTH"
+    c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    c2_require_neg_gex: bool = True
+    c2_max_ask_usd: float = Field(default=3500.0, ge=500.0, le=15000.0)
+    enable_kill_switch: bool = False
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class ConvexCallBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    tranche_mode: ConvexCallTrancheMode
+    c1_variant: ConvexCallC1Variant
+    summary: ConvexCallBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[ConvexCallTradeRecord] = Field(default_factory=list)
+
+
+class ConvexCallSimFrame(BaseModel):
+    bar_index: int
+    day_label: str
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    vix1d: float
+    active_tranches: list[str] = Field(default_factory=list)
+    unrealized_nat_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class ConvexCallSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str = Field(description="Entry trading date YYYY-MM-DD (simulates Day T entry through Day T+1 exit)")
+    tranche_mode: ConvexCallTrancheMode = "BOTH"
+    c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
+    c2_require_neg_gex: bool = True
+    c2_max_ask_usd: float = Field(default=3500.0, ge=500.0, le=15000.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class ConvexCallSimResponse(BaseModel):
+    ticker: str
+    date: str
+    next_date: Optional[str] = None
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    tranche_mode: ConvexCallTrancheMode
+    c1_variant: ConvexCallC1Variant
+    is_down_3d: bool = False
+    prior_3d_rets_pct: list[float] = Field(default_factory=list)
+    total_bars: int = 0
+    total_settled_nat_pnl: float = 0.0
+    total_settled_mid_pnl: float = 0.0
+    trades: list[ConvexCallTradeRecord] = Field(default_factory=list)
+    frames: list[ConvexCallSimFrame] = Field(default_factory=list)
+
 
 
 

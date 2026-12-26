@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 import polars as pl
 
+from app.market_calendar import is_us_trading_day
 from app.crowded_flow import run_crowded_flow_backtest
 from app.gamma_flip import run_gamma_flip_backtest
 from app.iron_condor import run_iron_condor_backtest
@@ -46,6 +47,8 @@ from app.call_condor import run_call_condor_backtest
 from app.calendar_desk import run_calendar_desk_backtest
 from app.vertical_desk import run_vertical_desk_backtest
 from app.opening_dip_fade import run_opening_dip_fade_backtest
+from app.mid_morning_gex import run_mid_morning_gex_backtest
+from app.convex_call_1dte import run_convex_call_1dte_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
     ConsolidatedBacktestResponse,
@@ -75,6 +78,8 @@ from app.models import (
     CalendarDeskBacktestRequest,
     VerticalDeskBacktestRequest,
     OpeningDipFadeBacktestRequest,
+    MidMorningBacktestRequest,
+    ConvexCallBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -86,6 +91,8 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "GAMMA_FLIP",
     "LIVE_ALERTS",
     "IRON_CONDOR",
+    "MID_MORNING_GEX",
+    "CONVEX_CALL_1DTE",
     "LONG_STRANGLE_ME",
     "MIDDAY_BUTTERFLY",
     "MIDDAY_DIAGONAL",
@@ -106,6 +113,8 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
     "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST ($10k+ Cap)"),
+    "MID_MORNING_GEX": ("Mid-Morning GEX (Incubation)", "10:00 BCS & 10:30 Euro-Close BPS"),
+    "CONVEX_CALL_1DTE": ("1DTE Convex Calls ($25K+ SPX / XSP)", "10:30 3-Red-Days & 14:45 VIX1D>VIX"),
     "LONG_STRANGLE_ME": ("Long Strangles (ME)", "10:30 & 14:45 CST"),
     "MIDDAY_BUTTERFLY": ("Midday Butterfly", "12:00–12:15 CST"),
     "MIDDAY_DIAGONAL": ("Midday Diagonal", "12:00–12:15 CST (SF-2b · $10k+)"),
@@ -207,9 +216,13 @@ def list_consolidated_simulation_dates(
         for p in live_ticks_dir.glob(f"{t_upper}_*_ticks.jsonl"):
             if p.name.startswith(prefix) and p.name.endswith(suffix):
                 d_str = p.name[len(prefix) : -len(suffix)]
-                if len(d_str) == 10 and (live_ticks_dir / f"{t_upper}_{d_str}_chains.jsonl").exists():
+                if (
+                    len(d_str) == 10
+                    and is_us_trading_day(d_str)
+                    and (live_ticks_dir / f"{t_upper}_{d_str}_chains.jsonl").exists()
+                ):
                     dates.add(d_str)
-    return sorted(dates, reverse=True)
+    return sorted([d for d in dates if is_us_trading_day(d)], reverse=True)
 
 
 def _list_cached_parquet_dates(ticker: str, cache_dir: Path) -> list[str]:
@@ -790,6 +803,87 @@ def _run_sync_desk_backtest(
             )
         return out
 
+    if strategy_id == "MID_MORNING_GEX":
+        res = run_mid_morning_gex_backtest(
+            MidMorningBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 600 if tr.tranche == "M1_1000_BCS" else 630)
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
+            r_ch = "C" if tr.option_type == "CALL" else "P"
+            contract = f"Sell {_fk(tr.short_strike)}{r_ch} / Buy {_fk(tr.long_strike)}{r_ch} ({int(tr.width_pts)}w)"
+            note = (
+                f"M1 10:00 BCS · RetOpen {tr.ret_open_pct:+.2f}% · VIX {tr.vix:.1f}"
+                if tr.tranche == "M1_1000_BCS"
+                else f"M2 10:30 Euro-Close BPS · 3d VIX Δ {(tr.dvix_3d or 0.0):+.2f} · VIX {tr.vix:.1f}"
+            )
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:MID_MORNING_GEX:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="MID_MORNING_GEX",
+                    strategy_label="Mid-Morning GEX",
+                    direction=tr.direction,
+                    order_side="CREDIT",
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=_fmt_mins_cst(ext_m),
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=max(ent_m, ext_m),
+                    spot_entry=round(tr.entry_spot, 2),
+                    spot_exit=round(tr.eod_spot, 2),
+                    entry_price=round(tr.credit_cob_usd / 100.0, 2),
+                    exit_value=round((tr.credit_cob_usd - tr.cob_pnl) / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_nat_usd), 2),
+                    limit_pnl=round(tr.cob_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.natural_pnl > 0.0,
+                    detail_note=note,
+                )
+            )
+        return out
+
+    if strategy_id == "CONVEX_CALL_1DTE":
+        res = run_convex_call_1dte_backtest(
+            ConvexCallBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = 630 if tr.tranche == "C2_DOWN3D_1030" else 885
+            ext_m = 900
+            contract = f"Buy {tr.expiration} {_fk(tr.strike)}C (1DTE)"
+            note = (
+                f"{tr.tranche_label} · Exit {tr.exit_time_cst} ({tr.exit_reason}) · Peak {tr.peak_mult:.1f}x · XSP ~${tr.xsp_est_cost_usd:,.0f}"
+            )
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:CONVEX_CALL_1DTE:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="CONVEX_CALL_1DTE",
+                    strategy_label="1DTE Convex Calls",
+                    direction="BULLISH",
+                    order_side="DEBIT",
+                    contract=contract,
+                    entry_time_cst=_fmt_mins_cst(ent_m),
+                    exit_time_cst=tr.exit_time_cst,
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=ext_m,
+                    spot_entry=round(tr.entry_spot, 2),
+                    spot_exit=round(tr.exit_spot, 2),
+                    entry_price=round(tr.entry_ask_usd / 100.0, 2),
+                    exit_value=round(tr.exit_val_usd / 100.0, 2),
+                    max_risk_contract=round(max(1.0, tr.entry_ask_usd), 2),
+                    limit_pnl=round(tr.mid_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.natural_pnl > 0.0,
+                    detail_note=note,
+                )
+            )
+        return out
+
     if strategy_id == "VERTICAL_DESK":
         res = run_vertical_desk_backtest(
             VerticalDeskBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date),
@@ -1151,7 +1245,7 @@ async def run_consolidated_alerts_backtest(
     merged: list[ConsolidatedHistoricalTrade] = []
     for res in desk_results:
         if isinstance(res, list):
-            merged.extend(res)
+            merged.extend(tr for tr in res if is_us_trading_day(tr.date))
 
     # Sort chronologically by (date, entry_mins_cst, exit_mins_cst, strategy_id)
     merged.sort(key=lambda t: (t.date, t.entry_mins_cst, t.exit_mins_cst, t.strategy_id))
@@ -1546,6 +1640,8 @@ async def _load_recorded_live_sqlite_alerts(
         "CALENDAR_DESK": "CALENDAR_DESK",
         "VERTICAL_DESK": "VERTICAL_DESK",
         "OPENING_DIP_FADE": "OPENING_DIP_FADE",
+        "MID_MORNING_GEX": "MID_MORNING_GEX",
+        "CONVEX_CALL_1DTE": "CONVEX_CALL_1DTE",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

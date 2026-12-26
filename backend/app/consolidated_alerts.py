@@ -54,6 +54,10 @@ from app.models import (
     VerticalDeskTriggeredAlert,
     OpeningDipFadeLiveResponse,
     OpeningDipFadeTriggeredAlert,
+    MidMorningGexLiveResponse,
+    MidMorningTriggeredAlert,
+    ConvexCallLiveResponse,
+    ConvexCallTriggeredAlert,
     PostMocSignal,
     PostMocTriggeredAlert,
     WallBreakLiveResponse,
@@ -490,6 +494,134 @@ def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> Consol
             f"Net GEX {_fmt_gex(tr.net_gex)}",
             f"VIX {tr.vix:.1f}",
         ],
+        webhook_dispatched=True,
+    )
+
+
+def normalize_mid_morning_gex_alert(tr: MidMorningTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled_cob_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    r_ch = "C" if c.option_type == "CALL" else "P"
+    opt_word = "Call" if c.option_type == "CALL" else "Put"
+    struct_name = (
+        f"0DTE Bear Call ({int(c.width_pts)}w)"
+        if c.option_type == "CALL"
+        else f"0DTE Bull Put ({int(c.width_pts)}w)"
+    )
+    rh_name = (
+        "0DTE Bear Call Credit Spread"
+        if c.option_type == "CALL"
+        else "0DTE Bull Put Credit Spread"
+    )
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type=c.option_type,
+            strike=float(c.short_strike),
+            role=f"Short ~{int(round(abs(c.short_delta) * 100))}Δ {opt_word} ({c.expiration})",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=c.option_type,
+            strike=float(c.long_strike),
+            role=f"Long Protective Wing ({c.expiration})",
+        ),
+    ]
+    leg_str = f"Sell {_fk(c.short_strike)}{r_ch} / Buy {_fk(c.long_strike)}{r_ch}"
+    ctx = [
+        f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+        f"Tranche {tr.tranche}",
+        f"Net GEX {_fmt_gex(tr.net_gex)}",
+        f"VIX {tr.vix:.1f}",
+    ]
+    if tr.tranche == "M1_1000_BCS":
+        ctx.append(f"RetOpen {tr.ret_open_pct:+.2f}%")
+    elif tr.dvix_3d is not None:
+        ctx.append(f"3d VIX Δ {tr.dvix_3d:+.2f}")
+    return ConsolidatedAlertItem(
+        uid=f"mid_morning_gex:{tr.session_date}:{tr.tranche}",
+        strategy_id="MID_MORNING_GEX",
+        strategy_label="Mid-Morning GEX",
+        strategy_href="/mid-morning-gex",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction=c.direction,
+        structure_label=struct_name,
+        status=status,
+        status_detail=f"{tr.exit_reason or 'CASH_SETTLE'} @ 15:00 CST" if settled else "Hold to 15:00 CST Cash Settle ($0 exit fee)",
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{c.tranche_label} · {leg_str}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name=rh_name,
+        entry_price_label=f"${c.credit_cob:.2f} CR COB (${c.credit_nat:.2f} Nat)",
+        max_risk_label=f"${c.max_risk_nat_usd:,.0f} / ct ({int(c.width_pts)}pt Wing)",
+        exit_rule_label="Hold to 15:00 CST Cash Settlement ($0 exit spread & fee)",
+        exit_price_label="15:00 CST" if settled else None,
+        live_pnl=tr.settled_cob_pnl,
+        live_pnl_pct=(
+            round((tr.settled_cob_pnl / c.max_risk_nat_usd) * 100.0, 1)
+            if (tr.settled_cob_pnl is not None and c.max_risk_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=ctx,
+        webhook_dispatched=True,
+    )
+
+
+def normalize_convex_call_1dte_alert(tr: ConvexCallTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled_nat_pnl is not None
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type="CALL",
+            strike=float(c.strike),
+            role=f"Long 1DTE ~{int(round(abs(c.delta) * 100))}Δ Call ({c.expiration})",
+        ),
+    ]
+    ctx = [
+        f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+        f"Tranche {tr.tranche}",
+        f"VIX1D {tr.vix1d:.2f} / VIX {tr.vix:.2f}",
+        f"XSP Ref ~${c.xsp_est_cost_usd:,.0f}",
+        "$25K+ SPX / $3K+ XSP Sleeve",
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"convex_call_1dte:{tr.session_date}:{tr.tranche}",
+        strategy_id="CONVEX_CALL_1DTE",
+        strategy_label="1DTE Convex Calls",
+        strategy_href="/convex-call-1dte",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="BULLISH",
+        structure_label=f"1DTE Naked Call ({c.expiration})",
+        status=status,
+        status_detail=f"{tr.exit_reason or 'SETTLED'} @ {tr.exit_time_cst or 'T+1'}" if settled else c.exit_rule_label,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"{c.tranche_label} · Buy {_fk(c.strike)}C ({c.expiration})",
+        order_ticket_text=f"{c.order_ticket_text} | {c.xsp_ticket_text}",
+        order_side="DEBIT",
+        robinhood_strategy_name="1DTE Long Call (Convex Sleeve)",
+        entry_price_label=f"${c.ask:.2f} Ask (${c.mid:.2f} Mid · XSP ~${c.xsp_est_cost_usd:,.0f})",
+        max_risk_label=f"${c.ask_usd:,.0f} / SPX ct (XSP ~${c.xsp_est_cost_usd:,.0f})",
+        exit_rule_label=c.exit_rule_label,
+        exit_price_label=tr.exit_time_cst if settled else None,
+        live_pnl=tr.settled_nat_pnl,
+        live_pnl_pct=(
+            round((tr.settled_nat_pnl / c.ask_usd) * 100.0, 1)
+            if (tr.settled_nat_pnl is not None and c.ask_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=ctx,
         webhook_dispatched=True,
     )
 
@@ -1619,6 +1751,10 @@ def build_consolidated_live_alerts(
     vertical_desk_fired: list[VerticalDeskTriggeredAlert] = (),  # type: ignore[assignment]
     opening_dip_fade_live: Optional[OpeningDipFadeLiveResponse] = None,
     opening_dip_fade_fired: Optional[OpeningDipFadeTriggeredAlert] = None,
+    mid_morning_gex_live: Optional[MidMorningGexLiveResponse] = None,
+    mid_morning_gex_fired: list[MidMorningTriggeredAlert] = (),  # type: ignore[assignment]
+    convex_call_1dte_live: Optional[ConvexCallLiveResponse] = None,
+    convex_call_1dte_fired: list[ConvexCallTriggeredAlert] = (),  # type: ignore[assignment]
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -1664,6 +1800,14 @@ def build_consolidated_live_alerts(
     if opening_dip_fade_fired is not None and opening_dip_fade_fired.session_date == session_date:
         item = normalize_opening_dip_fade_alert(opening_dip_fade_fired)
         items_by_uid[item.uid] = item
+    for mm_tr in mid_morning_gex_fired or ():
+        if mm_tr.session_date == session_date:
+            item = normalize_mid_morning_gex_alert(mm_tr)
+            items_by_uid[item.uid] = item
+    for cc1_tr in convex_call_1dte_fired or ():
+        if cc1_tr.session_date == session_date:
+            item = normalize_convex_call_1dte_alert(cc1_tr)
+            items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
             item = normalize_bwb_alert(bwb_tr)
@@ -1735,6 +1879,8 @@ def build_consolidated_live_alerts(
         "CALENDAR_DESK": 0,
         "VERTICAL_DESK": 0,
         "OPENING_DIP_FADE": 0,
+        "MID_MORNING_GEX": 0,
+        "CONVEX_CALL_1DTE": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -2455,7 +2601,82 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 17 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 18: Mid-Morning GEX (M1 10:00 Pos-GEX Bear Call + M2 10:30 3d-VIX-Crush Bull Put)
+    mm_fired_cnt = counts_by_strat["MID_MORNING_GEX"]
+    mm_active_cnt = active_by_strat["MID_MORNING_GEX"]
+    if mm_fired_cnt > 0:
+        mm_state: ConsolidatedDeskState = "FIRED"
+        mm_text = f"FIRED ({mm_fired_cnt})" if mm_active_cnt > 0 else f"SETTLED ({mm_fired_cnt})"
+        mm_detail = "M1/M2 Credit Spread active · Cash settle 15:00 CST"
+    elif mid_morning_gex_live is not None:
+        if mid_morning_gex_live.kill_switch.all_tripped:
+            mm_state = "STAND_DOWN"
+            mm_text = "KILL SWITCH"
+            mm_detail = "Both M1 & M2 rolling 8-trade kill switches tripped"
+        else:
+            mm_state = _map_readiness(mid_morning_gex_live.overall_state)
+            mm_text = mid_morning_gex_live.overall_state.replace("_", " ")
+            dv_str = f"{mid_morning_gex_live.dvix_3d:+.2f}" if mid_morning_gex_live.dvix_3d is not None else "n/a"
+            mm_detail = (
+                f"RetOpen {mid_morning_gex_live.ret_open_pct:+.2f}% · 3d VIX Δ {dv_str} · "
+                f"GEX {_fmt_gex(mid_morning_gex_live.net_gex)}"
+            )
+    else:
+        mm_state = "OFFLINE"
+        mm_text = "OFFLINE"
+        mm_detail = "Awaiting SPX 0DTE mid-morning chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="MID_MORNING_GEX",
+            label="Mid-Morning GEX",
+            window_label="10:00 & 10:30 CST",
+            href="/mid-morning-gex",
+            status=mm_state,
+            status_text=mm_text,
+            detail=mm_detail,
+            fired_count=mm_fired_cnt,
+            active_count=mm_active_cnt,
+        )
+    )
+
+    # Desk 19: 1DTE Convex Call Desk (C2 10:30 3-Red-Days + C1 14:45 VIX1D>VIX)
+    cc1_fired_cnt = counts_by_strat["CONVEX_CALL_1DTE"]
+    cc1_active_cnt = active_by_strat["CONVEX_CALL_1DTE"]
+    if cc1_fired_cnt > 0:
+        cc1_state: ConsolidatedDeskState = "FIRED"
+        cc1_text = f"FIRED ({cc1_fired_cnt})" if cc1_active_cnt > 0 else f"SETTLED ({cc1_fired_cnt})"
+        cc1_detail = "1DTE Convex Call active ($25K+ SPX / $3K+ XSP Sleeve)"
+    elif convex_call_1dte_live is not None:
+        if convex_call_1dte_live.kill_switch.all_tripped:
+            cc1_state = "STAND_DOWN"
+            cc1_text = "KILL SWITCH"
+            cc1_detail = "Both C1 & C2 rolling 10-trade kill switches tripped"
+        else:
+            cc1_state = _map_readiness(convex_call_1dte_live.overall_state)
+            cc1_text = convex_call_1dte_live.overall_state.replace("_", " ")
+            cc1_detail = (
+                f"3-Red: {'YES' if convex_call_1dte_live.is_down_3d else 'NO'} · "
+                f"VIX1D-VIX {convex_call_1dte_live.vix1d_minus_vix:+.2f} · $25K+ SPX / XSP"
+            )
+    else:
+        cc1_state = "OFFLINE"
+        cc1_text = "OFFLINE"
+        cc1_detail = "Awaiting SPX 1DTE call chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="CONVEX_CALL_1DTE",
+            label="1DTE Convex Calls",
+            window_label="10:30 & 14:45 CST",
+            href="/convex-call-1dte",
+            status=cc1_state,
+            status_text=cc1_text,
+            detail=cc1_detail,
+            fired_count=cc1_fired_cnt,
+            active_count=cc1_active_cnt,
+        )
+    )
+
+    # Order all 19 desks chronologically from 08:30 AM CST to 03:00 PM CST
     _desk_chrono_order = {
         "OPENING_DIP_FADE": -1, # 08:34–08:45 CST
         "GAMMA_FLIP": 0,        # 08:55–11:00 CST
@@ -2465,6 +2686,8 @@ def build_consolidated_live_alerts(
         "CALENDAR_DESK": 4,     # 09:00 / 11:00 / 13:00 CST
         "VERTICAL_DESK": 5,     # 09:30 / 12:00 / 13:30 CST
         "IRON_CONDOR": 6,       # 09:45 & 12:45 CST
+        "MID_MORNING_GEX": 6.5, # 10:00 & 10:30 CST (Incubation)
+        "CONVEX_CALL_1DTE": 6.8,# 10:30 & 14:45 CST ($25K+ SPX / XSP)
         "LONG_STRANGLE_ME": 7,  # 10:30 & 14:45 CST
         "CALL_CONDOR_PIN": 8,   # 11:00 / 13:00 / 14:30 CST
         "CROWDED_FLOW": 9,      # 11:30–14:15 CST
