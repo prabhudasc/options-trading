@@ -46,8 +46,8 @@ async def test_independent_3k_and_consolidated_email_toggles(tmp_path: Path):
     disp = AlertDispatcher(settings, db, now_fn=lambda: now_utc)
 
     ev_3k = _make_event("VERTICAL_DESK")
+    ev_last30 = _make_event("LAST_30_MINS")
     ev_me_bonus = _make_event("LONG_STRANGLE_ME", {"tranche": "BONUS_1445"})
-    ev_me_primary = _make_event("LONG_STRANGLE_ME", {"tranche": "PRIMARY_1030"})
     ev_non3k = _make_event("OPENING_DIP_FADE")
 
     # 1. 3K=ON, Consolidated=OFF -> THREE_K_CHALLENGE
@@ -56,8 +56,8 @@ async def test_independent_3k_and_consolidated_email_toggles(tmp_path: Path):
     assert disp.three_k_alerts_mail is True
     assert disp.consolidated_alerts_mail is False
     assert disp._should_send_gmail(ev_3k) is True
-    assert disp._should_send_gmail(ev_me_bonus) is True
-    assert disp._should_send_gmail(ev_me_primary) is False
+    assert disp._should_send_gmail(ev_last30) is True
+    assert disp._should_send_gmail(ev_me_bonus) is False
     assert disp._should_send_gmail(ev_non3k) is False
 
     # 2. 3K=OFF, Consolidated=ON -> CONSOLIDATED_NON_3K
@@ -66,8 +66,8 @@ async def test_independent_3k_and_consolidated_email_toggles(tmp_path: Path):
     assert disp.three_k_alerts_mail is False
     assert disp.consolidated_alerts_mail is True
     assert disp._should_send_gmail(ev_3k) is False
-    assert disp._should_send_gmail(ev_me_bonus) is False
-    assert disp._should_send_gmail(ev_me_primary) is True
+    assert disp._should_send_gmail(ev_last30) is False
+    assert disp._should_send_gmail(ev_me_bonus) is True
     assert disp._should_send_gmail(ev_non3k) is True
 
     # 3. 3K=ON, Consolidated=ON -> ALL (deduped)

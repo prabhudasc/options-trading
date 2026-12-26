@@ -48,13 +48,13 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
 )
 
 # Strict Rank #1-#5 desks for the 3K Challenge Gmail filter.
-# Note: LONG_STRANGLE_ME is further restricted to BONUS_1445 ONLY in _is_three_k_challenge_event().
+# Rank #4 promoted to LAST_30_MINS (Non-ME 14:30 Pack H-Clean A; replaces Month-End Strangle 14:45).
 THREE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     {
         "VERTICAL_DESK",
         "MIDDAY_BUTTERFLY",
         "WALL_BREAK",
-        "LONG_STRANGLE_ME",
+        "LAST_30_MINS",
         "GAMMA_FLIP",
     }
 )
@@ -63,7 +63,7 @@ THREE_K_SUBJECT_TAGS: dict[str, str] = {
     "VERTICAL_DESK": "3K #1 VERTICAL",
     "MIDDAY_BUTTERFLY": "3K #2 FLY",
     "WALL_BREAK": "3K #3 WALL-BREAK",
-    "LONG_STRANGLE_ME": "3K #4 ME-1445",
+    "LAST_30_MINS": "3K #4 LAST-30M",
     "GAMMA_FLIP": "3K #5 GAMMA-FLIP",
 }
 
@@ -248,25 +248,10 @@ class AlertDispatcher:
         return True
 
     def _is_three_k_challenge_event(self, event: AlertEvent) -> bool:
-        """True iff event belongs strictly to Rank #1-#5 (and BONUS 14:45 ONLY for LONG_STRANGLE_ME)."""
+        """True iff event belongs strictly to Rank #1-#5 (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)."""
         details = event.details or {}
         source_tag = str(details.get("source_tag") or "").strip().upper()
-        if source_tag not in THREE_K_GMAIL_SOURCE_TAGS:
-            return False
-        if source_tag == "LONG_STRANGLE_ME":
-            haystack = " ".join(
-                [
-                    str(details.get("tranche") or ""),
-                    str(details.get("tranche_label") or ""),
-                    str(details.get("triggered_cst") or ""),
-                    str(event.title or ""),
-                    str(event.message or ""),
-                ]
-            ).upper()
-            if "PRIMARY" in haystack or "10:30" in haystack:
-                return False
-            return "BONUS" in haystack or "14:45" in haystack
-        return True
+        return source_tag in THREE_K_GMAIL_SOURCE_TAGS
 
     def _should_send_gmail(self, event: AlertEvent) -> bool:
         if not self._is_live_desk_event(event):

@@ -173,7 +173,7 @@ export const NAV_SECTIONS: NavSection[] = [
         href: "/simulated-3k-challenge",
         icon: FastForward,
         tone: "simulated",
-        description: "08:30–15:00 CST chronological replay filtered strictly to Rank 1–5 (BONUS 14:45 ME Strangle)",
+        description: "08:30–15:00 CST chronological replay filtered strictly to Rank 1–5 (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)",
       },
       {
         id: "historical-three-k-challenge",

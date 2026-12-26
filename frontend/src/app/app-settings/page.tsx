@@ -333,7 +333,7 @@ export default function AppSettingsPage() {
     }
     if (emailCfg.three_k_alerts_mail && !emailCfg.consolidated_alerts_mail) {
       return {
-        label: "3K CHALLENGE ONLY (RANK #1–#5 · ME BONUS 14:45 ONLY)",
+        label: "3K CHALLENGE ONLY (RANK #1–#5 · LAST 30M #4)",
         cls: "border-amber-500/50 bg-amber-500/15 text-amber-200",
       };
     }
@@ -398,7 +398,7 @@ export default function AppSettingsPage() {
                 <span className="text-sm font-semibold text-white">3K Challenge Alerts Mail</span>
               </div>
               <p className="text-xs text-slate-400">
-                Send Gmail alerts for Rank #1–#5 live desks (Vertical Desk, Midday Butterfly, Wall-Break, ME Strangle BONUS 14:45 only, Gamma-Flip).
+                Send Gmail alerts for Rank #1–#5 live desks (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).
               </p>
             </div>
             <ToggleSwitch
@@ -417,7 +417,7 @@ export default function AppSettingsPage() {
                 <span className="text-sm font-semibold text-white">Consolidated Alerts Mail</span>
               </div>
               <p className="text-xs text-slate-400">
-                Send Gmail alerts for all other live Consolidated desks (Opening Dip Fade, Long OTM, Iron Condor, Non-ME Strangle, BWB, Call Condor, Calendar, Last 30m/10m/5m). Deduped when both switches are ON.
+                Send Gmail alerts for all other live Consolidated desks (Opening Dip Fade, Long OTM, Iron Condor, Long Strangles ME, Non-ME Strangle, BWB, Call Condor, Calendar, Post-MOC 10m / Last 5m). Deduped when both switches are ON.
               </p>
             </div>
             <ToggleSwitch

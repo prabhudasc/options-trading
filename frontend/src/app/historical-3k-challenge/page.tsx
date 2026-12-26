@@ -247,7 +247,7 @@ export default function HistoricalThreeKChallengePage() {
     });
   };
 
-  // ALWAYS recompute strictly from isThreeKHistoricalTrade (ensures BONUS_1445 ONLY for LONG_STRANGLE_ME)
+  // ALWAYS recompute strictly from isThreeKHistoricalTrade (Rank #1-#5: Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)
   const derived = useMemo(() => {
     if (!btData) return null;
 
@@ -494,7 +494,7 @@ export default function HistoricalThreeKChallengePage() {
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
             Strictly aggregates your 5 audited $3,000 desks (Vertical Desk, Midday Butterfly,
-            Wall-Break Debit, Month-End Strangle BONUS 14:45 ONLY, Gamma-Flip Cross). All headline
+            Wall-Break Debit, Last 30 Mins Pack H-Clean A, Gamma-Flip Cross). All headline
             KPIs emphasize Natural/Worst-Case fills.
           </p>
         </div>
@@ -523,7 +523,7 @@ export default function HistoricalThreeKChallengePage() {
           <div className="flex flex-wrap items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-amber-200">
               <Lock className="h-3 w-3" />
-              Top 5 Locked (1:1 Live + BONUS 14:45 Only)
+              Top 5 Locked (1:1 Live · Last 30m #4)
             </span>
 
             <div className="flex items-center gap-1">

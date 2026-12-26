@@ -334,7 +334,7 @@ export default function ThreeKChallengeLivePage() {
       setData(payload);
       setError(null);
 
-      // Strictly track ONLY Rank 1-5 alerts (and BONUS 14:45 ONLY for LONG_STRANGLE_ME)
+      // Strictly track ONLY Rank 1-5 alerts (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)
       const rankAlerts = payload.alerts.filter(isThreeKLiveAlert);
       const incomingUids = rankAlerts.map((a) => a.uid);
 
@@ -1036,9 +1036,7 @@ export default function ThreeKChallengeLivePage() {
                   {meta.windowCst}
                 </div>
                 <div className="mt-1 text-[10px] text-slate-400 line-clamp-2 min-h-[28px]">
-                  {sid === "LONG_STRANGLE_ME"
-                    ? "BONUS 14:45 ONLY (10:30 Primary excluded). " + (desk?.detail ?? "")
-                    : desk?.detail ?? meta.regimeRole}
+                  {desk?.detail ?? meta.regimeRole}
                 </div>
 
                 <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-1.5 text-[10px]">

@@ -4275,7 +4275,6 @@ def create_app(
                     "/long-strangles",
                     bool(getattr(ls, "any_tripped", False)),
                     "Tranche tripped" if getattr(ls, "any_tripped", False) else "All tranches OK",
-                    rank_3k=4,
                 )
             except Exception:
                 pass
@@ -4357,6 +4356,7 @@ def create_app(
                     "/last-30-mins",
                     bool(getattr(l30, "active", False) or getattr(l30, "tripped", False)),
                     getattr(l30, "reason", None) or "Kill switch armed & OK",
+                    rank_3k=4,
                 )
             except Exception:
                 pass

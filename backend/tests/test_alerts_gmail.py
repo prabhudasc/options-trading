@@ -64,7 +64,7 @@ async def test_gmail_smtp_dispatch_and_scope_filtering(tmp_path: Path) -> None:
             mock_smtp.login.assert_called_once_with("trader@gmail.com", "abcdefghijklmnop")
             mock_smtp.send_message.assert_called_once()
             sent_msg = mock_smtp.send_message.call_args[0][0]
-            assert sent_msg["Subject"] == "[SPX] LAST 30 MINS (14:30 CST) • BEAR CALL SPREAD 6020/6030C"
+            assert sent_msg["Subject"] == "[3K #4 LAST-30M] [SPX] LAST 30 MINS (14:30 CST) • BEAR CALL SPREAD 6020/6030C"
             assert "trader@gmail.com" in sent_msg["To"]
             assert "backup@gmail.com" in sent_msg["To"]
 
@@ -253,12 +253,7 @@ async def test_three_k_challenge_gmail_scope_filtering_and_subject_prefixes(tmp_
             ("VERTICAL_DESK", "EXIT_TAKE_PROFIT", {"source_tag": "VERTICAL_DESK"}, "[3K #1 VERTICAL]"),
             ("MIDDAY_BUTTERFLY", "NEW_TICKET", {"source_tag": "MIDDAY_BUTTERFLY"}, "[3K #2 FLY]"),
             ("WALL_BREAK", "NEW_TICKET", {"source_tag": "WALL_BREAK"}, "[3K #3 WALL-BREAK]"),
-            (
-                "LONG_STRANGLE_ME",
-                "NEW_TICKET",
-                {"source_tag": "LONG_STRANGLE_ME", "tranche": "BONUS_1445", "tranche_label": "BONUS 14:45"},
-                "[3K #4 ME-1445]",
-            ),
+            ("LAST_30_MINS", "NEW_TICKET", {"source_tag": "LAST_30_MINS"}, "[3K #4 LAST-30M]"),
             ("GAMMA_FLIP", "NEW_TICKET", {"source_tag": "GAMMA_FLIP"}, "[3K #5 GAMMA-FLIP]"),
             ("GAMMA_FLIP", "EXIT_STOP_LOSS", {"source_tag": "GAMMA_FLIP"}, "[3K #5 GAMMA-FLIP]"),
         ]
@@ -276,23 +271,24 @@ async def test_three_k_challenge_gmail_scope_filtering_and_subject_prefixes(tmp_
             msg = disp._build_gmail_message(ev)
             assert msg["Subject"].startswith(expected_prefix), f"Unexpected subject: {msg['Subject']}"
 
-        # Month-End Strangle PRIMARY_1030 MUST BE BLOCKED in THREE_K_CHALLENGE mode
-        ev_me_primary = AlertEvent(
-            timestamp=live_ts,
-            ticker="SPX",
-            event_type="NEW_TICKET",
-            strategy="LONG_STRANGLE",
-            title="LONG STRANGLE (MONTH-END · 10:30 PRIMARY)",
-            message="Primary 10:30 strangle",
-            details={"source_tag": "LONG_STRANGLE_ME", "tranche": "PRIMARY_1030"},
-        )
-        assert disp._should_send_gmail(ev_me_primary) is False
+        # Month-End Strangle (both PRIMARY_1030 and BONUS_1445) MUST BE BLOCKED in THREE_K_CHALLENGE mode
+        for tr_tag in ("PRIMARY_1030", "BONUS_1445"):
+            ev_me = AlertEvent(
+                timestamp=live_ts,
+                ticker="SPX",
+                event_type="NEW_TICKET",
+                strategy="LONG_STRANGLE",
+                title=f"LONG STRANGLE (MONTH-END · {tr_tag})",
+                message="Month-End strangle moved to Consolidated Non-3K",
+                details={"source_tag": "LONG_STRANGLE_ME", "tranche": tr_tag},
+            )
+            assert disp._should_send_gmail(ev_me) is False
 
-        # All other 11 desks MUST BE BLOCKED in THREE_K_CHALLENGE mode
+        # All other non-3K desks MUST BE BLOCKED in THREE_K_CHALLENGE mode
         for other_tag in [
             "LIVE_ALERTS",
             "IRON_CONDOR",
-            "LAST_30_MINS",
+            "LONG_STRANGLE_ME",
             "POST_MOC",
             "LAST_5_MINS",
             "CROWDED_FLOW",

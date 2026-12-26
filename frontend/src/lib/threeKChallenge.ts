@@ -14,7 +14,7 @@ export type ThreeKStrategyId =
   | "VERTICAL_DESK"
   | "MIDDAY_BUTTERFLY"
   | "WALL_BREAK"
-  | "LONG_STRANGLE_ME"
+  | "LAST_30_MINS"
   | "GAMMA_FLIP";
 
 /** Ranked 1 (top core engine) -> 5 (regime-specific tactical sleeve). */
@@ -22,7 +22,7 @@ export const THREE_K_RANKED_STRATEGIES: ThreeKStrategyId[] = [
   "VERTICAL_DESK",
   "MIDDAY_BUTTERFLY",
   "WALL_BREAK",
-  "LONG_STRANGLE_ME",
+  "LAST_30_MINS",
   "GAMMA_FLIP",
 ];
 
@@ -94,18 +94,18 @@ export const THREE_K_DESK_META: Record<ThreeKStrategyId, ThreeKDeskMeta> = {
     rankBadgeCls: "border-orange-400/50 bg-orange-500/20 text-orange-200",
     dotColor: "#fbbf24",
   },
-  LONG_STRANGLE_ME: {
-    id: "LONG_STRANGLE_ME",
+  LAST_30_MINS: {
+    id: "LAST_30_MINS",
     rank: 4,
     chronoOrder: 5,
-    shortLabel: "Strangle ME (14:45)",
-    fullLabel: "Long Strangles (ME BONUS 14:45 Only)",
-    windowCst: "14:45 CST (Month-End)",
-    regimeRole: "Month-End Rebalance Spike",
-    skewLabel: "Positive",
-    lockout1Y: "0.00%",
-    statsSummary: "0-Filter PF 2.68 · 0.00% Lockout",
-    href: "/long-strangles",
+    shortLabel: "Last 30 Mins",
+    fullLabel: "Last 30 Mins (Pack H-Clean A · 10-Wide)",
+    windowCst: "14:30–14:32 CST",
+    regimeRole: "Closing-Bell Non-ME Credit",
+    skewLabel: "High-WR Credit",
+    lockout1Y: "0.30%",
+    statsSummary: "+$24,470 Nat · t=+6.49 · DD -$1,106",
+    href: "/last-30-mins",
     badgeCls: "border-purple-500/45 bg-purple-500/15 text-purple-300",
     rankBadgeCls: "border-purple-400/50 bg-purple-500/20 text-purple-200",
     dotColor: "#c084fc",
@@ -137,42 +137,17 @@ export function isThreeKStrategyId(id: ConsolidatedStrategyId): id is ThreeKStra
 }
 
 /**
- * Strict Rank 1–5 Live Alert filter.
- * For Rank #4 (LONG_STRANGLE_ME), strictly allows BONUS 14:45 ONLY and excludes 10:30 Primary.
+ * Strict Rank 1–5 Live Alert filter (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).
  */
 export function isThreeKLiveAlert(item: ConsolidatedAlertItem): boolean {
-  if (!isThreeKStrategyId(item.strategy_id)) return false;
-  if (item.strategy_id === "LONG_STRANGLE_ME") {
-    const haystack = [
-      item.uid,
-      item.headline,
-      item.structure_label,
-      item.status_detail,
-      item.triggered_time_cst,
-      ...(item.context_tags ?? []),
-    ]
-      .join(" ")
-      .toUpperCase();
-    if (haystack.includes("PRIMARY") || haystack.includes("10:30")) {
-      return false;
-    }
-    return haystack.includes("BONUS") || haystack.includes("14:45");
-  }
-  return true;
+  return isThreeKStrategyId(item.strategy_id);
 }
 
 /**
  * Strict Rank 1–5 Simulated/Historical Trade filter.
- * For Rank #4 (LONG_STRANGLE_ME), strictly allows BONUS_1445 ONLY and excludes PRIMARY_1030.
  */
 export function isThreeKHistoricalTrade(tr: ConsolidatedHistoricalTrade): boolean {
-  if (!isThreeKStrategyId(tr.strategy_id)) return false;
-  if (tr.strategy_id === "LONG_STRANGLE_ME") {
-    const idUp = tr.id.toUpperCase();
-    if (idUp.includes("PRIMARY")) return false;
-    return idUp.includes("BONUS") || tr.entry_mins_cst >= 14 * 60;
-  }
-  return true;
+  return isThreeKStrategyId(tr.strategy_id);
 }
 
 /** Parse dollar risk per contract from a consolidated alert's max_risk_label (e.g. "$520 / ct" -> 520). */

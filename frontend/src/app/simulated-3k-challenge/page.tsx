@@ -201,7 +201,7 @@ export default function SimulatedThreeKChallengePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Hard invariant: never render stale date data, and strictly filter Rank 1-5 (BONUS_1445 only for ME)
+  // Hard invariant: never render stale date data, and strictly filter Rank 1-5
   const activeSimData = useMemo(
     () => (simData && simData.date === selectedDate ? simData : null),
     [simData, selectedDate]
@@ -405,8 +405,8 @@ export default function SimulatedThreeKChallengePage() {
             </span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Minute-by-minute chronological replay of your 5 audited $3,000 desks (strictly includes
-            BONUS 14:45 ONLY for Month-End Strangles · excludes all other 11 desks · 1:1 Live rules).
+            Minute-by-minute chronological replay of your 5 audited $3,000 desks (Vertical Desk,
+            Midday Butterfly, Wall-Break Debit, Last 30 Mins, Gamma-Flip Cross · 1:1 Live rules).
           </p>
         </div>
 
