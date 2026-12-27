@@ -630,10 +630,9 @@ export default function SimulatedMiddayButterflyPage() {
                   : "SIMULATED POSITION OPEN"}
               </span>
               <h2 className="font-mono-num text-xs font-bold text-white">
-                {fmtStrike(activePosition.ticket.long_put_strike)}P /{" "}
-                {fmtStrike(activePosition.ticket.center_strike)}P+C /{" "}
-                {fmtStrike(activePosition.ticket.long_call_strike)}C ({activePosition.ticket.wing_width}
-                -Wide)
+                Buy {fmtStrike(activePosition.ticket.long_put_strike)}P / Sell{" "}
+                {fmtStrike(activePosition.ticket.center_strike)}P+C / Buy{" "}
+                {fmtStrike(activePosition.ticket.long_call_strike)}C ({activePosition.ticket.wing_width}w)
               </h2>
               <span className="font-mono-num text-[11px] text-slate-300">
                 Entered {fmtTimeCst(activePosition.entry_time_cst)} @ SPX {activePosition.entry_spot.toFixed(2)}
@@ -971,9 +970,9 @@ export default function SimulatedMiddayButterflyPage() {
                 <div className="rounded-lg border border-slate-700/80 bg-[#070b11] p-3.5 space-y-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div className="font-mono-num text-lg font-bold text-white">
-                      {fmtStrike(activeTicket.long_put_strike)}P /{" "}
-                      {fmtStrike(activeTicket.center_strike)}P+C /{" "}
-                      {fmtStrike(activeTicket.long_call_strike)}C
+                      Buy {fmtStrike(activeTicket.long_put_strike)}P / Sell{" "}
+                      {fmtStrike(activeTicket.center_strike)}P+C / Buy{" "}
+                      {fmtStrike(activeTicket.long_call_strike)}C ({activeTicket.wing_width}w)
                     </div>
                     <div className="font-mono-num text-[11px] text-slate-400">
                       Exp {activeTicket.expiration} • R:R{" "}

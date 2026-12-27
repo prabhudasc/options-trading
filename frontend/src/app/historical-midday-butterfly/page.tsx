@@ -629,9 +629,9 @@ export default function HistoricalMiddayButterflyPage() {
                           <td className="px-3 py-2 font-semibold text-slate-200">{t.date}</td>
                           <td className="px-2 py-2 text-slate-400">{t.entry_time_cst}</td>
                           <td className="px-2 py-2 text-white">
-                            {fmtStrike(t.long_put_strike)} /{" "}
-                            <strong className="text-sky-300">{fmtStrike(t.center_strike)}</strong> /{" "}
-                            {fmtStrike(t.long_call_strike)}
+                            Buy {fmtStrike(t.long_put_strike)}P / Sell{" "}
+                            <strong className="text-sky-300">{fmtStrike(t.center_strike)}P+C</strong> / Buy{" "}
+                            {fmtStrike(t.long_call_strike)}C ({t.wing_width}w)
                           </td>
                           <td className="px-2 py-2 text-right text-emerald-300">
                             ${t.credit_limit.toFixed(2)}

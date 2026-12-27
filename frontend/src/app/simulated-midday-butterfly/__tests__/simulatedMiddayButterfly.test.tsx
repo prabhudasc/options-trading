@@ -273,7 +273,7 @@ describe("SimulatedMiddayButterflyPage", () => {
     });
 
     // Exact 4-Leg Ticket populated
-    expect(screen.getByText("5985P / 6000P+C / 6015C")).toBeInTheDocument();
+    expect(screen.getByText("Buy 5985P / Sell 6000P+C / Buy 6015C (15w)")).toBeInTheDocument();
     expect(screen.getByText("$10.35")).toBeInTheDocument();
     expect(
       screen.getByRole("img", { name: /Simulated Midday Butterfly Intraday Spot and PnL Chart/i })

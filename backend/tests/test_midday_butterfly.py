@@ -269,7 +269,8 @@ async def test_midday_butterfly_auto_alert_backtest_and_api_routes(tmp_path: Pat
 
         alerts = [a for a in await rt.db.get_recent_alerts(limit=10) if a.details.get("source_tag") == "MIDDAY_BUTTERFLY"]
         assert len(alerts) == 1
-        assert "primary_20w" in alerts[0].details
+        assert "Buy 5980P / Sell 6000P+C / Buy 6020C (20w)" in alerts[0].title
+        assert alerts[0].details.get("primary_20w") == "Buy 5980P / Sell 6000P+C / Buy 6020C (20w)"
         assert "alt_15w" not in alerts[0].details
         assert alerts[0].details.get("exit_rule") == "Hold to 15:00 CST Cash Settlement"
 

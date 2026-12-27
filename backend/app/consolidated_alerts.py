@@ -67,7 +67,10 @@ from app.strategy import parse_iron_condor_strikes
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-_FLY_RE = re.compile(r"(\d+(?:\.\d+)?)P\s*/\s*(\d+(?:\.\d+)?)P\+C\s*/\s*(\d+(?:\.\d+)?)C", re.IGNORECASE)
+_FLY_RE = re.compile(
+    r"(?:Buy\s+)?(\d+(?:\.\d+)?)P\s*/\s*(?:Sell\s+)?(\d+(?:\.\d+)?)P\+C\s*/\s*(?:Buy\s+)?(\d+(?:\.\d+)?)C",
+    re.IGNORECASE,
+)
 _VERT_RE = re.compile(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])", re.IGNORECASE)
 _SINGLE_RE = re.compile(r"\b(\d{3,5}(?:\.\d+)?)([CP])\b", re.IGNORECASE)
 
@@ -822,7 +825,10 @@ def normalize_midday_butterfly_alert(tr: MiddayButterflyTriggeredAlert) -> Conso
         status=status,
         status_detail=status_detail,
         spot_at_trigger=tr.spot_at_trigger,
-        headline=f"IRON FLY {_fk(c.long_put_strike)}P / {_fk(c.center_strike)}P+C / {_fk(c.long_call_strike)}C",
+        headline=(
+            f"IRON FLY Buy {_fk(c.long_put_strike)}P / Sell {_fk(c.center_strike)}P+C / "
+            f"Buy {_fk(c.long_call_strike)}C ({int(c.wing_width)}w)"
+        ),
         order_ticket_text=c.order_ticket_text,
         order_side="CREDIT",
         robinhood_strategy_name="Short Iron Butterfly",
@@ -876,7 +882,7 @@ def normalize_wall_break_alert(tr: WallBreakTriggeredAlert) -> ConsolidatedAlert
         status=status,
         status_detail=status_detail,
         spot_at_trigger=tr.spot_at_trigger,
-        headline=f"{'BULL CALL' if is_call else 'BEAR PUT'} {_fk(c.long_strike)}/{_fk(c.short_strike)}{c.right} ({int(c.wing_width)}w)",
+        headline=f"Buy {_fk(c.long_strike)}{c.right} / Sell {_fk(c.short_strike)}{c.right} ({int(c.wing_width)}w)",
         order_ticket_text=c.order_ticket_text,
         order_side="DEBIT",
         robinhood_strategy_name=robinhood_name,
@@ -947,7 +953,7 @@ def normalize_gamma_flip_alert(tr: GammaFlipTriggeredAlert) -> ConsolidatedAlert
         status=status,
         status_detail=status_detail,
         spot_at_trigger=tr.spot_at_trigger,
-        headline=f"BUY {tr.ticker.upper()} {_fk(c.strike)}{c.right} · Flip {tr.gamma_flip_level:.0f}",
+        headline=f"Buy {_fk(c.strike)}{c.right} (45Δ)",
         order_ticket_text=c.order_ticket_text,
         order_side="DEBIT",
         robinhood_strategy_name=robinhood_name,
@@ -1278,7 +1284,7 @@ def normalize_long_strangle_alert(tr: LongStrangleTriggeredAlert, ticker: str = 
         status=status,
         status_detail=status_detail,
         spot_at_trigger=sig.spot_at_entry,
-        headline=f"{ticker.upper()} Month-End Strangle · BUY {_fk(sig.call_strike)}C + {_fk(sig.put_strike)}P @ ${sig.debit_natural:.2f}",
+        headline=f"Buy {_fk(sig.put_strike)}P / Buy {_fk(sig.call_strike)}C",
         order_ticket_text=sig.order_ticket,
         order_side="DEBIT",
         robinhood_strategy_name="Long Strangle",

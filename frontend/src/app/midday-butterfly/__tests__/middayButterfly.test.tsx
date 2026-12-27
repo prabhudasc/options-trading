@@ -185,7 +185,9 @@ describe("LiveMiddayButterflyPage", () => {
     expect(within(banner).getByText(/12:00–12:15 CST/i)).toBeInTheDocument();
     expect(within(banner).getByText(/Hard Cutoff 12:15:00 CST/i)).toBeInTheDocument();
 
-    expect(screen.getAllByText("5980P / 6000P+C / 6020C").length).toBeGreaterThanOrEqual(1);
+    expect(
+      screen.getAllByText("Buy 5980P / Sell 6000P+C / Buy 6020C (20w)").length
+    ).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("$11.85").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/20-Wide Midday Butterfly Alert Fired Today/i)).toBeInTheDocument();
 

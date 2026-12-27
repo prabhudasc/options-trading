@@ -408,9 +408,10 @@ export default function LiveMiddayButterflyPage() {
                 Strict 20-Wide ATM Butterfly (POS_GEX + Contango • Hold to 15:00 CST Cash Settlement)
               </div>
               <div className="text-sm font-bold text-white">
-                {fmtStrike(liveData.triggered_alert.primary_20w.long_put_strike)}P /{" "}
-                {fmtStrike(liveData.triggered_alert.primary_20w.center_strike)}P+C /{" "}
-                {fmtStrike(liveData.triggered_alert.primary_20w.long_call_strike)}C
+                Buy {fmtStrike(liveData.triggered_alert.primary_20w.long_put_strike)}P / Sell{" "}
+                {fmtStrike(liveData.triggered_alert.primary_20w.center_strike)}P+C / Buy{" "}
+                {fmtStrike(liveData.triggered_alert.primary_20w.long_call_strike)}C (
+                {liveData.triggered_alert.primary_20w.wing_width}w)
               </div>
             </div>
             <div className="text-slate-300">
@@ -640,8 +641,8 @@ export default function LiveMiddayButterflyPage() {
                 <div className="rounded-lg border border-slate-700/80 bg-[#070b11] p-3.5 space-y-3">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <div className="font-mono-num text-lg font-bold text-white">
-                      {fmtStrike(rec.long_put_strike)}P / {fmtStrike(rec.center_strike)}P+C /{" "}
-                      {fmtStrike(rec.long_call_strike)}C
+                      Buy {fmtStrike(rec.long_put_strike)}P / Sell {fmtStrike(rec.center_strike)}P+C / Buy{" "}
+                      {fmtStrike(rec.long_call_strike)}C ({rec.wing_width}w)
                     </div>
                     <div className="font-mono-num text-[11px] text-slate-400">
                       Exp {rec.expiration} • R:R{" "}

@@ -411,7 +411,7 @@ def _run_sync_desk_backtest(
         for idx, tr in enumerate(res.trades):
             ent_m = _parse_cst_time_to_mins(tr.fill_time_cst, 540)
             ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
-            contract = f"{_fk(tr.strike)}{tr.right} (45Δ)"
+            contract = f"Buy {_fk(tr.strike)}{tr.right} (45Δ)"
             out.append(
                 ConsolidatedHistoricalTrade(
                     id=f"{tr.date}:GAMMA_FLIP:{tr.fill_time_cst}:{contract}:{idx}",
@@ -486,7 +486,7 @@ def _run_sync_desk_backtest(
         for idx, tr in enumerate(res.trades):
             ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 630)
             ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
-            contract = f"{_fk(tr.put_strike)}P / {_fk(tr.call_strike)}C"
+            contract = f"Buy {_fk(tr.put_strike)}P / Buy {_fk(tr.call_strike)}C"
             # debit_natural in LongStrangleTradeRecord is already in USD per contract (x100)
             max_risk = round(max(1.0, tr.debit_natural + 2.60), 2)
             out.append(
@@ -524,8 +524,8 @@ def _run_sync_desk_backtest(
         for idx, tr in enumerate(res.trades):
             ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 720)
             contract = (
-                f"{_fk(tr.long_put_strike)}P / {_fk(tr.center_strike)}P+C / "
-                f"{_fk(tr.long_call_strike)}C ({int(tr.wing_width)}w)"
+                f"Buy {_fk(tr.long_put_strike)}P / Sell {_fk(tr.center_strike)}P+C / "
+                f"Buy {_fk(tr.long_call_strike)}C ({int(tr.wing_width)}w)"
             )
             smile_txt = f"Smile {tr.wing_smile_iv_pts:+.2f}v" if tr.wing_smile_iv_pts is not None else "Pack M3"
             out.append(
@@ -894,7 +894,8 @@ def _run_sync_desk_backtest(
             ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
             r_ch = tr.option_type[0]
             if tr.order_side == "CREDIT":
-                contract = f"Sell {_fk(tr.short_strike)}{r_ch} / Buy {_fk(tr.long_strike)}{r_ch} (10w)"
+                prefix = "BC" if r_ch == "C" else "BP"
+                contract = f"{prefix} {_fk(tr.short_strike)}/{_fk(tr.long_strike)}{r_ch} (10w)"
             else:
                 contract = f"Buy {_fk(tr.long_strike)}{r_ch} / Sell {_fk(tr.short_strike)}{r_ch} (10w)"
             direction = "BULLISH" if tr.family in ("CALL_DEBIT", "PUT_CREDIT") else "BEARISH"
@@ -932,7 +933,7 @@ def _run_sync_desk_backtest(
         )
         for idx, tr in enumerate(res.trades):
             ent_m = _parse_cst_time_to_mins(tr.fill_time_cst, 750)
-            contract = f"{_fk(tr.long_strike)}/{_fk(tr.short_strike)}{tr.right} ({int(tr.wing_width)}w)"
+            contract = f"Buy {_fk(tr.long_strike)}{tr.right} / Sell {_fk(tr.short_strike)}{tr.right} ({int(tr.wing_width)}w)"
             out.append(
                 ConsolidatedHistoricalTrade(
                     id=f"{tr.date}:WALL_BREAK:{idx}",
@@ -1003,7 +1004,8 @@ def _run_sync_desk_backtest(
         )
         for idx, tr in enumerate(res.trades):
             ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 870)
-            contract = f"{_fk(tr.short_strike)}/{_fk(tr.long_strike)}{tr.right} ({int(tr.wing_width)}w)"
+            prefix = "BC" if tr.right == "C" else "BP"
+            contract = f"{prefix} {_fk(tr.short_strike)}/{_fk(tr.long_strike)}{tr.right} ({int(tr.wing_width)}w)"
             max_risk = round(max(1.0, (tr.wing_width - tr.credit_limit) * 100.0 + 2.60), 2)
             out.append(
                 ConsolidatedHistoricalTrade(
@@ -1498,7 +1500,10 @@ def _load_day_timeline_bars(
     return "EMPTY", []
 
 
-_VERT_CONTRACT_RE = re.compile(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])", re.IGNORECASE)
+_VERT_CONTRACT_RE = re.compile(
+    r"(?:(?:Buy|Sell)\s+)?(\d+(?:\.\d+)?)(?:[CP])?\s*/\s*(?:(?:Buy|Sell)\s+)?(\d+(?:\.\d+)?)([CP])",
+    re.IGNORECASE,
+)
 _DOLLAR_NUM_RE = re.compile(r"\$([0-9,]+(?:\.\d+)?)")
 
 
@@ -1684,7 +1689,7 @@ async def _load_recorded_live_sqlite_alerts(
             max_risk = float(d.get("stop_loss_risk") or (ent_px * 100.0 + 2.60) or 1.0)
             contract = str(d.get("primary_ticket") or ev.title).split("•")[-1].split("@")[0].strip()
             if ex_d.get("strike") and ex_d.get("right"):
-                contract = f"{_fk(float(ex_d['strike']))}{ex_d['right']} (45Δ)"
+                contract = f"Buy {_fk(float(ex_d['strike']))}{ex_d['right']} (45Δ)"
             out.append(
                 ConsolidatedHistoricalTrade(
                     id=f"{target_date}:GAMMA_FLIP:ev:{ev.id}",
@@ -1728,7 +1733,8 @@ async def _load_recorded_live_sqlite_alerts(
         if sid_opt == "WALL_BREAK":
             m_wb = re.search(r"BUY\s+(\d+(?:\.\d+)?)([CP])\s*/\s*SELL\s+(\d+(?:\.\d+)?)([CP])", contract, re.IGNORECASE)
             if m_wb:
-                contract = f"{m_wb.group(1)}/{m_wb.group(3)}{m_wb.group(2).upper()} (15w)"
+                r_ch = m_wb.group(2).upper()
+                contract = f"Buy {m_wb.group(1)}{r_ch} / Sell {m_wb.group(3)}{r_ch} (15w)"
             ent_px = float(d.get("debit_limit") or 0.0)
             max_risk = float(d.get("max_risk") or (ent_px * 100.0 + 2.60) or 1.0)
         else:

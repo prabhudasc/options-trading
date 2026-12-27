@@ -869,8 +869,8 @@ def pick_midday_iron_butterfly(
 
     order_text = (
         f"IRON BUTTERFLY 1x {ticker.upper()} {expiration} • "
-        f"BUY {_fk(ck_dn)}P / SELL {_fk(ck)}P + SELL {_fk(ck)}C / BUY {_fk(ck_up)}C "
-        f"({int(wing_width)}-Wide) @ ${cr_lim:.2f} Limit Credit (Nat ${cr_nat:.2f}, Risk ${max_risk_ct:.0f}) • "
+        f"Buy {_fk(ck_dn)}P / Sell {_fk(ck)}P+C / Buy {_fk(ck_up)}C ({int(wing_width)}w) "
+        f"@ ${cr_lim:.2f} Limit Credit (Nat ${cr_nat:.2f}, Risk ${max_risk_ct:.0f}) • "
         f"Hold to 15:00 CST Cash Settle"
     )
 
@@ -951,14 +951,18 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         return f"{int(v)}" if float(v).is_integer() else f"{v:.1f}"
 
     center_lbl = _fk(rec.center_strike)
-    title = f"MIDDAY BUTTERFLY (12:00–12:15 CST) • ATM {center_lbl} (20-Wide)"
+    fly_spec = (
+        f"Buy {_fk(rec.long_put_strike)}P / Sell {center_lbl}P+C / "
+        f"Buy {_fk(rec.long_call_strike)}C ({int(rec.wing_width)}w)"
+    )
+    title = f"MIDDAY BUTTERFLY (12:00–12:15 CST) • {fly_spec}"
 
     details: dict[str, str | float | int] = {
         "source_tag": "MIDDAY_BUTTERFLY",
         "session_date": live_res.session_date,
         "triggered_cst": live_res.time_cst,
         "entry_window": "12:00–12:15 CST (Hard Cutoff 12:15:00)",
-        "primary_20w": f"{_fk(rec.long_put_strike)}P / {center_lbl}P+C / {_fk(rec.long_call_strike)}C (20-Wide)",
+        "primary_20w": fly_spec,
         "credit_20w": f"${rec.credit_limit:.2f} Lim / ${rec.credit_natural:.2f} Nat",
         "max_risk_20w": f"${rec.max_risk_contract:.0f} (Max Profit +${rec.net_credit_contract:.0f})",
         "breakevens": f"{rec.lower_breakeven:.1f} – {rec.upper_breakeven:.1f} (±{rec.credit_limit:.2f} pts)",
