@@ -87,6 +87,14 @@ CREATE TABLE IF NOT EXISTS app_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS mobile_push_tokens (
+    token TEXT PRIMARY KEY,
+    platform TEXT NOT NULL DEFAULT 'unknown',
+    device_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sim_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticker TEXT NOT NULL,
@@ -913,3 +921,53 @@ class Database:
                 (key, value, updated_at),
             )
             await conn.commit()
+
+    async def upsert_mobile_push_token(
+        self,
+        token: str,
+        platform: str,
+        device_name: str,
+        now_iso: str,
+    ) -> None:
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO mobile_push_tokens (token, platform, device_name, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    platform = excluded.platform,
+                    device_name = excluded.device_name,
+                    updated_at = excluded.updated_at
+                """,
+                (token, platform, device_name, now_iso, now_iso),
+            )
+            await conn.commit()
+
+    async def delete_mobile_push_token(self, token: str) -> bool:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "DELETE FROM mobile_push_tokens WHERE token = ?",
+                (token,),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def list_mobile_push_tokens(self) -> list[dict[str, str]]:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "SELECT token, platform, device_name, created_at, updated_at FROM mobile_push_tokens ORDER BY updated_at DESC"
+            )
+            rows = await cursor.fetchall()
+        return [
+            {
+                "token": str(row["token"]),
+                "platform": str(row["platform"]),
+                "device_name": str(row["device_name"]),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+            for row in rows
+        ]

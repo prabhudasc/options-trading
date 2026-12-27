@@ -4217,6 +4217,67 @@ def create_app(
             "recipient_hint": recipients[0] if recipients else "",
         }
 
+    @app.get("/api/mobile/settings")
+    async def get_mobile_settings() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        tokens = await rt.alerts.list_push_tokens()
+        return {
+            "mobile_push_enabled": rt.alerts.mobile_push_enabled,
+            "registered_devices": len(tokens),
+            "devices": [
+                {
+                    "platform": t["platform"],
+                    "device_name": t["device_name"],
+                    "updated_at": t["updated_at"],
+                    "token_hint": f"{t['token'][:22]}...{t['token'][-6:]}" if len(t["token"]) > 30 else t["token"],
+                }
+                for t in tokens
+            ],
+            "gmail_alert_scope": rt.alerts.gmail_alert_scope,
+            "three_k_alerts_mail": rt.alerts.three_k_alerts_mail,
+            "five_k_alerts_mail": rt.alerts.five_k_alerts_mail,
+            "consolidated_alerts_mail": rt.alerts.consolidated_alerts_mail,
+        }
+
+    @app.put("/api/mobile/settings")
+    async def update_mobile_settings(payload: dict) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        if "mobile_push_enabled" in payload:
+            await rt.alerts.set_mobile_push_enabled(bool(payload["mobile_push_enabled"]))
+        tokens = await rt.alerts.list_push_tokens()
+        return {
+            "ok": True,
+            "mobile_push_enabled": rt.alerts.mobile_push_enabled,
+            "registered_devices": len(tokens),
+        }
+
+    @app.post("/api/mobile/push-token")
+    async def register_mobile_push_token(payload: dict) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        token = str(payload.get("token") or "").strip()
+        platform = str(payload.get("platform") or "unknown").strip()
+        device_name = str(payload.get("device_name") or "").strip()
+        try:
+            return await rt.alerts.register_push_token(token, platform=platform, device_name=device_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/mobile/push-token")
+    async def unregister_mobile_push_token(payload: dict) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        token = str(payload.get("token") or "").strip()
+        if not token:
+            raise HTTPException(status_code=400, detail="token is required")
+        return await rt.alerts.unregister_push_token(token)
+
+    @app.post("/api/mobile/test-push")
+    async def send_test_mobile_push() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        ok, message = await rt.alerts.send_test_mobile_push()
+        if not ok:
+            raise HTTPException(status_code=400, detail=message)
+        return {"ok": True, "message": message}
+
     @app.get("/api/system/kill-switches")
     async def get_all_kill_switches() -> dict:
         """Aggregate live kill-switch status across all KS-protected desks in one call."""

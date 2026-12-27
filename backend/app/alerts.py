@@ -16,6 +16,11 @@ from app.config import Settings
 from app.db import Database
 from app.market_calendar import is_us_market_open
 from app.models import AlertEvent
+from app.push import (
+    build_expo_push_messages,
+    is_valid_expo_push_token,
+    send_expo_push_messages,
+)
 
 logger = logging.getLogger(__name__)
 CENTRAL_TZ = ZoneInfo("America/Chicago")
@@ -106,6 +111,7 @@ VALID_GMAIL_ALERT_SCOPES: frozenset[str] = frozenset(
 )
 GMAIL_SCOPE_SETTING_KEY = "gmail_alert_scope"
 FIVE_K_MAIL_SETTING_KEY = "five_k_alerts_mail"
+MOBILE_PUSH_ENABLED_KEY = "mobile_push_enabled"
 _SIM_OR_HIST_MARKERS: tuple[str, ...] = ("SIM", "HIST", "BACKTEST", "MOCK", "REPLAY", "CACHE")
 _RTH_GMAIL_START_SECS = 8 * 3600 + 30 * 60   # 08:30:00 CST
 _RTH_GMAIL_END_SECS = 15 * 3600 + 5 * 60     # 15:05:00 CST (5m buffer for 15:00 CST close)
@@ -129,6 +135,8 @@ class AlertDispatcher:
         self._worker_task: Optional[asyncio.Task[None]] = None
         self._gmail_alert_scope: str = settings.gmail_alert_scope
         self._five_k_alerts_mail: bool = settings.gmail_alert_scope == "FIVE_K_CHALLENGE"
+        self._mobile_push_enabled: bool = True
+        self._mobile_push_token_count: int = 0
 
     @property
     def gmail_alert_scope(self) -> str:
@@ -196,7 +204,67 @@ class AlertDispatcher:
             self._settings.discord_webhook_url
             or (self._settings.telegram_bot_token and self._settings.telegram_chat_id)
             or self._settings.gmail_configured
+            or (self._mobile_push_enabled and self._mobile_push_token_count > 0)
         )
+
+    @property
+    def mobile_push_enabled(self) -> bool:
+        return self._mobile_push_enabled
+
+    @property
+    def mobile_push_token_count(self) -> int:
+        return self._mobile_push_token_count
+
+    async def set_mobile_push_enabled(self, enabled: bool) -> bool:
+        self._mobile_push_enabled = bool(enabled)
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self._db.set_app_setting(
+            MOBILE_PUSH_ENABLED_KEY,
+            "true" if self._mobile_push_enabled else "false",
+            ts,
+        )
+        return self._mobile_push_enabled
+
+    async def register_push_token(
+        self,
+        token: str,
+        platform: str = "unknown",
+        device_name: str = "",
+    ) -> dict[str, object]:
+        cleaned = token.strip()
+        if not is_valid_expo_push_token(cleaned):
+            raise ValueError(
+                "Invalid Expo push token. Expected format ExponentPushToken[...] or ExpoPushToken[...]."
+            )
+        ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self._db.upsert_mobile_push_token(
+            cleaned,
+            platform.strip().lower()[:32] or "unknown",
+            device_name.strip()[:80],
+            ts,
+        )
+        tokens = await self._db.list_mobile_push_tokens()
+        self._mobile_push_token_count = len(tokens)
+        return {
+            "ok": True,
+            "registered_devices": self._mobile_push_token_count,
+            "mobile_push_enabled": self._mobile_push_enabled,
+        }
+
+    async def unregister_push_token(self, token: str) -> dict[str, object]:
+        removed = await self._db.delete_mobile_push_token(token.strip())
+        tokens = await self._db.list_mobile_push_tokens()
+        self._mobile_push_token_count = len(tokens)
+        return {
+            "ok": True,
+            "removed": removed,
+            "registered_devices": self._mobile_push_token_count,
+        }
+
+    async def list_push_tokens(self) -> list[dict[str, str]]:
+        tokens = await self._db.list_mobile_push_tokens()
+        self._mobile_push_token_count = len(tokens)
+        return tokens
 
     async def start(self) -> None:
         try:
@@ -209,6 +277,11 @@ class AlertDispatcher:
                 self._five_k_alerts_mail = saved_5k.strip().lower() == "true"
             elif self._gmail_alert_scope == "FIVE_K_CHALLENGE":
                 self._five_k_alerts_mail = True
+            saved_push = await self._db.get_app_setting(MOBILE_PUSH_ENABLED_KEY)
+            if saved_push is not None:
+                self._mobile_push_enabled = saved_push.strip().lower() == "true"
+            existing_tokens = await self._db.list_mobile_push_tokens()
+            self._mobile_push_token_count = len(existing_tokens)
         except Exception as exc:
             logger.warning("Failed to load persisted Gmail alert scope: %s", exc)
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0))
@@ -260,6 +333,13 @@ class AlertDispatcher:
                 sent_any = (await self._send_telegram(event)) or sent_any
         if self._settings.gmail_configured and self._should_send_gmail(event):
             sent_any = (await self._send_gmail(event)) or sent_any
+        if (
+            self._client is not None
+            and self._mobile_push_enabled
+            and self._mobile_push_token_count > 0
+            and self._should_send_gmail(event)
+        ):
+            sent_any = (await self._send_mobile_push(event)) or sent_any
         return sent_any
 
     def _is_live_desk_event(self, event: AlertEvent) -> bool:
@@ -464,6 +544,68 @@ class AlertDispatcher:
             )
         except Exception as exc:
             return False, f"Gmail SMTP error: {exc}"
+
+    async def _send_mobile_push(self, event: AlertEvent) -> bool:
+        if self._client is None:
+            return False
+        try:
+            rows = await self._db.list_mobile_push_tokens()
+            self._mobile_push_token_count = len(rows)
+            tokens = [r["token"] for r in rows]
+            if not tokens:
+                return False
+            source_tag = str((event.details or {}).get("source_tag") or "").strip().upper()
+            is_3k = self._is_three_k_challenge_event(event)
+            is_5k = self._is_five_k_challenge_event(event)
+            title_prefix = ""
+            if is_3k and is_5k and self.three_k_alerts_mail and self.five_k_alerts_mail and source_tag in SHARED_3K_5K_SUBJECT_TAGS:
+                title_prefix = SHARED_3K_5K_SUBJECT_TAGS[source_tag]
+            elif is_5k and self.five_k_alerts_mail and not (is_3k and self.three_k_alerts_mail) and source_tag in FIVE_K_SUBJECT_TAGS:
+                title_prefix = FIVE_K_SUBJECT_TAGS[source_tag]
+            elif is_3k and source_tag in THREE_K_SUBJECT_TAGS:
+                title_prefix = THREE_K_SUBJECT_TAGS[source_tag]
+            messages = build_expo_push_messages(tokens, event, title_prefix=title_prefix)
+            ok, _, detail = await send_expo_push_messages(self._client, messages)
+            if not ok:
+                logger.warning("Mobile push delivery failed for alert %s: %s", event.id, detail)
+            return ok
+        except Exception as exc:
+            logger.warning("Mobile push delivery error for alert %s: %s", event.id, exc)
+            return False
+
+    async def send_test_mobile_push(self) -> tuple[bool, str]:
+        """Send a live diagnostic push notification to all registered Expo devices."""
+        rows = await self._db.list_mobile_push_tokens()
+        self._mobile_push_token_count = len(rows)
+        if not rows:
+            return (
+                False,
+                "No mobile devices registered yet. Open the mobile app and tap Register Push Notifications.",
+            )
+        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        test_event = AlertEvent(
+            timestamp=ts_iso,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="IRON_BUTTERFLY",
+            title="TEST PUSH • Mobile Alerts Verified",
+            message="Your 0DTE Quant Desk mobile push channel is live and connected.",
+            details={
+                "source_tag": "TEST_PUSH",
+                "contract": "Buy 7380P / Sell 7400P+C / Buy 7420C (20w)",
+            },
+        )
+        messages = build_expo_push_messages(
+            [r["token"] for r in rows],
+            test_event,
+            title_prefix="0DTE MOBILE",
+        )
+        if self._client is not None:
+            ok, _, detail = await send_expo_push_messages(self._client, messages)
+            return ok, detail
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
+            ok, _, detail = await send_expo_push_messages(client, messages)
+            return ok, detail
 
     async def _send_discord(self, event: AlertEvent) -> bool:
         color_map = {

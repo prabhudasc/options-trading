@@ -1,0 +1,34 @@
+{
+  "expo": {
+    "name": "0DTE Quant Desk",
+    "slug": "zero-dte-options-mobile",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "zerodte",
+    "userInterfaceStyle": "dark",
+    "newArchEnabled": true,
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.zerodte.quantdesk"
+    },
+    "android": {
+      "package": "com.zerodte.quantdesk",
+      "adaptiveIcon": {
+        "backgroundColor": "#070b11"
+      }
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-notifications",
+        {
+          "color": "#10b981",
+          "defaultChannel": "trading-alerts"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
