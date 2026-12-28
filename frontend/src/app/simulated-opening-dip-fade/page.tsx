@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { FastForward, LineChart, Pause, Play, RotateCcw, SkipForward, Zap } from "lucide-react";
@@ -20,7 +20,7 @@ function fmtGex(v: number): string {
   return `${v >= 0 ? "+" : "-"}$${abs.toFixed(0)}`;
 }
 
-export default function SimulatedOpeningDipFadePage() {
+function SimulatedOpeningDipFadeInner() {
   const searchParams = useSearchParams();
   const initialDate = searchParams.get("date") || "";
 
@@ -311,5 +311,13 @@ export default function SimulatedOpeningDipFadePage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function SimulatedOpeningDipFadePage() {
+  return (
+    <Suspense fallback={null}>
+      <SimulatedOpeningDipFadeInner />
+    </Suspense>
   );
 }

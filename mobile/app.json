@@ -13,6 +13,7 @@
     },
     "android": {
       "package": "com.zerodte.quantdesk",
+      "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "backgroundColor": "#070b11"
       }
@@ -29,6 +30,17 @@
     ],
     "experiments": {
       "typedRoutes": true
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "53418728-e22a-4b41-9b66-bfe7791f4d23"
+      }
+    },
+    "owner": "prabhuc"
   }
 }

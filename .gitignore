@@ -22,6 +22,9 @@ notes
 *.p12
 *.pfx
 *.secret*
+google-services.json
+options-trading-66885-firebase-adminsdk-fbsvc-baf70471ff.json
+*-firebase-adminsdk-*.json
 
 # OS / Editor
 .DS_Store

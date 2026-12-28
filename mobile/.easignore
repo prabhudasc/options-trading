@@ -1,0 +1,13 @@
+node_modules/
+.expo/
+dist/
+web-build/
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.orig.*
+.DS_Store
+*-firebase-adminsdk-*.json
+options-trading-66885-firebase-adminsdk-fbsvc-baf70471ff.json

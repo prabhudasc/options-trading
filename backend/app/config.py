@@ -197,6 +197,10 @@ class Settings(BaseSettings):
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000)
     cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
+    skip_startup_ks_seed: bool = Field(
+        default=False,
+        description="Skip heavy multi-year Parquet kill-switch seeding on startup (recommended in Docker)",
+    )
 
     @property
     def ticker_list(self) -> List[str]:

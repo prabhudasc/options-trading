@@ -1,9 +1,17 @@
 import React from "react";
-import { Tabs } from "expo-router";
+import { Pressable } from "react-native";
+import { Tabs, usePathname, useRouter } from "expo-router";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Activity, BarChart3, BellRing, Settings, Trophy } from "lucide-react-native";
 import { COLORS } from "@/theme";
 
 export default function TabsLayout() {
+  const insets = useSafeAreaInsets();
+  const router = useRouter();
+  const pathname = usePathname();
+  const isSettings = pathname === "/settings";
+  const bottomPad = Math.max(insets.bottom, 10);
+
   return (
     <Tabs
       screenOptions={{
@@ -16,12 +24,32 @@ export default function TabsLayout() {
           fontSize: 16,
         },
         headerShadowVisible: false,
+        headerRight: () => (
+          <Pressable
+            onPress={() => router.push(isSettings ? "/(tabs)" : "/(tabs)/settings")}
+            accessibilityLabel="Mobile Settings"
+            hitSlop={10}
+            style={{
+              marginRight: 14,
+              padding: 7,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: isSettings ? COLORS.emeraldBorder : COLORS.border,
+              backgroundColor: isSettings ? COLORS.emeraldBg : COLORS.bg,
+            }}
+          >
+            <Settings
+              size={18}
+              color={isSettings ? COLORS.emerald : COLORS.textSecondary}
+            />
+          </Pressable>
+        ),
         tabBarStyle: {
           backgroundColor: COLORS.surface,
           borderTopColor: COLORS.border,
           borderTopWidth: 1,
-          height: 62,
-          paddingBottom: 8,
+          height: 56 + bottomPad,
+          paddingBottom: bottomPad,
           paddingTop: 6,
         },
         tabBarActiveTintColor: COLORS.emerald,
@@ -68,8 +96,7 @@ export default function TabsLayout() {
         name="settings"
         options={{
           title: "Mobile Settings",
-          tabBarLabel: "Settings",
-          tabBarIcon: ({ color, size }) => <Settings size={size} color={color} />,
+          href: null,
         }}
       />
     </Tabs>

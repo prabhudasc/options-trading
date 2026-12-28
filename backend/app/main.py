@@ -698,22 +698,24 @@ class EngineRuntime:
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
         self.ingestion.start()
         self.eod_backfill.start()
-        asyncio.create_task(
-            asyncio.to_thread(self._non_me_strangle_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
-            name="seed-non-me-ks",
-        )
-        asyncio.create_task(
-            asyncio.to_thread(self._midday_butterfly_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
-            name="seed-midday-butterfly-ks",
-        )
-        asyncio.create_task(
-            asyncio.to_thread(self._gamma_flip_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
-            name="seed-gamma-flip-ks",
-        )
-        asyncio.create_task(
-            asyncio.to_thread(self._wall_break_ks.seed_from_backtest, self.settings.resolved_cache_dir, "SPX"),
-            name="seed-wall-break-ks",
-        )
+        async def _seed_kill_switches_sequentially() -> None:
+            cache_dir = self.settings.resolved_cache_dir
+            for name, fn in (
+                ("non-me-ks", self._non_me_strangle_ks.seed_from_backtest),
+                ("midday-butterfly-ks", self._midday_butterfly_ks.seed_from_backtest),
+                ("gamma-flip-ks", self._gamma_flip_ks.seed_from_backtest),
+                ("wall-break-ks", self._wall_break_ks.seed_from_backtest),
+            ):
+                try:
+                    await asyncio.to_thread(fn, cache_dir, "SPX")
+                except Exception as exc:
+                    logger.warning("Background kill-switch seed failed for %s: %s", name, exc)
+                await asyncio.sleep(0.2)
+
+        if not self.settings.skip_startup_ks_seed:
+            asyncio.create_task(_seed_kill_switches_sequentially(), name="seed-kill-switches")
+        else:
+            logger.info("Skipping heavy startup Parquet kill-switch seeding (SKIP_STARTUP_KS_SEED=true)")
         logger.info("EngineRuntime started (mock_mode=%s)", self.settings.mock_mode)
 
     async def stop(self) -> None:

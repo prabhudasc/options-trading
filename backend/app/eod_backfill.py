@@ -207,6 +207,7 @@ class EodBackfillScheduler:
         self._run_lock = asyncio.Lock()
         self._known_no_data_dates: set[str] = set()
         self._last_result: Optional[dict[str, Any]] = None
+        self._status_cache: Optional[tuple[float, dict[str, Any]]] = None
         self._load_state()
 
     def _load_state(self) -> None:
@@ -232,6 +233,13 @@ class EodBackfillScheduler:
             logger.warning("Failed to persist EOD backfill state: %s", exc)
 
     def get_status(self) -> dict[str, Any]:
+        now_mono = asyncio.get_event_loop().time() if self._task is not None else 0.0
+        if self._status_cache is not None and now_mono > 0.0 and (now_mono - self._status_cache[0]) < 60.0:
+            cached = dict(self._status_cache[1])
+            cached["running"] = bool(self._task is not None and not self._task.done())
+            cached["last_result"] = self._last_result
+            return cached
+
         now_cst = self._now_provider()
         missing = list_missing_cache_dates(
             self._cache_dir,
@@ -240,7 +248,7 @@ class EodBackfillScheduler:
             lookback_days=self._lookback_days,
             skip_dates=self._known_no_data_dates,
         )
-        return {
+        result = {
             "enabled": bool(not self._settings.mock_mode and self._settings.thetadata_api_key.strip()),
             "running": bool(self._task is not None and not self._task.done()),
             "ticker": self._ticker,
@@ -250,6 +258,9 @@ class EodBackfillScheduler:
             "known_no_data_dates": sorted(self._known_no_data_dates)[-10:],
             "last_result": self._last_result,
         }
+        if now_mono > 0.0:
+            self._status_cache = (now_mono, result)
+        return result
 
     async def run_backfill_once(
         self,
