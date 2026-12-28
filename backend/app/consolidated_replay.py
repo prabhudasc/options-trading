@@ -18,8 +18,11 @@ Strictly read-only: NEVER triggers Gmail, Discord, Telegram, or SQLite live aler
 from __future__ import annotations
 
 import asyncio
+import gc
+import hashlib
 import json
 import math
+import os
 import pickle
 import re
 import threading
@@ -135,6 +138,54 @@ _LONG_OTM_MEM_CACHE: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
 
 _CONSOLIDATED_BT_CACHE_LOCK = threading.Lock()
 _CONSOLIDATED_BT_CACHE: dict[tuple[Any, ...], ConsolidatedBacktestResponse] = {}
+_CONSOLIDATED_BT_DISK_CACHE_VERSION = "v1"
+
+
+def _disk_bt_cache_path(
+    cache_dir: Path,
+    *,
+    ticker: str,
+    start_date: str,
+    end_date: str,
+    total_dates: int,
+    strategies: tuple[str, ...],
+    cf_sig: tuple[int, int, int, int],
+) -> Path:
+    """Path-independent disk cache path (shared cleanly between Windows host and Docker)."""
+    key_payload = json.dumps(
+        {
+            "v": _CONSOLIDATED_BT_DISK_CACHE_VERSION,
+            "ticker": ticker,
+            "start": start_date,
+            "end": end_date,
+            "n_dates": total_dates,
+            "strategies": list(strategies),
+            "cf_sig": list(cf_sig),
+        },
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:24]
+    return cache_dir.parent / f"consolidated_bt_cache_{_CONSOLIDATED_BT_DISK_CACHE_VERSION}" / f"{ticker}_{digest}.json"
+
+
+def _load_disk_bt_cache(path: Path) -> Optional[ConsolidatedBacktestResponse]:
+    try:
+        if not path.exists():
+            return None
+        raw = path.read_text(encoding="utf-8")
+        return ConsolidatedBacktestResponse.model_validate_json(raw)
+    except Exception:
+        return None
+
+
+def _save_disk_bt_cache(path: Path, resp: ConsolidatedBacktestResponse) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(resp.model_dump_json(), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
 
 
 def _crowded_flow_cache_signature(
@@ -1219,35 +1270,124 @@ async def run_consolidated_alerts_backtest(
         if cached_resp is not None:
             return cached_resp
 
-    # Fan out all 10 desks concurrently (9 sync Parquet engines via thread pool + Long OTM cached async index)
-    sync_desks = [s for s in selected if s != "LIVE_ALERTS"]
-    tasks: list[Any] = [
-        asyncio.to_thread(
-            _run_sync_desk_backtest,
-            sid,
-            ticker=t_upper,
-            start_date=start_d,
-            end_date=end_d,
-            cache_dir=cache_dir,
-            live_ticks_dir=live_ticks_dir,
-        )
-        for sid in sync_desks
-    ]
-    if "LIVE_ALERTS" in selected:
-        tasks.append(
-            _load_or_build_long_otm_trades(
-                ticker=t_upper,
-                target_dates=target_dates,
-                cache_dir=cache_dir,
-                sim_manager=sim_manager,
-            )
-        )
+    disk_cache_path = _disk_bt_cache_path(
+        cache_dir,
+        ticker=t_upper,
+        start_date=target_dates[0],
+        end_date=target_dates[-1],
+        total_dates=len(all_dates),
+        strategies=tuple(selected),
+        cf_sig=cf_sig,
+    )
+    disk_resp = await asyncio.to_thread(_load_disk_bt_cache, disk_cache_path)
+    if disk_resp is not None:
+        with _CONSOLIDATED_BT_CACHE_LOCK:
+            if len(_CONSOLIDATED_BT_CACHE) >= 24:
+                _CONSOLIDATED_BT_CACHE.clear()
+            _CONSOLIDATED_BT_CACHE[bt_cache_key] = disk_resp
+        return disk_resp
 
-    desk_results = await asyncio.gather(*tasks, return_exceptions=True)
-    merged: list[ConsolidatedHistoricalTrade] = []
-    for res in desk_results:
-        if isinstance(res, list):
-            merged.extend(tr for tr in res if is_us_trading_day(tr.date))
+    # Fast sub-range slice: if the full-history backtest for these exact strategies is already cached
+    # (in RAM or on disk), slice its trades to [start_d, end_d] in milliseconds instead of re-scanning Parquet!
+    merged: Optional[list[ConsolidatedHistoricalTrade]] = None
+    is_sub_range = target_dates[0] > avail_start or target_dates[-1] < avail_end
+    if is_sub_range:
+        full_bt_key = (
+            str(cache_dir.resolve()),
+            str(live_ticks_dir.resolve()) if live_ticks_dir is not None else "",
+            t_upper,
+            avail_start,
+            tuple(selected),
+            avail_end,
+            len(all_dates),
+            cf_sig,
+        )
+        full_resp: Optional[ConsolidatedBacktestResponse] = None
+        with _CONSOLIDATED_BT_CACHE_LOCK:
+            full_resp = _CONSOLIDATED_BT_CACHE.get(full_bt_key)
+        if full_resp is None:
+            full_disk_path = _disk_bt_cache_path(
+                cache_dir,
+                ticker=t_upper,
+                start_date=avail_start,
+                end_date=avail_end,
+                total_dates=len(all_dates),
+                strategies=tuple(selected),
+                cf_sig=cf_sig,
+            )
+            full_resp = await asyncio.to_thread(_load_disk_bt_cache, full_disk_path)
+            if full_resp is not None:
+                with _CONSOLIDATED_BT_CACHE_LOCK:
+                    if len(_CONSOLIDATED_BT_CACHE) >= 24:
+                        _CONSOLIDATED_BT_CACHE.clear()
+                    _CONSOLIDATED_BT_CACHE[full_bt_key] = full_resp
+        if full_resp is not None:
+            merged = [
+                tr
+                for tr in full_resp.trades
+                if target_dates[0] <= tr.date <= target_dates[-1]
+            ]
+
+    if merged is None:
+        # Run sync Parquet desk engines (sequentially in low-RAM/Docker mode to avoid 5x peak RAM spike)
+        sync_desks = [s for s in selected if s != "LIVE_ALERTS"]
+        sequential_mode = os.environ.get("SEQUENTIAL_BT_DESKS", "").strip().lower() in {"1", "true", "yes"}
+        desk_results: list[Any] = []
+        if sequential_mode:
+            for sid in sync_desks:
+                try:
+                    res = await asyncio.to_thread(
+                        _run_sync_desk_backtest,
+                        sid,
+                        ticker=t_upper,
+                        start_date=start_d,
+                        end_date=end_d,
+                        cache_dir=cache_dir,
+                        live_ticks_dir=live_ticks_dir,
+                    )
+                    desk_results.append(res)
+                except Exception as exc:
+                    desk_results.append(exc)
+                gc.collect()
+            if "LIVE_ALERTS" in selected:
+                try:
+                    desk_results.append(
+                        await _load_or_build_long_otm_trades(
+                            ticker=t_upper,
+                            target_dates=target_dates,
+                            cache_dir=cache_dir,
+                            sim_manager=sim_manager,
+                        )
+                    )
+                except Exception as exc:
+                    desk_results.append(exc)
+        else:
+            tasks: list[Any] = [
+                asyncio.to_thread(
+                    _run_sync_desk_backtest,
+                    sid,
+                    ticker=t_upper,
+                    start_date=start_d,
+                    end_date=end_d,
+                    cache_dir=cache_dir,
+                    live_ticks_dir=live_ticks_dir,
+                )
+                for sid in sync_desks
+            ]
+            if "LIVE_ALERTS" in selected:
+                tasks.append(
+                    _load_or_build_long_otm_trades(
+                        ticker=t_upper,
+                        target_dates=target_dates,
+                        cache_dir=cache_dir,
+                        sim_manager=sim_manager,
+                    )
+                )
+            desk_results = list(await asyncio.gather(*tasks, return_exceptions=True))
+        merged = []
+        for res in desk_results:
+            if isinstance(res, list):
+                merged.extend(tr for tr in res if is_us_trading_day(tr.date))
 
     # Sort chronologically by (date, entry_mins_cst, exit_mins_cst, strategy_id)
     merged.sort(key=lambda t: (t.date, t.entry_mins_cst, t.exit_mins_cst, t.strategy_id))
@@ -1428,6 +1568,7 @@ async def run_consolidated_alerts_backtest(
         if len(_CONSOLIDATED_BT_CACHE) >= 24:
             _CONSOLIDATED_BT_CACHE.clear()
         _CONSOLIDATED_BT_CACHE[bt_cache_key] = resp
+    await asyncio.to_thread(_save_disk_bt_cache, disk_cache_path, resp)
     return resp
 
 
