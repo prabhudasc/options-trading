@@ -1,4 +1,9 @@
 import * as XLSX from "xlsx-js-style";
+import type {
+  MilestonePhaseMetrics,
+  MilestoneSimTrade,
+  MilestoneUnlockState,
+} from "@/lib/milestoneSimulator";
 import type { ConsolidatedHistoricalTrade } from "@/types/market";
 
 export interface ExcelTradeRow extends ConsolidatedHistoricalTrade {
@@ -306,4 +311,158 @@ export function exportTradesToExcel(opts: ExportTradesExcelOptions): void {
   const rangeSuffix =
     startDate && endDate ? `${startDate}_to_${endDate}` : new Date().toISOString().slice(0, 10);
   XLSX.writeFile(wb, `${filenamePrefix}_${rangeSuffix}.xlsx`);
+}
+
+export function exportMilestoneTradesToExcel(opts: {
+  filenamePrefix: string;
+  startDate?: string;
+  endDate?: string;
+  rows: MilestoneSimTrade[];
+  unlocks: MilestoneUnlockState[];
+  phaseBreakdown?: MilestonePhaseMetrics[];
+}): void {
+  const { filenamePrefix, startDate, endDate, rows, unlocks, phaseBreakdown } = opts;
+  if (!rows || rows.length === 0) return;
+
+  const tradeRows = rows.map((r) => ({
+    "#": r.seq,
+    Date: r.trade.date,
+    "Milestone Tier": r.tierBadge,
+    "Unlock Event": r.unlockedMilestoneLabel
+      ? `UNLOCKED ${r.unlockedMilestoneLabel}`
+      : r.steppedDownToLabel
+      ? `STEPPED DOWN → ${r.steppedDownToLabel}`
+      : "",
+    Strategy: r.trade.strategy_label || r.trade.strategy_id,
+    Rank: `#${r.rank}`,
+    "Entry (CST)": r.trade.entry_time_cst,
+    "Exit (CST)": r.trade.exit_time_cst,
+    Contract: r.trade.contract,
+    Status: r.status,
+    Contracts: r.contracts,
+    "Scaled Risk ($)": Number(r.scaledRisk.toFixed(2)),
+    "Scaled P&L ($)": Number(r.scaledPnl.toFixed(2)),
+    "Running Balance ($)": Number(r.balanceAfter.toFixed(2)),
+    "Fixed 1ct Balance ($)": Number(r.fixedBalanceAfter.toFixed(2)),
+  }));
+
+  const phaseById = new Map((phaseBreakdown ?? []).map((p) => [p.tierId, p]));
+  const milestoneRows = unlocks.map((u) => {
+    const p = phaseById.get(u.tier.id);
+    return {
+      Milestone: u.tier.label,
+      "Equity Trigger ($)": u.tier.amount,
+      Status: u.unlocked ? "UNLOCKED" : "LOCKED",
+      "First Unlocked Date": u.firstUnlockedDate ?? "—",
+      "Days to Unlock": u.tradingDaysToUnlock ?? "—",
+      "Trades Taken": p ? p.tradesTaken : 0,
+      "Blocked": p ? p.tradesBlocked : 0,
+      "Win Rate (%)": p ? `${p.winRatePct.toFixed(1)}%` : "0.0%",
+      "Avg Contracts": p ? p.avgContracts : 0,
+      "Tier P&L ($)": p ? Number(p.netPnl.toFixed(2)) : 0,
+      "Days Spent": p ? p.tradingDaysSpent : 0,
+      "Step-Downs": p ? p.stepDownCount : 0,
+      Rule: u.tier.ruleSummary,
+    };
+  });
+
+  const wb = XLSX.utils.book_new();
+  const tradeHeaders = Object.keys(tradeRows[0]);
+  const wsTrades = XLSX.utils.json_to_sheet(tradeRows);
+  styleHeaderRow(wsTrades, tradeHeaders);
+
+  const msCurrencyCols = new Set([
+    "Scaled Risk ($)",
+    "Scaled P&L ($)",
+    "Running Balance ($)",
+    "Fixed 1ct Balance ($)",
+  ]);
+
+  let dayBandIndex = 0;
+  let prevDate = "";
+  for (let i = 0; i < tradeRows.length; i++) {
+    const curDate = String(tradeRows[i].Date);
+    const isNewDay = i > 0 && curDate !== prevDate;
+    if (isNewDay) dayBandIndex += 1;
+    prevDate = curDate;
+
+    const fill = dayBandIndex % 2 === 0 ? DAY_EVEN_FILL : DAY_ODD_FILL;
+    const rowNum = i + 1;
+
+    for (let c = 0; c < tradeHeaders.length; c++) {
+      const ref = XLSX.utils.encode_cell({ r: rowNum, c });
+      const cell = wsTrades[ref];
+      if (!cell) continue;
+      const h = tradeHeaders[c];
+      const val = cell.v;
+
+      let textColor = "0F172A";
+      let bold = h === "Date" || h === "Milestone Tier";
+      if (h === "Scaled P&L ($)" && typeof val === "number") {
+        textColor = val > 0 ? "047857" : val < 0 ? "B91C1C" : "64748B";
+        bold = true;
+      } else if (h === "Unlock Event" && typeof val === "string" && val.startsWith("UNLOCKED")) {
+        textColor = "047857";
+        bold = true;
+      } else if (h === "Status" && typeof val === "string" && val.startsWith("BLOCKED")) {
+        textColor = "B45309";
+        bold = true;
+      }
+
+      cell.s = {
+        fill,
+        font: { name: "Calibri", sz: 10, bold, color: { rgb: textColor } },
+        border: {
+          top: isNewDay ? DAY_SEP_BORDER : SUBTLE_BORDER,
+          bottom: SUBTLE_BORDER,
+          left: SUBTLE_BORDER,
+          right: SUBTLE_BORDER,
+        },
+        ...(msCurrencyCols.has(h) ? { numFmt: CURRENCY_FMT } : {}),
+      };
+    }
+  }
+
+  wsTrades["!cols"] = [
+    { wch: 6 },
+    { wch: 12 },
+    { wch: 16 },
+    { wch: 24 },
+    { wch: 22 },
+    { wch: 6 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 42 },
+    { wch: 14 },
+    { wch: 10 },
+    { wch: 15 },
+    { wch: 15 },
+    { wch: 18 },
+    { wch: 18 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsTrades, "Milestone Trades");
+
+  const msHeaders = Object.keys(milestoneRows[0]);
+  const wsMs = XLSX.utils.json_to_sheet(milestoneRows);
+  styleSimpleTable(wsMs, msHeaders, milestoneRows.length);
+  wsMs["!cols"] = [
+    { wch: 16 },
+    { wch: 18 },
+    { wch: 12 },
+    { wch: 18 },
+    { wch: 14 },
+    { wch: 13 },
+    { wch: 10 },
+    { wch: 13 },
+    { wch: 14 },
+    { wch: 15 },
+    { wch: 12 },
+    { wch: 12 },
+    { wch: 52 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsMs, "Milestones Summary");
+
+  const rangeSuffix =
+    startDate && endDate ? `${startDate}_to_${endDate}` : new Date().toISOString().slice(0, 10);
+  XLSX.writeFile(wb, `${filenamePrefix}_milestones_${rangeSuffix}.xlsx`);
 }

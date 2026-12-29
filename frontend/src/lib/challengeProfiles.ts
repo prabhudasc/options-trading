@@ -300,7 +300,7 @@ export const CHALLENGE_PROFILES: Record<ChallengeProfileId, ChallengeProfile> = 
       { amount: 3000, label: "$3k Start", unlock: "1 ct · Rank 1–5 Only" },
       { amount: 5000, label: "$5k Cushion", unlock: "Lockout risk < 0.1%" },
       { amount: 6000, label: "$6k Scale", unlock: "2-ct scaling unlocked on Rank #1–#3" },
-      { amount: 10000, label: "$10k Desk", unlock: "2-ct across all 5 + Non-ME Strangle" },
+      { amount: 10000, label: "$10k Desk", unlock: "2-ct across all 6 audited desks" },
     ],
     storageKeys: {
       balance: "zero_dte_3k_challenge_balance_v1",
