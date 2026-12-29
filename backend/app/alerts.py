@@ -52,8 +52,8 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     }
 )
 
-# Strict Rank #1-#5 desks for the 3K Challenge Gmail filter.
-# Rank #4 promoted to LAST_30_MINS (Non-ME 14:30 Pack H-Clean A; replaces Month-End Strangle 14:45).
+# Strict Rank #1-#6 desks for the 3K Challenge Gmail/Mobile Push filter.
+# Rank #6 adds LONG_STRANGLE_ME strictly for the 14:45 CST Bonus tranche (PRIMARY_1030 blocked on 3K).
 THREE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     {
         "VERTICAL_DESK",
@@ -61,6 +61,7 @@ THREE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "WALL_BREAK",
         "LAST_30_MINS",
         "GAMMA_FLIP",
+        "LONG_STRANGLE_ME",
     }
 )
 
@@ -70,9 +71,10 @@ THREE_K_SUBJECT_TAGS: dict[str, str] = {
     "WALL_BREAK": "3K #3 WALL-BREAK",
     "LAST_30_MINS": "3K #4 LAST-30M",
     "GAMMA_FLIP": "3K #5 GAMMA-FLIP",
+    "LONG_STRANGLE_ME": "3K #6 ME-14:45",
 }
 
-# Strict Rank #1-#5 desks for the $5,000 Account Challenge (P1: 5Y Pure SPX Compounder)
+# Strict Rank #1-#6 desks for the $5,000 Account Challenge (P1 Top 6 SPX Compounder)
 FIVE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
     {
         "MIDDAY_BUTTERFLY",
@@ -80,6 +82,7 @@ FIVE_K_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "VERTICAL_DESK",
         "WALL_BREAK",
         "LAST_30_MINS",
+        "MID_MORNING_GEX",
     }
 )
 
@@ -89,10 +92,12 @@ FIVE_K_SUBJECT_TAGS: dict[str, str] = {
     "VERTICAL_DESK": "5K #3 VERTICAL",
     "WALL_BREAK": "5K #4 WALL-BREAK",
     "LAST_30_MINS": "5K #5 LAST-30M",
+    "MID_MORNING_GEX": "5K #6 MID-AM-GEX",
 }
 
 SHARED_3K_5K_SUBJECT_TAGS: dict[str, str] = {
     "MIDDAY_BUTTERFLY": "3K/5K #1 FLY",
+    "LONG_STRANGLE_ME": "3K/5K ME-14:45",
     "VERTICAL_DESK": "3K/5K #3 VERTICAL",
     "WALL_BREAK": "3K/5K #4 WALL-BREAK",
     "LAST_30_MINS": "3K/5K #5 LAST-30M",
@@ -389,17 +394,55 @@ class AlertDispatcher:
 
         return True
 
-    def _is_three_k_challenge_event(self, event: AlertEvent) -> bool:
-        """True iff event belongs strictly to 3K Rank #1-#5 (Vertical, Midday Fly, Wall-Break, Last 30m, Gamma-Flip)."""
+    def _is_vertical_v1_event(self, event: AlertEvent) -> bool:
+        """True iff event is a Vertical Desk V1 (09:30 Bull Call Debit) entry/exit."""
         details = event.details or {}
         source_tag = str(details.get("source_tag") or "").strip().upper()
-        return source_tag in THREE_K_GMAIL_SOURCE_TAGS
+        if source_tag != "VERTICAL_DESK":
+            return False
+        tranche = str(details.get("tranche") or "").strip().upper()
+        if tranche.startswith("V1"):
+            return True
+        combined = f"{event.title} {event.message} {details.get('contract', '')}".upper()
+        return "V1_" in combined or "V1 ·" in combined or "09:30 BULL CALL DEBIT" in combined
+
+    def _is_long_strangle_me_1445_event(self, event: AlertEvent) -> bool:
+        """True iff event is strictly the Month-End Strangle 14:45 CST Bonus tranche (excludes 10:30 Primary)."""
+        details = event.details or {}
+        source_tag = str(details.get("source_tag") or "").strip().upper()
+        if source_tag != "LONG_STRANGLE_ME":
+            return False
+        tranche = str(details.get("tranche") or "").strip().upper()
+        if "PRIMARY" in tranche or "1030" in tranche:
+            return False
+        if "BONUS" in tranche or "1445" in tranche:
+            return True
+        combined = f"{event.title} {event.message}".upper()
+        if "PRIMARY" in combined or "10:30" in combined:
+            return False
+        return "BONUS" in combined or "14:45" in combined or "1445" in combined
+
+    def _is_three_k_challenge_event(self, event: AlertEvent) -> bool:
+        """True iff event belongs strictly to 3K Rank #1-#6 (Vertical V3/V4, Midday Fly, Wall-Break, Last 30m, Gamma-Flip, ME 14:45 Bonus)."""
+        details = event.details or {}
+        source_tag = str(details.get("source_tag") or "").strip().upper()
+        if source_tag not in THREE_K_GMAIL_SOURCE_TAGS:
+            return False
+        if self._is_vertical_v1_event(event):
+            return False
+        if source_tag == "LONG_STRANGLE_ME" and not self._is_long_strangle_me_1445_event(event):
+            return False
+        return True
 
     def _is_five_k_challenge_event(self, event: AlertEvent) -> bool:
-        """True iff event belongs strictly to 5K Rank #1-#5 (Midday Fly, Long Strangle ME Full, Vertical, Wall-Break, Last 30m)."""
+        """True iff event belongs strictly to 5K Rank #1-#6 (Midday Fly, Long Strangle ME Full, Vertical V3/V4, Wall-Break, Last 30m, Mid-Morning GEX)."""
         details = event.details or {}
         source_tag = str(details.get("source_tag") or "").strip().upper()
-        return source_tag in FIVE_K_GMAIL_SOURCE_TAGS
+        if source_tag not in FIVE_K_GMAIL_SOURCE_TAGS:
+            return False
+        if self._is_vertical_v1_event(event):
+            return False
+        return True
 
     def _should_send_gmail(self, event: AlertEvent) -> bool:
         if not self._is_live_desk_event(event):

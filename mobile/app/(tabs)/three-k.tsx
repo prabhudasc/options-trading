@@ -13,7 +13,12 @@ import { formatPnl } from "@/api/client";
 import { CheatSheetModal } from "@/components/CheatSheetModal";
 import { useAppContext } from "@/context/AppContext";
 import { COLORS } from "@/theme";
-import { THREE_K_STRATEGY_IDS, type ConsolidatedDeskState } from "@/types/market";
+import {
+  isLongStranglePrimary1030Alert,
+  isVerticalV1Alert,
+  THREE_K_STRATEGY_IDS,
+  type ConsolidatedDeskState,
+} from "@/types/market";
 
 function deskColor(state: ConsolidatedDeskState): string {
   switch (state) {
@@ -46,8 +51,11 @@ export default function ThreeKChallengeScreen() {
   const desks = (consolidated?.desks ?? []).filter((d) =>
     THREE_K_STRATEGY_IDS.has(d.strategy_id)
   );
-  const alerts = (consolidated?.alerts ?? []).filter((a) =>
-    THREE_K_STRATEGY_IDS.has(a.strategy_id)
+  const alerts = (consolidated?.alerts ?? []).filter(
+    (a) =>
+      THREE_K_STRATEGY_IDS.has(a.strategy_id) &&
+      !isVerticalV1Alert(a) &&
+      !isLongStranglePrimary1030Alert(a)
   );
 
   const copyText = async (uid: string, text: string) => {
@@ -67,7 +75,7 @@ export default function ThreeKChallengeScreen() {
       {/* Header Banner + Cheat Sheet Button */}
       <View style={styles.banner}>
         <View style={{ flex: 1 }}>
-          <Text style={styles.bannerTitle}>3K Challenge · Rank #1–#5 Live</Text>
+          <Text style={styles.bannerTitle}>3K Challenge · Rank #1–#6 Live</Text>
           <Text style={styles.bannerSub}>
             {consolidated
               ? `Session ${consolidated.session_date} · ${alerts.length} signal(s) today`
@@ -82,7 +90,7 @@ export default function ThreeKChallengeScreen() {
 
       {/* Desk Readiness Grid */}
       <View style={styles.card}>
-        <Text style={styles.sectionTitle}>Desk Status (Rank #1–#5)</Text>
+        <Text style={styles.sectionTitle}>Desk Status (Rank #1–#6)</Text>
         {desks.length === 0 ? (
           <Text style={styles.muted}>No live 3K desk telemetry yet.</Text>
         ) : (

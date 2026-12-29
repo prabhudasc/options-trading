@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BellRing,
   FastForward,
+  FileSpreadsheet,
   Layers,
   Lock,
   Play,
@@ -12,6 +13,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 import { Last30mEquityChart } from "@/components/Last30mEquityChart";
+import { exportTradesToExcel } from "@/lib/exportExcel";
 import type {
   ConsolidatedBacktestResponse,
   ConsolidatedHistoricalTrade,
@@ -981,27 +983,46 @@ export default function HistoricalConsolidatedAlertsPage() {
                     </button>
                   )}
                 </div>
-                <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5">
-                  {(
-                    [
-                      { k: "ALL", label: "All" },
-                      { k: "WINS", label: "Wins" },
-                      { k: "LOSSES", label: "Losses" },
-                    ] as Array<{ k: TradeFilter; label: string }>
-                  ).map((f) => (
-                    <button
-                      key={f.k}
-                      type="button"
-                      onClick={() => setTradeFilter(f.k)}
-                      className={`rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
-                        tradeFilter === f.k
-                          ? "bg-sky-500/20 text-sky-300"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={filteredTrades.length === 0}
+                    onClick={() =>
+                      exportTradesToExcel({
+                        filenamePrefix: "consolidated_alerts",
+                        startDate: btData?.start_date || startDate,
+                        endDate: btData?.end_date || endDate,
+                        trades: filteredTrades,
+                      })
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                    title="Export all filtered trades + Strategy Summary + Monthly tabs to Excel (.xlsx)"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5" />
+                    Export to Excel
+                  </button>
+                  <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5">
+                    {(
+                      [
+                        { k: "ALL", label: "All" },
+                        { k: "WINS", label: "Wins" },
+                        { k: "LOSSES", label: "Losses" },
+                      ] as Array<{ k: TradeFilter; label: string }>
+                    ).map((f) => (
+                      <button
+                        key={f.k}
+                        type="button"
+                        onClick={() => setTradeFilter(f.k)}
+                        className={`rounded px-2 py-1 text-[11px] font-semibold transition-colors ${
+                          tradeFilter === f.k
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 

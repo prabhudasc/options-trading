@@ -12,13 +12,12 @@ export const THREE_K_RULES: ThreeKRuleRow[] = [
   {
     rank: "#1",
     strategy: "Vertical Desk",
-    entryWindow: "09:30 / 13:30 CST",
-    exitRule: "15:00 CST cash settle (V1/V3/V4)",
+    entryWindow: "13:30 CST (V3/V4 only)",
+    exitRule: "15:00 CST cash settle (V1 09:30 OFF)",
     side: "BOTH",
     maxRisk: "$450–$850",
     liveAlertSamples: [
       "V4 · 13:30 Bull Put Credit · Sell 7495P / Buy 7485P",
-      "V1 · 09:30 Bull Call Debit · Buy 7490C / Sell 7500C",
       "V3 · 13:30 Bear Put Debit · Buy 7500P / Sell 7490P",
     ],
   },
@@ -67,6 +66,17 @@ export const THREE_K_RULES: ThreeKRuleRow[] = [
     liveAlertSamples: [
       "Buy 7295C (45Δ)",
       "Buy 7220P (45Δ)",
+    ],
+  },
+  {
+    rank: "#6",
+    strategy: "Strangles ME (14:45 Bonus)",
+    entryWindow: "14:45 CST (Month-End Only)",
+    exitRule: "15:00 CST cash settle (10:30 Primary OFF)",
+    side: "DEBIT",
+    maxRisk: "~$348 avg (≤$753)",
+    liveAlertSamples: [
+      "Buy 7350P / Buy 7375C",
     ],
   },
 ];

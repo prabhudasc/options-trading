@@ -10,7 +10,12 @@ import {
 import { formatPnl } from "@/api/client";
 import { useAppContext } from "@/context/AppContext";
 import { COLORS } from "@/theme";
-import { FIVE_K_STRATEGY_IDS, THREE_K_STRATEGY_IDS } from "@/types/market";
+import {
+  FIVE_K_STRATEGY_IDS,
+  isLongStranglePrimary1030Alert,
+  isVerticalV1Alert,
+  THREE_K_STRATEGY_IDS,
+} from "@/types/market";
 
 type AlertFilter = "ALL" | "3K" | "5K";
 
@@ -27,8 +32,17 @@ export default function LiveAlertsScreen() {
 
   const alerts = useMemo(() => {
     const all = consolidated?.alerts ?? [];
-    if (filter === "3K") return all.filter((a) => THREE_K_STRATEGY_IDS.has(a.strategy_id));
-    if (filter === "5K") return all.filter((a) => FIVE_K_STRATEGY_IDS.has(a.strategy_id));
+    if (filter === "3K") {
+      return all.filter(
+        (a) =>
+          THREE_K_STRATEGY_IDS.has(a.strategy_id) &&
+          !isVerticalV1Alert(a) &&
+          !isLongStranglePrimary1030Alert(a)
+      );
+    }
+    if (filter === "5K") {
+      return all.filter((a) => FIVE_K_STRATEGY_IDS.has(a.strategy_id) && !isVerticalV1Alert(a));
+    }
     return all;
   }, [consolidated, filter]);
 

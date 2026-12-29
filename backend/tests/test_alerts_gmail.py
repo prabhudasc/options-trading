@@ -273,18 +273,76 @@ async def test_three_k_challenge_gmail_scope_filtering_and_subject_prefixes(tmp_
             msg = disp._build_gmail_message(ev)
             assert msg["Subject"].startswith(expected_prefix), f"Unexpected subject: {msg['Subject']}"
 
-        # Month-End Strangle (both PRIMARY_1030 and BONUS_1445) MUST BE BLOCKED in THREE_K_CHALLENGE mode
-        for tr_tag in ("PRIMARY_1030", "BONUS_1445"):
-            ev_me = AlertEvent(
+        # Month-End Strangle: BONUS_1445 MUST PASS as 3K #6, while PRIMARY_1030 MUST BE BLOCKED on 3K (passes 5K)
+        ev_me_primary = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · PRIMARY_1030)",
+            message="Month-End 10:30 Primary is 5K only",
+            details={"source_tag": "LONG_STRANGLE_ME", "tranche": "PRIMARY_1030"},
+        )
+        assert disp._is_three_k_challenge_event(ev_me_primary) is False
+        assert disp._is_five_k_challenge_event(ev_me_primary) is True
+        assert disp._should_send_gmail(ev_me_primary) is False
+
+        ev_me_bonus = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · BONUS_1445)",
+            message="Month-End 14:45 Bonus is 3K #6 and 5K #2",
+            details={"source_tag": "LONG_STRANGLE_ME", "tranche": "BONUS_1445"},
+        )
+        assert disp._is_three_k_challenge_event(ev_me_bonus) is True
+        assert disp._is_five_k_challenge_event(ev_me_bonus) is True
+        assert disp._should_send_gmail(ev_me_bonus) is True
+        assert disp._build_gmail_message(ev_me_bonus)["Subject"].startswith("[3K #6 ME-14:45]")
+
+        # Mid-Morning GEX is 5K #6 (passes 5K, blocked on 3K)
+        ev_mmg = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_PUT_SPREAD",
+            title="M2 · 10:30 Bull Put",
+            message="Mid-Morning GEX is 5K #6",
+            details={"source_tag": "MID_MORNING_GEX", "tranche": "M2_1030_BPS"},
+        )
+        assert disp._is_three_k_challenge_event(ev_mmg) is False
+        assert disp._is_five_k_challenge_event(ev_mmg) is True
+        assert disp._should_send_gmail(ev_mmg) is False
+
+        # Vertical Desk V1 (09:30 Bull Call Debit) MUST BE BLOCKED in both 3K and 5K Challenge modes
+        ev_v1 = AlertEvent(
+            timestamp=live_ts,
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_CALL_DEBIT",
+            title="V1 · 09:30 Bull Call Debit · Buy 7490C / Sell 7500C",
+            message="Vertical Desk V1 switched off for 3K and 5K Challenge",
+            details={"source_tag": "VERTICAL_DESK", "tranche": "V1_0930_CALL_DEBIT"},
+        )
+        assert disp._is_three_k_challenge_event(ev_v1) is False
+        assert disp._is_five_k_challenge_event(ev_v1) is False
+        assert disp._should_send_gmail(ev_v1) is False
+
+        # Vertical Desk V3 & V4 MUST STILL PASS in both 3K and 5K Challenge modes
+        for tr_ok in ("V3_1330_PUT_DEBIT", "V4_1330_PUT_CREDIT"):
+            ev_v_ok = AlertEvent(
                 timestamp=live_ts,
                 ticker="SPX",
                 event_type="NEW_TICKET",
-                strategy="LONG_STRANGLE",
-                title=f"LONG STRANGLE (MONTH-END · {tr_tag})",
-                message="Month-End strangle moved to Consolidated Non-3K",
-                details={"source_tag": "LONG_STRANGLE_ME", "tranche": tr_tag},
+                strategy="BULL_PUT_SPREAD",
+                title=f"Vertical {tr_ok}",
+                message="Vertical Desk V3/V4 active for 3K & 5K",
+                details={"source_tag": "VERTICAL_DESK", "tranche": tr_ok},
             )
-            assert disp._should_send_gmail(ev_me) is False
+            assert disp._is_three_k_challenge_event(ev_v_ok) is True
+            assert disp._is_five_k_challenge_event(ev_v_ok) is True
+            assert disp._should_send_gmail(ev_v_ok) is True
 
         # All other non-3K desks MUST BE BLOCKED in THREE_K_CHALLENGE mode
         for other_tag in [

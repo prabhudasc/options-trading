@@ -188,6 +188,35 @@ def _save_disk_bt_cache(path: Path, resp: ConsolidatedBacktestResponse) -> None:
         pass
 
 
+def _find_prev_full_disk_bt_cache(
+    cache_dir: Path,
+    *,
+    ticker: str,
+    avail_start: str,
+    avail_end: str,
+    strategies: tuple[str, ...],
+) -> Optional[ConsolidatedBacktestResponse]:
+    """Find the most recent cached full-history response for (ticker, strategies) that ends before avail_end."""
+    bt_dir = cache_dir.parent / f"consolidated_bt_cache_{_CONSOLIDATED_BT_DISK_CACHE_VERSION}"
+    if not bt_dir.exists():
+        return None
+    target_strats = list(strategies)
+    best: Optional[ConsolidatedBacktestResponse] = None
+    for p in bt_dir.glob(f"{ticker}_*.json"):
+        resp = _load_disk_bt_cache(p)
+        if resp is None:
+            continue
+        if (
+            resp.ticker == ticker
+            and resp.start_date == avail_start
+            and resp.end_date < avail_end
+            and list(resp.active_strategies) == target_strats
+        ):
+            if best is None or resp.end_date > best.end_date:
+                best = resp
+    return best
+
+
 def _crowded_flow_cache_signature(
     ticker: str,
     cache_dir: Path,
@@ -1329,6 +1358,28 @@ async def run_consolidated_alerts_backtest(
             ]
 
     if merged is None:
+        # Incremental delta update: if a previous full-history disk cache exists for these exact
+        # strategies (e.g. up to yesterday) and <= 20 new trading days were added, only simulate
+        # the new delta days instead of rescanning 1,200+ historical Parquet days!
+        base_trades: list[ConsolidatedHistoricalTrade] = []
+        run_start_d = start_d
+        run_target_dates = target_dates
+        if not is_sub_range and "CROWDED_FLOW" not in selected:
+            prev_full = await asyncio.to_thread(
+                _find_prev_full_disk_bt_cache,
+                cache_dir,
+                ticker=t_upper,
+                avail_start=avail_start,
+                avail_end=avail_end,
+                strategies=tuple(selected),
+            )
+            if prev_full is not None:
+                delta_dates = [d for d in all_dates if d > prev_full.end_date and d <= avail_end]
+                if 1 <= len(delta_dates) <= 20:
+                    base_trades = list(prev_full.trades)
+                    run_start_d = delta_dates[0]
+                    run_target_dates = delta_dates
+
         # Run sync Parquet desk engines (sequentially in low-RAM/Docker mode to avoid 5x peak RAM spike)
         sync_desks = [s for s in selected if s != "LIVE_ALERTS"]
         sequential_mode = os.environ.get("SEQUENTIAL_BT_DESKS", "").strip().lower() in {"1", "true", "yes"}
@@ -1340,7 +1391,7 @@ async def run_consolidated_alerts_backtest(
                         _run_sync_desk_backtest,
                         sid,
                         ticker=t_upper,
-                        start_date=start_d,
+                        start_date=run_start_d,
                         end_date=end_d,
                         cache_dir=cache_dir,
                         live_ticks_dir=live_ticks_dir,
@@ -1354,7 +1405,7 @@ async def run_consolidated_alerts_backtest(
                     desk_results.append(
                         await _load_or_build_long_otm_trades(
                             ticker=t_upper,
-                            target_dates=target_dates,
+                            target_dates=run_target_dates,
                             cache_dir=cache_dir,
                             sim_manager=sim_manager,
                         )
@@ -1367,7 +1418,7 @@ async def run_consolidated_alerts_backtest(
                     _run_sync_desk_backtest,
                     sid,
                     ticker=t_upper,
-                    start_date=start_d,
+                    start_date=run_start_d,
                     end_date=end_d,
                     cache_dir=cache_dir,
                     live_ticks_dir=live_ticks_dir,
@@ -1378,13 +1429,13 @@ async def run_consolidated_alerts_backtest(
                 tasks.append(
                     _load_or_build_long_otm_trades(
                         ticker=t_upper,
-                        target_dates=target_dates,
+                        target_dates=run_target_dates,
                         cache_dir=cache_dir,
                         sim_manager=sim_manager,
                     )
                 )
             desk_results = list(await asyncio.gather(*tasks, return_exceptions=True))
-        merged = []
+        merged = list(base_trades)
         for res in desk_results:
             if isinstance(res, list):
                 merged.extend(tr for tr in res if is_us_trading_day(tr.date))

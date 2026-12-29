@@ -208,6 +208,7 @@ export const THREE_K_STRATEGY_IDS = new Set([
   "WALL_BREAK",
   "LAST_30_MINS",
   "GAMMA_FLIP",
+  "LONG_STRANGLE_ME",
 ]);
 
 export const FIVE_K_STRATEGY_IDS = new Set([
@@ -216,4 +217,35 @@ export const FIVE_K_STRATEGY_IDS = new Set([
   "VERTICAL_DESK",
   "WALL_BREAK",
   "LAST_30_MINS",
+  "MID_MORNING_GEX",
 ]);
+
+export function isVerticalV1Alert(item: ConsolidatedAlertItem): boolean {
+  if (item.strategy_id !== "VERTICAL_DESK") return false;
+  const uid = (item.uid || "").toUpperCase();
+  const headline = (item.headline || "").toUpperCase();
+  const structure = (item.structure_label || "").toUpperCase();
+  return (
+    uid.includes("V1_") ||
+    headline.startsWith("V1 ") ||
+    headline.includes("V1 ·") ||
+    headline.includes("09:30 BULL CALL DEBIT") ||
+    structure.includes("V1")
+  );
+}
+
+export function isLongStranglePrimary1030Alert(item: ConsolidatedAlertItem): boolean {
+  if (item.strategy_id !== "LONG_STRANGLE_ME") return false;
+  const uid = (item.uid || "").toUpperCase();
+  const headline = (item.headline || "").toUpperCase();
+  const structure = (item.structure_label || "").toUpperCase();
+  const timeCst = (item.triggered_time_cst || "").trim();
+  if (uid.includes("BONUS") || uid.includes("1445") || structure.includes("14:45")) return false;
+  return (
+    uid.includes("PRIMARY") ||
+    uid.includes("1030") ||
+    headline.includes("10:30") ||
+    structure.includes("10:30") ||
+    timeCst.startsWith("10:")
+  );
+}

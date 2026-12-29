@@ -4359,6 +4359,7 @@ def create_app(
                     "/long-strangles",
                     bool(getattr(ls, "any_tripped", False)),
                     "Tranche tripped" if getattr(ls, "any_tripped", False) else "All tranches OK",
+                    rank_3k=6,
                     rank_5k=2,
                 )
             except Exception:
@@ -4397,10 +4398,11 @@ def create_app(
                 )
                 _add(
                     "MID_MORNING_GEX",
-                    "Mid-Morning GEX (Incubation)",
+                    "Mid-Morning GEX",
                     "/mid-morning-gex",
                     bool(mm.any_tripped),
                     mm_detail,
+                    rank_5k=6,
                 )
             except Exception:
                 pass

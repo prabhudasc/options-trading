@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FastForward,
+  FileSpreadsheet,
   Loader2,
   Lock,
   Play,
@@ -12,6 +13,7 @@ import {
   Trophy,
 } from "lucide-react";
 import { Last30mEquityChart } from "@/components/Last30mEquityChart";
+import { exportTradesToExcel } from "@/lib/exportExcel";
 import {
   CHALLENGE_PROFILES,
   isProfileHistoricalTrade,
@@ -1022,6 +1024,25 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
                     Oldest ↑
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  disabled={filteredTrades.length === 0}
+                  onClick={() =>
+                    exportTradesToExcel({
+                      filenamePrefix: profile.csvPrefix,
+                      startDate: btData?.start_date || startDate,
+                      endDate: btData?.end_date || endDate,
+                      trades: filteredTrades,
+                      includeBalanceColumns: true,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                  title="Export all filtered trades + Strategy Summary + Monthly tabs to Excel (.xlsx)"
+                >
+                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                  Export to Excel
+                </button>
 
                 <div className="flex items-center gap-1">
                   {(["ALL", "WINS", "LOSSES"] as TradeFilter[]).map((f) => (

@@ -8,7 +8,7 @@ export type ChallengeProfileId = "3K" | "5K";
 
 export interface ChallengeDeskMeta {
   id: ConsolidatedStrategyId;
-  rank: 1 | 2 | 3 | 4 | 5;
+  rank: 1 | 2 | 3 | 4 | 5 | 6;
   chronoOrder: number;
   shortLabel: string;
   fullLabel: string;
@@ -71,8 +71,8 @@ const THREE_K_META: Record<string, ChallengeDeskMeta> = {
     rank: 1,
     chronoOrder: 2,
     shortLabel: "Vertical Desk",
-    fullLabel: "Vertical Spread Desk (V3+V4 + Bull V1)",
-    windowCst: "09:30 / 13:30 CST",
+    fullLabel: "Vertical Spread Desk (V3+V4 · 13:30 CST)",
+    windowCst: "13:30 CST",
     regimeRole: "All-Weather Core Engine",
     skewLabel: "Balanced",
     lockout1Y: "< 1%",
@@ -146,6 +146,22 @@ const THREE_K_META: Record<string, ChallengeDeskMeta> = {
     rankBadgeCls: "border-violet-400/50 bg-violet-500/20 text-violet-200",
     dotColor: "#a78bfa",
   },
+  LONG_STRANGLE_ME: {
+    id: "LONG_STRANGLE_ME",
+    rank: 6,
+    chronoOrder: 6,
+    shortLabel: "Strangles ME (14:45)",
+    fullLabel: "Month-End Strangle (14:45 CST Bonus Tranche Only)",
+    windowCst: "14:45 CST (ME)",
+    regimeRole: "Month-End Convexity Bonus",
+    skewLabel: "Positive",
+    lockout1Y: "0.00%",
+    statsSummary: "+$16,670 Nat · 83.3% WR · PF 26.87 · DD -$285",
+    href: "/long-strangles",
+    badgeCls: "border-fuchsia-500/45 bg-fuchsia-500/15 text-fuchsia-300",
+    rankBadgeCls: "border-fuchsia-400/50 bg-fuchsia-500/20 text-fuchsia-200",
+    dotColor: "#e879f9",
+  },
 };
 
 const FIVE_K_META: Record<string, ChallengeDeskMeta> = {
@@ -186,8 +202,8 @@ const FIVE_K_META: Record<string, ChallengeDeskMeta> = {
     rank: 3,
     chronoOrder: 1,
     shortLabel: "Vertical Desk",
-    fullLabel: "Vertical Spread Desk (V3+V4 + Bull V1)",
-    windowCst: "09:30 / 13:30 CST",
+    fullLabel: "Vertical Spread Desk (V3+V4 · 13:30 CST)",
+    windowCst: "13:30 CST",
     regimeRole: "All-Weather Core Compounder",
     skewLabel: "Balanced",
     lockout1Y: "0.00%",
@@ -229,6 +245,22 @@ const FIVE_K_META: Record<string, ChallengeDeskMeta> = {
     rankBadgeCls: "border-purple-400/50 bg-purple-500/20 text-purple-200",
     dotColor: "#c084fc",
   },
+  MID_MORNING_GEX: {
+    id: "MID_MORNING_GEX",
+    rank: 6,
+    chronoOrder: 1,
+    shortLabel: "Mid-Morning GEX",
+    fullLabel: "Mid-Morning GEX (10:00 BCS + 10:30 Euro-Close BPS)",
+    windowCst: "10:00 & 10:30 CST",
+    regimeRole: "Morning Pos-GEX & VIX-Crush Credit",
+    skewLabel: "High-WR Credit",
+    lockout1Y: "0.00%",
+    statsSummary: "+$17,043 Nat · 89.6% WR · 5/5 Green Yrs",
+    href: "/mid-morning-gex",
+    badgeCls: "border-sky-500/45 bg-sky-500/15 text-sky-300",
+    rankBadgeCls: "border-sky-400/50 bg-sky-500/20 text-sky-200",
+    dotColor: "#38bdf8",
+  },
 };
 
 const THREE_K_RANKED: ConsolidatedStrategyId[] = [
@@ -237,6 +269,7 @@ const THREE_K_RANKED: ConsolidatedStrategyId[] = [
   "WALL_BREAK",
   "LAST_30_MINS",
   "GAMMA_FLIP",
+  "LONG_STRANGLE_ME",
 ];
 
 const FIVE_K_RANKED: ConsolidatedStrategyId[] = [
@@ -245,6 +278,7 @@ const FIVE_K_RANKED: ConsolidatedStrategyId[] = [
   "VERTICAL_DESK",
   "WALL_BREAK",
   "LAST_30_MINS",
+  "MID_MORNING_GEX",
 ];
 
 export const CHALLENGE_PROFILES: Record<ChallengeProfileId, ChallengeProfile> = {
@@ -284,12 +318,12 @@ export const CHALLENGE_PROFILES: Record<ChallengeProfileId, ChallengeProfile> = 
     mailScopeValue: "THREE_K_CHALLENGE",
     mailLabel: "3K Challenge Only",
     subtitleLive:
-      "Live command cockpit strictly scoped to your 5 audited $3,000 desks (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).",
+      "Live command cockpit strictly scoped to your 6 audited $3,000 desks (Vertical V3/V4, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip, ME Strangle 14:45 Bonus).",
     subtitleSimulated:
-      "Minute-by-minute chronological replay of your 5 audited $3,000 desks (Vertical Desk, Midday Butterfly, Wall-Break Debit, Last 30 Mins, Gamma-Flip Cross · 1:1 Live rules).",
+      "Minute-by-minute chronological replay of your 6 audited $3,000 desks (Vertical V3/V4, Midday Butterfly, Wall-Break Debit, Last 30 Mins, Gamma-Flip Cross, ME Strangle 14:45 Bonus).",
     subtitleHistorical:
-      "Strictly aggregates your 5 audited $3,000 desks (Vertical Desk, Midday Butterfly, Wall-Break Debit, Last 30 Mins Pack H-Clean A, Gamma-Flip Cross). All headline KPIs emphasize Natural/Worst-Case fills.",
-    lockedBadgeLabel: "Top 5 Locked (1:1 Live · Last 30m #4)",
+      "Strictly aggregates your 6 audited $3,000 desks (Vertical V3/V4, Midday Butterfly, Wall-Break Debit, Last 30 Mins Pack H-Clean A, Gamma-Flip Cross, ME Strangle 14:45 Bonus). All headline KPIs emphasize Natural/Worst-Case fills.",
+    lockedBadgeLabel: "Top 6 Locked (1:1 Live · V1 OFF + ME 14:45)",
     csvPrefix: "3k_challenge_historical",
     accentTone: "amber",
   },
@@ -330,12 +364,12 @@ export const CHALLENGE_PROFILES: Record<ChallengeProfileId, ChallengeProfile> = 
     mailScopeValue: "FIVE_K_CHALLENGE",
     mailLabel: "5K Challenge Only",
     subtitleLive:
-      "Live command cockpit strictly scoped to your P1 5-Year SPX Compounder ($5,000 base · Midday Butterfly, Long Strangles ME Full, Vertical Desk, Wall-Break, Last 30 Mins).",
+      "Live command cockpit strictly scoped to your P1 Top-6 SPX Compounder ($5,000 base · Midday Butterfly, Long Strangles ME Full, Vertical V3/V4, Wall-Break, Last 30 Mins, Mid-Morning GEX).",
     subtitleSimulated:
-      "Minute-by-minute chronological replay of your 5 audited $5,000 P1 desks (Midday Butterfly, Long Strangles ME Full 10:30+14:45, Vertical Desk, Wall-Break Debit, Last 30 Mins · 1:1 Live rules).",
+      "Minute-by-minute chronological replay of your 6 audited $5,000 P1 desks (Midday Butterfly, Long Strangles ME Full, Vertical V3/V4, Wall-Break Debit, Last 30 Mins, Mid-Morning GEX).",
     subtitleHistorical:
-      "Strictly aggregates your 5 audited $5,000 P1 desks (Midday Butterfly, Long Strangles ME Full, Vertical Desk, Wall-Break Debit, Last 30 Mins · Calmar 16.5 · -$2,378 Max DD · 56/60 green months).",
-    lockedBadgeLabel: "5K P1 Locked (1:1 Live · Calmar 16.5)",
+      "Strictly aggregates your 6 audited $5,000 P1 desks (Midday Butterfly, Long Strangles ME Full, Vertical V3/V4, Wall-Break Debit, Last 30 Mins, Mid-Morning GEX · 82.9% WR).",
+    lockedBadgeLabel: "5K P1 Top 6 Locked (V1 OFF + Mid-AM GEX)",
     csvPrefix: "5k_challenge_historical",
     accentTone: "emerald",
   },
@@ -348,18 +382,69 @@ export function isProfileStrategy(
   return Boolean(profile.deskMeta[id]);
 }
 
+export function isVerticalV1Alert(item: ConsolidatedAlertItem): boolean {
+  if (item.strategy_id !== "VERTICAL_DESK") return false;
+  const uid = (item.uid || "").toUpperCase();
+  const headline = (item.headline || "").toUpperCase();
+  const structure = (item.structure_label || "").toUpperCase();
+  return (
+    uid.includes("V1_") ||
+    headline.startsWith("V1 ") ||
+    headline.includes("V1 ·") ||
+    headline.includes("09:30 BULL CALL DEBIT") ||
+    structure.includes("V1")
+  );
+}
+
+export function isVerticalV1Trade(tr: ConsolidatedHistoricalTrade): boolean {
+  if (tr.strategy_id !== "VERTICAL_DESK") return false;
+  const id = (tr.id || "").toUpperCase();
+  const note = (tr.detail_note || "").toUpperCase();
+  return id.includes("V1_") || note.startsWith("V1 ") || note.includes("V1 ·");
+}
+
+export function isLongStranglePrimary1030Alert(item: ConsolidatedAlertItem): boolean {
+  if (item.strategy_id !== "LONG_STRANGLE_ME") return false;
+  const uid = (item.uid || "").toUpperCase();
+  const headline = (item.headline || "").toUpperCase();
+  const structure = (item.structure_label || "").toUpperCase();
+  const timeCst = (item.triggered_time_cst || "").trim();
+  if (uid.includes("BONUS") || uid.includes("1445") || structure.includes("14:45")) return false;
+  return (
+    uid.includes("PRIMARY") ||
+    uid.includes("1030") ||
+    headline.includes("10:30") ||
+    structure.includes("10:30") ||
+    timeCst.startsWith("10:")
+  );
+}
+
+export function isLongStranglePrimary1030Trade(tr: ConsolidatedHistoricalTrade): boolean {
+  if (tr.strategy_id !== "LONG_STRANGLE_ME") return false;
+  const id = (tr.id || "").toUpperCase();
+  const note = (tr.detail_note || "").toUpperCase();
+  if (id.includes("BONUS") || id.includes("1445") || note.includes("14:45")) return false;
+  return id.includes("PRIMARY") || id.includes("1030") || tr.entry_mins_cst < 13 * 60;
+}
+
 export function isProfileLiveAlert(
   profile: ChallengeProfile,
   item: ConsolidatedAlertItem
 ): boolean {
-  return isProfileStrategy(profile, item.strategy_id);
+  if (!isProfileStrategy(profile, item.strategy_id)) return false;
+  if (isVerticalV1Alert(item)) return false;
+  if (profile.id === "3K" && isLongStranglePrimary1030Alert(item)) return false;
+  return true;
 }
 
 export function isProfileHistoricalTrade(
   profile: ChallengeProfile,
   tr: ConsolidatedHistoricalTrade
 ): boolean {
-  return isProfileStrategy(profile, tr.strategy_id);
+  if (!isProfileStrategy(profile, tr.strategy_id)) return false;
+  if (isVerticalV1Trade(tr)) return false;
+  if (profile.id === "3K" && isLongStranglePrimary1030Trade(tr)) return false;
+  return true;
 }
 
 /** Parse dollar risk per contract from a consolidated alert's max_risk_label (e.g. "$520 / ct" -> 520). */
