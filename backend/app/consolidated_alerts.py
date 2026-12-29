@@ -28,6 +28,10 @@ from app.models import (
     CrowdedFlowTriggeredAlert,
     GammaFlipLiveResponse,
     GammaFlipTriggeredAlert,
+    GapUpTrapLiveResponse,
+    GapUpTrapTriggeredAlert,
+    OvernightFearDipLiveResponse,
+    OvernightFearDipTriggeredAlert,
     IronCondorKillSwitchState,
     Last10mKillSwitchState,
     Last5mLiveResponse,
@@ -498,6 +502,120 @@ def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> Consol
             f"VIX {tr.vix:.1f}",
         ],
         webhook_dispatched=True,
+    )
+
+
+def normalize_gap_up_trap_alert(tr: GapUpTrapTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type="CALL",
+            strike=float(c.short_strike),
+            role=f"Short ~{int(round(abs(c.short_delta) * 100))}Δ Call ({c.expiration})",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type="CALL",
+            strike=float(c.long_strike),
+            role=f"Long Protective Wing ({c.expiration})",
+        ),
+    ]
+    leg_str = f"Sell {_fk(c.short_strike)}C / Buy {_fk(c.long_strike)}C ({int(c.width_pts)}w)"
+    return ConsolidatedAlertItem(
+        uid=f"gap_up_trap:{tr.session_date}",
+        strategy_id="GAP_UP_TRAP",
+        strategy_label="Gap-Up Trap",
+        strategy_href="/gap-up-trap",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="BEARISH",
+        structure_label=f"0DTE Bear Call ({int(c.width_pts)}w)",
+        status=status,
+        status_detail="CASH_SETTLE @ 15:00 CST" if settled else "Hold to 15:00 CST Cash Settle ($0 exit fee)",
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"Gap-Up Trap (09:30) · {leg_str}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name="0DTE Bear Call Credit Spread",
+        entry_price_label=f"${c.credit_cob:.2f} CR COB (${c.credit_nat:.2f} Nat)",
+        max_risk_label=f"${c.max_risk_nat_usd:,.0f} / ct ({int(c.width_pts)}pt Wing)",
+        exit_rule_label="Hold to 15:00 CST Cash Settlement ($0 exit spread & fee)",
+        exit_price_label="15:00 CST" if settled else None,
+        live_pnl=tr.settled_nat_pnl,
+        live_pnl_pct=(
+            round((tr.settled_nat_pnl / c.max_risk_nat_usd) * 100.0, 1)
+            if (tr.settled_nat_pnl is not None and c.max_risk_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"Gap {tr.gap_pct:+.2f}%",
+            f"IB VWAP {tr.ib_vwap:,.1f}",
+            f"CW {tr.call_wall:,.0f}",
+        ],
+    )
+
+
+def normalize_overnight_fear_dip_alert(tr: OvernightFearDipTriggeredAlert) -> ConsolidatedAlertItem:
+    c = tr.candidate
+    settled = tr.settled
+    status: ConsolidatedAlertStatus = "SETTLED" if settled else "ACTIVE"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type="PUT",
+            strike=float(c.short_strike),
+            role=f"Short ~{int(round(abs(c.short_delta) * 100))}Δ Put ({c.expiration})",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type="PUT",
+            strike=float(c.long_strike),
+            role=f"Long Protective Wing ({c.expiration})",
+        ),
+    ]
+    leg_str = f"Sell {tr.expiration} {_fk(c.short_strike)}P / Buy {_fk(c.long_strike)}P ({int(c.width_pts)}w · 1DTE)"
+    return ConsolidatedAlertItem(
+        uid=f"overnight_fear_dip:{tr.session_date}",
+        strategy_id="OVERNIGHT_FEAR_DIP",
+        strategy_label="Overnight Fear-Dip 1DTE",
+        strategy_href="/overnight-fear-dip",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker=tr.ticker.upper(),
+        direction="BULLISH",
+        structure_label=f"1DTE Bull Put ({int(c.width_pts)}w)",
+        status=status,
+        status_detail=f"T+1 CASH_SETTLE ({tr.expiration})" if settled else f"Hold to {tr.expiration} 15:00 CST Cash Settle",
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"Overnight Fear-Dip 1DTE (14:50) · {leg_str}",
+        order_ticket_text=c.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name="1DTE Bull Put Credit Spread",
+        entry_price_label=f"${c.credit_cob:.2f} CR COB (${c.credit_nat:.2f} Nat)",
+        max_risk_label=f"${c.max_risk_nat_usd:,.0f} / ct ({int(c.width_pts)}pt Wing)",
+        exit_rule_label=f"Hold overnight to {tr.expiration} 15:00 CST Cash Settlement ($0 exit fee)",
+        exit_price_label=f"{tr.expiration} 15:00" if settled else None,
+        live_pnl=tr.settled_nat_pnl,
+        live_pnl_pct=(
+            round((tr.settled_nat_pnl / c.max_risk_nat_usd) * 100.0, 1)
+            if (tr.settled_nat_pnl is not None and c.max_risk_nat_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"{tr.ticker.upper()} {tr.spot_at_trigger:.2f}",
+            f"Ret {tr.day_ret_pct:+.2f}%",
+            f"SMA200 {tr.sma200:,.1f}",
+            f"VIX {tr.vix:.1f}",
+        ],
     )
 
 
@@ -1761,6 +1879,10 @@ def build_consolidated_live_alerts(
     mid_morning_gex_fired: list[MidMorningTriggeredAlert] = (),  # type: ignore[assignment]
     convex_call_1dte_live: Optional[ConvexCallLiveResponse] = None,
     convex_call_1dte_fired: list[ConvexCallTriggeredAlert] = (),  # type: ignore[assignment]
+    gap_up_trap_live: Optional[GapUpTrapLiveResponse] = None,
+    gap_up_trap_fired: Optional[GapUpTrapTriggeredAlert] = None,
+    overnight_fear_dip_live: Optional[OvernightFearDipLiveResponse] = None,
+    overnight_fear_dip_fired: Optional[OvernightFearDipTriggeredAlert] = None,
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -1814,6 +1936,12 @@ def build_consolidated_live_alerts(
         if cc1_tr.session_date == session_date:
             item = normalize_convex_call_1dte_alert(cc1_tr)
             items_by_uid[item.uid] = item
+    if gap_up_trap_fired is not None and gap_up_trap_fired.session_date == session_date:
+        item = normalize_gap_up_trap_alert(gap_up_trap_fired)
+        items_by_uid[item.uid] = item
+    if overnight_fear_dip_fired is not None and overnight_fear_dip_fired.session_date == session_date:
+        item = normalize_overnight_fear_dip_alert(overnight_fear_dip_fired)
+        items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
             item = normalize_bwb_alert(bwb_tr)
@@ -1887,6 +2015,8 @@ def build_consolidated_live_alerts(
         "OPENING_DIP_FADE": 0,
         "MID_MORNING_GEX": 0,
         "CONVEX_CALL_1DTE": 0,
+        "GAP_UP_TRAP": 0,
+        "OVERNIGHT_FEAR_DIP": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -2682,7 +2812,67 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 19 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 20: Gap-Up Trap (09:30 CST Overnight Gap-Up Bull-Trap Bear Call)
+    gut_fired_cnt = counts_by_strat["GAP_UP_TRAP"]
+    gut_active_cnt = active_by_strat["GAP_UP_TRAP"]
+    if gut_fired_cnt > 0:
+        gut_state: ConsolidatedDeskState = "FIRED"
+        gut_text = f"FIRED ({gut_fired_cnt})" if gut_active_cnt > 0 else f"SETTLED ({gut_fired_cnt})"
+        gut_detail = "09:30 Bear Call active · Cash settle 15:00 CST"
+    elif gap_up_trap_live is not None:
+        gut_state = _map_readiness(gap_up_trap_live.state)
+        gut_text = gap_up_trap_live.state.replace("_", " ")
+        gap_s = f"{gap_up_trap_live.gap_pct:+.2f}%" if gap_up_trap_live.gap_pct is not None else "n/a"
+        gut_detail = f"Gap {gap_s} · CW {gap_up_trap_live.call_wall or 0:,.0f} · 10w Bear Call"
+    else:
+        gut_state = "OFFLINE"
+        gut_text = "OFFLINE"
+        gut_detail = "Awaiting SPX 0DTE morning chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="GAP_UP_TRAP",
+            label="Gap-Up Trap",
+            window_label="09:30 CST",
+            href="/gap-up-trap",
+            status=gut_state,
+            status_text=gut_text,
+            detail=gut_detail,
+            fired_count=gut_fired_cnt,
+            active_count=gut_active_cnt,
+        )
+    )
+
+    # Desk 21: Overnight Fear-Dip 1DTE (14:50 CST >200-DMA Fear-Dip 1DTE Bull Put)
+    ofd_fired_cnt = counts_by_strat["OVERNIGHT_FEAR_DIP"]
+    ofd_active_cnt = active_by_strat["OVERNIGHT_FEAR_DIP"]
+    if ofd_fired_cnt > 0:
+        ofd_state: ConsolidatedDeskState = "FIRED"
+        ofd_text = f"FIRED ({ofd_fired_cnt})" if ofd_active_cnt > 0 else f"SETTLED ({ofd_fired_cnt})"
+        ofd_detail = "14:50 1DTE Bull Put active · Cash settle T+1 15:00 CST"
+    elif overnight_fear_dip_live is not None:
+        ofd_state = _map_readiness(overnight_fear_dip_live.state)
+        ofd_text = overnight_fear_dip_live.state.replace("_", " ")
+        ret_s = f"{overnight_fear_dip_live.day_ret_pct:+.2f}%" if overnight_fear_dip_live.day_ret_pct is not None else "n/a"
+        ofd_detail = f"Ret {ret_s} · VIX {overnight_fear_dip_live.vix:.1f} · 1DTE 10w Bull Put"
+    else:
+        ofd_state = "OFFLINE"
+        ofd_text = "OFFLINE"
+        ofd_detail = "Awaiting SPX 1DTE closing chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="OVERNIGHT_FEAR_DIP",
+            label="Overnight Fear-Dip 1DTE",
+            window_label="14:50 CST",
+            href="/overnight-fear-dip",
+            status=ofd_state,
+            status_text=ofd_text,
+            detail=ofd_detail,
+            fired_count=ofd_fired_cnt,
+            active_count=ofd_active_cnt,
+        )
+    )
+
+    # Order all 21 desks chronologically from 08:30 AM CST to 03:00 PM CST
     _desk_chrono_order = {
         "OPENING_DIP_FADE": -1, # 08:34–08:45 CST
         "GAMMA_FLIP": 0,        # 08:55–11:00 CST
@@ -2691,6 +2881,7 @@ def build_consolidated_live_alerts(
         "BWB_DESK": 3,          # 09:00 / 12:00 / 13:00 CST
         "CALENDAR_DESK": 4,     # 09:00 / 11:00 / 13:00 CST
         "VERTICAL_DESK": 5,     # 09:30 / 12:00 / 13:30 CST
+        "GAP_UP_TRAP": 5.5,     # 09:30 CST (Gap-Up Bull-Trap Bear Call)
         "IRON_CONDOR": 6,       # 09:45 & 12:45 CST
         "MID_MORNING_GEX": 6.5, # 10:00 & 10:30 CST (Incubation)
         "CONVEX_CALL_1DTE": 6.8,# 10:30 & 14:45 CST ($25K+ SPX / XSP)
@@ -2701,6 +2892,7 @@ def build_consolidated_live_alerts(
         "MIDDAY_DIAGONAL": 11,  # 12:00–12:15 CST
         "WALL_BREAK": 12,       # 12:30–14:30 CST
         "LAST_30_MINS": 13,     # 14:30–14:32 CST
+        "OVERNIGHT_FEAR_DIP": 13.8, # 14:50 CST (Overnight 1DTE Bull Put)
         "POST_MOC": 14,         # 14:51–14:53 CST
         "LAST_5_MINS": 15,      # 14:56–14:58 CST
     }

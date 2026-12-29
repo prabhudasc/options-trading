@@ -2033,6 +2033,8 @@ ConsolidatedStrategyId = Literal[
     "OPENING_DIP_FADE",
     "MID_MORNING_GEX",
     "CONVEX_CALL_1DTE",
+    "GAP_UP_TRAP",
+    "OVERNIGHT_FEAR_DIP",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -6153,6 +6155,357 @@ class ConvexCallSimResponse(BaseModel):
     total_settled_mid_pnl: float = 0.0
     trades: list[ConvexCallTradeRecord] = Field(default_factory=list)
     frames: list[ConvexCallSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Gap-Up Trap Desk (09:30 CST Overnight Gap-Up Bull-Trap Bear Call Ceiling)
+# ---------------------------------------------------------------------------
+
+DeskSimpleState = Literal[
+    "WAITING_WINDOW",
+    "SCANNING",
+    "ARMED",
+    "TRIGGERED",
+    "SKIPPED",
+    "CLOSED",
+    "LOCKED_KILL_SWITCH",
+]
+
+
+class SimpleGateItem(BaseModel):
+    key: str
+    label: str
+    passed: bool
+    value: str
+    requirement: str
+
+
+class SimpleKillSwitchStatus(BaseModel):
+    active: bool = False
+    reason: Optional[str] = None
+    window_size: int = 8
+    min_trades: int = 4
+    rolling_trades: int = 0
+    rolling_wins: int = 0
+    rolling_wr_pct: float = 0.0
+    rolling_natural_pnl: float = 0.0
+    recent_pnls: list[float] = Field(default_factory=list)
+    updated_at: Optional[str] = None
+
+
+class GapUpTrapCandidate(BaseModel):
+    expiration: str
+    short_strike: float
+    long_strike: float
+    width_pts: float = 10.0
+    short_delta: float = 0.0
+    short_bid: float = 0.0
+    short_ask: float = 0.0
+    long_bid: float = 0.0
+    long_ask: float = 0.0
+    credit_mid: float = 0.0
+    credit_cob: float = 0.0
+    credit_nat: float = 0.0
+    credit_cob_usd: float = 0.0
+    credit_nat_usd: float = 0.0
+    max_risk_cob_usd: float = 0.0
+    max_risk_nat_usd: float = 0.0
+    order_ticket_text: str
+
+
+class GapUpTrapTriggeredAlert(BaseModel):
+    session_date: str
+    ticker: str = "SPX"
+    triggered_at: str
+    triggered_time_cst: str
+    spot_at_trigger: float
+    gap_pct: float
+    ib_vwap: float
+    call_wall: float
+    candidate: GapUpTrapCandidate
+    settled: bool = False
+    settled_spot: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+
+
+class GapUpTrapLiveResponse(BaseModel):
+    ticker: str = "SPX"
+    session_date: str
+    timestamp: str
+    time_cst: str
+    state: DeskSimpleState
+    state_label: str
+    in_window: bool
+    spot: float
+    prior_close: Optional[float] = None
+    open_0830: Optional[float] = None
+    gap_pct: Optional[float] = None
+    ib_vwap: Optional[float] = None
+    call_wall: Optional[float] = None
+    net_gex: float = 0.0
+    vix: float = 0.0
+    width_pts: float = 10.0
+    gates: list[SimpleGateItem] = Field(default_factory=list)
+    candidate: Optional[GapUpTrapCandidate] = None
+    triggered_today: Optional[GapUpTrapTriggeredAlert] = None
+    kill_switch: SimpleKillSwitchStatus
+    rationale: str = ""
+
+
+class GapUpTrapTradeRecord(BaseModel):
+    date: str
+    entry_time_cst: str = "09:30 CST"
+    exit_time_cst: str = "15:00 CST"
+    spot_entry: float
+    spot_settle: float
+    gap_pct: float
+    ib_vwap: float
+    call_wall: float
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    credit_nat: float
+    credit_cob: float
+    credit_delay1m: float
+    max_risk_nat_usd: float
+    natural_pnl: float
+    limit_pnl: float
+    delay1m_pnl: float
+    won: bool
+    contract: str
+
+
+class GapUpTrapBacktestSummary(BaseModel):
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    net_delay1m_pnl: float = 0.0
+    profit_factor_nat: float = 0.0
+    profit_factor_cob: float = 0.0
+    max_dd_nat: float = 0.0
+    avg_risk_nat: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    t_stat: float = 0.0
+
+
+class GapUpTrapBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    min_gap_pct: float = Field(default=0.20, ge=0.0, le=2.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class GapUpTrapBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    width_pts: float
+    summary: GapUpTrapBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[GapUpTrapTradeRecord] = Field(default_factory=list)
+
+
+class GapUpTrapSimFrame(BaseModel):
+    bar_index: int
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    unrealized_nat_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class GapUpTrapSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    min_gap_pct: float = Field(default=0.20, ge=0.0, le=2.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class GapUpTrapSimResponse(BaseModel):
+    ticker: str
+    date: str
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    width_pts: float = 10.0
+    gap_pct: Optional[float] = None
+    open_0830: float = 0.0
+    ib_vwap: float = 0.0
+    call_wall: float = 0.0
+    trade: Optional[GapUpTrapTradeRecord] = None
+    frames: list[GapUpTrapSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Overnight Fear-Dip 1DTE Desk (14:50 CST Bull-Regime Fear-Dip 1DTE Bull Put)
+# ---------------------------------------------------------------------------
+
+
+class OvernightFearDipCandidate(BaseModel):
+    expiration: str
+    short_strike: float
+    long_strike: float
+    width_pts: float = 10.0
+    short_delta: float = 0.0
+    short_bid: float = 0.0
+    short_ask: float = 0.0
+    long_bid: float = 0.0
+    long_ask: float = 0.0
+    credit_mid: float = 0.0
+    credit_cob: float = 0.0
+    credit_nat: float = 0.0
+    credit_cob_usd: float = 0.0
+    credit_nat_usd: float = 0.0
+    max_risk_cob_usd: float = 0.0
+    max_risk_nat_usd: float = 0.0
+    order_ticket_text: str
+
+
+class OvernightFearDipTriggeredAlert(BaseModel):
+    session_date: str
+    expiration: str
+    ticker: str = "SPX"
+    triggered_at: str
+    triggered_time_cst: str
+    spot_at_trigger: float
+    day_ret_pct: float
+    sma200: float
+    vix: float
+    candidate: OvernightFearDipCandidate
+    settled: bool = False
+    settled_spot: Optional[float] = None
+    settled_nat_pnl: Optional[float] = None
+    settled_cob_pnl: Optional[float] = None
+
+
+class OvernightFearDipLiveResponse(BaseModel):
+    ticker: str = "SPX"
+    session_date: str
+    next_expiration: Optional[str] = None
+    timestamp: str
+    time_cst: str
+    state: DeskSimpleState
+    state_label: str
+    in_window: bool
+    spot: float
+    prior_close: Optional[float] = None
+    day_ret_pct: Optional[float] = None
+    sma200: Optional[float] = None
+    vix: float = 0.0
+    vix1d: float = 0.0
+    gates: list[SimpleGateItem] = Field(default_factory=list)
+    candidate: Optional[OvernightFearDipCandidate] = None
+    triggered_today: Optional[OvernightFearDipTriggeredAlert] = None
+    kill_switch: SimpleKillSwitchStatus
+    rationale: str = ""
+
+
+class OvernightFearDipTradeRecord(BaseModel):
+    date: str
+    expiration: str
+    entry_time_cst: str = "14:50 CST"
+    exit_time_cst: str = "15:00 CST (T+1)"
+    spot_entry: float
+    spot_settle: float
+    day_ret_pct: float
+    sma200: float
+    vix: float
+    short_strike: float
+    long_strike: float
+    width_pts: float = 10.0
+    short_delta: float
+    credit_nat: float
+    credit_cob: float
+    credit_delay1m: float
+    max_risk_nat_usd: float
+    natural_pnl: float
+    limit_pnl: float
+    delay1m_pnl: float
+    won: bool
+    contract: str
+
+
+class OvernightFearDipBacktestSummary(BaseModel):
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    net_delay1m_pnl: float = 0.0
+    profit_factor_nat: float = 0.0
+    profit_factor_cob: float = 0.0
+    max_dd_nat: float = 0.0
+    avg_risk_nat: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    t_stat: float = 0.0
+
+
+class OvernightFearDipBacktestRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    target_delta: float = Field(default=0.18, ge=0.10, le=0.35)
+    min_vix: float = Field(default=14.0, ge=8.0, le=40.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class OvernightFearDipBacktestResponse(BaseModel):
+    ticker: str
+    start_date: str
+    end_date: str
+    summary: OvernightFearDipBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    monthly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[OvernightFearDipTradeRecord] = Field(default_factory=list)
+
+
+class OvernightFearDipSimFrame(BaseModel):
+    bar_index: int
+    day_label: str
+    timestamp: str
+    time_cst: str
+    spot: float
+    vix: float
+    unrealized_nat_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class OvernightFearDipSimRequest(BaseModel):
+    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    date: str
+    width_pts: float = Field(default=10.0, ge=5.0, le=20.0)
+    target_delta: float = Field(default=0.18, ge=0.10, le=0.35)
+    min_vix: float = Field(default=14.0, ge=8.0, le=40.0)
+    fee_per_leg: float = Field(default=1.30, ge=0.0, le=10.0)
+
+
+class OvernightFearDipSimResponse(BaseModel):
+    ticker: str
+    date: str
+    next_date: Optional[str] = None
+    source: Last30mDataSource
+    available_dates: list[str] = Field(default_factory=list)
+    day_ret_pct: Optional[float] = None
+    sma200: Optional[float] = None
+    vix_at_entry: float = 0.0
+    trade: Optional[OvernightFearDipTradeRecord] = None
+    frames: list[OvernightFearDipSimFrame] = Field(default_factory=list)
+
 
 
 

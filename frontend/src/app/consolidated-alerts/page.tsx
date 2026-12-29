@@ -19,6 +19,7 @@ import {
   ListChecks,
   Radio,
   RefreshCw,
+  ShieldAlert,
   Target,
   Timer,
   TrendingUp,
@@ -194,6 +195,18 @@ const STRATEGY_META: Record<
     shortLabel: "1DTE Convex",
     badgeCls: "border-sky-400/45 bg-sky-500/15 text-sky-200",
     accentBorder: "border-l-sky-400",
+    Icon: TrendingUp,
+  },
+  GAP_UP_TRAP: {
+    shortLabel: "Gap-Up Trap",
+    badgeCls: "border-rose-400/45 bg-rose-500/15 text-rose-200",
+    accentBorder: "border-l-rose-400",
+    Icon: ShieldAlert,
+  },
+  OVERNIGHT_FEAR_DIP: {
+    shortLabel: "Overnight 1DTE",
+    badgeCls: "border-teal-400/45 bg-teal-500/15 text-teal-200",
+    accentBorder: "border-l-teal-400",
     Icon: TrendingUp,
   },
   WALL_BREAK: {

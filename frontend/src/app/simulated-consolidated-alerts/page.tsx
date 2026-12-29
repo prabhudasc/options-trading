@@ -113,6 +113,16 @@ const STRATEGY_STYLE: Record<
     badge: "border-sky-400/45 bg-sky-500/15 text-sky-200",
     dotColor: "#38bdf8",
   },
+  GAP_UP_TRAP: {
+    short: "Gap-Up Trap",
+    badge: "border-rose-400/45 bg-rose-500/15 text-rose-200",
+    dotColor: "#fb7185",
+  },
+  OVERNIGHT_FEAR_DIP: {
+    short: "Overnight 1DTE",
+    badge: "border-teal-400/45 bg-teal-500/15 text-teal-200",
+    dotColor: "#2dd4bf",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

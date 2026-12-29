@@ -189,6 +189,24 @@ from app.convex_call_1dte import (
     run_convex_call_1dte_backtest,
     simulate_convex_call_1dte_day,
 )
+from app.gap_up_trap import (
+    GapUpTrapKillSwitchManager,
+    evaluate_gap_up_trap_live,
+    format_gap_up_trap_alert_event,
+    get_prior_session_close,
+    list_gap_up_trap_dates,
+    run_gap_up_trap_backtest,
+    simulate_gap_up_trap_day,
+)
+from app.overnight_fear_dip import (
+    OvernightFearDipKillSwitchManager,
+    evaluate_overnight_fear_dip_live,
+    format_overnight_fear_dip_alert_event,
+    get_prior_close_and_sma200,
+    list_overnight_fear_dip_dates,
+    run_overnight_fear_dip_backtest,
+    simulate_overnight_fear_dip_day,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -335,6 +353,19 @@ from app.models import (
     MidMorningBacktestRequest,
     MidMorningBacktestResponse,
     MidMorningGexLiveResponse,
+    GapUpTrapBacktestRequest,
+    GapUpTrapBacktestResponse,
+    GapUpTrapLiveResponse,
+    GapUpTrapSimRequest,
+    GapUpTrapSimResponse,
+    GapUpTrapTriggeredAlert,
+    OvernightFearDipBacktestRequest,
+    OvernightFearDipBacktestResponse,
+    OvernightFearDipLiveResponse,
+    OvernightFearDipSimRequest,
+    OvernightFearDipSimResponse,
+    OvernightFearDipTriggeredAlert,
+    SimpleKillSwitchStatus,
     MidMorningKillSwitchStatus,
     MidMorningSimRequest,
     MidMorningSimResponse,
@@ -589,6 +620,18 @@ class EngineRuntime:
         self._convex_call_1dte_open_spot_by_date: dict[str, float] = {}
         self._convex_call_1dte_fired_by_date: dict[str, dict[str, ConvexCallTriggeredAlert]] = {}
         self._convex_call_1dte_open_overnight: list[ConvexCallTriggeredAlert] = []
+        self._gap_up_trap_ks = GapUpTrapKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "gap_up_trap_kill_switch_state.json",
+        )
+        self._gap_up_trap_ib_spots_by_date: dict[str, list[float]] = {}
+        self._gap_up_trap_fired_by_date: dict[str, GapUpTrapTriggeredAlert] = {}
+        self._gap_up_trap_settled_dates: set[str] = set()
+        self._overnight_fear_dip_ks = OvernightFearDipKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "overnight_fear_dip_kill_switch_state.json",
+        )
+        self._overnight_fear_dip_fired_by_date: dict[str, OvernightFearDipTriggeredAlert] = {}
+        self._overnight_fear_dip_last_exp: Optional[str] = None
+        self._overnight_fear_dip_settled_dates: set[str] = set()
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -973,6 +1016,8 @@ class EngineRuntime:
             await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
             await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
             await self._evaluate_convex_call_1dte_auto_alert(snapshot, snap_utc)
+            await self._evaluate_gap_up_trap_auto_alert(snapshot, snap_utc)
+            await self._evaluate_overnight_fear_dip_auto_alert(snapshot, snap_utc)
             await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
             await self._evaluate_midday_diagonal_auto_alert(snapshot, snap_utc)
@@ -1131,6 +1176,123 @@ class EngineRuntime:
                 ev = format_mid_morning_alert_event(triggered)
                 persisted = await self.alerts.emit(ev)
                 triggered.alert_id = persisted.id or 0
+
+    async def _evaluate_gap_up_trap_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        spot = float(snapshot.spot or 0.0)
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (9 * 60 + 29):
+            self._gap_up_trap_ib_spots_by_date.setdefault(session_date, []).append(spot)
+
+        fired = self._gap_up_trap_fired_by_date.get(session_date)
+        if cur_mins >= 15 * 60 and spot > 0.0 and fired is not None and session_date not in self._gap_up_trap_settled_dates:
+            c = fired.candidate
+            intr = max(0.0, min(c.width_pts, spot - c.short_strike))
+            fired.settled = True
+            fired.settled_spot = round(spot, 2)
+            fired.settled_nat_pnl = round((c.credit_nat - intr) * 100.0 - 2.60, 2)
+            fired.settled_cob_pnl = round((c.credit_cob - intr) * 100.0 - 2.60, 2)
+            self._gap_up_trap_ks.record_trade(session_date, fired.settled_nat_pnl)
+            self._gap_up_trap_settled_dates.add(session_date)
+            return
+
+        if fired is not None or not (9 * 60 + 30 <= cur_mins <= 9 * 60 + 31):
+            return
+
+        prior_close = await asyncio.to_thread(get_prior_session_close, self.settings.resolved_cache_dir, session_date, "SPX")
+        open_0830 = self._mid_morning_gex_open_spot_by_date.get(session_date)
+        ib_list = self._gap_up_trap_ib_spots_by_date.get(session_date) or []
+        ib_vwap = (sum(ib_list) / len(ib_list)) if ib_list else None
+
+        resp = await asyncio.to_thread(
+            evaluate_gap_up_trap_live,
+            snapshot,
+            prior_close,
+            open_0830,
+            ib_vwap,
+            self._gap_up_trap_ks.get_status(),
+            fired,
+            10.0,
+        )
+        if resp.state == "ARMED" and resp.candidate is not None and not resp.kill_switch.active:
+            triggered = GapUpTrapTriggeredAlert(
+                session_date=session_date,
+                ticker="SPX",
+                triggered_at=snap_utc.isoformat(),
+                triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
+                spot_at_trigger=resp.spot,
+                gap_pct=resp.gap_pct or 0.0,
+                ib_vwap=resp.ib_vwap or resp.spot,
+                call_wall=resp.call_wall or resp.spot,
+                candidate=resp.candidate,
+            )
+            self._gap_up_trap_fired_by_date[session_date] = triggered
+            await self.alerts.emit(format_gap_up_trap_alert_event(triggered))
+
+    async def _evaluate_overnight_fear_dip_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        spot = float(snapshot.spot or 0.0)
+
+        # Settle any prior-session overnight position expiring today at >= 15:00 CST
+        if cur_mins >= 15 * 60 and spot > 0.0:
+            for d_ent, tr in list(self._overnight_fear_dip_fired_by_date.items()):
+                if tr.expiration == session_date and d_ent not in self._overnight_fear_dip_settled_dates:
+                    c = tr.candidate
+                    intr = max(0.0, min(c.width_pts, c.short_strike - spot))
+                    tr.settled = True
+                    tr.settled_spot = round(spot, 2)
+                    tr.settled_nat_pnl = round((c.credit_nat - intr) * 100.0 - 2.60, 2)
+                    tr.settled_cob_pnl = round((c.credit_cob - intr) * 100.0 - 2.60, 2)
+                    self._overnight_fear_dip_ks.record_trade(d_ent, tr.settled_nat_pnl)
+                    self._overnight_fear_dip_settled_dates.add(d_ent)
+
+        fired_today = self._overnight_fear_dip_fired_by_date.get(session_date)
+        if fired_today is not None or not (14 * 60 + 50 <= cur_mins <= 14 * 60 + 51):
+            return
+
+        prior_close, sma200 = await asyncio.to_thread(
+            get_prior_close_and_sma200, self.settings.resolved_cache_dir, session_date, "SPX"
+        )
+        resp = await asyncio.to_thread(
+            evaluate_overnight_fear_dip_live,
+            snapshot,
+            prior_close,
+            sma200,
+            self._overnight_fear_dip_ks.get_status(),
+            fired_today,
+            self._overnight_fear_dip_last_exp,
+        )
+        if resp.state == "ARMED" and resp.candidate is not None and not resp.kill_switch.active:
+            triggered = OvernightFearDipTriggeredAlert(
+                session_date=session_date,
+                expiration=resp.candidate.expiration,
+                ticker="SPX",
+                triggered_at=snap_utc.isoformat(),
+                triggered_time_cst=dt_cst.strftime("%H:%M:%S CST"),
+                spot_at_trigger=resp.spot,
+                day_ret_pct=resp.day_ret_pct or 0.0,
+                sma200=resp.sma200 or 0.0,
+                vix=resp.vix,
+                candidate=resp.candidate,
+            )
+            self._overnight_fear_dip_fired_by_date[session_date] = triggered
+            self._overnight_fear_dip_last_exp = triggered.expiration
+            await self.alerts.emit(format_overnight_fear_dip_alert_event(triggered))
 
     async def _evaluate_convex_call_1dte_auto_alert(
         self,
@@ -3714,6 +3876,117 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # --- Gap-Up Trap (09:30 CST) Endpoints ---
+    @app.get("/api/gap-up-trap/live", response_model=GapUpTrapLiveResponse)
+    async def get_gap_up_trap_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        width_pts: float = Query(default=10.0, ge=5.0, le=20.0),
+    ) -> GapUpTrapLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 0DTE chain for {t_upper}.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        prior_close = await asyncio.to_thread(get_prior_session_close, rt.settings.resolved_cache_dir, today_cst, t_upper)
+        open_0830 = rt._mid_morning_gex_open_spot_by_date.get(today_cst)
+        ib_list = rt._gap_up_trap_ib_spots_by_date.get(today_cst) or []
+        ib_vwap = (sum(ib_list) / len(ib_list)) if ib_list else None
+        return await asyncio.to_thread(
+            evaluate_gap_up_trap_live,
+            snap,
+            prior_close,
+            open_0830,
+            ib_vwap,
+            rt._gap_up_trap_ks.get_status(),
+            rt._gap_up_trap_fired_by_date.get(today_cst),
+            width_pts,
+        )
+
+    @app.post("/api/gap-up-trap/kill-switch/reset", response_model=SimpleKillSwitchStatus)
+    async def post_gap_up_trap_ks_reset() -> SimpleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._gap_up_trap_ks.reset()
+
+    @app.post("/api/gap-up-trap/backtest", response_model=GapUpTrapBacktestResponse)
+    async def post_gap_up_trap_backtest(req: GapUpTrapBacktestRequest) -> GapUpTrapBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(run_gap_up_trap_backtest, req, rt.settings.resolved_cache_dir)
+
+    @app.get("/api/gap-up-trap/simulate/dates")
+    async def get_gap_up_trap_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_gap_up_trap_dates, t_upper, rt.settings.resolved_cache_dir)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/gap-up-trap/simulate", response_model=GapUpTrapSimResponse)
+    async def post_gap_up_trap_simulate(req: GapUpTrapSimRequest) -> GapUpTrapSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(simulate_gap_up_trap_day, req, rt.settings.resolved_cache_dir)
+
+    # --- Overnight Fear-Dip 1DTE (14:50 CST) Endpoints ---
+    @app.get("/api/overnight-fear-dip/live", response_model=OvernightFearDipLiveResponse)
+    async def get_overnight_fear_dip_live(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+        width_pts: float = Query(default=10.0, ge=5.0, le=20.0),
+    ) -> OvernightFearDipLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        snap = rt.latest_snapshots.get(t_upper)
+        if snap is None:
+            raise HTTPException(status_code=503, detail=f"Awaiting live SPX 1DTE chain for {t_upper}.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        prior_close, sma200 = await asyncio.to_thread(
+            get_prior_close_and_sma200, rt.settings.resolved_cache_dir, today_cst, t_upper
+        )
+        return await asyncio.to_thread(
+            evaluate_overnight_fear_dip_live,
+            snap,
+            prior_close,
+            sma200,
+            rt._overnight_fear_dip_ks.get_status(),
+            rt._overnight_fear_dip_fired_by_date.get(today_cst),
+            rt._overnight_fear_dip_last_exp,
+            width_pts,
+        )
+
+    @app.post("/api/overnight-fear-dip/kill-switch/reset", response_model=SimpleKillSwitchStatus)
+    async def post_overnight_fear_dip_ks_reset() -> SimpleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._overnight_fear_dip_ks.reset()
+
+    @app.post("/api/overnight-fear-dip/backtest", response_model=OvernightFearDipBacktestResponse)
+    async def post_overnight_fear_dip_backtest(
+        req: OvernightFearDipBacktestRequest,
+    ) -> OvernightFearDipBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(run_overnight_fear_dip_backtest, req, rt.settings.resolved_cache_dir)
+
+    @app.get("/api/overnight-fear-dip/simulate/dates")
+    async def get_overnight_fear_dip_sim_dates(
+        ticker: str = Query(default="SPX", min_length=1, max_length=12),
+    ) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        t_upper = ticker.strip().upper() or "SPX"
+        dates = await asyncio.to_thread(list_overnight_fear_dip_dates, t_upper, rt.settings.resolved_cache_dir)
+        rev = list(reversed(dates))
+        return {"ticker": t_upper, "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/overnight-fear-dip/simulate", response_model=OvernightFearDipSimResponse)
+    async def post_overnight_fear_dip_simulate(req: OvernightFearDipSimRequest) -> OvernightFearDipSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(simulate_overnight_fear_dip_day, req, rt.settings.resolved_cache_dir)
+
     @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
     async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
         rt: EngineRuntime = app.state.runtime
@@ -4424,6 +4697,30 @@ def create_app(
                 pass
 
             try:
+                gut = rt._gap_up_trap_ks.get_status()
+                _add(
+                    "GAP_UP_TRAP",
+                    "Gap-Up Trap (09:30)",
+                    "/gap-up-trap",
+                    bool(gut.active),
+                    gut.reason or f"{gut.rolling_trades}/{gut.window_size}t ${gut.rolling_natural_pnl:+,.0f} ({gut.rolling_wr_pct:.1f}% WR)",
+                )
+            except Exception:
+                pass
+
+            try:
+                ofd = rt._overnight_fear_dip_ks.get_status()
+                _add(
+                    "OVERNIGHT_FEAR_DIP",
+                    "Overnight Fear-Dip 1DTE (14:50)",
+                    "/overnight-fear-dip",
+                    bool(ofd.active),
+                    ofd.reason or f"{ofd.rolling_trades}/{ofd.window_size}t ${ofd.rolling_natural_pnl:+,.0f} ({ofd.rolling_wr_pct:.1f}% WR)",
+                )
+            except Exception:
+                pass
+
+            try:
                 nms = rt._non_me_strangle_ks.get_state("RETAIL_CAP")
                 _add(
                     "NON_ME_STRANGLE",
@@ -4515,6 +4812,10 @@ def create_app(
             rt._mid_morning_gex_ks.reset("ALL")
         elif did == "CONVEX_CALL_1DTE":
             rt._convex_call_1dte_ks.reset("ALL")
+        elif did == "GAP_UP_TRAP":
+            rt._gap_up_trap_ks.reset()
+        elif did == "OVERNIGHT_FEAR_DIP":
+            rt._overnight_fear_dip_ks.reset()
         elif did == "NON_ME_STRANGLE":
             await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
         elif did == "LAST_30_MINS":
@@ -5393,6 +5694,41 @@ def create_app(
             except Exception:
                 cc1_live = None
 
+        gap_live: Optional[GapUpTrapLiveResponse] = None
+        ofd_live: Optional[OvernightFearDipLiveResponse] = None
+        if snap is not None:
+            try:
+                g_pc = await asyncio.to_thread(get_prior_session_close, rt.settings.resolved_cache_dir, today_cst, "SPX")
+                g_open = rt._mid_morning_gex_open_spot_by_date.get(today_cst)
+                g_ib = rt._gap_up_trap_ib_spots_by_date.get(today_cst) or []
+                g_vwap = (sum(g_ib) / len(g_ib)) if g_ib else None
+                gap_live = await asyncio.to_thread(
+                    evaluate_gap_up_trap_live,
+                    snap,
+                    g_pc,
+                    g_open,
+                    g_vwap,
+                    rt._gap_up_trap_ks.get_status(),
+                    rt._gap_up_trap_fired_by_date.get(today_cst),
+                )
+            except Exception:
+                gap_live = None
+            try:
+                o_pc, o_sma = await asyncio.to_thread(
+                    get_prior_close_and_sma200, rt.settings.resolved_cache_dir, today_cst, "SPX"
+                )
+                ofd_live = await asyncio.to_thread(
+                    evaluate_overnight_fear_dip_live,
+                    snap,
+                    o_pc,
+                    o_sma,
+                    rt._overnight_fear_dip_ks.get_status(),
+                    rt._overnight_fear_dip_fired_by_date.get(today_cst),
+                    rt._overnight_fear_dip_last_exp,
+                )
+            except Exception:
+                ofd_live = None
+
         return build_consolidated_live_alerts(
             session_date=today_cst,
             now_utc=now_utc,
@@ -5439,6 +5775,10 @@ def create_app(
             mid_morning_gex_fired=list(rt._mid_morning_gex_fired_by_date.get(today_cst, {}).values()),
             convex_call_1dte_live=cc1_live,
             convex_call_1dte_fired=list(rt._convex_call_1dte_fired_by_date.get(today_cst, {}).values()),
+            gap_up_trap_live=gap_live,
+            gap_up_trap_fired=rt._gap_up_trap_fired_by_date.get(today_cst),
+            overnight_fear_dip_live=ofd_live,
+            overnight_fear_dip_fired=rt._overnight_fear_dip_fired_by_date.get(today_cst),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

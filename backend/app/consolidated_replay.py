@@ -51,6 +51,8 @@ from app.calendar_desk import run_calendar_desk_backtest
 from app.vertical_desk import run_vertical_desk_backtest
 from app.opening_dip_fade import run_opening_dip_fade_backtest
 from app.mid_morning_gex import run_mid_morning_gex_backtest
+from app.gap_up_trap import run_gap_up_trap_backtest
+from app.overnight_fear_dip import run_overnight_fear_dip_backtest
 from app.convex_call_1dte import run_convex_call_1dte_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
@@ -83,6 +85,8 @@ from app.models import (
     OpeningDipFadeBacktestRequest,
     MidMorningBacktestRequest,
     ConvexCallBacktestRequest,
+    GapUpTrapBacktestRequest,
+    OvernightFearDipBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -93,6 +97,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "OPENING_DIP_FADE",
     "GAMMA_FLIP",
     "LIVE_ALERTS",
+    "GAP_UP_TRAP",
     "IRON_CONDOR",
     "MID_MORNING_GEX",
     "CONVEX_CALL_1DTE",
@@ -107,6 +112,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "WALL_BREAK",
     "CROWDED_FLOW",
     "LAST_30_MINS",
+    "OVERNIGHT_FEAR_DIP",
     "POST_MOC",
     "LAST_5_MINS",
 ]
@@ -115,6 +121,7 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "OPENING_DIP_FADE": ("Opening Dip Fade", "08:34–08:45 CST (Pos GEX · 10w Bull Put)"),
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
+    "GAP_UP_TRAP": ("Gap-Up Trap", "09:30 CST (Gap-Up Fail · 10w Bear Call)"),
     "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST ($10k+ Cap)"),
     "MID_MORNING_GEX": ("Mid-Morning GEX (Incubation)", "10:00 BCS & 10:30 Euro-Close BPS"),
     "CONVEX_CALL_1DTE": ("1DTE Convex Calls ($25K+ SPX / XSP)", "10:30 3-Red-Days & 14:45 VIX1D>VIX"),
@@ -129,6 +136,7 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "WALL_BREAK": ("Wall-Break Debit", "12:30–14:30 CST"),
     "CROWDED_FLOW": ("Crowded-Flow Fade (Paper/Incubation)", "11:30–14:15 CST (Incubation)"),
     "LAST_30_MINS": ("Last 30 Mins", "14:30–14:35 CST"),
+    "OVERNIGHT_FEAR_DIP": ("Overnight Fear-Dip 1DTE", "14:50 CST (>200-DMA Dip · 1DTE 10w Bull Put)"),
     "POST_MOC": ("Last 10 Mins (Post-MOC)", "14:51 CST (Bear Call Only · Bull Put Shadow)"),
     "LAST_5_MINS": ("Last 5 Mins (d-Quote)", "14:56 CST"),
 }
@@ -879,6 +887,72 @@ def _run_sync_desk_backtest(
                     exit_reason=tr.exit_reason,
                     is_win=tr.natural_pnl > 0.0,
                     detail_note=f"Dip {tr.ret_open_pct:+.2f}% · VIX {tr.vix:.1f} · 15:00 Cash Settle",
+                )
+            )
+        return out
+
+    if strategy_id == "GAP_UP_TRAP":
+        res = run_gap_up_trap_backtest(
+            GapUpTrapBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date, width_pts=10.0),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:GAP_UP_TRAP:{idx}",
+                    date=tr.date,
+                    strategy_id="GAP_UP_TRAP",
+                    strategy_label="Gap-Up Trap",
+                    direction="BEARISH",
+                    order_side="CREDIT",
+                    contract=tr.contract,
+                    entry_time_cst="09:30 CST",
+                    exit_time_cst="15:00 CST",
+                    entry_mins_cst=570,
+                    exit_mins_cst=900,
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.spot_settle, 2),
+                    entry_price=round(tr.credit_cob, 2),
+                    exit_value=round(max(0.0, tr.credit_cob - tr.limit_pnl / 100.0), 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_nat_usd), 2),
+                    limit_pnl=round(tr.limit_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason="CASH_SETTLE",
+                    is_win=tr.won,
+                    detail_note=f"Gap {tr.gap_pct:+.2f}% · Spot < IB VWAP {tr.ib_vwap:,.1f} · CW {tr.call_wall:,.0f}",
+                )
+            )
+        return out
+
+    if strategy_id == "OVERNIGHT_FEAR_DIP":
+        res = run_overnight_fear_dip_backtest(
+            OvernightFearDipBacktestRequest(ticker=ticker, start_date=start_date, end_date=end_date, width_pts=10.0),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:OVERNIGHT_FEAR_DIP:{idx}",
+                    date=tr.date,
+                    strategy_id="OVERNIGHT_FEAR_DIP",
+                    strategy_label="Overnight Fear-Dip 1DTE",
+                    direction="BULLISH",
+                    order_side="CREDIT",
+                    contract=tr.contract,
+                    entry_time_cst="14:50 CST",
+                    exit_time_cst="15:00 CST (T+1)",
+                    entry_mins_cst=890,
+                    exit_mins_cst=900,
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.spot_settle, 2),
+                    entry_price=round(tr.credit_cob, 2),
+                    exit_value=round(max(0.0, tr.credit_cob - tr.limit_pnl / 100.0), 2),
+                    max_risk_contract=round(max(1.0, tr.max_risk_nat_usd), 2),
+                    limit_pnl=round(tr.limit_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason=f"T+1_CASH_SETTLE ({tr.expiration})",
+                    is_win=tr.won,
+                    detail_note=f"Ret {tr.day_ret_pct:+.2f}% · >= SMA200 {tr.sma200:,.1f} · VIX {tr.vix:.1f} · Exp {tr.expiration}",
                 )
             )
         return out
@@ -1839,6 +1913,8 @@ async def _load_recorded_live_sqlite_alerts(
         "OPENING_DIP_FADE": "OPENING_DIP_FADE",
         "MID_MORNING_GEX": "MID_MORNING_GEX",
         "CONVEX_CALL_1DTE": "CONVEX_CALL_1DTE",
+        "GAP_UP_TRAP": "GAP_UP_TRAP",
+        "OVERNIGHT_FEAR_DIP": "OVERNIGHT_FEAR_DIP",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

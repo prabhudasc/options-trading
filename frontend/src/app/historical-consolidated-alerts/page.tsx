@@ -31,6 +31,7 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "OPENING_DIP_FADE",
   "GAMMA_FLIP",
   "LIVE_ALERTS",
+  "GAP_UP_TRAP",
   "IRON_CONDOR",
   "MID_MORNING_GEX",
   "CONVEX_CALL_1DTE",
@@ -45,6 +46,7 @@ const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "WALL_BREAK",
   "CROWDED_FLOW",
   "LAST_30_MINS",
+  "OVERNIGHT_FEAR_DIP",
   "POST_MOC",
   "LAST_5_MINS",
 ];
@@ -76,6 +78,14 @@ const STRATEGY_STYLE: Record<
   CONVEX_CALL_1DTE: {
     short: "1DTE Convex",
     badge: "border-sky-400/45 bg-sky-500/15 text-sky-200",
+  },
+  GAP_UP_TRAP: {
+    short: "Gap-Up Trap",
+    badge: "border-rose-400/45 bg-rose-500/15 text-rose-200",
+  },
+  OVERNIGHT_FEAR_DIP: {
+    short: "Overnight 1DTE",
+    badge: "border-teal-400/45 bg-teal-500/15 text-teal-200",
   },
   LONG_STRANGLE_ME: {
     short: "Strangle ME",
