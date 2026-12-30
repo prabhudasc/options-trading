@@ -53,6 +53,7 @@ from app.opening_dip_fade import run_opening_dip_fade_backtest
 from app.mid_morning_gex import run_mid_morning_gex_backtest
 from app.gap_up_trap import run_gap_up_trap_backtest
 from app.overnight_fear_dip import run_overnight_fear_dip_backtest
+from app.opening_bell_scalp import run_opening_bell_scalp_backtest
 from app.convex_call_1dte import run_convex_call_1dte_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
@@ -86,6 +87,7 @@ from app.models import (
     MidMorningBacktestRequest,
     ConvexCallBacktestRequest,
     GapUpTrapBacktestRequest,
+    OpeningBellScalpBacktestRequest,
     OvernightFearDipBacktestRequest,
     WallBreakBacktestRequest,
 )
@@ -94,6 +96,7 @@ from app.wall_break import run_wall_break_backtest
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
+    "OPENING_BELL_SCALP",
     "OPENING_DIP_FADE",
     "GAMMA_FLIP",
     "LIVE_ALERTS",
@@ -118,6 +121,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
 ]
 
 STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
+    "OPENING_BELL_SCALP": ("08:30 Opening Scalp", "08:32–08:50 CST (PDH/PDL Ignition · Flat 08:59)"),
     "OPENING_DIP_FADE": ("Opening Dip Fade", "08:34–08:45 CST (Pos GEX · 10w Bull Put)"),
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
@@ -887,6 +891,50 @@ def _run_sync_desk_backtest(
                     exit_reason=tr.exit_reason,
                     is_win=tr.natural_pnl > 0.0,
                     detail_note=f"Dip {tr.ret_open_pct:+.2f}% · VIX {tr.vix:.1f} · 15:00 Cash Settle",
+                )
+            )
+        return out
+
+    if strategy_id == "OPENING_BELL_SCALP":
+        res = run_opening_bell_scalp_backtest(
+            OpeningBellScalpBacktestRequest(
+                instrument="SPX",
+                bracket_view="OPTION_B",
+                delta_tier=50,
+                start_date=start_date,
+                end_date=end_date,
+            ),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = _parse_cst_time_to_mins(tr.entry_time_cst, 515)
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 539)
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:OPENING_BELL_SCALP:{idx}",
+                    date=tr.date,
+                    strategy_id="OPENING_BELL_SCALP",
+                    strategy_label="08:30 Opening Scalp",
+                    direction="BULLISH" if tr.side == "CALL" else "BEARISH",
+                    order_side="DEBIT",
+                    contract=tr.contract,
+                    entry_time_cst=tr.entry_time_cst,
+                    exit_time_cst=tr.exit_time_cst,
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=max(ent_m + 1, ext_m),
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.spot_entry, 2),
+                    entry_price=round(tr.entry_ask, 2),
+                    exit_value=round(tr.exit_bid, 2),
+                    max_risk_contract=round(max(50.0, tr.entry_outlay_usd * 0.28), 2),
+                    limit_pnl=round(tr.net_pnl, 2),
+                    natural_pnl=round(tr.net_pnl, 2),
+                    exit_reason=tr.exit_reason,
+                    is_win=tr.won,
+                    detail_note=(
+                        f"{tr.side} · OptB ${tr.option_b_pnl:+,.0f} (OptA ${tr.option_a_pnl:+,.0f}) · "
+                        f"KER {tr.ker:.2f} · VIX {tr.vix:.1f}"
+                    ),
                 )
             )
         return out
@@ -1915,6 +1963,7 @@ async def _load_recorded_live_sqlite_alerts(
         "CONVEX_CALL_1DTE": "CONVEX_CALL_1DTE",
         "GAP_UP_TRAP": "GAP_UP_TRAP",
         "OVERNIGHT_FEAR_DIP": "OVERNIGHT_FEAR_DIP",
+        "OPENING_BELL_SCALP": "OPENING_BELL_SCALP",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

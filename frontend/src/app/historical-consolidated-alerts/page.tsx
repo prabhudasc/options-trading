@@ -28,6 +28,7 @@ type RangePreset = "1M" | "3M" | "6M" | "1Y" | "ALL";
 type TradeFilter = "ALL" | "WINS" | "LOSSES";
 
 const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
+  "OPENING_BELL_SCALP",
   "OPENING_DIP_FADE",
   "GAMMA_FLIP",
   "LIVE_ALERTS",
@@ -86,6 +87,10 @@ const STRATEGY_STYLE: Record<
   OVERNIGHT_FEAR_DIP: {
     short: "Overnight 1DTE",
     badge: "border-teal-400/45 bg-teal-500/15 text-teal-200",
+  },
+  OPENING_BELL_SCALP: {
+    short: "08:30 Scalp",
+    badge: "border-amber-400/45 bg-amber-500/15 text-amber-200",
   },
   LONG_STRANGLE_ME: {
     short: "Strangle ME",

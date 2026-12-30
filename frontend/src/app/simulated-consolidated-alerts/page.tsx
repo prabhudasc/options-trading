@@ -123,6 +123,11 @@ const STRATEGY_STYLE: Record<
     badge: "border-teal-400/45 bg-teal-500/15 text-teal-200",
     dotColor: "#2dd4bf",
   },
+  OPENING_BELL_SCALP: {
+    short: "08:30 Scalp",
+    badge: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+    dotColor: "#fbbf24",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

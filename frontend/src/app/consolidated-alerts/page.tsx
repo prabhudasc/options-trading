@@ -209,6 +209,12 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-teal-400",
     Icon: TrendingUp,
   },
+  OPENING_BELL_SCALP: {
+    shortLabel: "08:30 Scalp",
+    badgeCls: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+    accentBorder: "border-l-amber-400",
+    Icon: Flame,
+  },
   WALL_BREAK: {
     shortLabel: "Wall-Break",
     badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",

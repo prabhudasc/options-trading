@@ -18,6 +18,7 @@ import json
 import math
 import pickle
 import threading
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +59,10 @@ KS_WR_FLOOR_PCT = 65.0
 
 _INDEX_LOCK = threading.Lock()
 _INDEX_MEM: dict[str, dict[str, Any]] = {}
+_INDEX_CHECKED_AT: dict[str, float] = {}
+_INDEX_SKIPPED_DATES: dict[str, set[str]] = {}
+_BT_RESP_CACHE: dict[tuple[Any, ...], OvernightFearDipBacktestResponse] = {}
+_INDEX_TTL_SECS = 60.0
 
 
 def _fk(val: float) -> str:
@@ -529,30 +534,44 @@ def _build_session_record(day_dir: Path, d_str: str) -> Optional[dict[str, Any]]
 def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict[str, Any]]:
     tkr = ticker.upper()
     with _INDEX_LOCK:
-        dates = list_overnight_fear_dip_dates(tkr, cache_dir)
+        now = time.monotonic()
         mem = _INDEX_MEM.get(tkr)
-        if mem is not None and len(mem) >= len(dates) and (not dates or dates[-1] in mem):
+        if mem is not None and (now - _INDEX_CHECKED_AT.get(tkr, 0.0)) < _INDEX_TTL_SECS:
             return mem
+        dates = list_overnight_fear_dip_dates(tkr, cache_dir)
+        skipped = _INDEX_SKIPPED_DATES.setdefault(tkr, set())
+        if mem is not None:
+            missing_mem = [d for d in dates if d not in mem and d not in skipped]
+            if not missing_mem:
+                _INDEX_CHECKED_AT[tkr] = now
+                return mem
         idx_file = _index_path(cache_dir, tkr)
-        cached: dict[str, dict[str, Any]] = {}
-        if idx_file.exists():
+        cached: dict[str, dict[str, Any]] = mem if mem is not None else {}
+        if not cached and idx_file.exists():
             try:
                 obj = pickle.loads(idx_file.read_bytes())
                 if isinstance(obj, dict):
                     cached = obj
             except Exception:
                 cached = {}
-        missing = [d for d in dates if d not in cached]
+        missing = [d for d in dates if d not in cached and d not in skipped]
         if missing:
+            added = 0
             for d_str in missing:
                 rec = _build_session_record(cache_dir / f"{tkr}_{d_str}_1m", d_str)
                 if rec is not None:
                     cached[d_str] = rec
-            try:
-                idx_file.write_bytes(pickle.dumps(cached, protocol=pickle.HIGHEST_PROTOCOL))
-            except Exception:
-                pass
+                    added += 1
+                else:
+                    skipped.add(d_str)
+            if added > 0:
+                _BT_RESP_CACHE.clear()
+                try:
+                    idx_file.write_bytes(pickle.dumps(cached, protocol=pickle.HIGHEST_PROTOCOL))
+                except Exception:
+                    pass
         _INDEX_MEM[tkr] = cached
+        _INDEX_CHECKED_AT[tkr] = now
         return cached
 
 
@@ -562,6 +581,20 @@ def run_overnight_fear_dip_backtest(
     tkr = req.ticker.strip().upper() or "SPX"
     index = _load_or_build_index(cache_dir, tkr)
     all_dates = sorted(index.keys())
+    cache_key = (
+        tkr,
+        req.start_date or "",
+        req.end_date or "",
+        float(req.width_pts),
+        float(req.target_delta),
+        float(req.min_vix),
+        float(req.fee_per_leg),
+        all_dates[-1] if all_dates else "",
+        len(all_dates),
+    )
+    cached_resp = _BT_RESP_CACHE.get(cache_key)
+    if cached_resp is not None:
+        return cached_resp
     if len(all_dates) < 201:
         return OvernightFearDipBacktestResponse(
             ticker=tkr,
@@ -742,7 +775,7 @@ def run_overnight_fear_dip_backtest(
         t_stat=round(t_stat, 2),
     )
 
-    return OvernightFearDipBacktestResponse(
+    resp = OvernightFearDipBacktestResponse(
         ticker=tkr,
         start_date=req.start_date or all_dates[0],
         end_date=req.end_date or all_dates[-1],
@@ -752,6 +785,10 @@ def run_overnight_fear_dip_backtest(
         monthly=monthly,
         trades=trades,
     )
+    if len(_BT_RESP_CACHE) > 64:
+        _BT_RESP_CACHE.clear()
+    _BT_RESP_CACHE[cache_key] = resp
+    return resp
 
 
 def simulate_overnight_fear_dip_day(

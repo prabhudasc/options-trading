@@ -207,6 +207,15 @@ from app.overnight_fear_dip import (
     run_overnight_fear_dip_backtest,
     simulate_overnight_fear_dip_day,
 )
+from app.opening_bell_scalp import (
+    OpeningBellScalpConfigManager,
+    OpeningBellScalpKillSwitchManager,
+    OpeningBellScalpLiveTracker,
+    get_prior_day_hl,
+    list_opening_bell_dates,
+    run_opening_bell_scalp_backtest,
+    simulate_opening_bell_scalp_day,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -365,6 +374,16 @@ from app.models import (
     OvernightFearDipSimRequest,
     OvernightFearDipSimResponse,
     OvernightFearDipTriggeredAlert,
+    OpeningBellScalpBacktestRequest,
+    OpeningBellScalpBacktestResponse,
+    OpeningBellScalpConfig,
+    OpeningBellScalpConfigUpdate,
+    OpeningBellScalpLiveResponse,
+    OpeningBellScalpSimRequest,
+    OpeningBellScalpSimResponse,
+    OpeningScalpBracket,
+    OpeningScalpDeltaTier,
+    OpeningScalpInstrument,
     SimpleKillSwitchStatus,
     MidMorningKillSwitchStatus,
     MidMorningSimRequest,
@@ -632,6 +651,14 @@ class EngineRuntime:
         self._overnight_fear_dip_fired_by_date: dict[str, OvernightFearDipTriggeredAlert] = {}
         self._overnight_fear_dip_last_exp: Optional[str] = None
         self._overnight_fear_dip_settled_dates: set[str] = set()
+        self._opening_bell_scalp_cfg = OpeningBellScalpConfigManager(
+            config_path=self.settings.resolved_database_path.parent / "opening_bell_scalp_config.json",
+        )
+        self._opening_bell_scalp_ks = OpeningBellScalpKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "opening_bell_scalp_kill_switch_state.json",
+        )
+        self._opening_bell_scalp_tracker = OpeningBellScalpLiveTracker()
+        self._opening_bell_scalp_ks_recorded: set[str] = set()
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -1013,6 +1040,7 @@ class EngineRuntime:
                 greeks_tier=self.ingestion.live_greeks_tier,
                 warmup_feed=self.ingestion.live_feed,
             )
+            await self._evaluate_opening_bell_scalp_auto_alert(snapshot, snap_utc)
             await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
             await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
             await self._evaluate_convex_call_1dte_auto_alert(snapshot, snap_utc)
@@ -1293,6 +1321,39 @@ class EngineRuntime:
             self._overnight_fear_dip_fired_by_date[session_date] = triggered
             self._overnight_fear_dip_last_exp = triggered.expiration
             await self.alerts.emit(format_overnight_fear_dip_alert_event(triggered))
+
+    async def _evaluate_opening_bell_scalp_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        if not (8 * 60 + 30 <= cur_mins <= 9 * 60 + 5):
+            return
+        pdh, pdl = await asyncio.to_thread(get_prior_day_hl, self.settings.resolved_cache_dir, session_date, "SPX")
+        resp, events = await asyncio.to_thread(
+            self._opening_bell_scalp_tracker.evaluate_and_step,
+            snapshot,
+            pdh,
+            pdl,
+            self._opening_bell_scalp_cfg.get_config(),
+            self._opening_bell_scalp_ks.get_status(),
+            True,
+        )
+        for ev in events:
+            await self.alerts.emit(ev)
+        if (
+            resp.active_ticket is not None
+            and resp.active_ticket.status == "CLOSED"
+            and resp.active_ticket.spx_net_pnl is not None
+            and session_date not in self._opening_bell_scalp_ks_recorded
+        ):
+            self._opening_bell_scalp_ks.record_trade(session_date, resp.active_ticket.spx_net_pnl)
+            self._opening_bell_scalp_ks_recorded.add(session_date)
 
     async def _evaluate_convex_call_1dte_auto_alert(
         self,
@@ -3987,6 +4048,72 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return await asyncio.to_thread(simulate_overnight_fear_dip_day, req, rt.settings.resolved_cache_dir)
 
+    # --- 08:30 Opening Scalp (08:32–08:59 CST) Endpoints ---
+    @app.get("/api/opening-bell-scalp/config", response_model=OpeningBellScalpConfig)
+    async def get_opening_bell_scalp_config() -> OpeningBellScalpConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._opening_bell_scalp_cfg.get_config()
+
+    @app.post("/api/opening-bell-scalp/config", response_model=OpeningBellScalpConfig)
+    async def post_opening_bell_scalp_config(upd: OpeningBellScalpConfigUpdate) -> OpeningBellScalpConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._opening_bell_scalp_cfg.update_config(upd)
+
+    @app.get("/api/opening-bell-scalp/live", response_model=OpeningBellScalpLiveResponse)
+    async def get_opening_bell_scalp_live(
+        instrument: Optional[OpeningScalpInstrument] = Query(default=None),
+        bracket: Optional[OpeningScalpBracket] = Query(default=None),
+        delta_tier: Optional[OpeningScalpDeltaTier] = Query(default=None),
+    ) -> OpeningBellScalpLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        snap = rt.latest_snapshots.get("SPX")
+        if snap is None:
+            raise HTTPException(status_code=503, detail="Awaiting live SPX 0DTE opening chain.")
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        pdh, pdl = await asyncio.to_thread(get_prior_day_hl, rt.settings.resolved_cache_dir, today_cst, "SPX")
+        resp, _ = await asyncio.to_thread(
+            rt._opening_bell_scalp_tracker.evaluate_and_step,
+            snap,
+            pdh,
+            pdl,
+            rt._opening_bell_scalp_cfg.get_config(),
+            rt._opening_bell_scalp_ks.get_status(),
+            False,
+            instrument,
+            bracket,
+            delta_tier,
+        )
+        return resp
+
+    @app.post("/api/opening-bell-scalp/kill-switch/reset", response_model=SimpleKillSwitchStatus)
+    async def post_opening_bell_scalp_ks_reset() -> SimpleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._opening_bell_scalp_ks.reset()
+
+    @app.post("/api/opening-bell-scalp/backtest", response_model=OpeningBellScalpBacktestResponse)
+    async def post_opening_bell_scalp_backtest(
+        req: OpeningBellScalpBacktestRequest,
+    ) -> OpeningBellScalpBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(run_opening_bell_scalp_backtest, req, rt.settings.resolved_cache_dir)
+
+    @app.get("/api/opening-bell-scalp/simulate/dates")
+    async def get_opening_bell_scalp_sim_dates() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(list_opening_bell_dates, rt.settings.resolved_cache_dir, "SPX")
+        rev = list(reversed(dates))
+        return {"ticker": "SPX", "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/opening-bell-scalp/simulate", response_model=OpeningBellScalpSimResponse)
+    async def post_opening_bell_scalp_simulate(
+        req: OpeningBellScalpSimRequest,
+    ) -> OpeningBellScalpSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(simulate_opening_bell_scalp_day, req, rt.settings.resolved_cache_dir)
+
     @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
     async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
         rt: EngineRuntime = app.state.runtime
@@ -4709,6 +4836,18 @@ def create_app(
                 pass
 
             try:
+                obs = rt._opening_bell_scalp_ks.get_status()
+                _add(
+                    "OPENING_BELL_SCALP",
+                    "08:30 Opening Scalp (08:32–08:59)",
+                    "/opening-bell-scalp",
+                    bool(obs.active),
+                    obs.reason or f"{obs.rolling_trades}/{obs.window_size}t ${obs.rolling_natural_pnl:+,.0f} ({obs.rolling_wr_pct:.1f}% WR)",
+                )
+            except Exception:
+                pass
+
+            try:
                 ofd = rt._overnight_fear_dip_ks.get_status()
                 _add(
                     "OVERNIGHT_FEAR_DIP",
@@ -4816,6 +4955,8 @@ def create_app(
             rt._gap_up_trap_ks.reset()
         elif did == "OVERNIGHT_FEAR_DIP":
             rt._overnight_fear_dip_ks.reset()
+        elif did == "OPENING_BELL_SCALP":
+            rt._opening_bell_scalp_ks.reset()
         elif did == "NON_ME_STRANGLE":
             await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
         elif did == "LAST_30_MINS":
@@ -5696,7 +5837,23 @@ def create_app(
 
         gap_live: Optional[GapUpTrapLiveResponse] = None
         ofd_live: Optional[OvernightFearDipLiveResponse] = None
+        obs_live: Optional[OpeningBellScalpLiveResponse] = None
         if snap is not None:
+            try:
+                obs_pdh, obs_pdl = await asyncio.to_thread(
+                    get_prior_day_hl, rt.settings.resolved_cache_dir, today_cst, "SPX"
+                )
+                obs_live, _ = await asyncio.to_thread(
+                    rt._opening_bell_scalp_tracker.evaluate_and_step,
+                    snap,
+                    obs_pdh,
+                    obs_pdl,
+                    rt._opening_bell_scalp_cfg.get_config(),
+                    rt._opening_bell_scalp_ks.get_status(),
+                    False,
+                )
+            except Exception:
+                obs_live = None
             try:
                 g_pc = await asyncio.to_thread(get_prior_session_close, rt.settings.resolved_cache_dir, today_cst, "SPX")
                 g_open = rt._mid_morning_gex_open_spot_by_date.get(today_cst)
@@ -5779,6 +5936,8 @@ def create_app(
             gap_up_trap_fired=rt._gap_up_trap_fired_by_date.get(today_cst),
             overnight_fear_dip_live=ofd_live,
             overnight_fear_dip_fired=rt._overnight_fear_dip_fired_by_date.get(today_cst),
+            opening_bell_scalp_live=obs_live,
+            opening_bell_scalp_ticket=rt._opening_bell_scalp_tracker.get_ticket(today_cst),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

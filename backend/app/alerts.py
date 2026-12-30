@@ -51,6 +51,7 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "CONVEX_CALL_1DTE",
         "GAP_UP_TRAP",
         "OVERNIGHT_FEAR_DIP",
+        "OPENING_BELL_SCALP",
     }
 )
 

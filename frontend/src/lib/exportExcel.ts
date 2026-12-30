@@ -466,3 +466,211 @@ export function exportMilestoneTradesToExcel(opts: {
     startDate && endDate ? `${startDate}_to_${endDate}` : new Date().toISOString().slice(0, 10);
   XLSX.writeFile(wb, `${filenamePrefix}_milestones_${rangeSuffix}.xlsx`);
 }
+
+export function exportOpeningBellScalpToExcel(opts: {
+  instrument: "SPX" | "XSP";
+  deltaTier: number;
+  trades: Array<{
+    date: string;
+    side: "CALL" | "PUT";
+    instrument: "SPX" | "XSP";
+    contract: string;
+    entry_time_cst: string;
+    exit_time_cst: string;
+    hold_mins: number;
+    spot_entry: number;
+    vix: number;
+    ker: number;
+    entry_ask: number;
+    entry_outlay_usd: number;
+    exit_bid: number;
+    option_a_pnl: number;
+    option_a_exit_reason: string;
+    option_b_pnl: number;
+    option_b_exit_reason: string;
+    delay1m_pnl: number;
+  }>;
+}): void {
+  const { instrument, deltaTier, trades } = opts;
+  if (!trades || trades.length === 0) return;
+
+  const sorted = [...trades].sort((a, b) => a.date.localeCompare(b.date));
+
+  const tradeRows = sorted.map((t) => ({
+    Date: t.date,
+    Instrument: t.instrument,
+    Side: `LONG ${t.side}`,
+    Contract: t.contract,
+    "Entry (CST)": t.entry_time_cst,
+    "Exit (CST)": t.exit_time_cst,
+    "Hold (m)": t.hold_mins,
+    "Spot Entry": Number(t.spot_entry.toFixed(2)),
+    VIX: Number(t.vix.toFixed(2)),
+    KER: Number(t.ker.toFixed(2)),
+    "Entry Ask ($)": Number(t.entry_ask.toFixed(2)),
+    "Outlay ($)": Number(t.entry_outlay_usd.toFixed(2)),
+    "Exit Bid ($)": Number(t.exit_bid.toFixed(2)),
+    "Option A P&L ($)": Number(t.option_a_pnl.toFixed(2)),
+    "Option A Exit": t.option_a_exit_reason,
+    "Option B P&L ($)": Number(t.option_b_pnl.toFixed(2)),
+    "Option B Exit": t.option_b_exit_reason,
+    "+1m Delay P&L ($)": Number(t.delay1m_pnl.toFixed(2)),
+  }));
+
+  const yearMap = new Map<
+    string,
+    { n: number; calls: number; puts: number; aWins: number; aPnl: number; bWins: number; bPnl: number }
+  >();
+  for (const t of sorted) {
+    const yr = t.date.slice(0, 4);
+    const cur = yearMap.get(yr) ?? { n: 0, calls: 0, puts: 0, aWins: 0, aPnl: 0, bWins: 0, bPnl: 0 };
+    cur.n += 1;
+    if (t.side === "CALL") cur.calls += 1;
+    else cur.puts += 1;
+    if (t.option_a_pnl > 0) cur.aWins += 1;
+    if (t.option_b_pnl > 0) cur.bWins += 1;
+    cur.aPnl += t.option_a_pnl;
+    cur.bPnl += t.option_b_pnl;
+    yearMap.set(yr, cur);
+  }
+  const annualRows = Array.from(yearMap.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([yr, y]) => ({
+      Year: yr,
+      Trades: y.n,
+      "Long Calls": y.calls,
+      "Long Puts": y.puts,
+      "Option A WR (%)": Number(((y.aWins / y.n) * 100).toFixed(1)),
+      "Option A Net P&L ($)": Number(y.aPnl.toFixed(2)),
+      "Option B WR (%)": Number(((y.bWins / y.n) * 100).toFixed(1)),
+      "Option B Net P&L ($)": Number(y.bPnl.toFixed(2)),
+    }));
+
+  const wb = XLSX.utils.book_new();
+  const tradeHeaders = Object.keys(tradeRows[0]);
+  const wsTrades = XLSX.utils.json_to_sheet(tradeRows);
+  styleHeaderRow(wsTrades, tradeHeaders);
+
+  const scalpCurrencyCols = new Set([
+    "Entry Ask ($)",
+    "Outlay ($)",
+    "Exit Bid ($)",
+    "Option A P&L ($)",
+    "Option B P&L ($)",
+    "+1m Delay P&L ($)",
+  ]);
+  const scalpPnlCols = new Set(["Option A P&L ($)", "Option B P&L ($)", "+1m Delay P&L ($)"]);
+
+  let dayBandIndex = 0;
+  let prevDate = "";
+  for (let i = 0; i < tradeRows.length; i++) {
+    const curDate = String(tradeRows[i].Date);
+    const isNewDay = i > 0 && curDate !== prevDate;
+    if (isNewDay) dayBandIndex += 1;
+    prevDate = curDate;
+
+    const fill = dayBandIndex % 2 === 0 ? DAY_EVEN_FILL : DAY_ODD_FILL;
+    const r = i + 1;
+
+    for (let c = 0; c < tradeHeaders.length; c++) {
+      const ref = XLSX.utils.encode_cell({ r, c });
+      const cell = wsTrades[ref];
+      if (!cell) continue;
+      const h = tradeHeaders[c];
+      const val = cell.v;
+
+      let textColor = "0F172A";
+      let bold = h === "Date" || h === "Side";
+      if (scalpPnlCols.has(h) && typeof val === "number") {
+        textColor = val > 0 ? "047857" : val < 0 ? "B91C1C" : "334155";
+        bold = true;
+      } else if (h === "Side" && typeof val === "string") {
+        textColor = val.includes("CALL") ? "047857" : "B91C1C";
+      }
+
+      cell.s = {
+        fill,
+        font: { name: "Calibri", sz: 10, bold, color: { rgb: textColor } },
+        border: {
+          top: isNewDay ? DAY_SEP_BORDER : SUBTLE_BORDER,
+          bottom: SUBTLE_BORDER,
+          left: SUBTLE_BORDER,
+          right: SUBTLE_BORDER,
+        },
+        ...(scalpCurrencyCols.has(h) ? { numFmt: CURRENCY_FMT } : {}),
+      };
+    }
+  }
+
+  wsTrades["!cols"] = [
+    { wch: 12 }, // Date
+    { wch: 10 }, // Instrument
+    { wch: 11 }, // Side
+    { wch: 24 }, // Contract
+    { wch: 12 }, // Entry
+    { wch: 12 }, // Exit
+    { wch: 9 },  // Hold
+    { wch: 11 }, // Spot
+    { wch: 8 },  // VIX
+    { wch: 8 },  // KER
+    { wch: 13 }, // Entry Ask
+    { wch: 13 }, // Outlay
+    { wch: 12 }, // Exit Bid
+    { wch: 16 }, // Option A PnL
+    { wch: 16 }, // Option A Exit
+    { wch: 16 }, // Option B PnL
+    { wch: 16 }, // Option B Exit
+    { wch: 16 }, // +1m Delay PnL
+  ];
+  XLSX.utils.book_append_sheet(wb, wsTrades, "0830 Opening Scalp");
+
+  const annualHeaders = Object.keys(annualRows[0]);
+  const wsAnnual = XLSX.utils.json_to_sheet(annualRows);
+  styleHeaderRow(wsAnnual, annualHeaders);
+  for (let r = 1; r <= annualRows.length; r++) {
+    const fill = r % 2 === 1 ? DAY_EVEN_FILL : DAY_ODD_FILL;
+    for (let c = 0; c < annualHeaders.length; c++) {
+      const ref = XLSX.utils.encode_cell({ r, c });
+      const cell = wsAnnual[ref];
+      if (!cell) continue;
+      const h = annualHeaders[c];
+      const val = cell.v;
+      const isPnl = h.includes("Net P&L ($)");
+      let textColor = "0F172A";
+      let bold = h === "Year";
+      if (isPnl && typeof val === "number") {
+        textColor = val > 0 ? "047857" : val < 0 ? "B91C1C" : "334155";
+        bold = true;
+      }
+      cell.s = {
+        fill,
+        font: { name: "Calibri", sz: 10, bold, color: { rgb: textColor } },
+        border: {
+          top: SUBTLE_BORDER,
+          bottom: SUBTLE_BORDER,
+          left: SUBTLE_BORDER,
+          right: SUBTLE_BORDER,
+        },
+        ...(isPnl ? { numFmt: CURRENCY_FMT } : {}),
+      };
+    }
+  }
+  wsAnnual["!cols"] = [
+    { wch: 8 },
+    { wch: 9 },
+    { wch: 11 },
+    { wch: 11 },
+    { wch: 15 },
+    { wch: 18 },
+    { wch: 15 },
+    { wch: 18 },
+  ];
+  XLSX.utils.book_append_sheet(wb, wsAnnual, "Annual Option A vs B");
+
+  const startDate = sorted[0].date;
+  const endDate = sorted[sorted.length - 1].date;
+  XLSX.writeFile(
+    wb,
+    `opening_bell_scalp_${instrument.toLowerCase()}_${deltaTier}d_${startDate}_to_${endDate}.xlsx`
+  );
+}

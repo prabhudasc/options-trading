@@ -2035,6 +2035,7 @@ ConsolidatedStrategyId = Literal[
     "CONVEX_CALL_1DTE",
     "GAP_UP_TRAP",
     "OVERNIGHT_FEAR_DIP",
+    "OPENING_BELL_SCALP",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -6505,6 +6506,258 @@ class OvernightFearDipSimResponse(BaseModel):
     vix_at_entry: float = 0.0
     trade: Optional[OvernightFearDipTradeRecord] = None
     frames: list[OvernightFearDipSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 08:30 Opening Scalp Desk (08:32–08:59 CST PDH/PDL Asymmetric Ignition Scalp)
+# ---------------------------------------------------------------------------
+
+OpeningScalpBracket = Literal["OPTION_A", "OPTION_B"]
+OpeningScalpBracketView = Literal["OPTION_A", "OPTION_B", "COMPARE"]
+OpeningScalpInstrument = Literal["SPX", "XSP"]
+OpeningScalpDeltaTier = Literal[50, 45, 35]
+OpeningScalpSideFilter = Literal["ALL", "CALL", "PUT"]
+
+
+class OpeningBellScalpConfig(BaseModel):
+    active_bracket: OpeningScalpBracket = "OPTION_B"
+    delta_tier: OpeningScalpDeltaTier = 50
+    instrument: OpeningScalpInstrument = "SPX"
+    updated_at: Optional[str] = None
+
+
+class OpeningBellScalpConfigUpdate(BaseModel):
+    active_bracket: Optional[OpeningScalpBracket] = None
+    delta_tier: Optional[OpeningScalpDeltaTier] = None
+    instrument: Optional[OpeningScalpInstrument] = None
+
+
+class OpeningBellScalpBracketPrices(BaseModel):
+    bracket: OpeningScalpBracket
+    label: str
+    entry_ask: float
+    entry_outlay_usd: float
+    tp_price: float
+    sl_price: float
+    max_risk_usd: float
+    trail_arm_price: Optional[float] = None
+    trail_floor_price: Optional[float] = None
+    max_hold_mins: int
+    hard_flat_cst: str = "08:59 CST"
+    robinhood_copy_text: str
+
+
+class OpeningBellScalpCandidate(BaseModel):
+    side: Literal["CALL", "PUT"]
+    instrument: OpeningScalpInstrument = "SPX"
+    expiration: str
+    spx_strike: float
+    display_strike: float
+    delta: float
+    gamma: float
+    bid: float
+    ask: float
+    spread_pct: float
+    option_a: OpeningBellScalpBracketPrices
+    option_b: OpeningBellScalpBracketPrices
+
+
+class OpeningBellScalpActiveTicket(BaseModel):
+    session_date: str
+    side: Literal["CALL", "PUT"]
+    active_bracket: OpeningScalpBracket
+    spx_strike: float
+    xsp_strike: float
+    delta_at_entry: float
+    triggered_at: str
+    triggered_time_cst: str
+    entry_min_cst: int
+    spot_at_entry: float
+    spx_entry_ask: float
+    xsp_entry_ask: float
+    current_spx_bid: float
+    peak_spx_bid: float
+    trail_armed: bool = False
+    active_stop_spx: float
+    tp_target_spx: float
+    deadline_cst: str
+    status: Literal["OPEN", "CLOSED"] = "OPEN"
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    spx_exit_bid: Optional[float] = None
+    spx_net_pnl: Optional[float] = None
+    xsp_net_pnl: Optional[float] = None
+
+
+class OpeningBellScalpLiveResponse(BaseModel):
+    session_date: str
+    timestamp: str
+    time_cst: str
+    state: DeskSimpleState
+    state_label: str
+    in_entry_window: bool
+    mins_until_0859_flat: int
+    config: OpeningBellScalpConfig
+    instrument: OpeningScalpInstrument
+    active_bracket: OpeningScalpBracket
+    delta_tier: OpeningScalpDeltaTier
+    spot: float
+    open_0830: Optional[float] = None
+    prior_day_high: Optional[float] = None
+    prior_day_low: Optional[float] = None
+    expected_move: float = 0.0
+    put_wall: Optional[float] = None
+    vix: float = 0.0
+    ker: float = 0.0
+    atr_1m: float = 0.0
+    travel_em_frac: float = 0.0
+    straddle_iv_change_pct: float = 0.0
+    preflight_gates: list[SimpleGateItem] = Field(default_factory=list)
+    call_gates: list[SimpleGateItem] = Field(default_factory=list)
+    put_gates: list[SimpleGateItem] = Field(default_factory=list)
+    call_candidate: Optional[OpeningBellScalpCandidate] = None
+    put_candidate: Optional[OpeningBellScalpCandidate] = None
+    active_ticket: Optional[OpeningBellScalpActiveTicket] = None
+    kill_switch: SimpleKillSwitchStatus
+    rationale: str = ""
+
+
+class OpeningBellScalpTradeRecord(BaseModel):
+    date: str
+    side: Literal["CALL", "PUT"]
+    instrument: OpeningScalpInstrument
+    strike: float
+    spx_strike: float
+    delta: float
+    entry_time_cst: str
+    spot_entry: float
+    pdh: float
+    pdl: float
+    vix: float
+    ker: float
+    entry_ask: float
+    entry_outlay_usd: float
+    # Primary selected bracket metrics
+    exit_time_cst: str
+    hold_mins: int
+    exit_bid: float
+    exit_reason: str
+    net_pnl: float
+    delay1m_pnl: float
+    won: bool
+    # Side-by-side Option A & Option B P&L for instant comparison
+    option_a_pnl: float
+    option_a_exit_reason: str
+    option_a_hold_mins: int
+    option_b_pnl: float
+    option_b_exit_reason: str
+    option_b_hold_mins: int
+    contract: str
+
+
+class OpeningBellScalpSideStats(BaseModel):
+    trades: int = 0
+    wins: int = 0
+    win_rate_pct: float = 0.0
+    net_pnl: float = 0.0
+    profit_factor: float = 0.0
+
+
+class OpeningBellScalpBacktestSummary(BaseModel):
+    bracket: OpeningScalpBracket
+    instrument: OpeningScalpInstrument
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    net_pnl: float = 0.0
+    delay1m_net_pnl: float = 0.0
+    profit_factor: float = 0.0
+    max_dd: float = 0.0
+    avg_outlay_usd: float = 0.0
+    avg_max_stop_risk_usd: float = 0.0
+    median_hold_mins: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    t_stat: float = 0.0
+    calls: OpeningBellScalpSideStats = Field(default_factory=OpeningBellScalpSideStats)
+    puts: OpeningBellScalpSideStats = Field(default_factory=OpeningBellScalpSideStats)
+
+
+class OpeningBellScalpEquityPoint(BaseModel):
+    date: str
+    option_a_cum_pnl: float
+    option_b_cum_pnl: float
+    selected_cum_pnl: float
+
+
+class OpeningBellScalpYearRow(BaseModel):
+    year: str
+    trades: int
+    calls: int
+    puts: int
+    option_a_wr_pct: float
+    option_a_pnl: float
+    option_b_wr_pct: float
+    option_b_pnl: float
+
+
+class OpeningBellScalpBacktestRequest(BaseModel):
+    instrument: OpeningScalpInstrument = "SPX"
+    bracket_view: OpeningScalpBracketView = "OPTION_B"
+    delta_tier: OpeningScalpDeltaTier = 50
+    side_filter: OpeningScalpSideFilter = "ALL"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+
+
+class OpeningBellScalpBacktestResponse(BaseModel):
+    instrument: OpeningScalpInstrument
+    bracket_view: OpeningScalpBracketView
+    delta_tier: OpeningScalpDeltaTier
+    side_filter: OpeningScalpSideFilter
+    start_date: str
+    end_date: str
+    fee_round_trip_usd: float
+    summary_selected: OpeningBellScalpBacktestSummary
+    summary_option_a: OpeningBellScalpBacktestSummary
+    summary_option_b: OpeningBellScalpBacktestSummary
+    equity_curve: list[OpeningBellScalpEquityPoint] = Field(default_factory=list)
+    yearly: list[OpeningBellScalpYearRow] = Field(default_factory=list)
+    trades: list[OpeningBellScalpTradeRecord] = Field(default_factory=list)
+
+
+class OpeningBellScalpSimFrame(BaseModel):
+    bar_index: int
+    time_cst: str
+    spot: float
+    vix: float
+    option_bid: Optional[float] = None
+    tp_line: Optional[float] = None
+    stop_line: Optional[float] = None
+    unrealized_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class OpeningBellScalpSimRequest(BaseModel):
+    date: str
+    instrument: OpeningScalpInstrument = "SPX"
+    bracket: OpeningScalpBracket = "OPTION_B"
+    delta_tier: OpeningScalpDeltaTier = 50
+
+
+class OpeningBellScalpSimResponse(BaseModel):
+    date: str
+    instrument: OpeningScalpInstrument
+    bracket: OpeningScalpBracket
+    delta_tier: OpeningScalpDeltaTier
+    available_dates: list[str] = Field(default_factory=list)
+    pdh: Optional[float] = None
+    pdl: Optional[float] = None
+    open_0830: float = 0.0
+    trade: Optional[OpeningBellScalpTradeRecord] = None
+    frames: list[OpeningBellScalpSimFrame] = Field(default_factory=list)
+
 
 
 

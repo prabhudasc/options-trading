@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 from zoneinfo import ZoneInfo
 
 from app.last30m import _fmt_gex
@@ -30,6 +30,8 @@ from app.models import (
     GammaFlipTriggeredAlert,
     GapUpTrapLiveResponse,
     GapUpTrapTriggeredAlert,
+    OpeningBellScalpActiveTicket,
+    OpeningBellScalpLiveResponse,
     OvernightFearDipLiveResponse,
     OvernightFearDipTriggeredAlert,
     IronCondorKillSwitchState,
@@ -502,6 +504,75 @@ def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> Consol
             f"VIX {tr.vix:.1f}",
         ],
         webhook_dispatched=True,
+    )
+
+
+def normalize_opening_bell_scalp_alert(tr: OpeningBellScalpActiveTicket) -> ConsolidatedAlertItem:
+    rc = "C" if tr.side == "CALL" else "P"
+    opt_type: Literal["CALL", "PUT"] = "CALL" if tr.side == "CALL" else "PUT"
+    closed = tr.status == "CLOSED"
+    status: ConsolidatedAlertStatus = "CLOSED" if closed else "ACTIVE"
+    live_pnl = (
+        tr.spx_net_pnl
+        if closed
+        else round((tr.current_spx_bid - tr.spx_entry_ask) * 100.0 - 2.60, 2)
+    )
+    risk_usd = round(tr.spx_entry_ask * (0.25 if tr.active_bracket == "OPTION_A" else 0.28) * 100.0, 2)
+    legs = [
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=opt_type,
+            strike=float(tr.spx_strike),
+            role=f"0DTE ~{int(round(abs(tr.delta_at_entry) * 100))}Δ {opt_type.title()} (Flat <= {tr.deadline_cst})",
+        )
+    ]
+    return ConsolidatedAlertItem(
+        uid=f"opening_bell_scalp:{tr.session_date}",
+        strategy_id="OPENING_BELL_SCALP",
+        strategy_label="08:30 Opening Scalp",
+        strategy_href="/opening-bell-scalp",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker="SPX",
+        direction="BULLISH" if tr.side == "CALL" else "BEARISH",
+        structure_label=f"0DTE Long {opt_type.title()} ({tr.active_bracket})",
+        status=status,
+        status_detail=(
+            f"EXIT {tr.exit_reason} @ {tr.exit_time_cst}"
+            if closed
+            else f"OPEN · Bid ${tr.current_spx_bid:.2f} · Stop ${tr.active_stop_spx:.2f} · TP ${tr.tp_target_spx:.2f}"
+        ),
+        spot_at_trigger=tr.spot_at_entry,
+        headline=f"08:30 Opening Scalp · Buy {_fk(tr.spx_strike)}{rc} ({tr.active_bracket})",
+        order_ticket_text=(
+            f"Buy 1 SPX {_fk(tr.spx_strike)}{rc} @ ${tr.spx_entry_ask:.2f} "
+            f"(XSP {_fk(tr.xsp_strike)}{rc} @ ${tr.xsp_entry_ask:.2f}) | "
+            f"TP ${tr.tp_target_spx:.2f} · Stop ${tr.active_stop_spx:.2f} · Flat by {tr.deadline_cst}"
+        ),
+        order_side="DEBIT",
+        robinhood_strategy_name=f"0DTE Long {opt_type.title()} Scalp",
+        entry_price_label=f"${tr.spx_entry_ask:.2f} Ask (XSP ${tr.xsp_entry_ask:.2f})",
+        max_risk_label=f"~${risk_usd:,.0f} Stop Risk (${tr.spx_entry_ask * 100:,.0f} Outlay)",
+        exit_rule_label=(
+            "Option A: +35% TP / -25% SL / 15m (<= 08:59 CST)"
+            if tr.active_bracket == "OPTION_A"
+            else "Option B: +50% TP / -28% SL / Arm +28% → +15% Floor / 18m (<= 08:59 CST)"
+        ),
+        exit_price_label=f"${(tr.spx_exit_bid or 0.0):.2f} ({tr.exit_time_cst})" if closed else None,
+        live_pnl=live_pnl,
+        live_pnl_pct=(
+            round((live_pnl / (tr.spx_entry_ask * 100.0)) * 100.0, 1)
+            if (live_pnl is not None and tr.spx_entry_ask > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=[
+            f"SPX {tr.spot_at_entry:.2f}",
+            f"{tr.active_bracket}",
+            f"Flat <= {tr.deadline_cst}",
+            f"XSP {_fk(tr.xsp_strike)}{rc}",
+        ],
     )
 
 
@@ -1883,6 +1954,8 @@ def build_consolidated_live_alerts(
     gap_up_trap_fired: Optional[GapUpTrapTriggeredAlert] = None,
     overnight_fear_dip_live: Optional[OvernightFearDipLiveResponse] = None,
     overnight_fear_dip_fired: Optional[OvernightFearDipTriggeredAlert] = None,
+    opening_bell_scalp_live: Optional[OpeningBellScalpLiveResponse] = None,
+    opening_bell_scalp_ticket: Optional[OpeningBellScalpActiveTicket] = None,
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -1941,6 +2014,9 @@ def build_consolidated_live_alerts(
         items_by_uid[item.uid] = item
     if overnight_fear_dip_fired is not None and overnight_fear_dip_fired.session_date == session_date:
         item = normalize_overnight_fear_dip_alert(overnight_fear_dip_fired)
+        items_by_uid[item.uid] = item
+    if opening_bell_scalp_ticket is not None and opening_bell_scalp_ticket.session_date == session_date:
+        item = normalize_opening_bell_scalp_alert(opening_bell_scalp_ticket)
         items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
@@ -2017,6 +2093,7 @@ def build_consolidated_live_alerts(
         "CONVEX_CALL_1DTE": 0,
         "GAP_UP_TRAP": 0,
         "OVERNIGHT_FEAR_DIP": 0,
+        "OPENING_BELL_SCALP": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -2872,8 +2949,41 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 21 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 22: 08:30 Opening Scalp (08:32–08:59 CST PDH/PDL Asymmetric Ignition)
+    obs_fired_cnt = counts_by_strat["OPENING_BELL_SCALP"]
+    obs_active_cnt = active_by_strat["OPENING_BELL_SCALP"]
+    if obs_fired_cnt > 0:
+        obs_state: ConsolidatedDeskState = "FIRED"
+        obs_text = f"OPEN ({obs_active_cnt})" if obs_active_cnt > 0 else f"CLOSED ({obs_fired_cnt})"
+        obs_detail = "08:32–08:59 PDH/PDL Scalp triggered · Flat <= 08:59 CST"
+    elif opening_bell_scalp_live is not None:
+        obs_state = _map_readiness(opening_bell_scalp_live.state)
+        obs_text = opening_bell_scalp_live.state.replace("_", " ")
+        obs_detail = (
+            f"VIX {opening_bell_scalp_live.vix:.1f} · KER {opening_bell_scalp_live.ker:.2f} · "
+            f"{opening_bell_scalp_live.active_bracket} ({opening_bell_scalp_live.delta_tier}Δ)"
+        )
+    else:
+        obs_state = "OFFLINE"
+        obs_text = "OFFLINE"
+        obs_detail = "Awaiting SPX 08:30 opening chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="OPENING_BELL_SCALP",
+            label="08:30 Opening Scalp",
+            window_label="08:32–08:50 CST",
+            href="/opening-bell-scalp",
+            status=obs_state,
+            status_text=obs_text,
+            detail=obs_detail,
+            fired_count=obs_fired_cnt,
+            active_count=obs_active_cnt,
+        )
+    )
+
+    # Order all 22 desks chronologically from 08:30 AM CST to 03:00 PM CST
     _desk_chrono_order = {
+        "OPENING_BELL_SCALP": -2, # 08:32–08:50 CST (Flat <= 08:59 CST)
         "OPENING_DIP_FADE": -1, # 08:34–08:45 CST
         "GAMMA_FLIP": 0,        # 08:55–11:00 CST
         "LIVE_ALERTS": 1,       # 09:00–11:00 CST
