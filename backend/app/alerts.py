@@ -53,6 +53,7 @@ LIVE_GMAIL_SOURCE_TAGS: frozenset[str] = frozenset(
         "OVERNIGHT_FEAR_DIP",
         "OPENING_BELL_SCALP",
         "VWAP_THETA",
+        "LONG_OTM",
     }
 )
 
@@ -146,6 +147,11 @@ class AlertDispatcher:
         self._five_k_alerts_mail: bool = settings.gmail_alert_scope == "FIVE_K_CHALLENGE"
         self._mobile_push_enabled: bool = True
         self._mobile_push_token_count: int = 0
+        self._execution_listener: Optional[Callable[[AlertEvent], Any]] = None
+
+    def register_execution_listener(self, callback: Callable[[AlertEvent], Any]) -> None:
+        """Attach non-blocking Alpaca Execution Engine subscriber for live RTH desk alerts."""
+        self._execution_listener = callback
 
     @property
     def gmail_alert_scope(self) -> str:
@@ -312,12 +318,27 @@ class AlertDispatcher:
         """Persist alert to SQLite and enqueue webhook delivery without blocking callers."""
         alert_id = await self._db.log_alert(event)
         persisted = event.model_copy(update={"id": alert_id})
+        if self._execution_listener is not None and self._is_live_desk_event(persisted):
+            asyncio.create_task(
+                self._invoke_execution_listener(persisted),
+                name=f"alpaca-exec-alert-{alert_id}",
+            )
         if self.webhooks_configured:
             try:
                 self._queue.put_nowait((alert_id, persisted))
             except asyncio.QueueFull:
                 logger.warning("Alert webhook queue full; dropping external dispatch for alert %s", alert_id)
         return persisted
+
+    async def _invoke_execution_listener(self, event: AlertEvent) -> None:
+        if self._execution_listener is None:
+            return
+        try:
+            res = self._execution_listener(event)
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception as exc:
+            logger.exception("Execution listener failed for alert %s: %s", event.id, exc)
 
     async def _dispatch_loop(self) -> None:
         while True:
@@ -619,6 +640,125 @@ class AlertDispatcher:
         except Exception as exc:
             logger.warning("Mobile push delivery error for alert %s: %s", event.id, exc)
             return False
+
+    async def send_execution_push(
+        self,
+        title: str,
+        body: str,
+        data: Optional[dict[str, object]] = None,
+    ) -> bool:
+        """Send an instant Expo push notification for Alpaca execution fills, approvals, or rejections."""
+        if self._client is None or not self._mobile_push_enabled:
+            return False
+        try:
+            rows = await self._db.list_mobile_push_tokens()
+            self._mobile_push_token_count = len(rows)
+            tokens = [r["token"] for r in rows if is_valid_expo_push_token(r["token"])]
+            if not tokens:
+                return False
+            payload_data = dict(data or {})
+            payload_data.setdefault("channel", "ALPACA_EXECUTION")
+            messages = [
+                {
+                    "to": tok,
+                    "sound": "default",
+                    "title": f"[ALPACA] {title}"[:160],
+                    "body": body[:320],
+                    "priority": "high",
+                    "channelId": "trading-alerts",
+                    "data": payload_data,
+                }
+                for tok in tokens
+            ]
+            ok, _, detail = await send_expo_push_messages(self._client, messages)
+            if not ok:
+                logger.warning("Execution push delivery failed: %s", detail)
+            return ok
+        except Exception as exc:
+            logger.warning("Execution push delivery error: %s", exc)
+            return False
+
+    def _build_execution_gmail_message(
+        self,
+        title: str,
+        body: str,
+        data: dict[str, object],
+    ) -> EmailMessage:
+        sender = self._settings.gmail_smtp_user.strip()
+        recipients = self._settings.gmail_recipients
+        env_tag = str(data.get("env") or "ALPACA").upper()
+        ev_code = str(data.get("event") or "EXECUTION").upper()
+        subject = f"[ALPACA {env_tag}] {title}" if not title.upper().startswith("[ALPACA") else title
+        ts_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
+
+        display_rows = [
+            (k.replace("_", " ").title(), str(v))
+            for k, v in data.items()
+            if k not in ("send_email", "channel") and v not in (None, "")
+        ]
+        plain_lines = [
+            subject,
+            "",
+            body,
+            "",
+            "Execution Receipt Details:",
+            *[f"  - {lbl}: {val}" for lbl, val in display_rows],
+            "",
+            f"Time: {ts_cst}",
+        ]
+
+        is_bad = any(tok in ev_code for tok in ("REJECT", "BLOCK", "BREAKER", "EXPIRED", "FLATTEN"))
+        is_warn = "APPROVAL" in ev_code or "SUBMITTED" in ev_code
+        accent = "#ef4444" if is_bad else ("#f59e0b" if is_warn else "#10b981")
+
+        rows_html = "".join(
+            f"<tr>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #1e293b;color:#94a3b8;font-size:12px;'>"
+            f"{html.escape(lbl)}</td>"
+            f"<td style='padding:6px 10px;border-bottom:1px solid #1e293b;color:#f8fafc;font-family:monospace;font-size:12px;font-weight:600;'>"
+            f"{html.escape(val)}</td>"
+            f"</tr>"
+            for lbl, val in display_rows
+        )
+        html_body = (
+            "<html><body style='margin:0;padding:16px;background:#070b11;color:#e2e8f0;font-family:Segoe UI,Arial,sans-serif;'>"
+            f"<div style='max-width:600px;margin:0 auto;background:#0b111b;border:1px solid #1e293b;border-top:4px solid {accent};border-radius:8px;padding:18px;'>"
+            f"<div style='font-size:11px;letter-spacing:1px;text-transform:uppercase;color:{accent};font-weight:700;'>"
+            f"Alpaca Execution Engine • {html.escape(env_tag)} • {html.escape(ev_code)}</div>"
+            f"<h2 style='margin:6px 0 10px 0;font-size:16px;color:#ffffff;'>{html.escape(title)}</h2>"
+            f"<p style='margin:0 0 14px 0;font-size:13px;line-height:1.5;color:#cbd5e1;'>{html.escape(body)}</p>"
+            f"<table style='width:100%;border-collapse:collapse;background:#070b11;border:1px solid #1e293b;border-radius:6px;'>{rows_html}</table>"
+            f"<div style='margin-top:14px;font-size:11px;color:#64748b;'>Sent at {html.escape(ts_cst)}</div>"
+            "</div></body></html>"
+        )
+
+        msg = EmailMessage()
+        msg["Subject"] = subject[:180]
+        msg["From"] = f"0DTE Alpaca Desk <{sender}>"
+        msg["To"] = ", ".join(recipients)
+        msg.set_content("\n".join(plain_lines))
+        msg.add_alternative(html_body, subtype="html")
+        return msg
+
+    async def send_execution_notification(
+        self,
+        title: str,
+        body: str,
+        data: Optional[dict[str, object]] = None,
+    ) -> bool:
+        """Deliver both Gmail SMTP confirmation email and Expo mobile push for Alpaca execution lifecycle events."""
+        payload = dict(data or {})
+        want_email = bool(payload.get("send_email", True))
+        push_ok = await self.send_execution_push(title, body, payload)
+        mail_ok = False
+        if want_email and self._settings.gmail_configured:
+            try:
+                msg = self._build_execution_gmail_message(title, body, payload)
+                await asyncio.to_thread(self._send_gmail_sync, msg)
+                mail_ok = True
+            except Exception as exc:
+                logger.warning("Execution Gmail SMTP delivery failed (%s): %s", title, exc)
+        return push_ok or mail_ok
 
     async def send_test_mobile_push(self) -> tuple[bool, str]:
         """Send a live diagnostic push notification to all registered Expo devices."""

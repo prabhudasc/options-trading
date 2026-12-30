@@ -224,6 +224,15 @@ from app.vwap_theta import (
     run_vwap_theta_backtest,
     simulate_vwap_theta_day,
 )
+from app.long_otm import (
+    LongOtmConfigManager,
+    LongOtmKillSwitchManager,
+    LongOtmLiveTracker,
+    list_long_otm_dates,
+    run_long_otm_backtest as run_long_otm_desk_backtest,
+    simulate_long_otm_day,
+)
+from app.execution.order_worker import AlpacaExecutionEngine
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -404,6 +413,20 @@ from app.models import (
     VwapThetaSimRequest,
     VwapThetaSimResponse,
     VwapThetaWidth,
+    LongOtmDeskBacktestRequest,
+    LongOtmDeskBacktestResponse,
+    LongOtmConfig,
+    LongOtmConfigUpdate,
+    LongOtmGuardrailMode,
+    LongOtmInstrument,
+    LongOtmLiveResponse,
+    LongOtmSimRequest,
+    LongOtmSimResponse,
+    ExecutionConfig,
+    ExecutionConfigUpdate,
+    ExecutionFlattenResponse,
+    ExecutionIntentRecord,
+    ExecutionStatusResponse,
     SimpleKillSwitchStatus,
     MidMorningKillSwitchStatus,
     MidMorningSimRequest,
@@ -602,6 +625,14 @@ class EngineRuntime:
 
         self.latest_states: dict[str, MarketStatePayload] = {}
         self.latest_snapshots: dict[str, RawMarketSnapshot] = {}
+        self.execution = AlpacaExecutionEngine(
+            settings=settings,
+            db=self.db,
+            get_latest_snapshot=lambda sym: self.latest_snapshots.get(sym.strip().upper()),
+            fetch_xsp_snapshot=self._fetch_on_demand_xsp_snapshot,
+            push_notify=self.alerts.send_execution_notification,
+        )
+        self.alerts.register_execution_listener(self.execution.on_alert_event)
         self._session_day_opens: dict[tuple[str, str], float] = {}
         self._last30m_ks = Last30mKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "last30m_kill_switch_state.json",
@@ -687,6 +718,14 @@ class EngineRuntime:
         )
         self._vwap_theta_tracker = VwapThetaLiveTracker()
         self._vwap_theta_ks_recorded: set[str] = set()
+        self._long_otm_cfg = LongOtmConfigManager(
+            config_path=self.settings.resolved_database_path.parent / "long_otm_config.json",
+        )
+        self._long_otm_ks = LongOtmKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "long_otm_kill_switch_state.json",
+        )
+        self._long_otm_tracker = LongOtmLiveTracker(self.settings)
+        self._long_otm_ks_recorded: set[str] = set()
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -793,6 +832,7 @@ class EngineRuntime:
                     self._vertical_desk_tracker.mark_fired_from_db(s_date, tr_k)
 
         await self.live_alerts.start()
+        await self.execution.start()
         self._eval_task = asyncio.create_task(self._evaluation_loop(), name="quant-evaluator")
         self.ingestion.start()
         self.eod_backfill.start()
@@ -818,6 +858,7 @@ class EngineRuntime:
 
     async def stop(self) -> None:
         await self.eod_backfill.stop()
+        await self.execution.stop()
         await self.live_alerts.stop()
         await self.simulation.shutdown()
         await self.ingestion.stop()
@@ -831,6 +872,22 @@ class EngineRuntime:
         await self.alerts.stop()
         await self.db.close()
         logger.info("EngineRuntime stopped")
+
+    async def _fetch_on_demand_xsp_snapshot(self) -> Optional[RawMarketSnapshot]:
+        """Fetch an on-demand live 0DTE XSP OPRA snapshot from ThetaData when XSP execution is toggled on."""
+        live = self.ingestion.live_feed()
+        if live is not None:
+            snaps = await live.next_snapshots(["XSP"])
+            if snaps:
+                self.latest_snapshots["XSP"] = snaps[0]
+                return snaps[0]
+        mock = self.ingestion.mock_feed()
+        if mock is not None:
+            snaps = await mock.next_snapshots(["XSP"])
+            if snaps:
+                self.latest_snapshots["XSP"] = snaps[0]
+                return snaps[0]
+        return None
 
     async def _evaluation_loop(self) -> None:
         while True:
@@ -1069,6 +1126,7 @@ class EngineRuntime:
                 warmup_feed=self.ingestion.live_feed,
             )
             await self._evaluate_opening_bell_scalp_auto_alert(snapshot, snap_utc)
+            await self._evaluate_long_otm_auto_alert(snapshot, snap_utc)
             await self._evaluate_vwap_theta_auto_alert(snapshot, snap_utc)
             await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
             await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
@@ -1411,6 +1469,31 @@ class EngineRuntime:
             if tk_key not in self._vwap_theta_ks_recorded:
                 self._vwap_theta_ks.record_trade(tk_key, pnl_val)
                 self._vwap_theta_ks_recorded.add(tk_key)
+
+    async def _evaluate_long_otm_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        if not (8 * 60 + 30 <= cur_mins <= 15 * 60 + 5):
+            return
+        _, events, settled_ks = await asyncio.to_thread(
+            self._long_otm_tracker.evaluate_and_step,
+            snapshot,
+            self._long_otm_cfg.get_config(),
+            self._long_otm_ks.get_status(),
+            True,
+        )
+        for ev in events:
+            await self.alerts.emit(ev)
+        for tk_key, pnl_val in settled_ks:
+            if tk_key not in self._long_otm_ks_recorded:
+                self._long_otm_ks.record_trade(tk_key, pnl_val)
+                self._long_otm_ks_recorded.add(tk_key)
 
     async def _evaluate_convex_call_1dte_auto_alert(
         self,
@@ -4201,7 +4284,7 @@ def create_app(
             guardrail_mode if guardrail_mode in ("CORE", "STRICT_SNIPER", "UNFILTERED") else None  # type: ignore[assignment]
         )
         em_val: Optional[VwapThetaExitMode] = (
-            exit_mode if exit_mode in ("CASH_SETTLE", "DEEP_BREACH_8PT") else None  # type: ignore[assignment]
+            exit_mode if exit_mode in ("CASH_SETTLE", "DEEP_BREACH_8PT", "THESIS_DEATH_STOP") else None  # type: ignore[assignment]
         )
         dt_cst = (
             snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
@@ -4244,6 +4327,111 @@ def create_app(
     async def post_vwap_theta_simulate(req: VwapThetaSimRequest) -> VwapThetaSimResponse:
         rt: EngineRuntime = app.state.runtime
         return await asyncio.to_thread(simulate_vwap_theta_day, req, rt.settings.resolved_cache_dir)
+
+    # --- Standalone Long OTM Desk (09:00–11:00 CST Pack L-Balanced Level-Conquest) Endpoints ---
+    @app.get("/api/long-otm/config", response_model=LongOtmConfig)
+    async def get_long_otm_config() -> LongOtmConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._long_otm_cfg.get_config()
+
+    @app.post("/api/long-otm/config", response_model=LongOtmConfig)
+    async def post_long_otm_config(upd: LongOtmConfigUpdate) -> LongOtmConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._long_otm_cfg.update_config(upd)
+
+    @app.get("/api/long-otm/live", response_model=LongOtmLiveResponse)
+    async def get_long_otm_live(
+        instrument: Optional[LongOtmInstrument] = Query(default=None),
+        guardrail_mode: Optional[str] = Query(default=None),
+    ) -> LongOtmLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        snap = rt.latest_snapshots.get("SPX")
+        if snap is None:
+            raise HTTPException(status_code=503, detail="Awaiting live SPX 0DTE chain.")
+        gm_val: Optional[LongOtmGuardrailMode] = (
+            guardrail_mode if guardrail_mode in ("PACK_L_BALANCED", "STRICT_SNIPER", "UNFILTERED") else None  # type: ignore[assignment]
+        )
+        resp, _, _ = await asyncio.to_thread(
+            rt._long_otm_tracker.evaluate_and_step,
+            snap,
+            rt._long_otm_cfg.get_config(),
+            rt._long_otm_ks.get_status(),
+            False,
+            instrument,
+            gm_val,
+        )
+        return resp
+
+    @app.post("/api/long-otm/kill-switch/reset", response_model=SimpleKillSwitchStatus)
+    async def post_long_otm_ks_reset() -> SimpleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._long_otm_ks.reset()
+
+    @app.post("/api/long-otm/backtest", response_model=LongOtmDeskBacktestResponse)
+    async def post_long_otm_backtest(req: LongOtmDeskBacktestRequest) -> LongOtmDeskBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(run_long_otm_desk_backtest, req, rt.settings.resolved_cache_dir)
+
+    @app.get("/api/long-otm/simulate/dates")
+    async def get_long_otm_sim_dates() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(list_long_otm_dates, rt.settings.resolved_cache_dir, "SPX")
+        rev = list(reversed(dates))
+        return {"ticker": "SPX", "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/long-otm/simulate", response_model=LongOtmSimResponse)
+    async def post_long_otm_simulate(req: LongOtmSimRequest) -> LongOtmSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(simulate_long_otm_day, req, rt.settings.resolved_cache_dir)
+
+    # --- Decoupled Alpaca Execution Engine Endpoints ($0/mo Basic Tier + ThetaData OPRA) ---
+    @app.get("/api/execution/status", response_model=ExecutionStatusResponse)
+    async def get_alpaca_execution_status() -> ExecutionStatusResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.execution.get_status()
+
+    @app.put("/api/execution/config", response_model=ExecutionConfig)
+    async def put_alpaca_execution_config(upd: ExecutionConfigUpdate) -> ExecutionConfig:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.execution.update_config(upd)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/execution/approvals/{intent_id}/approve", response_model=ExecutionIntentRecord)
+    async def post_alpaca_execution_approve(intent_id: str) -> ExecutionIntentRecord:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.execution.approve_intent(intent_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/execution/approvals/{intent_id}/reject", response_model=ExecutionIntentRecord)
+    async def post_alpaca_execution_reject(intent_id: str) -> ExecutionIntentRecord:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.execution.reject_intent(intent_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/execution/structures/{structure_id}/close", response_model=ExecutionIntentRecord)
+    async def post_alpaca_execution_close_structure(structure_id: str) -> ExecutionIntentRecord:
+        rt: EngineRuntime = app.state.runtime
+        try:
+            return await rt.execution.close_structure(structure_id, reason="MANUAL_UI_CLOSE", urgent_marketable=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/execution/flatten-all", response_model=ExecutionFlattenResponse)
+    async def post_alpaca_execution_flatten_all() -> ExecutionFlattenResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.execution.flatten_all()
+
+    @app.post("/api/execution/circuit-breaker/reset", response_model=ExecutionStatusResponse)
+    async def post_alpaca_execution_reset_cb() -> ExecutionStatusResponse:
+        rt: EngineRuntime = app.state.runtime
+        rt.execution.reset_circuit_breaker()
+        return await rt.execution.get_status()
 
     @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
     async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
@@ -5984,7 +6172,18 @@ def create_app(
         ofd_live: Optional[OvernightFearDipLiveResponse] = None
         obs_live: Optional[OpeningBellScalpLiveResponse] = None
         vt_live: Optional[VwapThetaLiveResponse] = None
+        lotm_live: Optional[LongOtmLiveResponse] = None
         if snap is not None:
+            try:
+                lotm_live, _, _ = await asyncio.to_thread(
+                    rt._long_otm_tracker.evaluate_and_step,
+                    snap,
+                    rt._long_otm_cfg.get_config(),
+                    rt._long_otm_ks.get_status(),
+                    False,
+                )
+            except Exception:
+                lotm_live = None
             try:
                 vt_live, _, _ = await asyncio.to_thread(
                     rt._vwap_theta_tracker.evaluate_and_step,
@@ -6097,6 +6296,8 @@ def create_app(
             opening_bell_scalp_ticket=rt._opening_bell_scalp_tracker.get_ticket(today_cst),
             vwap_theta_live=vt_live,
             vwap_theta_tickets=rt._vwap_theta_tracker.get_tickets(today_cst),
+            long_otm_live=lotm_live,
+            long_otm_ticket=rt._long_otm_tracker.get_ticket(today_cst),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

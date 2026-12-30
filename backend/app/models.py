@@ -7037,6 +7037,458 @@ class VwapThetaSimResponse(BaseModel):
     frames: list[VwapThetaSimFrame] = Field(default_factory=list)
 
 
+# ---------------------------------------------------------------------------
+# Standalone Long OTM Desk (Pack L-Balanced Level-Conquest 09:00–11:00 CST)
+# ---------------------------------------------------------------------------
+
+LongOtmInstrument = Literal["SPX", "XSP"]
+LongOtmGuardrailMode = Literal["PACK_L_BALANCED", "STRICT_SNIPER", "UNFILTERED"]
+LongOtmSetupFilter = Literal["ALL", "PDH_PDL", "WALL_BREAK", "ORB30"]
+LongOtmSideFilter = Literal["ALL", "LONG_CALL", "LONG_PUT"]
+
+
+class LongOtmConfig(BaseModel):
+    instrument: LongOtmInstrument = "SPX"
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    enable_calls: bool = True
+    enable_puts: bool = True
+    enable_pdh_pdl: bool = True
+    enable_wall_break: bool = True
+    enable_orb30: bool = True
+    updated_at: Optional[str] = None
+
+
+class LongOtmConfigUpdate(BaseModel):
+    instrument: Optional[LongOtmInstrument] = None
+    guardrail_mode: Optional[LongOtmGuardrailMode] = None
+    enable_calls: Optional[bool] = None
+    enable_puts: Optional[bool] = None
+    enable_pdh_pdl: Optional[bool] = None
+    enable_wall_break: Optional[bool] = None
+    enable_orb30: Optional[bool] = None
+
+
+class LongOtmProximityLevel(BaseModel):
+    key: str
+    label: str
+    level: Optional[float] = None
+    distance_pts: Optional[float] = None
+    conquered: bool = False
+    direction: Literal["BULLISH", "BEARISH", "NEUTRAL"] = "NEUTRAL"
+
+
+class LongOtmCandidate(BaseModel):
+    direction: Literal["LONG_CALL", "LONG_PUT"]
+    right: Literal["C", "P"]
+    setup_type: Literal["PDH_PDL", "WALL_BREAK", "ORB30"]
+    setup_label: str
+    instrument: LongOtmInstrument
+    expiration: str
+    spx_strike: float
+    display_strike: float
+    delta: float
+    entry_mid: float
+    entry_ask: float
+    stop_loss_px: float
+    trail_stage1_px: float
+    trail_stage2_px: float
+    max_risk_usd: float
+    conviction_score: int = 0
+    signal_reasons: list[str] = Field(default_factory=list)
+    order_ticket_text: str
+    xsp_order_ticket_text: str
+
+
+class LongOtmTriggeredTicket(BaseModel):
+    session_date: str
+    direction: Literal["LONG_CALL", "LONG_PUT"]
+    right: Literal["C", "P"]
+    setup_type: Literal["PDH_PDL", "WALL_BREAK", "ORB30"]
+    setup_label: str
+    triggered_at: str
+    triggered_time_cst: str
+    spot_at_trigger: float
+    vix_at_trigger: float
+    vix1d_at_trigger: float
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    spx_strike: float
+    xsp_strike: float
+    delta: float
+    spx_entry_ask: float
+    spx_entry_mid: float
+    xsp_entry_ask: float
+    stop_loss_px: float
+    trail_stage1_px: float
+    trail_stage2_px: float
+    peak_mid_px: float = 0.0
+    active_stop_px: float = 0.0
+    stage1_armed: bool = False
+    stage2_armed: bool = False
+    current_mid_px: Optional[float] = None
+    current_mtm_spx_usd: Optional[float] = None
+    conviction_score: int = 0
+    signal_reasons: list[str] = Field(default_factory=list)
+    order_ticket_text: str
+    xsp_order_ticket_text: str
+    settled: bool = False
+    settled_spot: Optional[float] = None
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    exit_bid_spx: Optional[float] = None
+    spx_nat_pnl: Optional[float] = None
+    spx_mid_pnl: Optional[float] = None
+    xsp_nat_pnl: Optional[float] = None
+
+
+class LongOtmLiveResponse(BaseModel):
+    session_date: str
+    timestamp: str
+    time_cst: str
+    state: DeskSimpleState
+    state_label: str
+    instrument: LongOtmInstrument
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    config: LongOtmConfig
+    spot: float = 0.0
+    vix: float = 0.0
+    vix1d: float = 0.0
+    net_gex: float = 0.0
+    call_wall: Optional[float] = None
+    put_wall: Optional[float] = None
+    gamma_flip: Optional[float] = None
+    expected_move: float = 0.0
+    pdh: Optional[float] = None
+    pdl: Optional[float] = None
+    orb30_high: Optional[float] = None
+    orb30_low: Optional[float] = None
+    ker15: float = 0.0
+    contango_ok: bool = False
+    proximity_levels: list[LongOtmProximityLevel] = Field(default_factory=list)
+    gates: list[SimpleGateItem] = Field(default_factory=list)
+    candidate: Optional[LongOtmCandidate] = None
+    triggered: Optional[LongOtmTriggeredTicket] = None
+    kill_switch: SimpleKillSwitchStatus
+    rationale: str = ""
+
+
+class LongOtmTradeRecord(BaseModel):
+    date: str
+    direction: Literal["LONG_CALL", "LONG_PUT"]
+    right: Literal["C", "P"]
+    setup_type: Literal["PDH_PDL", "WALL_BREAK", "ORB30"]
+    setup_label: str
+    instrument: LongOtmInstrument
+    entry_time_cst: str
+    exit_time_cst: str
+    exit_reason: str
+    spot_entry: float
+    spot_exit: float
+    strike: float
+    entry_price: float
+    exit_value: float
+    max_risk_usd: float
+    natural_pnl: float
+    limit_pnl: float
+    conviction_score: int = 0
+    signal_reasons: list[str] = Field(default_factory=list)
+    won: bool
+    contract: str
+
+
+class LongOtmSubStats(BaseModel):
+    label: str = ""
+    trades: int = 0
+    wins: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    profit_factor: float = 0.0
+
+
+class LongOtmDeskBacktestSummary(BaseModel):
+    instrument: LongOtmInstrument = "SPX"
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    profit_factor_nat: float = 0.0
+    profit_factor_cob: float = 0.0
+    max_dd_nat: float = 0.0
+    calmar: float = 0.0
+    avg_risk_usd: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    t_stat: float = 0.0
+    calls: LongOtmSubStats = Field(default_factory=LongOtmSubStats)
+    puts: LongOtmSubStats = Field(default_factory=LongOtmSubStats)
+    by_setup: list[LongOtmSubStats] = Field(default_factory=list)
+    by_exit: list[LongOtmSubStats] = Field(default_factory=list)
+
+
+class LongOtmDeskBacktestRequest(BaseModel):
+    instrument: LongOtmInstrument = "SPX"
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    setup_filter: LongOtmSetupFilter = "ALL"
+    side_filter: LongOtmSideFilter = "ALL"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+
+
+class LongOtmDeskBacktestResponse(BaseModel):
+    instrument: LongOtmInstrument
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    setup_filter: LongOtmSetupFilter = "ALL"
+    side_filter: LongOtmSideFilter = "ALL"
+    start_date: str
+    end_date: str
+    fee_round_trip_usd: float = 1.30
+    summary: LongOtmDeskBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[LongOtmTradeRecord] = Field(default_factory=list)
+
+
+class LongOtmSimFrame(BaseModel):
+    bar_index: int
+    time_cst: str
+    spot: float
+    vix: float
+    vix1d: float
+    option_mid: Optional[float] = None
+    mtm_pnl: float = 0.0
+    stage1_armed: bool = False
+    stage2_armed: bool = False
+    event_note: Optional[str] = None
+
+
+class LongOtmSimRequest(BaseModel):
+    date: str
+    instrument: LongOtmInstrument = "SPX"
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+
+
+class LongOtmSimResponse(BaseModel):
+    date: str
+    instrument: LongOtmInstrument
+    guardrail_mode: LongOtmGuardrailMode = "PACK_L_BALANCED"
+    available_dates: list[str] = Field(default_factory=list)
+    pdh: Optional[float] = None
+    pdl: Optional[float] = None
+    orb30_high: Optional[float] = None
+    orb30_low: Optional[float] = None
+    call_wall: Optional[float] = None
+    put_wall: Optional[float] = None
+    trades: list[LongOtmTradeRecord] = Field(default_factory=list)
+    frames: list[LongOtmSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Decoupled Alpaca Execution Engine Models ($0/mo Basic Tier + ThetaData OPRA)
+# ---------------------------------------------------------------------------
+
+ExecutionMode = Literal["OFF", "SHADOW", "PAPER", "LIVE"]
+ExecutionPreset = Literal["FIVE_K_CHALLENGE", "THREE_K_CHALLENGE", "CUSTOM"]
+ExecutionInstrument = Literal["SPXW", "XSP"]
+ExecutionOrderSide = Literal["DEBIT", "CREDIT"]
+ExecutionIntentAction = Literal["OPEN", "CLOSE"]
+
+
+class ExecutionDeskRule(BaseModel):
+    source_tag: str
+    label: str
+    enabled: bool = False
+    qty: int = Field(default=1, ge=1, le=50)
+    instrument_override: Optional[ExecutionInstrument] = None
+    require_approval_override: Optional[bool] = None
+
+
+class ExecutionConfig(BaseModel):
+    mode: ExecutionMode = "OFF"
+    preset: ExecutionPreset = "FIVE_K_CHALLENGE"
+    default_instrument: ExecutionInstrument = "SPXW"
+    default_qty: int = Field(default=1, ge=1, le=50)
+    require_approval: bool = False
+    email_notifications_enabled: bool = True
+    approval_ttl_seconds: int = Field(default=60, ge=15, le=300)
+    max_risk_per_trade_usd: float = Field(default=1000.0, ge=25.0, le=50000.0)
+    max_daily_loss_usd: float = Field(default=1200.0, ge=50.0, le=100000.0)
+    max_concurrent_positions: int = Field(default=3, ge=1, le=20)
+    max_spread_pct: float = Field(default=35.0, ge=2.0, le=100.0)
+    walk_step_seconds: float = Field(default=4.0, ge=1.0, le=30.0)
+    walk_ttl_seconds: float = Field(default=20.0, ge=4.0, le=120.0)
+    max_slippage_pct_of_spread: float = Field(default=100.0, ge=0.0, le=100.0)
+    enabled_desks: list[str] = Field(
+        default_factory=lambda: [
+            "MIDDAY_BUTTERFLY",
+            "LONG_STRANGLE_ME",
+            "VERTICAL_DESK",
+            "WALL_BREAK",
+            "LAST_30_MINS",
+            "MID_MORNING_GEX",
+        ]
+    )
+    desk_overrides: dict[str, ExecutionDeskRule] = Field(default_factory=dict)
+    updated_at: Optional[str] = None
+
+
+class ExecutionConfigUpdate(BaseModel):
+    mode: Optional[ExecutionMode] = None
+    preset: Optional[ExecutionPreset] = None
+    default_instrument: Optional[ExecutionInstrument] = None
+    default_qty: Optional[int] = Field(default=None, ge=1, le=50)
+    require_approval: Optional[bool] = None
+    email_notifications_enabled: Optional[bool] = None
+    approval_ttl_seconds: Optional[int] = Field(default=None, ge=15, le=300)
+    max_risk_per_trade_usd: Optional[float] = Field(default=None, ge=25.0, le=50000.0)
+    max_daily_loss_usd: Optional[float] = Field(default=None, ge=50.0, le=100000.0)
+    max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=20)
+    max_spread_pct: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    walk_step_seconds: Optional[float] = Field(default=None, ge=1.0, le=30.0)
+    walk_ttl_seconds: Optional[float] = Field(default=None, ge=4.0, le=120.0)
+    max_slippage_pct_of_spread: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    enabled_desks: Optional[list[str]] = None
+    desk_overrides: Optional[dict[str, ExecutionDeskRule]] = None
+
+
+class ExecutionLegSpec(BaseModel):
+    occ_symbol: str
+    root_symbol: str
+    expiration: str
+    strike: float
+    right: Literal["C", "P"]
+    side: Literal["buy", "sell"]
+    position_intent: Literal["buy_to_open", "sell_to_open", "buy_to_close", "sell_to_close"]
+    ratio_qty: int = Field(default=1, ge=1, le=10)
+    bid: float = 0.0
+    ask: float = 0.0
+    mid: float = 0.0
+    role: str = ""
+
+
+class ExecutionIntentRecord(BaseModel):
+    intent_id: str
+    session_date: str
+    created_at: str
+    expires_at: Optional[str] = None
+    source_tag: str
+    tranche_key: str
+    action: ExecutionIntentAction
+    mode: ExecutionMode
+    instrument: ExecutionInstrument
+    order_class: Literal["simple", "mleg"]
+    order_side: ExecutionOrderSide
+    qty: int = 1
+    legs: list[ExecutionLegSpec] = Field(default_factory=list)
+    net_mid: float = 0.0
+    net_natural: float = 0.0
+    initial_limit_price: float = 0.0
+    max_risk_usd: float = 0.0
+    spread_width_pts: float = 0.0
+    urgent_marketable: bool = False
+    verdict: str = "PENDING"
+    verdict_detail: str = ""
+    headline: str = ""
+    structure_id: Optional[str] = None
+
+
+class ExecutionOrderRecord(BaseModel):
+    client_order_id: str
+    alpaca_order_id: Optional[str] = None
+    intent_id: str
+    structure_id: Optional[str] = None
+    env: Literal["SHADOW", "PAPER", "LIVE"]
+    source_tag: str
+    action: ExecutionIntentAction
+    instrument: ExecutionInstrument
+    order_class: Literal["simple", "mleg"]
+    order_side: ExecutionOrderSide
+    qty: int = 1
+    legs: list[ExecutionLegSpec] = Field(default_factory=list)
+    initial_mid: float = 0.0
+    natural_price: float = 0.0
+    current_limit_price: float = 0.0
+    filled_avg_price: Optional[float] = None
+    filled_qty: int = 0
+    walk_step: int = 0
+    status: str = "NEW"
+    status_detail: str = ""
+    created_at: str
+    updated_at: str
+
+
+class ExecutionStructureRecord(BaseModel):
+    structure_id: str
+    session_date: str
+    env: Literal["SHADOW", "PAPER", "LIVE"]
+    source_tag: str
+    tranche_key: str
+    instrument: ExecutionInstrument
+    order_class: Literal["simple", "mleg"]
+    order_side: ExecutionOrderSide
+    qty: int = 1
+    legs: list[ExecutionLegSpec] = Field(default_factory=list)
+    entry_order_id: str
+    exit_order_id: Optional[str] = None
+    entry_price: float = 0.0
+    current_mark: Optional[float] = None
+    exit_price: Optional[float] = None
+    max_risk_usd: float = 0.0
+    unrealized_pnl_usd: float = 0.0
+    realized_pnl_usd: Optional[float] = None
+    status: Literal["OPEN", "CLOSING", "CLOSED", "CASH_SETTLED"] = "OPEN"
+    exit_reason: Optional[str] = None
+    opened_at: str
+    closed_at: Optional[str] = None
+
+
+class AlpacaAccountSnapshot(BaseModel):
+    env: Literal["PAPER", "LIVE"]
+    configured: bool = False
+    connected: bool = False
+    account_number: Optional[str] = None
+    status: Optional[str] = None
+    equity: float = 0.0
+    cash: float = 0.0
+    buying_power: float = 0.0
+    options_buying_power: float = 0.0
+    options_approved_level: int = 0
+    open_broker_positions_count: int = 0
+    orphan_broker_symbols: list[str] = Field(default_factory=list)
+    ws_connected: bool = False
+    error: Optional[str] = None
+    fetched_at: Optional[str] = None
+
+
+class ExecutionStatusResponse(BaseModel):
+    config: ExecutionConfig
+    paper_configured: bool = False
+    live_configured: bool = False
+    active_account: Optional[AlpacaAccountSnapshot] = None
+    daily_halt_tripped: bool = False
+    daily_halt_reason: Optional[str] = None
+    session_date: str
+    today_realized_pnl_usd: float = 0.0
+    today_unrealized_pnl_usd: float = 0.0
+    today_total_pnl_usd: float = 0.0
+    open_structures: list[ExecutionStructureRecord] = Field(default_factory=list)
+    pending_approvals: list[ExecutionIntentRecord] = Field(default_factory=list)
+    recent_orders: list[ExecutionOrderRecord] = Field(default_factory=list)
+    recent_intents: list[ExecutionIntentRecord] = Field(default_factory=list)
+    available_desks: list[ExecutionDeskRule] = Field(default_factory=list)
+
+
+class ExecutionFlattenResponse(BaseModel):
+    ok: bool = True
+    mode_after: ExecutionMode = "OFF"
+    cancelled_orders: int = 0
+    closed_positions: int = 0
+    detail: str = ""
+
+
+
 
 
 

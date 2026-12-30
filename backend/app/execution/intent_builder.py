@@ -1,0 +1,624 @@
+"""AlertEvent -> ExecutionIntentRecord translator using live ThetaData OPRA chains."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal, Optional
+from zoneinfo import ZoneInfo
+
+import polars as pl
+
+from app.execution.alpaca_client import (
+    cboe_tick_size,
+    format_occ_symbol,
+    round_cboe_tick,
+    snap_xsp_strikes,
+)
+from app.models import (
+    AlertEvent,
+    ExecutionConfig,
+    ExecutionDeskRule,
+    ExecutionInstrument,
+    ExecutionIntentRecord,
+    ExecutionLegSpec,
+    ExecutionOrderSide,
+    ExecutionStructureRecord,
+    RawMarketSnapshot,
+)
+
+CENTRAL_TZ = ZoneInfo("America/Chicago")
+
+FIVE_K_PRESET_DESKS: list[str] = [
+    "MIDDAY_BUTTERFLY",
+    "LONG_STRANGLE_ME",
+    "VERTICAL_DESK",
+    "WALL_BREAK",
+    "LAST_30_MINS",
+    "MID_MORNING_GEX",
+]
+
+THREE_K_PRESET_DESKS: list[str] = [
+    "VERTICAL_DESK",
+    "MIDDAY_BUTTERFLY",
+    "WALL_BREAK",
+    "LAST_30_MINS",
+    "GAMMA_FLIP",
+    "LONG_STRANGLE_ME",
+]
+
+DESK_CATALOG: list[tuple[str, str]] = [
+    ("MIDDAY_BUTTERFLY", "5K #1 · Midday Butterfly (12:00 ATM Iron Fly)"),
+    ("LONG_STRANGLE_ME", "5K #2 · Month-End Long Strangle"),
+    ("VERTICAL_DESK", "5K #3 · Vertical Spread Desk (V3/V4 + Bull V1)"),
+    ("WALL_BREAK", "5K #4 · GEX Wall-Break Debit Vertical"),
+    ("LAST_30_MINS", "5K #5 · Last 30 Mins Credit Vertical"),
+    ("MID_MORNING_GEX", "5K #6 · Mid-Morning GEX Credit Vertical"),
+    ("VWAP_THETA", "VWAP Theta (Strict Sniper + Thesis-Death Stop)"),
+    ("LONG_OTM", "Long OTM (09:00–11:00 Pack L-Balanced)"),
+    ("GAMMA_FLIP", "3K #5 · Gamma-Flip Intraday Scalp"),
+    ("POST_MOC", "14:51 Post-MOC Imbalance Credit Spread"),
+    ("OPENING_BELL_SCALP", "08:30 Opening Bell Scalp"),
+    ("OPENING_DIP_FADE", "Opening Dip Fade Credit Spread"),
+    ("GAP_UP_TRAP", "Gap-Up Trap Bear Call"),
+    ("OVERNIGHT_FEAR_DIP", "Overnight Fear Dip Bull Put"),
+    ("CROWDED_FLOW", "Crowded Flow Fade"),
+    ("LAST_5_MINS", "Last 5 Mins Pin Credit Spread"),
+]
+
+_IRON_FLY_RE = re.compile(
+    r"(?:Buy\s+)?(\d+(?:\.\d+)?)P\s*/\s*(?:Sell\s+)?(\d+(?:\.\d+)?)P\+C\s*/\s*(?:Buy\s+)?(\d+(?:\.\d+)?)C",
+    re.IGNORECASE,
+)
+_STD_FLY_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*([CP])\b",
+    re.IGNORECASE,
+)
+_VERT_PAIR_RE = re.compile(
+    r"(?:(Sell|Buy)\s+)?(\d{3,5}(?:\.\d+)?)\s*([CP])?\s*/\s*(?:(Sell|Buy)\s+)?(\d{3,5}(?:\.\d+)?)\s*([CP])\b",
+    re.IGNORECASE,
+)
+_SINGLE_OPT_RE = re.compile(r"\b(\d{3,5}(?:\.\d+)?)\s*([CP])\b", re.IGNORECASE)
+
+
+class RawLegBlueprint:
+    __slots__ = ("side", "right", "spx_strike", "ratio_qty", "role")
+
+    def __init__(
+        self,
+        side: Literal["buy", "sell"],
+        right: Literal["C", "P"],
+        spx_strike: float,
+        ratio_qty: int = 1,
+        role: str = "",
+    ) -> None:
+        self.side: Literal["buy", "sell"] = side
+        self.right: Literal["C", "P"] = right
+        self.spx_strike = float(spx_strike)
+        self.ratio_qty = int(ratio_qty)
+        self.role = role
+
+
+def build_available_desk_rules(cfg: ExecutionConfig) -> list[ExecutionDeskRule]:
+    enabled_set = {s.upper() for s in cfg.enabled_desks}
+    out: list[ExecutionDeskRule] = []
+    for tag, label in DESK_CATALOG:
+        ov = cfg.desk_overrides.get(tag)
+        out.append(
+            ExecutionDeskRule(
+                source_tag=tag,
+                label=label,
+                enabled=(tag in enabled_set) if ov is None else (tag in enabled_set),
+                qty=ov.qty if ov is not None else cfg.default_qty,
+                instrument_override=ov.instrument_override if ov is not None else None,
+                require_approval_override=ov.require_approval_override if ov is not None else None,
+            )
+        )
+    return out
+
+
+def resolve_desk_settings(
+    cfg: ExecutionConfig,
+    source_tag: str,
+) -> tuple[bool, ExecutionInstrument, int, bool]:
+    """Return `(enabled, instrument, qty, require_approval)` for `source_tag`."""
+    tag = source_tag.strip().upper()
+    enabled = tag in {s.strip().upper() for s in cfg.enabled_desks}
+    ov = cfg.desk_overrides.get(tag)
+    inst: ExecutionInstrument = (
+        ov.instrument_override
+        if (ov is not None and ov.instrument_override is not None)
+        else cfg.default_instrument
+    )
+    qty = ov.qty if ov is not None else cfg.default_qty
+    req_app = (
+        ov.require_approval_override
+        if (ov is not None and ov.require_approval_override is not None)
+        else cfg.require_approval
+    )
+    return enabled, inst, max(1, int(qty)), bool(req_app)
+
+
+def extract_alert_tranche_key(event: AlertEvent) -> str:
+    d = event.details or {}
+    for k in ("tranche", "setup_type", "sub_strategy", "slot"):
+        val = str(d.get(k) or "").strip()
+        if val:
+            return re.sub(r"[^A-Za-z0-9_-]", "_", val.upper())[:24]
+    return "PRIMARY"
+
+
+def parse_entry_blueprint(
+    event: AlertEvent,
+) -> Optional[tuple[str, str, ExecutionOrderSide, list[RawLegBlueprint]]]:
+    """Extract `(session_date, tranche_key, order_side, raw_legs)` from a `NEW_TICKET` AlertEvent."""
+    if event.event_type != "NEW_TICKET":
+        return None
+    d = event.details or {}
+    tag = str(d.get("source_tag") or "").strip().upper()
+    if not tag:
+        return None
+
+    now_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ)
+    session_date = str(d.get("session_date") or d.get("trade_date") or now_cst.strftime("%Y-%m-%d")).strip()[:10]
+    tranche_key = extract_alert_tranche_key(event)
+
+    # 1. VERTICAL_DESK
+    if tag == "VERTICAL_DESK":
+        opt_r: Literal["C", "P"] = "C" if str(d.get("option_type") or "CALL").upper().startswith("C") else "P"
+        o_side: ExecutionOrderSide = "CREDIT" if str(d.get("order_side") or "DEBIT").upper() == "CREDIT" else "DEBIT"
+        kl = float(d.get("long_strike") or 0.0)
+        ks = float(d.get("short_strike") or 0.0)
+        if kl > 0 and ks > 0:
+            legs = (
+                [
+                    RawLegBlueprint("sell", opt_r, ks, 1, "Short leg"),
+                    RawLegBlueprint("buy", opt_r, kl, 1, "Long wing"),
+                ]
+                if o_side == "CREDIT"
+                else [
+                    RawLegBlueprint("buy", opt_r, kl, 1, "Long leg"),
+                    RawLegBlueprint("sell", opt_r, ks, 1, "Short cap wing"),
+                ]
+            )
+            return session_date, tranche_key, o_side, legs
+
+    # 2. MIDDAY_BUTTERFLY (20-wide Iron Butterfly 1:1:1:1 CREDIT or 1:2:1 Standard Fly DEBIT)
+    if tag == "MIDDAY_BUTTERFLY":
+        spec = f"{d.get('primary_20w') or ''} {event.title} {event.message}"
+        m_ifly = _IRON_FLY_RE.search(spec)
+        if m_ifly:
+            lp, ctr, hc = float(m_ifly.group(1)), float(m_ifly.group(2)), float(m_ifly.group(3))
+            return (
+                session_date,
+                tranche_key,
+                "CREDIT",
+                [
+                    RawLegBlueprint("buy", "P", lp, 1, "Lower put wing"),
+                    RawLegBlueprint("sell", "P", ctr, 1, "ATM short put"),
+                    RawLegBlueprint("sell", "C", ctr, 1, "ATM short call"),
+                    RawLegBlueprint("buy", "C", hc, 1, "Upper call wing"),
+                ],
+            )
+        m_sfly = _STD_FLY_RE.search(spec)
+        if m_sfly:
+            k1, k2, k3 = float(m_sfly.group(1)), float(m_sfly.group(2)), float(m_sfly.group(3))
+            r_ch: Literal["C", "P"] = "C" if m_sfly.group(4).upper() == "C" else "P"
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [
+                    RawLegBlueprint("buy", r_ch, k1, 1, "Lower wing"),
+                    RawLegBlueprint("sell", r_ch, k2, 2, "2x short body"),
+                    RawLegBlueprint("buy", r_ch, k3, 1, "Upper wing"),
+                ],
+            )
+
+    # 3. LONG_STRANGLE_ME / NON_ME_STRANGLE
+    if tag in ("LONG_STRANGLE_ME", "NON_ME_STRANGLE"):
+        kc = float(d.get("call_strike") or 0.0)
+        kp = float(d.get("put_strike") or 0.0)
+        if kc > 0 and kp > 0:
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [
+                    RawLegBlueprint("buy", "C", kc, 1, "Long OTM call"),
+                    RawLegBlueprint("buy", "P", kp, 1, "Long OTM put"),
+                ],
+            )
+
+    # 4. MID_MORNING_GEX & VWAP_THETA (Credit Verticals with explicit short_strike & long_strike)
+    if tag in ("MID_MORNING_GEX", "VWAP_THETA"):
+        ks = float(d.get("short_strike") or 0.0)
+        kl = float(d.get("long_strike") or 0.0)
+        if ks > 0 and kl == 0.0:
+            # Try extracting long strike from title e.g. "Sell SPX 7300P / Buy 7290P"
+            m_pair = _VERT_PAIR_RE.search(f"{event.title} {event.message}")
+            if m_pair:
+                kl = float(m_pair.group(5))
+        side_txt = f"{d.get('side') or ''} {event.strategy} {event.title}".upper()
+        r_ch = "C" if ("CALL" in side_txt or "BEAR_CALL" in side_txt) else "P"
+        if ks > 0 and kl > 0:
+            return (
+                session_date,
+                tranche_key,
+                "CREDIT",
+                [
+                    RawLegBlueprint("sell", r_ch, ks, 1, "Short credit leg"),
+                    RawLegBlueprint("buy", r_ch, kl, 1, "Long protective wing"),
+                ],
+            )
+
+    # 5. LONG_OTM & GAMMA_FLIP (Single-leg Long Call / Long Put)
+    if tag in ("LONG_OTM", "GAMMA_FLIP"):
+        k_single = float(d.get("strike") or 0.0)
+        dir_txt = f"{d.get('direction') or ''} {event.strategy} {event.title}".upper()
+        r_ch = "C" if "CALL" in dir_txt else "P"
+        if k_single <= 0:
+            m_s = _SINGLE_OPT_RE.search(f"{d.get('primary_ticket') or ''} {event.title}")
+            if m_s:
+                k_single = float(m_s.group(1))
+                r_ch = "C" if m_s.group(2).upper() == "C" else "P"
+        if k_single > 0:
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [RawLegBlueprint("buy", r_ch, k_single, 1, f"Long {r_ch}")],
+            )
+
+    # 6. WALL_BREAK (15-Wide Debit Vertical e.g. "7325/7340C")
+    if tag == "WALL_BREAK":
+        spec = f"{d.get('primary_ticket') or ''} {event.title}"
+        m_v = _VERT_PAIR_RE.search(spec)
+        if m_v:
+            k_long, k_short = float(m_v.group(2)), float(m_v.group(5))
+            r_ch = "C" if m_v.group(6).upper() == "C" else "P"
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [
+                    RawLegBlueprint("buy", r_ch, k_long, 1, "Long breakout leg"),
+                    RawLegBlueprint("sell", r_ch, k_short, 1, "Short cap wing"),
+                ],
+            )
+
+    # 7. LAST_30_MINS / POST_MOC / CROWDED_FLOW / LAST_5_MINS / Generic Vertical or Single-Leg Fallback
+    spec_all = f"{d.get('primary_10w') or ''} {d.get('primary_ticket') or ''} {event.title} {event.message}"
+    m_vp = _VERT_PAIR_RE.search(spec_all)
+    if m_vp:
+        act1 = (m_vp.group(1) or "").strip().lower()
+        k1 = float(m_vp.group(2))
+        act2 = (m_vp.group(4) or "").strip().lower()
+        k2 = float(m_vp.group(5))
+        r_ch = "C" if m_vp.group(6).upper() == "C" else "P"
+        is_debit = act1 == "buy" or "DEBIT" in spec_all.upper()
+        if is_debit:
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [
+                    RawLegBlueprint("buy", r_ch, k1, 1, "Long leg"),
+                    RawLegBlueprint("sell" if act2 != "buy" else "buy", r_ch, k2, 1, "Wing leg"),
+                ],
+            )
+        return (
+            session_date,
+            tranche_key,
+            "CREDIT",
+            [
+                RawLegBlueprint("sell", r_ch, k1, 1, "Short credit leg"),
+                RawLegBlueprint("buy", r_ch, k2, 1, "Protective wing"),
+            ],
+        )
+
+    m_so = _SINGLE_OPT_RE.search(spec_all)
+    if m_so:
+        k1 = float(m_so.group(1))
+        r_ch = "C" if m_so.group(2).upper() == "C" else "P"
+        return (
+            session_date,
+            tranche_key,
+            "DEBIT",
+            [RawLegBlueprint("buy", r_ch, k1, 1, f"Long {r_ch}")],
+        )
+
+    return None
+
+
+def _lookup_chain_quote(
+    chain: pl.DataFrame,
+    expiration_iso: str,
+    right: str,
+    strike: float,
+) -> tuple[float, float, float]:
+    """Return `(bid, ask, mid)` for the closest matching strike on `(expiration_iso, right)`."""
+    if chain is None or chain.is_empty():
+        return 0.0, 0.0, 0.0
+    r_u = "C" if right.upper().startswith("C") else "P"
+    sub = chain.filter(pl.col("right") == r_u)
+    if "expiration" in sub.columns:
+        exp_sub = sub.filter(pl.col("expiration") == expiration_iso)
+        if not exp_sub.is_empty():
+            sub = exp_sub
+    if sub.is_empty():
+        return 0.0, 0.0, 0.0
+    exact = sub.filter((pl.col("strike") - float(strike)).abs() < 0.01)
+    row_df = exact if not exact.is_empty() else sub.with_columns(
+        (pl.col("strike") - float(strike)).abs().alias("_dk")
+    ).sort("_dk").head(1)
+    row = row_df.row(0, named=True)
+    bid = max(0.0, float(row.get("bid") or 0.0))
+    ask = max(bid, float(row.get("ask") or 0.0))
+    mid_raw = float(row.get("mid") or 0.0)
+    mid = mid_raw if mid_raw > 0 else round((bid + ask) / 2.0, 4)
+    return round(bid, 4), round(ask, 4), round(mid, 4)
+
+
+def price_legs_from_snapshot(
+    legs: list[ExecutionLegSpec],
+    order_side: ExecutionOrderSide,
+    instrument: ExecutionInstrument,
+    snapshot: Optional[RawMarketSnapshot],
+    *,
+    fallback_spx_snapshot: Optional[RawMarketSnapshot] = None,
+) -> tuple[list[ExecutionLegSpec], float, float]:
+    """Refresh each leg's `(bid, ask, mid)` from live ThetaData OPRA snapshot and compute `(net_mid, net_natural)`.
+
+    Both `net_mid` and `net_natural` are returned as positive dollar option prices:
+    - For `DEBIT`: `net_natural` = sum(buy_ask * ratio) - sum(sell_bid * ratio) (higher than `net_mid`).
+    - For `CREDIT`: `net_natural` = sum(sell_bid * ratio) - sum(buy_ask * ratio) (lower than `net_mid`).
+    """
+    is_mleg = len(legs) > 1
+    updated: list[ExecutionLegSpec] = []
+    signed_mid = 0.0
+    signed_nat_debit = 0.0  # cost if paying natural
+    signed_nat_credit = 0.0  # proceeds if taking natural
+
+    for lg in legs:
+        bid, ask, mid = (0.0, 0.0, 0.0)
+        if snapshot is not None:
+            bid, ask, mid = _lookup_chain_quote(snapshot.chain, lg.expiration, lg.right, lg.strike)
+        if ask <= 0.0 and instrument == "XSP" and fallback_spx_snapshot is not None:
+            sb, sa, sm = _lookup_chain_quote(
+                fallback_spx_snapshot.chain,
+                lg.expiration,
+                lg.right,
+                lg.strike * 10.0,
+            )
+            bid, ask, mid = round(sb / 10.0, 2), round(sa / 10.0, 2), round(sm / 10.0, 2)
+        if ask <= 0.0 and lg.ask > 0.0:
+            bid, ask, mid = lg.bid, lg.ask, lg.mid
+
+        nl = lg.model_copy(update={"bid": bid, "ask": ask, "mid": mid})
+        updated.append(nl)
+        r = nl.ratio_qty
+        if nl.side == "buy":
+            signed_mid += mid * r
+            signed_nat_debit += ask * r
+            signed_nat_credit -= ask * r
+        else:
+            signed_mid -= mid * r
+            signed_nat_debit -= bid * r
+            signed_nat_credit += bid * r
+
+    tick = cboe_tick_size(abs(signed_mid) or 0.5, instrument, is_mleg=is_mleg)
+    if order_side == "DEBIT":
+        net_mid = max(tick, abs(signed_mid))
+        net_nat = max(net_mid, signed_nat_debit)
+    else:
+        net_mid = max(tick, abs(signed_mid))
+        net_nat = max(tick, min(net_mid, signed_nat_credit))
+
+    return (
+        updated,
+        round_cboe_tick(net_mid, instrument, is_mleg=is_mleg, order_side=order_side),
+        round_cboe_tick(net_nat, instrument, is_mleg=is_mleg, order_side=order_side, favor_fill=True),
+    )
+
+
+def compute_structure_max_risk_usd(
+    legs: list[ExecutionLegSpec],
+    order_side: ExecutionOrderSide,
+    qty: int,
+    net_mid: float,
+    net_natural: float,
+) -> tuple[float, float]:
+    """Return `(spread_width_pts, max_risk_usd)` for single-leg, vertical, strangle, or butterfly."""
+    if order_side == "DEBIT":
+        strikes = sorted({lg.strike for lg in legs})
+        width = (strikes[-1] - strikes[0]) if len(strikes) == 2 else (
+            (strikes[1] - strikes[0]) if len(strikes) == 3 else 0.0
+        )
+        return round(width, 2), round(max(net_mid, net_natural) * 100.0 * max(1, qty), 2)
+
+    # CREDIT structure (Vertical credit spread or Iron Butterfly):
+    calls = sorted([lg.strike for lg in legs if lg.right == "C"])
+    puts = sorted([lg.strike for lg in legs if lg.right == "P"])
+    call_w = (calls[-1] - calls[0]) if len(calls) >= 2 else 0.0
+    put_w = (puts[-1] - puts[0]) if len(puts) >= 2 else 0.0
+    max_wing = max(call_w, put_w)
+    conservative_credit = min(net_mid, net_natural)
+    per_ct_risk = max(0.0, (max_wing - conservative_credit) * 100.0)
+    return round(max_wing, 2), round(per_ct_risk * max(1, qty), 2)
+
+
+def build_entry_intent(
+    event: AlertEvent,
+    cfg: ExecutionConfig,
+    *,
+    instrument: ExecutionInstrument,
+    qty: int,
+    spx_snapshot: Optional[RawMarketSnapshot],
+    xsp_snapshot: Optional[RawMarketSnapshot],
+    listed_contracts: dict[tuple[str, float], str],
+    require_approval: bool,
+) -> Optional[ExecutionIntentRecord]:
+    parsed = parse_entry_blueprint(event)
+    if parsed is None:
+        return None
+    session_date, tranche_key, order_side, raw_legs = parsed
+    tag = str((event.details or {}).get("source_tag") or "").strip().upper()
+    root_sym = "SPXW" if instrument == "SPXW" else "XSP"
+
+    # Strike mapping for XSP vs SPXW
+    if instrument == "XSP":
+        avail_xsp = sorted({k for (_, k) in listed_contracts.keys()})
+        if not avail_xsp and xsp_snapshot is not None and not xsp_snapshot.chain.is_empty():
+            avail_xsp = sorted({round(float(v), 2) for v in xsp_snapshot.chain["strike"].to_list()})
+        strike_map = snap_xsp_strikes([lg.spx_strike for lg in raw_legs], avail_xsp)
+    else:
+        strike_map = {lg.spx_strike: lg.spx_strike for lg in raw_legs}
+
+    exec_legs: list[ExecutionLegSpec] = []
+    for lg in raw_legs:
+        mapped_k = strike_map[lg.spx_strike]
+        occ = listed_contracts.get((lg.right, round(mapped_k, 3))) or format_occ_symbol(
+            root_sym, session_date, lg.right, mapped_k
+        )
+        pos_intent: Literal["buy_to_open", "sell_to_open"] = (
+            "buy_to_open" if lg.side == "buy" else "sell_to_open"
+        )
+        exec_legs.append(
+            ExecutionLegSpec(
+                occ_symbol=occ,
+                root_symbol=root_sym,
+                expiration=session_date,
+                strike=mapped_k,
+                right=lg.right,
+                side=lg.side,
+                position_intent=pos_intent,
+                ratio_qty=lg.ratio_qty,
+                role=lg.role,
+            )
+        )
+
+    target_snap = xsp_snapshot if instrument == "XSP" else spx_snapshot
+    priced_legs, net_mid, net_nat = price_legs_from_snapshot(
+        exec_legs,
+        order_side,
+        instrument,
+        target_snap,
+        fallback_spx_snapshot=spx_snapshot,
+    )
+    width_pts, max_risk = compute_structure_max_risk_usd(
+        priced_legs, order_side, qty, net_mid, net_nat
+    )
+
+    now_utc = datetime.now(timezone.utc)
+    created_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp_iso = (
+        (now_utc + timedelta(seconds=cfg.approval_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if require_approval
+        else None
+    )
+    intent_id = f"{session_date}:{tag}:{tranche_key}:OPEN"
+    order_class: Literal["simple", "mleg"] = "simple" if len(priced_legs) == 1 else "mleg"
+
+    return ExecutionIntentRecord(
+        intent_id=intent_id,
+        session_date=session_date,
+        created_at=created_iso,
+        expires_at=exp_iso,
+        source_tag=tag,
+        tranche_key=tranche_key,
+        action="OPEN",
+        mode=cfg.mode,
+        instrument=instrument,
+        order_class=order_class,
+        order_side=order_side,
+        qty=qty,
+        legs=priced_legs,
+        net_mid=net_mid,
+        net_natural=net_nat,
+        initial_limit_price=net_mid,
+        max_risk_usd=max_risk,
+        spread_width_pts=width_pts,
+        urgent_marketable=False,
+        headline=event.title,
+    )
+
+
+def build_close_intent_for_structure(
+    structure: ExecutionStructureRecord,
+    cfg: ExecutionConfig,
+    *,
+    reason: str,
+    urgent_marketable: bool,
+    spx_snapshot: Optional[RawMarketSnapshot],
+    xsp_snapshot: Optional[RawMarketSnapshot],
+) -> ExecutionIntentRecord:
+    """Invert an open `ExecutionStructureRecord` into an exact closing `ExecutionIntentRecord`."""
+    close_legs: list[ExecutionLegSpec] = []
+    for lg in structure.legs:
+        inv_side: Literal["buy", "sell"] = "sell" if lg.side == "buy" else "buy"
+        inv_intent: Literal["buy_to_close", "sell_to_close"] = (
+            "sell_to_close" if lg.side == "buy" else "buy_to_close"
+        )
+        close_legs.append(
+            lg.model_copy(
+                update={
+                    "side": inv_side,
+                    "position_intent": inv_intent,
+                }
+            )
+        )
+
+    # Closing a CREDIT structure requires paying a DEBIT (buy back short spread);
+    # closing a DEBIT structure receives a CREDIT (or simple sell_to_close on 1-leg).
+    if len(close_legs) == 1:
+        close_order_side: ExecutionOrderSide = "CREDIT" if close_legs[0].side == "sell" else "DEBIT"
+    else:
+        close_order_side = "DEBIT" if structure.order_side == "CREDIT" else "CREDIT"
+
+    target_snap = xsp_snapshot if structure.instrument == "XSP" else spx_snapshot
+    priced_legs, net_mid, net_nat = price_legs_from_snapshot(
+        close_legs,
+        close_order_side,
+        structure.instrument,
+        target_snap,
+        fallback_spx_snapshot=spx_snapshot,
+    )
+    is_mleg = len(priced_legs) > 1
+    tick = cboe_tick_size(net_nat, structure.instrument, is_mleg=is_mleg)
+    if urgent_marketable:
+        raw_lim = (net_nat + tick) if close_order_side == "DEBIT" else max(tick, net_nat - tick)
+        init_limit = round_cboe_tick(
+            raw_lim,
+            structure.instrument,
+            is_mleg=is_mleg,
+            order_side=close_order_side,
+            favor_fill=True,
+        )
+    else:
+        init_limit = net_mid
+
+    now_utc = datetime.now(timezone.utc)
+    ts_tag = now_utc.strftime("%H%M%S")
+    return ExecutionIntentRecord(
+        intent_id=f"{structure.structure_id}:CLOSE:{ts_tag}",
+        session_date=structure.session_date,
+        created_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        source_tag=structure.source_tag,
+        tranche_key=structure.tranche_key,
+        action="CLOSE",
+        mode=cfg.mode,
+        instrument=structure.instrument,
+        order_class=structure.order_class,
+        order_side=close_order_side,
+        qty=structure.qty,
+        legs=priced_legs,
+        net_mid=net_mid,
+        net_natural=net_nat,
+        initial_limit_price=init_limit,
+        max_risk_usd=0.0,
+        spread_width_pts=0.0,
+        urgent_marketable=urgent_marketable,
+        headline=f"CLOSE {structure.source_tag} ({reason})",
+        structure_id=structure.structure_id,
+    )

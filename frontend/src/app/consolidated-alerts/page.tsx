@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import { SessionTimeBar } from "@/components/SessionTimeBar";
 import { GmailRoutingToggle } from "@/components/GmailRoutingToggle";
+import { AlpacaAlertBadge, useAlpacaExecSnapshot } from "@/components/AlpacaAlertBadge";
 import type {
   ConsolidatedAlertItem,
   ConsolidatedDeskState,
@@ -386,6 +387,7 @@ export default function ConsolidatedLiveAlertsPage() {
   const [pushEnabled, setPushEnabled] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
+  const alpacaExecSnap = useAlpacaExecSnapshot(6000);
   const [expandedLegs, setExpandedLegs] = useState<Record<string, boolean>>({});
   const [freshUids, setFreshUids] = useState<Record<string, number>>({});
 
@@ -941,6 +943,7 @@ export default function ConsolidatedLiveAlertsPage() {
                       >
                         {alert.status}
                       </span>
+                      <AlpacaAlertBadge alert={alert} execSnap={alpacaExecSnap} />
                       {isNew && (
                         <span className="rounded-full bg-emerald-500 px-1.5 py-0.5 text-[9px] font-extrabold text-slate-950 animate-pulse">
                           NEW
@@ -1185,13 +1188,16 @@ export default function ConsolidatedLiveAlertsPage() {
                           <div className="text-[11px] text-slate-400">{alert.exit_rule_label}</div>
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
-                          <span
-                            className={`inline-flex rounded border px-1.5 py-0.5 text-[10px] font-bold ${statusBadgeClass(
-                              alert.status
-                            )}`}
-                          >
-                            {alert.status}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={`inline-flex rounded border px-1.5 py-0.5 text-[10px] font-bold ${statusBadgeClass(
+                                alert.status
+                              )}`}
+                            >
+                              {alert.status}
+                            </span>
+                            <AlpacaAlertBadge alert={alert} execSnap={alpacaExecSnap} />
+                          </div>
                           <div className="mt-0.5 text-[10px] text-slate-400">{alert.status_detail}</div>
                         </td>
                         <td

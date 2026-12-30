@@ -10,6 +10,9 @@ import aiosqlite
 from app.models import (
     AlertEvent,
     BacktestExitReason,
+    ExecutionIntentRecord,
+    ExecutionOrderRecord,
+    ExecutionStructureRecord,
     LiveAlertRecord,
     PositionStatus,
     RegimeType,
@@ -94,6 +97,49 @@ CREATE TABLE IF NOT EXISTS mobile_push_tokens (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS execution_intents (
+    intent_id TEXT PRIMARY KEY,
+    session_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    source_tag TEXT NOT NULL,
+    tranche_key TEXT NOT NULL,
+    action TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_exec_intents_date ON execution_intents(session_date DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS execution_orders (
+    client_order_id TEXT PRIMARY KEY,
+    alpaca_order_id TEXT,
+    intent_id TEXT NOT NULL,
+    structure_id TEXT,
+    env TEXT NOT NULL,
+    source_tag TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_exec_orders_updated ON execution_orders(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS execution_structures (
+    structure_id TEXT PRIMARY KEY,
+    session_date TEXT NOT NULL,
+    env TEXT NOT NULL,
+    source_tag TEXT NOT NULL,
+    tranche_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    opened_at TEXT NOT NULL,
+    closed_at TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_exec_structures_status ON execution_structures(status, session_date DESC);
 
 CREATE TABLE IF NOT EXISTS sim_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -971,3 +1017,156 @@ class Database:
             }
             for row in rows
         ]
+
+    # --- Alpaca Execution Engine Persistence ---
+
+    async def upsert_execution_intent(self, rec: ExecutionIntentRecord) -> None:
+        conn = self._require_conn()
+        payload = rec.model_dump_json()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO execution_intents (
+                    intent_id, session_date, created_at, source_tag, tranche_key, action, mode, verdict, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(intent_id) DO UPDATE SET
+                    verdict = excluded.verdict,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    rec.intent_id,
+                    rec.session_date,
+                    rec.created_at,
+                    rec.source_tag,
+                    rec.tranche_key,
+                    rec.action,
+                    rec.mode,
+                    rec.verdict,
+                    payload,
+                ),
+            )
+            await conn.commit()
+
+    async def list_execution_intents(self, limit: int = 80) -> list[ExecutionIntentRecord]:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "SELECT payload_json FROM execution_intents ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        out: list[ExecutionIntentRecord] = []
+        for r in rows:
+            try:
+                out.append(ExecutionIntentRecord.model_validate_json(str(r["payload_json"])))
+            except Exception:
+                continue
+        return out
+
+    async def upsert_execution_order(self, rec: ExecutionOrderRecord) -> None:
+        conn = self._require_conn()
+        payload = rec.model_dump_json()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO execution_orders (
+                    client_order_id, alpaca_order_id, intent_id, structure_id, env, source_tag,
+                    status, created_at, updated_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(client_order_id) DO UPDATE SET
+                    alpaca_order_id = excluded.alpaca_order_id,
+                    structure_id = excluded.structure_id,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    rec.client_order_id,
+                    rec.alpaca_order_id,
+                    rec.intent_id,
+                    rec.structure_id,
+                    rec.env,
+                    rec.source_tag,
+                    rec.status,
+                    rec.created_at,
+                    rec.updated_at,
+                    payload,
+                ),
+            )
+            await conn.commit()
+
+    async def list_execution_orders(self, limit: int = 80) -> list[ExecutionOrderRecord]:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                "SELECT payload_json FROM execution_orders ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            )
+            rows = await cursor.fetchall()
+        out: list[ExecutionOrderRecord] = []
+        for r in rows:
+            try:
+                out.append(ExecutionOrderRecord.model_validate_json(str(r["payload_json"])))
+            except Exception:
+                continue
+        return out
+
+    async def upsert_execution_structure(self, rec: ExecutionStructureRecord) -> None:
+        conn = self._require_conn()
+        payload = rec.model_dump_json()
+        async with self._lock:
+            await conn.execute(
+                """
+                INSERT INTO execution_structures (
+                    structure_id, session_date, env, source_tag, tranche_key, status,
+                    opened_at, closed_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(structure_id) DO UPDATE SET
+                    status = excluded.status,
+                    closed_at = excluded.closed_at,
+                    payload_json = excluded.payload_json
+                """,
+                (
+                    rec.structure_id,
+                    rec.session_date,
+                    rec.env,
+                    rec.source_tag,
+                    rec.tranche_key,
+                    rec.status,
+                    rec.opened_at,
+                    rec.closed_at,
+                    payload,
+                ),
+            )
+            await conn.commit()
+
+    async def list_execution_structures(
+        self,
+        *,
+        session_date: Optional[str] = None,
+        only_open: bool = False,
+        limit: int = 100,
+    ) -> list[ExecutionStructureRecord]:
+        conn = self._require_conn()
+        clauses: list[str] = []
+        params: list[object] = []
+        if only_open:
+            clauses.append("status IN ('OPEN', 'CLOSING')")
+        if session_date:
+            clauses.append("session_date = ?")
+            params.append(session_date)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        async with self._lock:
+            cursor = await conn.execute(
+                f"SELECT payload_json FROM execution_structures {where_sql} ORDER BY opened_at DESC LIMIT ?",
+                tuple(params),
+            )
+            rows = await cursor.fetchall()
+        out: list[ExecutionStructureRecord] = []
+        for r in rows:
+            try:
+                out.append(ExecutionStructureRecord.model_validate_json(str(r["payload_json"])))
+            except Exception:
+                continue
+        return out

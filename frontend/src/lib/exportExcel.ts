@@ -896,3 +896,68 @@ export function exportVwapThetaToExcel(opts: {
     `vwap_theta_${instrument.toLowerCase()}_${deltaTier}d_${widthPts}w_${gmTag}${emTag}_${startDate}_to_${endDate}.xlsx`
   );
 }
+
+export interface LongOtmExcelTrade {
+  date: string;
+  direction: string;
+  setup_label: string;
+  contract: string;
+  entry_time_cst: string;
+  exit_time_cst: string;
+  exit_reason: string;
+  spot_entry: number;
+  spot_exit: number;
+  entry_price: number;
+  exit_value: number;
+  max_risk_usd: number;
+  natural_pnl: number;
+  limit_pnl: number;
+  conviction_score: number;
+  won: boolean;
+}
+
+export function exportLongOtmToExcel(opts: {
+  instrument: string;
+  guardrailMode: string;
+  trades: LongOtmExcelTrade[];
+}): void {
+  const { instrument, guardrailMode, trades } = opts;
+  if (!trades.length) return;
+  const sorted = [...trades].sort((a, b) => a.date.localeCompare(b.date));
+  let cumNat = 0;
+  let cumCob = 0;
+  const rows = sorted.map((t, idx) => {
+    cumNat += t.natural_pnl;
+    cumCob += t.limit_pnl;
+    return {
+      "#": idx + 1,
+      Date: t.date,
+      Direction: t.direction,
+      Setup: t.setup_label,
+      Contract: t.contract,
+      "Entry CST": t.entry_time_cst,
+      "Exit CST": t.exit_time_cst,
+      "Exit Reason": t.exit_reason,
+      "Spot Entry": t.spot_entry,
+      "Spot Exit": t.spot_exit,
+      "Entry Px ($)": t.entry_price,
+      "Exit Px ($)": t.exit_value,
+      "Max Risk ($)": t.max_risk_usd,
+      "Conviction": t.conviction_score,
+      "Strict Nat P&L ($)": t.natural_pnl,
+      "Limit P&L ($)": t.limit_pnl,
+      "Cum Nat P&L ($)": Math.round(cumNat * 100) / 100,
+      "Cum Limit P&L ($)": Math.round(cumCob * 100) / 100,
+      Result: t.won ? "WIN" : "LOSS",
+    };
+  });
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  XLSX.utils.book_append_sheet(wb, ws, "Long OTM Trades");
+  const startDate = sorted[0].date;
+  const endDate = sorted[sorted.length - 1].date;
+  XLSX.writeFile(
+    wb,
+    `long_otm_${instrument.toLowerCase()}_${guardrailMode.toLowerCase()}_${startDate}_to_${endDate}.xlsx`
+  );
+}

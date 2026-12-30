@@ -742,9 +742,9 @@ class ThetaDataFeed:
         for ticker in tickers:
             t_upper = ticker.upper()
             prefetched_quotes: dict[date, pl.DataFrame] = {}
-            if t_upper == "SPX":
-                spot = self._safe_index_price(client, "SPX")
-                option_root = "SPXW"
+            if t_upper in ("SPX", "XSP"):
+                spot = self._safe_index_price(client, t_upper)
+                option_root = "SPXW" if t_upper == "SPX" else "XSP"
             else:
                 spot = 0.0
                 option_root = t_upper

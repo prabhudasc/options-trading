@@ -36,8 +36,8 @@ class Settings(BaseSettings):
         description="Live Alerts execution cadence: HYBRID (1m entry / 5s exit), PURE_1M (1m/1m), LIVE_5S (5s/5s)",
     )
     live_alert_strategy_mode: Literal["BOTH", "IRON_CONDOR", "LONG_OTM"] = Field(
-        default="BOTH",
-        description="Live Alerts strategy mode: BOTH (Iron Condor + Long OTM), IRON_CONDOR, or LONG_OTM",
+        default="IRON_CONDOR",
+        description="Live Alerts strategy mode: IRON_CONDOR (default; Long OTM runs in standalone long_otm desk), BOTH, or LONG_OTM",
     )
 
     # 2-Tranche Cash-Settled 0DTE Iron Condor parameters (10-wide SPX wings, <= $1,000 max risk/ct)
@@ -202,6 +202,20 @@ class Settings(BaseSettings):
         description="Skip heavy multi-year Parquet kill-switch seeding on startup (recommended in Docker)",
     )
 
+    # Alpaca Trading API — Dual Environment (Execution only; OPRA quotes come from ThetaData)
+    alpaca_paper_api_key: str = Field(default="", description="Alpaca Paper API Key ID")
+    alpaca_paper_secret_key: str = Field(default="", description="Alpaca Paper Secret Key")
+    alpaca_paper_base_url: str = Field(
+        default="https://paper-api.alpaca.markets",
+        description="Alpaca Paper Trading REST base URL",
+    )
+    alpaca_live_api_key: str = Field(default="", description="Alpaca Live API Key ID")
+    alpaca_live_secret_key: str = Field(default="", description="Alpaca Live Secret Key")
+    alpaca_live_base_url: str = Field(
+        default="https://api.alpaca.markets",
+        description="Alpaca Live Trading REST base URL",
+    )
+
     @property
     def ticker_list(self) -> List[str]:
         return [t.strip().upper() for t in self.tickers.split(",") if t.strip()]
@@ -226,6 +240,14 @@ class Settings(BaseSettings):
             and self.gmail_app_password.strip()
             and self.gmail_recipients
         )
+
+    @property
+    def alpaca_paper_configured(self) -> bool:
+        return bool(self.alpaca_paper_api_key.strip() and self.alpaca_paper_secret_key.strip())
+
+    @property
+    def alpaca_live_configured(self) -> bool:
+        return bool(self.alpaca_live_api_key.strip() and self.alpaca_live_secret_key.strip())
 
     @property
     def resolved_database_path(self) -> Path:

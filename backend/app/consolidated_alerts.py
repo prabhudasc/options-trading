@@ -42,6 +42,8 @@ from app.models import (
     Last30mTriggeredAlert,
     LiveAlertRecord,
     LiveSessionStatus,
+    LongOtmLiveResponse,
+    LongOtmTriggeredTicket,
     LongStrangleLiveResponse,
     LongStrangleTriggeredAlert,
     MiddayButterflyLiveResponse,
@@ -509,11 +511,65 @@ def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> Consol
     )
 
 
+def normalize_long_otm_alert(tr: LongOtmTriggeredTicket) -> ConsolidatedAlertItem:
+    opt_type: Literal["CALL", "PUT"] = "CALL" if tr.right == "C" else "PUT"
+    direction: ConsolidatedDirection = "BULLISH" if tr.direction == "LONG_CALL" else "BEARISH"
+    side_lbl = "Long Call" if tr.direction == "LONG_CALL" else "Long Put"
+    status: ConsolidatedAlertStatus = "CLOSED" if tr.settled else "OPEN"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=opt_type,
+            strike=float(tr.spx_strike),
+            role=f"Long ~{int(round(abs(tr.delta) * 100))}Δ 0DTE {opt_type.title()} ({tr.setup_label})",
+        )
+    ]
+    tags = [
+        f"SPX {tr.spot_at_trigger:.2f}",
+        f"{tr.setup_label} ({tr.guardrail_mode})",
+        f"VIX1D {tr.vix1d_at_trigger:.1f} / VIX {tr.vix_at_trigger:.1f}",
+        f"XSP {_fk(tr.xsp_strike)}{tr.right}",
+    ]
+    if tr.settled:
+        st_detail = f"{tr.exit_reason or 'CLOSED'} @ ${tr.exit_bid_spx or 0.0:.2f} ({tr.exit_time_cst or ''})"
+    elif tr.stage2_armed:
+        st_detail = f"Stage 2 Trail Armed (+75%) · Stop ${tr.active_stop_px:.2f}"
+    elif tr.stage1_armed:
+        st_detail = f"Stage 1 Trail Armed (+30%) · Stop ${tr.active_stop_px:.2f}"
+    else:
+        st_detail = f"Active · Hard SL ${tr.stop_loss_px:.2f} (-48%) · Trail +30%/+75%"
+    return ConsolidatedAlertItem(
+        uid=f"long_otm:{tr.session_date}",
+        strategy_id="LIVE_ALERTS",
+        strategy_label="Long OTM",
+        strategy_href="/long-otm",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker="SPX",
+        direction=direction,
+        structure_label=f"0DTE {side_lbl} ({tr.setup_label})",
+        status=status,
+        status_detail=st_detail,
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"Long OTM ({tr.setup_label}) · BUY SPX {_fk(tr.spx_strike)}{tr.right} @ ${tr.spx_entry_ask:.2f}",
+        order_ticket_text=tr.order_ticket_text,
+        robinhood_strategy_name=f"Buy {opt_type.title()}",
+        legs=legs,
+        order_side="DEBIT",
+        entry_price_label=f"${tr.spx_entry_ask:.2f} Ask (Mid ${tr.spx_entry_mid:.2f})",
+        max_risk_label=f"${round(tr.spx_entry_ask * 100.0, 2):,.0f} (1 ct)",
+        exit_rule_label="2-Stage Trail (+30%/+75%) · -48% Hard SL · 15:00 EOD",
+        realized_pnl_usd=tr.spx_nat_pnl,
+        tags=tags,
+    )
+
+
 def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAlertItem:
     opt_type: Literal["CALL", "PUT"] = "PUT" if tr.right == "P" else "CALL"
     direction: ConsolidatedDirection = "BULLISH" if tr.side == "BULL_PUT" else "BEARISH"
     side_lbl = "Bull Put" if tr.side == "BULL_PUT" else "Bear Call"
-    is_stopped = tr.settled and tr.exit_reason == "-8pt Breach Stop"
+    is_stopped = tr.settled and tr.exit_reason in ("-8pt Breach Stop", "Thesis-Death Stop")
     status: ConsolidatedAlertStatus = "CLOSED" if is_stopped else ("SETTLED" if tr.settled else "ACTIVE")
     legs = [
         ConsolidatedOrderLeg(
@@ -537,13 +593,14 @@ def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAler
     ]
     if tr.gap_up_trap_overlap:
         tags.append("Advisory: Gap-Up Trap Bear Call Active")
-    exit_rule_lbl = (
-        "Hold to 15:00 CST or -8pt Short-Strike Breach Stop"
-        if tr.exit_mode == "DEEP_BREACH_8PT"
-        else "Hold to 15:00 CST Cash Settle ($0 exit slippage)"
-    )
+    if tr.exit_mode == "THESIS_DEATH_STOP":
+        exit_rule_lbl = "Hold to 15:00 CST or Neg-GEX Thesis-Death Stop"
+    elif tr.exit_mode == "DEEP_BREACH_8PT":
+        exit_rule_lbl = "Hold to 15:00 CST or -8pt Short-Strike Breach Stop"
+    else:
+        exit_rule_lbl = "Hold to 15:00 CST Cash Settle ($0 exit slippage)"
     if is_stopped:
-        st_detail = f"-8pt Breach Stop @ {tr.settled_spot or 0.0:.2f} ({tr.exit_time_cst or ''})"
+        st_detail = f"{tr.exit_reason} @ {tr.settled_spot or 0.0:.2f} ({tr.exit_time_cst or ''})"
     elif tr.settled and tr.settled_spot is not None:
         st_detail = f"Cash Settled @ {tr.settled_spot:.2f}"
     else:
@@ -2036,6 +2093,8 @@ def build_consolidated_live_alerts(
     opening_bell_scalp_ticket: Optional[OpeningBellScalpActiveTicket] = None,
     vwap_theta_live: Optional[VwapThetaLiveResponse] = None,
     vwap_theta_tickets: list[VwapThetaTriggeredTicket] = (),  # type: ignore[assignment]
+    long_otm_live: Optional[LongOtmLiveResponse] = None,
+    long_otm_ticket: Optional[LongOtmTriggeredTicket] = None,
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -2102,6 +2161,9 @@ def build_consolidated_live_alerts(
         if vt_tr.session_date == session_date:
             item = normalize_vwap_theta_alert(vt_tr)
             items_by_uid[item.uid] = item
+    if long_otm_ticket is not None and long_otm_ticket.session_date == session_date:
+        item = normalize_long_otm_alert(long_otm_ticket)
+        items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
             item = normalize_bwb_alert(bwb_tr)
@@ -2189,7 +2251,7 @@ def build_consolidated_live_alerts(
     # Build the 6-Desk Readiness Strip in chronological intraday order
     desks: list[ConsolidatedDeskStatus] = []
 
-    # Desk 1: Live Alerts
+    # Desk 1: Long OTM (Standalone 09:00–11:00 CST Level-Conquest Desk)
     la_fired = counts_by_strat["LIVE_ALERTS"]
     la_active = active_by_strat["LIVE_ALERTS"]
     if la_active > 0:
@@ -2200,10 +2262,20 @@ def build_consolidated_live_alerts(
         la_state = "FIRED"
         la_text = f"FIRED ({la_fired})"
         la_detail = f"{la_fired} completed alert(s) today"
+    elif long_otm_live is not None:
+        if long_otm_live.state == "ARMED":
+            la_state, la_text = "READY", "ARMED"
+        elif long_otm_live.state == "SCANNING":
+            la_state, la_text = "WAIT", "SCANNING"
+        elif long_otm_live.state in ("CLOSED", "SKIPPED"):
+            la_state, la_text = "CLOSED", long_otm_live.state
+        else:
+            la_state, la_text = "WAIT", "WAITING 09:00"
+        la_detail = long_otm_live.state_label
     elif live_session_status is not None and live_session_status.active:
         la_state = "WAIT" if live_session_status.feed_active else "OFFLINE"
         la_text = "SCANNING" if live_session_status.feed_active else "FEED PAUSED"
-        la_detail = f"Mode: {live_session_status.strategy_mode} · {live_session_status.execution_mode}"
+        la_detail = "Pack L-Balanced (09:00–11:00 CST)"
     else:
         la_state = "CLOSED"
         la_text = "SESSION CLOSED"
@@ -2211,9 +2283,9 @@ def build_consolidated_live_alerts(
     desks.append(
         ConsolidatedDeskStatus(
             strategy_id="LIVE_ALERTS",
-            label="Live Alerts",
-            window_label="09:05–11:00 CST",
-            href="/live-alerts",
+            label="Long OTM",
+            window_label="09:00–11:00 CST",
+            href="/long-otm",
             status=la_state,
             status_text=la_text,
             detail=la_detail,

@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+import { useEffect, useState } from "react";
 import {
   Menu,
   ShieldAlert,
@@ -8,6 +10,7 @@ import {
   TrendingUp,
   Wifi,
   WifiOff,
+  Zap,
 } from "lucide-react";
 import type { ConnectionStatus } from "@/hooks/useMarketStream";
 import { formatCstClock } from "@/lib/timezone";
@@ -32,6 +35,16 @@ const MOCK_SCENARIOS: { id: MockScenario; label: string }[] = [
   { id: "BLACKOUT", label: "BLACKOUT" },
 ];
 
+const EXEC_API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+
+interface ExecHeaderSummary {
+  mode: "OFF" | "SHADOW" | "PAPER" | "LIVE";
+  instrument: "SPXW" | "XSP";
+  openCount: number;
+  pendingCount: number;
+  haltTripped: boolean;
+}
+
 export function TopStatusBar({
   ticker,
   onSelectTicker,
@@ -53,6 +66,41 @@ export function TopStatusBar({
   const cbReason = marketState?.circuit_breaker.reason ?? null;
 
   const formattedTime = formatCstClock(marketState?.timestamp, true);
+  const [execSummary, setExecSummary] = useState<ExecHeaderSummary>({
+    mode: "OFF",
+    instrument: "SPXW",
+    openCount: 0,
+    pendingCount: 0,
+    haltTripped: false,
+  });
+
+  useEffect(() => {
+    if (typeof fetch !== "function") return;
+    let alive = true;
+    const pollExec = async () => {
+      try {
+        const res = await fetch(`${EXEC_API_BASE}/api/execution/status`, { cache: "no-store" });
+        if (!res.ok || !alive) return;
+        const body = await res.json();
+        if (!alive || !body?.config) return;
+        setExecSummary({
+          mode: body.config.mode || "OFF",
+          instrument: body.config.default_instrument || "SPXW",
+          openCount: Array.isArray(body.open_structures) ? body.open_structures.length : 0,
+          pendingCount: Array.isArray(body.pending_approvals) ? body.pending_approvals.length : 0,
+          haltTripped: Boolean(body.daily_halt_tripped),
+        });
+      } catch {
+        // Silent fallback if backend is restarting
+      }
+    };
+    void pollExec();
+    const timer = setInterval(pollExec, 12000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, []);
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#0b111b]/95 backdrop-blur-md">
@@ -212,6 +260,38 @@ export function TopStatusBar({
               </>
             )}
           </div>
+
+          {/* Alpaca Execution Status Pill */}
+          <Link
+            href="/alpaca-execution"
+            title="Open Alpaca Execution Control Center"
+            className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold tracking-wide transition-colors ${
+              execSummary.haltTripped
+                ? "border-rose-500/70 bg-rose-950/80 text-rose-200 animate-pulse"
+                : execSummary.pendingCount > 0
+                ? "border-amber-400/70 bg-amber-500/20 text-amber-200 animate-pulse"
+                : execSummary.mode === "LIVE"
+                ? "border-emerald-400/60 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                : execSummary.mode === "PAPER"
+                ? "border-sky-500/50 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25"
+                : execSummary.mode === "SHADOW"
+                ? "border-indigo-500/40 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25"
+                : "border-slate-700 bg-slate-900/70 text-slate-400 hover:text-slate-200 hover:border-slate-600"
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {execSummary.haltTripped
+                ? "EXEC: HALTED"
+                : execSummary.pendingCount > 0
+                ? `APPROVE (${execSummary.pendingCount})`
+                : execSummary.mode === "OFF"
+                ? "EXEC: OFF"
+                : `EXEC: ${execSummary.mode} · ${execSummary.instrument}${
+                    execSummary.openCount > 0 ? ` (${execSummary.openCount})` : ""
+                  }`}
+            </span>
+          </Link>
         </div>
       </div>
 
