@@ -397,6 +397,8 @@ from app.models import (
     VwapThetaConfig,
     VwapThetaConfigUpdate,
     VwapThetaDeltaTier,
+    VwapThetaExitMode,
+    VwapThetaGuardrailMode,
     VwapThetaInstrument,
     VwapThetaLiveResponse,
     VwapThetaSimRequest,
@@ -4186,6 +4188,8 @@ def create_app(
         instrument: Optional[VwapThetaInstrument] = Query(default=None),
         width_pts: Optional[int] = Query(default=None),
         delta_tier: Optional[int] = Query(default=None),
+        guardrail_mode: Optional[str] = Query(default=None),
+        exit_mode: Optional[str] = Query(default=None),
     ) -> VwapThetaLiveResponse:
         rt: EngineRuntime = app.state.runtime
         snap = rt.latest_snapshots.get("SPX")
@@ -4193,6 +4197,12 @@ def create_app(
             raise HTTPException(status_code=503, detail="Awaiting live SPX 0DTE chain.")
         w_val: Optional[VwapThetaWidth] = width_pts if width_pts in (10, 15, 20) else None  # type: ignore[assignment]
         dt_val: Optional[VwapThetaDeltaTier] = delta_tier if delta_tier in (12, 15) else None  # type: ignore[assignment]
+        gm_val: Optional[VwapThetaGuardrailMode] = (
+            guardrail_mode if guardrail_mode in ("CORE", "STRICT_SNIPER", "UNFILTERED") else None  # type: ignore[assignment]
+        )
+        em_val: Optional[VwapThetaExitMode] = (
+            exit_mode if exit_mode in ("CASH_SETTLE", "DEEP_BREACH_8PT") else None  # type: ignore[assignment]
+        )
         dt_cst = (
             snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
         ).astimezone(CENTRAL_TZ)
@@ -4208,6 +4218,8 @@ def create_app(
             instrument,
             w_val,
             dt_val,
+            gm_val,
+            em_val,
         )
         return resp
 

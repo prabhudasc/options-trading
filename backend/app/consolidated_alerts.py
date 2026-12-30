@@ -513,7 +513,8 @@ def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAler
     opt_type: Literal["CALL", "PUT"] = "PUT" if tr.right == "P" else "CALL"
     direction: ConsolidatedDirection = "BULLISH" if tr.side == "BULL_PUT" else "BEARISH"
     side_lbl = "Bull Put" if tr.side == "BULL_PUT" else "Bear Call"
-    status: ConsolidatedAlertStatus = "SETTLED" if tr.settled else "ACTIVE"
+    is_stopped = tr.settled and tr.exit_reason == "-8pt Breach Stop"
+    status: ConsolidatedAlertStatus = "CLOSED" if is_stopped else ("SETTLED" if tr.settled else "ACTIVE")
     legs = [
         ConsolidatedOrderLeg(
             action="SELL",
@@ -530,12 +531,23 @@ def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAler
     ]
     tags = [
         f"SPX {tr.spot_at_trigger:.2f} vs VWAP {tr.vwap_at_trigger:.2f}",
-        f"{tr.tranche_label}",
+        f"{tr.tranche_label} ({tr.guardrail_mode})",
         f"VIX {tr.vix_at_trigger:.1f}",
         f"XSP {_fk(tr.xsp_short_strike)}/{_fk(tr.xsp_long_strike)}{tr.right} (${int(tr.xsp_width_pts)}w)",
     ]
     if tr.gap_up_trap_overlap:
         tags.append("Advisory: Gap-Up Trap Bear Call Active")
+    exit_rule_lbl = (
+        "Hold to 15:00 CST or -8pt Short-Strike Breach Stop"
+        if tr.exit_mode == "DEEP_BREACH_8PT"
+        else "Hold to 15:00 CST Cash Settle ($0 exit slippage)"
+    )
+    if is_stopped:
+        st_detail = f"-8pt Breach Stop @ {tr.settled_spot or 0.0:.2f} ({tr.exit_time_cst or ''})"
+    elif tr.settled and tr.settled_spot is not None:
+        st_detail = f"Cash Settled @ {tr.settled_spot:.2f}"
+    else:
+        st_detail = exit_rule_lbl
     return ConsolidatedAlertItem(
         uid=f"vwap_theta:{tr.session_date}:{tr.tranche}",
         strategy_id="VWAP_THETA",
@@ -548,20 +560,20 @@ def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAler
         direction=direction,
         structure_label=f"0DTE {int(tr.width_pts)}w {side_lbl} ({tr.tranche_label})",
         status=status,
-        status_detail=(
-            f"Cash Settled @ {tr.settled_spot:.2f}"
-            if tr.settled and tr.settled_spot is not None
-            else "Hold to 15:00 CST Cash Settle"
-        ),
+        status_detail=st_detail,
         spot_at_trigger=tr.spot_at_trigger,
-        headline=f"VWAP Theta ({tr.tranche_label}) · {side_lbl} {_fk(tr.spx_short_strike)}/{_fk(tr.spx_long_strike)}{tr.right} ({int(tr.width_pts)}w)",
+        headline=f"VWAP Theta ({tr.tranche_label}) · {'BP' if tr.side == 'BULL_PUT' else 'BC'} SPX {_fk(tr.spx_short_strike)}{tr.right} / Buy {_fk(tr.spx_long_strike)}{tr.right} ({int(tr.width_pts)}w)",
         order_ticket_text=tr.order_ticket_text,
         order_side="CREDIT",
         robinhood_strategy_name=f"{side_lbl} Credit Spread",
         entry_price_label=f"${tr.spx_credit_cob:.2f} COB (Nat ${tr.spx_credit_nat:.2f} · XSP ${tr.xsp_credit_cob:.2f})",
         max_risk_label=f"${tr.max_risk_spx_usd:,.0f} / ct",
-        exit_rule_label="Hold to 15:00 CST Cash Settle ($0 exit slippage)",
-        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        exit_rule_label=exit_rule_lbl,
+        exit_price_label=(
+            f"Stop ${(tr.exit_debit_nat or 0.0):.2f} ({tr.exit_time_cst})"
+            if is_stopped
+            else (f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None)
+        ),
         live_pnl=tr.spx_nat_pnl,
         live_pnl_pct=(
             round((tr.spx_nat_pnl / tr.max_risk_spx_usd) * 100.0, 1)
@@ -3066,7 +3078,7 @@ def build_consolidated_live_alerts(
         vt_text = vwap_theta_live.state.replace("_", " ")
         vt_detail = (
             f"Spot {vwap_theta_live.spot:,.1f} vs VWAP {vwap_theta_live.vwap:,.1f} · "
-            f"{vwap_theta_live.delta_tier}Δ/{vwap_theta_live.width_pts}w"
+            f"{vwap_theta_live.guardrail_mode} · {vwap_theta_live.delta_tier}Δ/{vwap_theta_live.width_pts}w"
         )
     else:
         vt_state = "OFFLINE"

@@ -6770,12 +6770,16 @@ VwapThetaDeltaTier = Literal[12, 15]
 VwapThetaTrancheId = Literal["T1_0935", "T2_1300"]
 VwapThetaTrancheFilter = Literal["ALL", "T1_0935", "T2_1300"]
 VwapThetaSideFilter = Literal["ALL", "BULL_PUT", "BEAR_CALL"]
+VwapThetaGuardrailMode = Literal["CORE", "STRICT_SNIPER", "UNFILTERED"]
+VwapThetaExitMode = Literal["CASH_SETTLE", "DEEP_BREACH_8PT"]
 
 
 class VwapThetaConfig(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     enable_0935: bool = True
     enable_1300: bool = True
     updated_at: Optional[str] = None
@@ -6785,6 +6789,8 @@ class VwapThetaConfigUpdate(BaseModel):
     instrument: Optional[VwapThetaInstrument] = None
     width_pts: Optional[VwapThetaWidth] = None
     delta_tier: Optional[VwapThetaDeltaTier] = None
+    guardrail_mode: Optional[VwapThetaGuardrailMode] = None
+    exit_mode: Optional[VwapThetaExitMode] = None
     enable_0935: Optional[bool] = None
     enable_1300: Optional[bool] = None
 
@@ -6822,6 +6828,8 @@ class VwapThetaTriggeredTicket(BaseModel):
     vix_at_trigger: float
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     spx_short_strike: float
     spx_long_strike: float
     xsp_short_strike: float
@@ -6838,6 +6846,9 @@ class VwapThetaTriggeredTicket(BaseModel):
     xsp_order_ticket_text: str
     settled: bool = False
     settled_spot: Optional[float] = None
+    exit_reason: Optional[str] = None
+    exit_time_cst: Optional[str] = None
+    exit_debit_nat: Optional[float] = None
     spx_nat_pnl: Optional[float] = None
     spx_cob_pnl: Optional[float] = None
     xsp_nat_pnl: Optional[float] = None
@@ -6865,6 +6876,8 @@ class VwapThetaLiveResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     config: VwapThetaConfig
     spot: float = 0.0
     vwap: float = 0.0
@@ -6873,6 +6886,11 @@ class VwapThetaLiveResponse(BaseModel):
     ib_high: Optional[float] = None
     ib_low: Optional[float] = None
     vix: float = 0.0
+    vix_0830: Optional[float] = None
+    dvix_open: Optional[float] = None
+    vwap_slope_15m: float = 0.0
+    mom_15m: float = 0.0
+    em_pts: float = 25.0
     gap_up_trap_active: bool = False
     tranche_0935: VwapThetaTrancheLiveStatus
     tranche_1300: VwapThetaTrancheLiveStatus
@@ -6889,10 +6907,13 @@ class VwapThetaTradeRecord(BaseModel):
     instrument: VwapThetaInstrument
     entry_time_cst: str
     exit_time_cst: str = "15:00 CST"
+    exit_reason: str = "15:00 Cash Settle"
     spot_entry: float
     vwap_entry: float
     spot_settle: float
     vix: float
+    dvix_open: float = 0.0
+    vwap_slope_15m: float = 0.0
     short_strike: float
     long_strike: float
     width_pts: float
@@ -6945,6 +6966,8 @@ class VwapThetaBacktestRequest(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     tranche_filter: VwapThetaTrancheFilter = "ALL"
     side_filter: VwapThetaSideFilter = "ALL"
     start_date: Optional[str] = None
@@ -6955,6 +6978,8 @@ class VwapThetaBacktestResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     tranche_filter: VwapThetaTrancheFilter
     side_filter: VwapThetaSideFilter
     start_date: str
@@ -6983,6 +7008,8 @@ class VwapThetaSimRequest(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
 
 
 class VwapThetaSimResponse(BaseModel):
@@ -6990,6 +7017,8 @@ class VwapThetaSimResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
+    guardrail_mode: VwapThetaGuardrailMode = "CORE"
+    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
     available_dates: list[str] = Field(default_factory=list)
     open_0830: float = 0.0
     close_1500: float = 0.0

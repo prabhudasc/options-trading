@@ -679,6 +679,8 @@ export function exportVwapThetaToExcel(opts: {
   instrument: "SPX" | "XSP";
   widthPts: number;
   deltaTier: number;
+  guardrailMode?: string;
+  exitMode?: string;
   trades: Array<{
     date: string;
     tranche_label: string;
@@ -686,11 +688,14 @@ export function exportVwapThetaToExcel(opts: {
     instrument: "SPX" | "XSP";
     entry_time_cst: string;
     exit_time_cst: string;
+    exit_reason?: string;
     contract: string;
     spot_entry: number;
     vwap_entry: number;
     spot_settle: number;
     vix: number;
+    dvix_open?: number;
+    vwap_slope_15m?: number;
     credit_nat: number;
     credit_cob: number;
     max_risk_usd: number;
@@ -700,7 +705,7 @@ export function exportVwapThetaToExcel(opts: {
     won: boolean;
   }>;
 }): void {
-  const { instrument, widthPts, deltaTier, trades } = opts;
+  const { instrument, widthPts, deltaTier, guardrailMode, exitMode, trades } = opts;
   if (!trades || trades.length === 0) return;
 
   const sorted = [...trades].sort((a, b) =>
@@ -714,10 +719,13 @@ export function exportVwapThetaToExcel(opts: {
     Instrument: t.instrument,
     "Entry (CST)": t.entry_time_cst,
     "Exit (CST)": t.exit_time_cst,
+    "Exit Rule": t.exit_reason ?? "15:00 Cash Settle",
     Contract: t.contract,
     "Spot Entry": Number(t.spot_entry.toFixed(2)),
     "VWAP Entry": Number(t.vwap_entry.toFixed(2)),
-    "Settle Spot": Number(t.spot_settle.toFixed(2)),
+    "Exit / Settle Spot": Number(t.spot_settle.toFixed(2)),
+    "15m VWAP Slope": Number((t.vwap_slope_15m ?? 0).toFixed(2)),
+    "ΔVIX vs Open": Number((t.dvix_open ?? 0).toFixed(2)),
     VIX: Number(t.vix.toFixed(2)),
     "Nat Credit ($)": Number(t.credit_nat.toFixed(2)),
     "COB Credit ($)": Number(t.credit_cob.toFixed(2)),
@@ -815,10 +823,13 @@ export function exportVwapThetaToExcel(opts: {
     { wch: 10 },
     { wch: 12 },
     { wch: 12 },
+    { wch: 18 },
     { wch: 34 },
     { wch: 11 },
     { wch: 11 },
-    { wch: 11 },
+    { wch: 14 },
+    { wch: 14 },
+    { wch: 12 },
     { wch: 8 },
     { wch: 13 },
     { wch: 13 },
@@ -873,8 +884,10 @@ export function exportVwapThetaToExcel(opts: {
 
   const startDate = sorted[0].date;
   const endDate = sorted[sorted.length - 1].date;
+  const gmTag = (guardrailMode || "core").toLowerCase();
+  const emTag = exitMode === "DEEP_BREACH_8PT" ? "_stop8pt" : "";
   XLSX.writeFile(
     wb,
-    `vwap_theta_${instrument.toLowerCase()}_${deltaTier}d_${widthPts}w_${startDate}_to_${endDate}.xlsx`
+    `vwap_theta_${instrument.toLowerCase()}_${deltaTier}d_${widthPts}w_${gmTag}${emTag}_${startDate}_to_${endDate}.xlsx`
   );
 }

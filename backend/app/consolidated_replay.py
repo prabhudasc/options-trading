@@ -54,7 +54,7 @@ from app.mid_morning_gex import run_mid_morning_gex_backtest
 from app.gap_up_trap import run_gap_up_trap_backtest
 from app.overnight_fear_dip import run_overnight_fear_dip_backtest
 from app.opening_bell_scalp import run_opening_bell_scalp_backtest
-from app.vwap_theta import run_vwap_theta_backtest
+from app.vwap_theta import load_saved_vwap_theta_config, run_vwap_theta_backtest
 from app.convex_call_1dte import run_convex_call_1dte_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
@@ -166,6 +166,7 @@ def _disk_bt_cache_path(
     total_dates: int,
     strategies: tuple[str, ...],
     cf_sig: tuple[int, int, int, int],
+    vt_sig: tuple[Any, ...] = (),
 ) -> Path:
     """Path-independent disk cache path (shared cleanly between Windows host and Docker)."""
     key_payload = json.dumps(
@@ -177,6 +178,7 @@ def _disk_bt_cache_path(
             "n_dates": total_dates,
             "strategies": list(strategies),
             "cf_sig": list(cf_sig),
+            "vt_sig": list(vt_sig),
         },
         sort_keys=True,
     )
@@ -900,11 +902,14 @@ def _run_sync_desk_backtest(
         return out
 
     if strategy_id == "VWAP_THETA":
+        vt_cfg = load_saved_vwap_theta_config(cache_dir.parent)
         res = run_vwap_theta_backtest(
             VwapThetaBacktestRequest(
                 instrument="SPX",
-                width_pts=20,
-                delta_tier=15,
+                width_pts=vt_cfg.width_pts,
+                delta_tier=vt_cfg.delta_tier,
+                guardrail_mode=vt_cfg.guardrail_mode,
+                exit_mode=vt_cfg.exit_mode,
                 tranche_filter="ALL",
                 side_filter="ALL",
                 start_date=start_date,
@@ -913,7 +918,12 @@ def _run_sync_desk_backtest(
             cache_dir=cache_dir,
         )
         for idx, tr in enumerate(res.trades):
+            if tr.tranche == "T1_0935" and not vt_cfg.enable_0935:
+                continue
+            if tr.tranche == "T2_1300" and not vt_cfg.enable_1300:
+                continue
             ent_m = 575 if tr.tranche == "T1_0935" else 780
+            ext_m = _parse_cst_time_to_mins(tr.exit_time_cst, 900)
             out.append(
                 ConsolidatedHistoricalTrade(
                     id=f"{tr.date}:VWAP_THETA:{tr.tranche}:{idx}",
@@ -924,9 +934,9 @@ def _run_sync_desk_backtest(
                     order_side="CREDIT",
                     contract=tr.contract,
                     entry_time_cst=tr.entry_time_cst,
-                    exit_time_cst="15:00 CST",
+                    exit_time_cst=tr.exit_time_cst,
                     entry_mins_cst=ent_m,
-                    exit_mins_cst=900,
+                    exit_mins_cst=max(ent_m + 1, ext_m),
                     spot_entry=round(tr.spot_entry, 2),
                     spot_exit=round(tr.spot_settle, 2),
                     entry_price=round(tr.credit_cob, 2),
@@ -934,11 +944,13 @@ def _run_sync_desk_backtest(
                     max_risk_contract=round(max(50.0, tr.max_risk_usd), 2),
                     limit_pnl=round(tr.limit_pnl, 2),
                     natural_pnl=round(tr.natural_pnl, 2),
-                    exit_reason="CASH_SETTLE",
+                    exit_reason="STOP_LOSS_8PT" if tr.exit_reason == "-8pt Breach Stop" else "CASH_SETTLE",
                     is_win=tr.won,
                     detail_note=(
-                        f"{tr.tranche_label} · Spot {tr.spot_entry:,.1f} vs VWAP {tr.vwap_entry:,.1f} · "
-                        f"VIX {tr.vix:.1f} · 15Δ/20w"
+                        f"{tr.tranche_label} ({vt_cfg.guardrail_mode}) · "
+                        f"Spot {tr.spot_entry:,.1f} vs VWAP {tr.vwap_entry:,.1f} · "
+                        f"Slope {tr.vwap_slope_15m:+.2f} · ΔVIX {tr.dvix_open:+.2f} · "
+                        f"{int(vt_cfg.delta_tier)}Δ/{int(vt_cfg.width_pts)}w"
                     ),
                 )
             )
@@ -1449,12 +1461,25 @@ async def run_consolidated_alerts_backtest(
             summary=ConsolidatedBacktestSummary(),
         )
 
-    # Fast RAM response cache (auto-invalidates when cache_dir or Crowded-Flow micro/live recordings update)
+    # Fast RAM response cache (auto-invalidates when cache_dir, Crowded-Flow files, or VWAP Theta config update)
     cf_sig = (
         _crowded_flow_cache_signature(t_upper, cache_dir, live_ticks_dir)
         if "CROWDED_FLOW" in selected
         else (0, 0, 0, 0)
     )
+    if "VWAP_THETA" in selected:
+        _vt_c = load_saved_vwap_theta_config(cache_dir.parent)
+        vt_sig: tuple[Any, ...] = (
+            "bc_bp_v2",
+            int(_vt_c.width_pts),
+            int(_vt_c.delta_tier),
+            _vt_c.guardrail_mode,
+            _vt_c.exit_mode,
+            bool(_vt_c.enable_0935),
+            bool(_vt_c.enable_1300),
+        )
+    else:
+        vt_sig = ()
     bt_cache_key = (
         str(cache_dir.resolve()),
         str(live_ticks_dir.resolve()) if live_ticks_dir is not None else "",
@@ -1464,6 +1489,7 @@ async def run_consolidated_alerts_backtest(
         target_dates[-1],
         len(all_dates),
         cf_sig,
+        vt_sig,
     )
     with _CONSOLIDATED_BT_CACHE_LOCK:
         cached_resp = _CONSOLIDATED_BT_CACHE.get(bt_cache_key)
@@ -1478,6 +1504,7 @@ async def run_consolidated_alerts_backtest(
         total_dates=len(all_dates),
         strategies=tuple(selected),
         cf_sig=cf_sig,
+        vt_sig=vt_sig,
     )
     disk_resp = await asyncio.to_thread(_load_disk_bt_cache, disk_cache_path)
     if disk_resp is not None:
@@ -1501,6 +1528,7 @@ async def run_consolidated_alerts_backtest(
             avail_end,
             len(all_dates),
             cf_sig,
+            vt_sig,
         )
         full_resp: Optional[ConsolidatedBacktestResponse] = None
         with _CONSOLIDATED_BT_CACHE_LOCK:
@@ -1514,6 +1542,7 @@ async def run_consolidated_alerts_backtest(
                 total_dates=len(all_dates),
                 strategies=tuple(selected),
                 cf_sig=cf_sig,
+                vt_sig=vt_sig,
             )
             full_resp = await asyncio.to_thread(_load_disk_bt_cache, full_disk_path)
             if full_resp is not None:

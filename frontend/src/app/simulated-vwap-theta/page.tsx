@@ -2,13 +2,15 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
-import { FastForward, Loader2, Pause, Play, RotateCcw } from "lucide-react";
+import { FastForward, Loader2, Pause, Play, RotateCcw, Shield } from "lucide-react";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 type Instrument = "SPX" | "XSP";
 type WidthPts = 10 | 15 | 20;
 type DeltaTier = 12 | 15;
+type GuardrailMode = "CORE" | "STRICT_SNIPER" | "UNFILTERED";
+type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT";
 
 interface SimFrame {
   bar_index: number;
@@ -29,10 +31,13 @@ interface SimTrade {
   side: "BULL_PUT" | "BEAR_CALL";
   entry_time_cst: string;
   exit_time_cst: string;
+  exit_reason?: string;
   contract: string;
   spot_entry: number;
   vwap_entry: number;
   spot_settle: number;
+  dvix_open?: number;
+  vwap_slope_15m?: number;
   credit_nat: number;
   credit_cob: number;
   max_risk_usd: number;
@@ -46,6 +51,8 @@ interface SimResponse {
   instrument: Instrument;
   width_pts: WidthPts;
   delta_tier: DeltaTier;
+  guardrail_mode: GuardrailMode;
+  exit_mode: ExitMode;
   available_dates: string[];
   open_0830: number;
   close_1500: number;
@@ -64,6 +71,8 @@ export default function SimulatedVwapThetaPage() {
   const [instrument, setInstrument] = useState<Instrument>("SPX");
   const [widthPts, setWidthPts] = useState<WidthPts>(20);
   const [deltaTier, setDeltaTier] = useState<DeltaTier>(15);
+  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("CORE");
+  const [exitMode, setExitMode] = useState<ExitMode>("CASH_SETTLE");
   const [sim, setSim] = useState<SimResponse | null>(null);
   const [cursor, setCursor] = useState<number>(0);
   const [playing, setPlaying] = useState<boolean>(false);
@@ -74,9 +83,20 @@ export default function SimulatedVwapThetaPage() {
     let active = true;
     (async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/vwap-theta/simulate/dates`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as { available_dates: string[]; latest_date: string | null };
+        const [dRes, cRes] = await Promise.all([
+          fetch(`${API_BASE}/api/vwap-theta/simulate/dates`),
+          fetch(`${API_BASE}/api/vwap-theta/config`).catch(() => null),
+        ]);
+        if (cRes && cRes.ok && active) {
+          const cfg = await cRes.json();
+          if (cfg.instrument) setInstrument(cfg.instrument);
+          if (cfg.width_pts) setWidthPts(cfg.width_pts);
+          if (cfg.delta_tier) setDeltaTier(cfg.delta_tier);
+          if (cfg.guardrail_mode) setGuardrailMode(cfg.guardrail_mode);
+          if (cfg.exit_mode) setExitMode(cfg.exit_mode);
+        }
+        if (!dRes.ok) throw new Error(`HTTP ${dRes.status}`);
+        const json = (await dRes.json()) as { available_dates: string[]; latest_date: string | null };
         if (!active) return;
         setDates(json.available_dates || []);
         if (json.latest_date) setSelectedDate(json.latest_date);
@@ -103,6 +123,8 @@ export default function SimulatedVwapThetaPage() {
           instrument,
           width_pts: widthPts,
           delta_tier: deltaTier,
+          guardrail_mode: guardrailMode,
+          exit_mode: exitMode,
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -114,7 +136,7 @@ export default function SimulatedVwapThetaPage() {
     } finally {
       setLoading(false);
     }
-  }, [selectedDate, instrument, widthPts, deltaTier]);
+  }, [selectedDate, instrument, widthPts, deltaTier, guardrailMode, exitMode]);
 
   useEffect(() => {
     void runSim();
@@ -138,87 +160,149 @@ export default function SimulatedVwapThetaPage() {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#0b111b] p-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <FastForward className="h-5 w-5 text-indigo-400" />
-            <h1 className="text-lg font-bold text-white">Simulated VWAP Theta Desk</h1>
+      <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <FastForward className="h-5 w-5 text-indigo-400" />
+              <h1 className="text-lg font-bold text-white">Simulated VWAP Theta Desk</h1>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              08:30–15:00 CST intraday replay of 09:35 Post-IB VWAP &amp; 13:00 Afternoon Bull Put MTM, Pareto guardrails, and exit management.
+            </p>
           </div>
-          <p className="mt-1 text-xs text-slate-400">
-            08:30–15:00 CST intraday replay of 09:35 Post-IB VWAP &amp; 13:00 Afternoon Bull Put MTM and cash settlement.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
+            >
+              {dates.slice(0, 320).map((d) => (
+                <option key={d} value={d}>
+                  {d}
+                </option>
+              ))}
+            </select>
+
+            <div className="flex rounded-md border border-indigo-500/40 bg-[#070b11] p-0.5">
+              {(["SPX", "XSP"] as Instrument[]).map((ins) => (
+                <button
+                  key={ins}
+                  type="button"
+                  onClick={() => setInstrument(ins)}
+                  className={`rounded px-2.5 py-1 font-bold ${
+                    instrument === ins ? "bg-indigo-500 text-white" : "text-slate-300"
+                  }`}
+                >
+                  {ins}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {([10, 15, 20] as WidthPts[]).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setWidthPts(w)}
+                  className={`rounded px-2 py-1 font-mono-num font-bold ${
+                    widthPts === w ? "bg-emerald-500/25 text-emerald-200" : "text-slate-400"
+                  }`}
+                >
+                  {w}w
+                </button>
+              ))}
+            </div>
+
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {([12, 15] as DeltaTier[]).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDeltaTier(d)}
+                  className={`rounded px-2 py-1 font-mono-num font-bold ${
+                    deltaTier === d ? "bg-violet-500/25 text-violet-200" : "text-slate-400"
+                  }`}
+                >
+                  {d}Δ
+                </button>
+              ))}
+            </div>
+
+            <Link
+              href="/vwap-theta"
+              className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
+            >
+              Live
+            </Link>
+            <Link
+              href="/historical-vwap-theta"
+              className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
+            >
+              Historical
+            </Link>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <select
-            value={selectedDate}
-            onChange={(e) => setSelectedDate(e.target.value)}
-            className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono-num text-white"
-          >
-            {dates.slice(0, 260).map((d) => (
-              <option key={d} value={d}>
-                {d}
-              </option>
-            ))}
-          </select>
+        {/* Guardrails & Exit Mode Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase text-slate-400">
+              <Shield className="h-3.5 w-3.5 text-emerald-400" />
+              Pareto Guardrails:
+            </span>
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {(
+                [
+                  { k: "CORE", lbl: "Core Pareto" },
+                  { k: "STRICT_SNIPER", lbl: "Strict Sniper" },
+                  { k: "UNFILTERED", lbl: "Unfiltered" },
+                ] as Array<{ k: GuardrailMode; lbl: string }>
+              ).map((gm) => (
+                <button
+                  key={gm.k}
+                  type="button"
+                  onClick={() => setGuardrailMode(gm.k)}
+                  className={`rounded px-2.5 py-1 font-bold ${
+                    guardrailMode === gm.k
+                      ? "bg-emerald-500/25 text-emerald-200"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {gm.lbl}
+                </button>
+              ))}
+            </div>
+          </div>
 
-          <div className="flex rounded-md border border-indigo-500/40 bg-[#070b11] p-0.5">
-            {(["SPX", "XSP"] as Instrument[]).map((ins) => (
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold uppercase text-slate-400">Exit Rule:</span>
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
               <button
-                key={ins}
                 type="button"
-                onClick={() => setInstrument(ins)}
+                onClick={() => setExitMode("CASH_SETTLE")}
                 className={`rounded px-2.5 py-1 font-bold ${
-                  instrument === ins ? "bg-indigo-500 text-white" : "text-slate-300"
+                  exitMode === "CASH_SETTLE"
+                    ? "bg-sky-500/25 text-sky-200"
+                    : "text-slate-400 hover:text-white"
                 }`}
               >
-                {ins}
+                15:00 Cash Settle
               </button>
-            ))}
-          </div>
-
-          <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
-            {([10, 15, 20] as WidthPts[]).map((w) => (
               <button
-                key={w}
                 type="button"
-                onClick={() => setWidthPts(w)}
-                className={`rounded px-2 py-1 font-mono-num font-bold ${
-                  widthPts === w ? "bg-emerald-500/25 text-emerald-200" : "text-slate-400"
+                onClick={() => setExitMode("DEEP_BREACH_8PT")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "DEEP_BREACH_8PT"
+                    ? "bg-amber-500/25 text-amber-200"
+                    : "text-slate-400 hover:text-white"
                 }`}
               >
-                {w}w
+                -8pt Breach Stop
               </button>
-            ))}
+            </div>
           </div>
-
-          <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
-            {([12, 15] as DeltaTier[]).map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setDeltaTier(d)}
-                className={`rounded px-2 py-1 font-mono-num font-bold ${
-                  deltaTier === d ? "bg-violet-500/25 text-violet-200" : "text-slate-400"
-                }`}
-              >
-                {d}Δ
-              </button>
-            ))}
-          </div>
-
-          <Link
-            href="/vwap-theta"
-            className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
-          >
-            Live
-          </Link>
-          <Link
-            href="/historical-vwap-theta"
-            className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
-          >
-            Historical
-          </Link>
         </div>
       </div>
 
@@ -358,10 +442,12 @@ export default function SimulatedVwapThetaPage() {
           {/* Triggered Tranches Summary */}
           <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-2">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              Session Tranches ({sim.trades.length} fired)
+              Session Tranches ({sim.trades.length} fired under {guardrailMode})
             </div>
             {sim.trades.length === 0 ? (
-              <div className="text-xs text-slate-500">No qualifying tranches fired on {sim.date}.</div>
+              <div className="text-xs text-slate-500">
+                No qualifying tranches fired on {sim.date} under {guardrailMode} guardrails.
+              </div>
             ) : (
               <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 {sim.trades.map((t) => (
@@ -369,15 +455,29 @@ export default function SimulatedVwapThetaPage() {
                     key={`${t.date}-${t.tranche}`}
                     className="rounded-lg border border-slate-800 bg-[#070b11] p-3 space-y-1 font-mono-num text-xs"
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-white">{t.tranche_label}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-bold text-white">{t.tranche_label}</span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                            t.exit_reason === "-8pt Breach Stop"
+                              ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                              : "border-slate-700 bg-slate-800 text-slate-300"
+                          }`}
+                        >
+                          {t.exit_reason ?? "15:00 Cash Settle"} ({t.exit_time_cst})
+                        </span>
+                      </div>
                       <span className={`font-bold ${t.natural_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                         {fmtUsd(t.natural_pnl)} Nat (COB {fmtUsd(t.limit_pnl)})
                       </span>
                     </div>
                     <div className="text-slate-300">{t.contract}</div>
                     <div className="text-[11px] text-slate-400">
-                      Entry {t.entry_time_cst} (Spot {t.spot_entry.toFixed(1)} vs VWAP {t.vwap_entry.toFixed(1)}) → Settle {t.spot_settle.toFixed(1)} · Nat Cr ${t.credit_nat.toFixed(2)}
+                      Entry {t.entry_time_cst} (Spot {t.spot_entry.toFixed(1)} vs VWAP {t.vwap_entry.toFixed(1)} · Slope{" "}
+                      {(t.vwap_slope_15m ?? 0) >= 0 ? "+" : ""}
+                      {(t.vwap_slope_15m ?? 0).toFixed(2)} · ΔVIX {(t.dvix_open ?? 0) >= 0 ? "+" : ""}
+                      {(t.dvix_open ?? 0).toFixed(2)}) → Exit {t.spot_settle.toFixed(1)} · Nat Cr ${t.credit_nat.toFixed(2)}
                     </div>
                   </div>
                 ))}

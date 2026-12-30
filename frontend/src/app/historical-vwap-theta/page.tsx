@@ -8,6 +8,7 @@ import {
   LineChart,
   Loader2,
   RefreshCw,
+  Shield,
   Waves,
 } from "lucide-react";
 import { exportVwapThetaToExcel } from "@/lib/exportExcel";
@@ -17,6 +18,8 @@ const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 type Instrument = "SPX" | "XSP";
 type WidthPts = 10 | 15 | 20;
 type DeltaTier = 12 | 15;
+type GuardrailMode = "CORE" | "STRICT_SNIPER" | "UNFILTERED";
+type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT";
 type TrancheFilter = "ALL" | "T1_0935" | "T2_1300";
 type SideFilter = "ALL" | "BULL_PUT" | "BEAR_CALL";
 type DatePreset = "1M" | "3M" | "6M" | "1Y" | "ALL" | "CUSTOM";
@@ -31,10 +34,13 @@ interface TradeRec {
   instrument: Instrument;
   entry_time_cst: string;
   exit_time_cst: string;
+  exit_reason?: string;
   spot_entry: number;
   vwap_entry: number;
   spot_settle: number;
   vix: number;
+  dvix_open?: number;
+  vwap_slope_15m?: number;
   short_strike: number;
   long_strike: number;
   width_pts: number;
@@ -53,6 +59,8 @@ interface BacktestResponse {
   instrument: Instrument;
   width_pts: WidthPts;
   delta_tier: DeltaTier;
+  guardrail_mode: GuardrailMode;
+  exit_mode: ExitMode;
   start_date: string;
   end_date: string;
   fee_round_trip_usd: number;
@@ -104,10 +112,18 @@ function fmtUsd(v: number, signed = true): string {
   return `${v >= 0 ? "+" : "-"}$${abs}`;
 }
 
+const GUARDRAIL_DESC: Record<GuardrailMode, string> = {
+  CORE: "Core Pareto: 15m VWAP Slope Agreement (±0.30p) + Intraday ΔVIX <= +0.80 vs 08:30 Open",
+  STRICT_SNIPER: "Strict Sniper: Core Pareto + 15m Mom (±4p) + 09:35 BC <= Open+10% EM + 13:00 Green-vs-Open <= 30% EM",
+  UNFILTERED: "Unfiltered Baseline: All Intraday VWAP signals enabled",
+};
+
 export default function HistoricalVwapThetaPage() {
   const [instrument, setInstrument] = useState<Instrument>("SPX");
   const [widthPts, setWidthPts] = useState<WidthPts>(20);
   const [deltaTier, setDeltaTier] = useState<DeltaTier>(15);
+  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("CORE");
+  const [exitMode, setExitMode] = useState<ExitMode>("CASH_SETTLE");
   const [trancheFilter, setTrancheFilter] = useState<TrancheFilter>("ALL");
   const [sideFilter, setSideFilter] = useState<SideFilter>("ALL");
   const [preset, setPreset] = useState<DatePreset>("ALL");
@@ -119,7 +135,7 @@ export default function HistoricalVwapThetaPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const cacheKey = `vwap_theta_hist_v1:${instrument}:${widthPts}:${deltaTier}`;
+  const cacheKey = `vwap_theta_hist_v4:${instrument}:${widthPts}:${deltaTier}:${guardrailMode}:${exitMode}`;
 
   const fetchFull = useCallback(
     async (force = false) => {
@@ -142,6 +158,8 @@ export default function HistoricalVwapThetaPage() {
             instrument,
             width_pts: widthPts,
             delta_tier: deltaTier,
+            guardrail_mode: guardrailMode,
+            exit_mode: exitMode,
             tranche_filter: "ALL",
             side_filter: "ALL",
             start_date: null,
@@ -158,7 +176,7 @@ export default function HistoricalVwapThetaPage() {
         setLoading(false);
       }
     },
-    [cacheKey, instrument, widthPts, deltaTier]
+    [cacheKey, instrument, widthPts, deltaTier, guardrailMode, exitMode]
   );
 
   useEffect(() => {
@@ -314,91 +332,158 @@ export default function HistoricalVwapThetaPage() {
 
   return (
     <div className="space-y-4">
-      {/* Header & SPX/XSP, 10w/15w/20w, 12Δ/15Δ Toggles */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-[#0b111b] p-4">
-        <div>
-          <div className="flex items-center gap-2">
-            <Waves className="h-5 w-5 text-indigo-400" />
-            <h1 className="text-lg font-bold text-white">
-              VWAP Theta Desk — 5-Year OPRA Backtest ({instrument})
-            </h1>
-            <span className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase text-indigo-200">
-              100% Real OPRA · $2.60 RT Fee
-            </span>
+      {/* Header & SPX/XSP, 10w/15w/20w, 12Δ/15Δ, Guardrail & Exit Toggles */}
+      <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Waves className="h-5 w-5 text-indigo-400" />
+              <h1 className="text-lg font-bold text-white">
+                VWAP Theta Desk — 5-Year OPRA Backtest ({instrument})
+              </h1>
+              <span className="rounded-full border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase text-indigo-200">
+                100% Real OPRA · $2.60 RT Fee
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              09:35 CST Post-IB VWAP + 13:00 CST Afternoon Bull Put →{" "}
+              {exitMode === "DEEP_BREACH_8PT"
+                ? "15:00 Settle / -8pt Short-Strike Breach Stop (+1m Honest OPRA Fill)"
+                : "15:00 CST Cash Settle"}
+              . Cached locally for instant filtering.
+            </p>
           </div>
-          <p className="mt-1 text-xs text-slate-400">
-            09:35 CST Post-IB VWAP + 13:00 CST Afternoon Bull Put → 15:00 CST Cash Settle. Cached locally for instant filtering.
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div className="flex rounded-md border border-indigo-500/40 bg-[#070b11] p-0.5">
+              {(["SPX", "XSP"] as Instrument[]).map((ins) => (
+                <button
+                  key={ins}
+                  type="button"
+                  onClick={() => setInstrument(ins)}
+                  className={`rounded px-2.5 py-1 font-extrabold ${
+                    instrument === ins ? "bg-indigo-500 text-white" : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  {ins} {ins === "XSP" ? "(1/10th)" : ""}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {([10, 15, 20] as WidthPts[]).map((w) => (
+                <button
+                  key={w}
+                  type="button"
+                  onClick={() => setWidthPts(w)}
+                  className={`rounded px-2.5 py-1 font-mono-num font-bold ${
+                    widthPts === w ? "bg-emerald-500/25 text-emerald-200" : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {instrument === "XSP" ? `$${w / 10}w` : `${w}w`}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {([12, 15] as DeltaTier[]).map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDeltaTier(d)}
+                  className={`rounded px-2.5 py-1 font-mono-num font-bold ${
+                    deltaTier === d ? "bg-violet-500/25 text-violet-200" : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {d}Δ
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void fetchFull(true)}
+              disabled={loading}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white disabled:opacity-40"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+
+            <Link
+              href="/vwap-theta"
+              className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
+            >
+              Live
+            </Link>
+            <Link
+              href="/simulated-vwap-theta"
+              className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
+            >
+              Simulated
+            </Link>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <div className="flex rounded-md border border-indigo-500/40 bg-[#070b11] p-0.5">
-            {(["SPX", "XSP"] as Instrument[]).map((ins) => (
-              <button
-                key={ins}
-                type="button"
-                onClick={() => setInstrument(ins)}
-                className={`rounded px-2.5 py-1 font-extrabold ${
-                  instrument === ins ? "bg-indigo-500 text-white" : "text-slate-300 hover:text-white"
-                }`}
-              >
-                {ins} {ins === "XSP" ? "(1/10th)" : ""}
-              </button>
-            ))}
+        {/* Pareto Guardrails & Exit Mode Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase text-slate-400">
+              <Shield className="h-3.5 w-3.5 text-emerald-400" />
+              Pareto Guardrails:
+            </span>
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
+              {(
+                [
+                  { k: "CORE", lbl: "Core Pareto (Default)" },
+                  { k: "STRICT_SNIPER", lbl: "Strict Sniper" },
+                  { k: "UNFILTERED", lbl: "Unfiltered" },
+                ] as Array<{ k: GuardrailMode; lbl: string }>
+              ).map((gm) => (
+                <button
+                  key={gm.k}
+                  type="button"
+                  onClick={() => setGuardrailMode(gm.k)}
+                  className={`rounded px-2.5 py-1 font-bold ${
+                    guardrailMode === gm.k
+                      ? "bg-emerald-500/25 text-emerald-200"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                >
+                  {gm.lbl}
+                </button>
+              ))}
+            </div>
+            <span className="text-[11px] text-slate-400">{GUARDRAIL_DESC[guardrailMode]}</span>
           </div>
 
-          <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
-            {([10, 15, 20] as WidthPts[]).map((w) => (
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-bold uppercase text-slate-400">Exit Rule:</span>
+            <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
               <button
-                key={w}
                 type="button"
-                onClick={() => setWidthPts(w)}
-                className={`rounded px-2.5 py-1 font-mono-num font-bold ${
-                  widthPts === w ? "bg-emerald-500/25 text-emerald-200" : "text-slate-400 hover:text-white"
+                onClick={() => setExitMode("CASH_SETTLE")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "CASH_SETTLE"
+                    ? "bg-sky-500/25 text-sky-200"
+                    : "text-slate-400 hover:text-white"
                 }`}
               >
-                {instrument === "XSP" ? `$${w / 10}w` : `${w}w`}
+                15:00 Cash Settle
               </button>
-            ))}
-          </div>
-
-          <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
-            {([12, 15] as DeltaTier[]).map((d) => (
               <button
-                key={d}
                 type="button"
-                onClick={() => setDeltaTier(d)}
-                className={`rounded px-2.5 py-1 font-mono-num font-bold ${
-                  deltaTier === d ? "bg-violet-500/25 text-violet-200" : "text-slate-400 hover:text-white"
+                onClick={() => setExitMode("DEEP_BREACH_8PT")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "DEEP_BREACH_8PT"
+                    ? "bg-amber-500/25 text-amber-200"
+                    : "text-slate-400 hover:text-white"
                 }`}
               >
-                {d}Δ
+                -8pt Breach Stop
               </button>
-            ))}
+            </div>
           </div>
-
-          <button
-            type="button"
-            onClick={() => void fetchFull(true)}
-            disabled={loading}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white disabled:opacity-40"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
-
-          <Link
-            href="/vwap-theta"
-            className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
-          >
-            Live
-          </Link>
-          <Link
-            href="/simulated-vwap-theta"
-            className="rounded-md border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-semibold text-slate-300 hover:text-white"
-          >
-            Simulated
-          </Link>
         </div>
       </div>
 
@@ -492,7 +577,7 @@ export default function HistoricalVwapThetaPage() {
       {loading && (
         <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-800 bg-[#0b111b] py-12 text-xs text-slate-400">
           <Loader2 className="h-4 w-4 animate-spin text-indigo-400" />
-          Loading 5-year {instrument} OPRA VWAP Theta cache...
+          Loading 5-year {instrument} OPRA VWAP Theta cache ({guardrailMode})...
         </div>
       )}
 
@@ -572,7 +657,7 @@ export default function HistoricalVwapThetaPage() {
                 <div className="flex items-center gap-4">
                   <span className="inline-flex items-center gap-1.5 font-bold text-slate-200">
                     <LineChart className="h-4 w-4 text-emerald-400" />
-                    Cumulative 1-ct {instrument} Equity
+                    Cumulative 1-ct {instrument} Equity ({guardrailMode})
                   </span>
                   <span className="font-mono-num text-[11px] text-emerald-300">
                     ━ Strict Natural ({fmtUsd(stats.cumNat)})
@@ -610,7 +695,9 @@ export default function HistoricalVwapThetaPage() {
           {/* Annual Attribution */}
           <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-2">
             <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
-              Annual Attribution ({instrument} · {deltaTier}Δ / {instrument === "XSP" ? `$${widthPts / 10}w` : `${widthPts}w`})
+              Annual Attribution ({instrument} · {deltaTier}Δ /{" "}
+              {instrument === "XSP" ? `$${widthPts / 10}w` : `${widthPts}w`} · {guardrailMode} ·{" "}
+              {exitMode === "DEEP_BREACH_8PT" ? "-8pt Stop" : "15:00 Settle"})
             </div>
             <div className="overflow-x-auto rounded-lg border border-slate-800/90">
               <table className="w-full text-left font-mono-num text-xs">
@@ -680,6 +767,8 @@ export default function HistoricalVwapThetaPage() {
                     instrument,
                     widthPts,
                     deltaTier,
+                    guardrailMode,
+                    exitMode,
                     trades: filteredChrono,
                   })
                 }
@@ -699,6 +788,8 @@ export default function HistoricalVwapThetaPage() {
                     <th className="px-2.5 py-2">Side</th>
                     <th className="px-2.5 py-2">Contract</th>
                     <th className="px-2.5 py-2 text-right">Spot / VWAP</th>
+                    <th className="px-2.5 py-2 text-right">Slope / ΔVIX</th>
+                    <th className="px-2.5 py-2">Exit</th>
                     <th className="px-2.5 py-2 text-right">Nat Cr</th>
                     <th className="px-2.5 py-2 text-right">Strict Nat P&amp;L</th>
                     <th className="px-2.5 py-2 text-right">COB P&amp;L</th>
@@ -726,6 +817,24 @@ export default function HistoricalVwapThetaPage() {
                       <td className="px-2.5 py-2 text-right text-slate-300">
                         {t.spot_entry.toFixed(1)} / {t.vwap_entry.toFixed(1)}
                       </td>
+                      <td className="px-2.5 py-2 text-right text-slate-400">
+                        {(t.vwap_slope_15m ?? 0) >= 0 ? "+" : ""}
+                        {(t.vwap_slope_15m ?? 0).toFixed(2)} / {(t.dvix_open ?? 0) >= 0 ? "+" : ""}
+                        {(t.dvix_open ?? 0).toFixed(2)}
+                      </td>
+                      <td className="px-2.5 py-2 whitespace-nowrap">
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            t.exit_reason === "-8pt Breach Stop"
+                              ? "border-amber-500/40 bg-amber-500/15 text-amber-200"
+                              : "border-slate-700 bg-slate-800/80 text-slate-300"
+                          }`}
+                        >
+                          {t.exit_reason === "-8pt Breach Stop"
+                            ? `-8pt Stop (${t.exit_time_cst.replace(" CST", "")})`
+                            : "15:00 Settle"}
+                        </span>
+                      </td>
                       <td className="px-2.5 py-2 text-right text-slate-200">${t.credit_nat.toFixed(2)}</td>
                       <td className={`px-2.5 py-2 text-right font-bold ${t.natural_pnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                         {fmtUsd(t.natural_pnl)}
@@ -737,7 +846,7 @@ export default function HistoricalVwapThetaPage() {
                   ))}
                   {revTrades.length === 0 && (
                     <tr>
-                      <td colSpan={8} className="px-3 py-6 text-center text-slate-500">
+                      <td colSpan={10} className="px-3 py-6 text-center text-slate-500">
                         No settled trades match the selected filters.
                       </td>
                     </tr>

@@ -11,11 +11,13 @@ from app.alerts import (
 )
 from app.consolidated_alerts import normalize_vwap_theta_alert
 from app.consolidated_replay import ALL_CONSOLIDATED_STRATEGIES, STRATEGY_DISPLAY_META
-from app.models import RawMarketSnapshot, VwapThetaConfig
+from app.models import RawMarketSnapshot, VwapThetaConfig, VwapThetaConfigUpdate
 from app.vwap_theta import (
+    VwapThetaConfigManager,
     VwapThetaKillSwitchManager,
     VwapThetaLiveTracker,
     _live_xsp_width,
+    load_saved_vwap_theta_config,
 )
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
@@ -69,12 +71,30 @@ def test_xsp_live_width_integer_mapping():
     assert _live_xsp_width(20) == 2.0
 
 
+def test_vwap_theta_config_persists_guardrail_and_exit_modes(tmp_path: Path):
+    cfg_path = tmp_path / "vwap_theta_config.json"
+    mgr = VwapThetaConfigManager(cfg_path)
+    default_cfg = mgr.get_config()
+    assert default_cfg.guardrail_mode == "CORE"
+    assert default_cfg.exit_mode == "CASH_SETTLE"
+
+    updated = mgr.update_config(
+        VwapThetaConfigUpdate(guardrail_mode="STRICT_SNIPER", exit_mode="DEEP_BREACH_8PT", width_pts=15)
+    )
+    assert updated.guardrail_mode == "STRICT_SNIPER"
+    assert updated.exit_mode == "DEEP_BREACH_8PT"
+    reloaded = load_saved_vwap_theta_config(tmp_path)
+    assert reloaded.guardrail_mode == "STRICT_SNIPER"
+    assert reloaded.exit_mode == "DEEP_BREACH_8PT"
+    assert reloaded.width_pts == 15
+
+
 def test_vwap_theta_dual_tranche_live_and_settlement(tmp_path: Path):
     tracker = VwapThetaLiveTracker()
     ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks.json")
     cfg = VwapThetaConfig(instrument="SPX", width_pts=20, delta_tier=15, enable_0935=True, enable_1300=True)
 
-    # Seed morning open at 6000 -> rises to 6012 by 09:35 (Spot > VWAP -> Bull Put!)
+    # Seed morning open at 6000 -> rises to 6012 by 09:35 (Spot > VWAP & +VWAP slope -> Bull Put!)
     tracker.evaluate_and_step(_snap(2026, 7, 15, 8, 30, 6000.0), cfg, ks.get_status(), False, True)
     r1, ev1, sk1 = tracker.evaluate_and_step(_snap(2026, 7, 15, 9, 35, 6012.0), cfg, ks.get_status(), False, True)
     assert len(ev1) == 1
@@ -83,6 +103,8 @@ def test_vwap_theta_dual_tranche_live_and_settlement(tmp_path: Path):
     assert ev1[0].details.get("source_tag") == "VWAP_THETA"
     assert r1.tranche_0935.triggered is not None
     assert r1.tranche_0935.triggered.side == "BULL_PUT"
+    assert r1.tranche_0935.triggered.order_ticket_text.startswith("BP SPX ")
+    assert "/ Buy " in r1.tranche_0935.triggered.order_ticket_text
     assert sk1 == []
 
     # At 13:00 CST, Spot 6015 > VWAP -> Tranche 2 Bull Put fires!
@@ -106,16 +128,122 @@ def test_vwap_theta_bear_call_with_gap_up_trap_overlap_advisory(tmp_path: Path):
     ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks2.json")
     cfg = VwapThetaConfig(instrument="SPX", width_pts=20, delta_tier=15, enable_0935=True, enable_1300=True)
 
-    # Open 6020, drops to 6005 by 09:35 (Spot < VWAP -> Bear Call!) with Gap-Up Trap active
+    # Open 6020, drops to 6005 by 09:35 (Spot < VWAP & negative VWAP slope -> Bear Call!) with Gap-Up Trap active
     tracker.evaluate_and_step(_snap(2026, 7, 16, 8, 30, 6020.0), cfg, ks.get_status(), True, True)
     r1, ev1, _ = tracker.evaluate_and_step(_snap(2026, 7, 16, 9, 35, 6005.0), cfg, ks.get_status(), True, True)
     assert len(ev1) == 1
     assert ev1[0].strategy == "BEAR_CALL_SPREAD"
     assert r1.tranche_0935.triggered is not None
     assert r1.tranche_0935.triggered.gap_up_trap_overlap is True
+    assert r1.tranche_0935.triggered.order_ticket_text.startswith("BC SPX ")
+    assert "/ Buy " in r1.tranche_0935.triggered.order_ticket_text
     assert "Gap-Up Trap Bear Call Active" in ev1[0].title
 
     # At 13:00 CST, still below VWAP -> Tranche 2 (Bull Put Only) must NOT fire!
     r2, ev2, _ = tracker.evaluate_and_step(_snap(2026, 7, 16, 13, 0, 6002.0), cfg, ks.get_status(), True, True)
     assert ev2 == []
     assert r2.tranche_1300.triggered is None
+
+
+def test_vwap_theta_core_pareto_blocks_vix_surge_while_unfiltered_allows(tmp_path: Path):
+    ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks3.json")
+
+    # VIX surges +1.25 from 08:30 Open (17.0 -> 18.25 > +0.80 cap)
+    tracker_core = VwapThetaLiveTracker()
+    cfg_core = VwapThetaConfig(guardrail_mode="CORE")
+    tracker_core.evaluate_and_step(_snap(2026, 7, 17, 8, 30, 6000.0, vix=17.0), cfg_core, ks.get_status(), False, True)
+    r_core, ev_core, _ = tracker_core.evaluate_and_step(
+        _snap(2026, 7, 17, 9, 35, 6010.0, vix=18.25), cfg_core, ks.get_status(), False, True
+    )
+    assert ev_core == []
+    assert r_core.tranche_0935.triggered is None
+    assert "Blocked by CORE" in r_core.tranche_0935.state_label
+
+    # Exact same path under UNFILTERED fires
+    tracker_unfilt = VwapThetaLiveTracker()
+    cfg_unfilt = VwapThetaConfig(guardrail_mode="UNFILTERED")
+    tracker_unfilt.evaluate_and_step(
+        _snap(2026, 7, 17, 8, 30, 6000.0, vix=17.0), cfg_unfilt, ks.get_status(), False, True
+    )
+    _, ev_unfilt, _ = tracker_unfilt.evaluate_and_step(
+        _snap(2026, 7, 17, 9, 35, 6010.0, vix=18.25), cfg_unfilt, ks.get_status(), False, True
+    )
+    assert len(ev_unfilt) == 1
+
+
+def test_vwap_theta_strict_sniper_blocks_1300_red_vs_open(tmp_path: Path):
+    ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks4.json")
+    tracker = VwapThetaLiveTracker()
+    cfg_strict = VwapThetaConfig(guardrail_mode="STRICT_SNIPER")
+
+    # Open 6020 -> crashes to 5980 -> bounces to 6005 by 13:00 (Spot 6005 > VWAP ~5995, but RED vs 08:30 Open 6020!)
+    tracker.evaluate_and_step(_snap(2026, 7, 20, 8, 30, 6020.0, vix=17.0), cfg_strict, ks.get_status(), False, True)
+    tracker.evaluate_and_step(_snap(2026, 7, 20, 10, 0, 5980.0, vix=17.2), cfg_strict, ks.get_status(), False, True)
+    tracker.evaluate_and_step(_snap(2026, 7, 20, 12, 45, 6002.0, vix=17.1), cfg_strict, ks.get_status(), False, True)
+    r_1300, ev_1300, _ = tracker.evaluate_and_step(
+        _snap(2026, 7, 20, 13, 0, 6005.0, vix=17.1), cfg_strict, ks.get_status(), False, True
+    )
+    assert ev_1300 == []
+    assert r_1300.tranche_1300.triggered is None
+    assert "Blocked by STRICT_SNIPER" in r_1300.tranche_1300.state_label
+
+
+def test_vwap_theta_deep_breach_8pt_live_stop_emits_exit_stop_loss(tmp_path: Path):
+    ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks5.json")
+    tracker = VwapThetaLiveTracker()
+    cfg = VwapThetaConfig(guardrail_mode="CORE", exit_mode="DEEP_BREACH_8PT")
+
+    tracker.evaluate_and_step(_snap(2026, 7, 21, 8, 30, 6000.0), cfg, ks.get_status(), False, True)
+    r_ent, ev_ent, _ = tracker.evaluate_and_step(_snap(2026, 7, 21, 9, 35, 6010.0), cfg, ks.get_status(), False, True)
+    assert len(ev_ent) == 1
+    tk = r_ent.tranche_0935.triggered
+    assert tk is not None
+    short_k = tk.spx_short_strike  # ~5980
+
+    # Intraday plunge to short_k - 9.0 (breaches by >= 8.0 pts before 15:00 CST) -> emits EXIT_STOP_LOSS!
+    r_stop, ev_stop, sk_stop = tracker.evaluate_and_step(
+        _snap(2026, 7, 21, 11, 15, short_k - 9.0), cfg, ks.get_status(), False, True
+    )
+    assert len(ev_stop) == 1
+    assert ev_stop[0].event_type == "EXIT_STOP_LOSS"
+    assert ev_stop[0].details.get("source_tag") == "VWAP_THETA"
+    assert len(sk_stop) == 1
+    assert r_stop.tranche_0935.triggered is not None
+    assert r_stop.tranche_0935.triggered.settled is True
+    assert r_stop.tranche_0935.triggered.exit_reason == "-8pt Breach Stop"
+
+    # At 15:00 CST, must NOT double-settle
+    _, ev_eod, sk_eod = tracker.evaluate_and_step(
+        _snap(2026, 7, 21, 15, 0, short_k - 25.0), cfg, ks.get_status(), False, True
+    )
+    assert ev_eod == []
+    assert sk_eod == []
+
+
+def test_vwap_theta_strict_sniper_blocks_0935_bear_call_on_green_open(tmp_path: Path):
+    ks = VwapThetaKillSwitchManager(tmp_path / "vt_ks6.json")
+
+    # Open 7686 -> rallies to 7716 -> pulls back to 7699 at 09:35 (Spot < VWAP ~7705, but +13 pts above Open > +0.10*EM ~7.2p)
+    tracker_strict = VwapThetaLiveTracker()
+    cfg_strict = VwapThetaConfig(guardrail_mode="STRICT_SNIPER")
+    tracker_strict.evaluate_and_step(_snap(2026, 9, 3, 8, 30, 7686.0, vix=15.0), cfg_strict, ks.get_status(), False, True)
+    tracker_strict.evaluate_and_step(_snap(2026, 9, 3, 8, 45, 7716.0, vix=15.0), cfg_strict, ks.get_status(), False, True)
+    tracker_strict.evaluate_and_step(_snap(2026, 9, 3, 9, 20, 7703.0, vix=15.0), cfg_strict, ks.get_status(), False, True)
+    r_s, ev_s, _ = tracker_strict.evaluate_and_step(
+        _snap(2026, 9, 3, 9, 35, 7699.0, vix=15.0), cfg_strict, ks.get_status(), False, True
+    )
+    assert ev_s == []
+    assert r_s.tranche_0935.triggered is None
+    assert "Blocked by STRICT_SNIPER" in r_s.tranche_0935.state_label
+
+    # Same path under CORE still fires the Bear Call (CORE stays pure)
+    tracker_core = VwapThetaLiveTracker()
+    cfg_core = VwapThetaConfig(guardrail_mode="CORE")
+    tracker_core.evaluate_and_step(_snap(2026, 9, 3, 8, 30, 7686.0, vix=15.0), cfg_core, ks.get_status(), False, True)
+    tracker_core.evaluate_and_step(_snap(2026, 9, 3, 8, 45, 7716.0, vix=15.0), cfg_core, ks.get_status(), False, True)
+    tracker_core.evaluate_and_step(_snap(2026, 9, 3, 9, 20, 7703.0, vix=15.0), cfg_core, ks.get_status(), False, True)
+    _, ev_c, _ = tracker_core.evaluate_and_step(
+        _snap(2026, 9, 3, 9, 35, 7699.0, vix=15.0), cfg_core, ks.get_status(), False, True
+    )
+    assert len(ev_c) == 1
+    assert ev_c[0].strategy == "BEAR_CALL_SPREAD"
