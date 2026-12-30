@@ -21,7 +21,7 @@ type Instrument = "SPX" | "XSP";
 type WidthPts = 10 | 15 | 20;
 type DeltaTier = 12 | 15;
 type GuardrailMode = "CORE" | "STRICT_SNIPER" | "UNFILTERED";
-type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT";
+type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT" | "THESIS_DEATH_STOP";
 
 interface GateItem {
   key: string;
@@ -150,7 +150,7 @@ const GUARDRAIL_META: Record<GuardrailMode, { label: string; desc: string }> = {
   },
   STRICT_SNIPER: {
     label: "Strict Sniper",
-    desc: "Core Pareto + 15m Mom (±4p) + 09:35 BC <= Open+10% EM + 13:00 Green-vs-Open <= 30% EM",
+    desc: "Core Pareto + 15m Mom (±4p) + Straddle/VIX Vol-Spring & Gap-Shock + VWAP/Open Cushions + Macro/Cross-Tranche Guards",
   },
   UNFILTERED: {
     label: "Unfiltered",
@@ -162,8 +162,8 @@ export default function VwapThetaLivePage() {
   const [instrument, setInstrument] = useState<Instrument>("SPX");
   const [widthPts, setWidthPts] = useState<WidthPts>(20);
   const [deltaTier, setDeltaTier] = useState<DeltaTier>(15);
-  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("CORE");
-  const [exitMode, setExitMode] = useState<ExitMode>("CASH_SETTLE");
+  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("STRICT_SNIPER");
+  const [exitMode, setExitMode] = useState<ExitMode>("THESIS_DEATH_STOP");
   const [enable0935, setEnable0935] = useState<boolean>(true);
   const [enable1300, setEnable1300] = useState<boolean>(true);
   const [data, setData] = useState<LiveResponse | null>(null);
@@ -181,8 +181,8 @@ export default function VwapThetaLivePage() {
           setInstrument(cfg.instrument || "SPX");
           setWidthPts(cfg.width_pts || 20);
           setDeltaTier(cfg.delta_tier || 15);
-          setGuardrailMode(cfg.guardrail_mode || "CORE");
-          setExitMode(cfg.exit_mode || "CASH_SETTLE");
+          setGuardrailMode(cfg.guardrail_mode || "STRICT_SNIPER");
+          setExitMode(cfg.exit_mode || "THESIS_DEATH_STOP");
           setEnable0935(cfg.enable_0935 ?? true);
           setEnable1300(cfg.enable_1300 ?? true);
         }
@@ -383,7 +383,11 @@ export default function VwapThetaLivePage() {
               <h1 className="text-lg font-bold text-white">VWAP Theta Desk — Live</h1>
               <span className="rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase text-emerald-200">
                 {GUARDRAIL_META[guardrailMode].label} ·{" "}
-                {exitMode === "DEEP_BREACH_8PT" ? "-8pt Breach Stop" : "15:00 Cash Settle"}
+                {exitMode === "THESIS_DEATH_STOP"
+                  ? "Neg-GEX Stop"
+                  : exitMode === "DEEP_BREACH_8PT"
+                  ? "-8pt Breach Stop"
+                  : "15:00 Cash Settle"}
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-400">
@@ -475,8 +479,8 @@ export default function VwapThetaLivePage() {
             <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
               {(
                 [
-                  { k: "CORE", lbl: "Core Pareto (Default)" },
-                  { k: "STRICT_SNIPER", lbl: "Strict Sniper" },
+                  { k: "CORE", lbl: "Core Pareto" },
+                  { k: "STRICT_SNIPER", lbl: "Strict Sniper (Default)" },
                   { k: "UNFILTERED", lbl: "Unfiltered" },
                 ] as Array<{ k: GuardrailMode; lbl: string }>
               ).map((gm) => (
@@ -521,6 +525,17 @@ export default function VwapThetaLivePage() {
                 }`}
               >
                 -8pt Breach Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => setExitMode("THESIS_DEATH_STOP")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "THESIS_DEATH_STOP"
+                    ? "bg-rose-500/25 text-rose-200"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Neg-GEX Stop (Default)
               </button>
             </div>
           </div>

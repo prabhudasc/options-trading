@@ -17,6 +17,7 @@ from app.vwap_theta import (
     VwapThetaKillSwitchManager,
     VwapThetaLiveTracker,
     _live_xsp_width,
+    check_vwap_theta_guardrails,
     load_saved_vwap_theta_config,
 )
 
@@ -75,16 +76,16 @@ def test_vwap_theta_config_persists_guardrail_and_exit_modes(tmp_path: Path):
     cfg_path = tmp_path / "vwap_theta_config.json"
     mgr = VwapThetaConfigManager(cfg_path)
     default_cfg = mgr.get_config()
-    assert default_cfg.guardrail_mode == "CORE"
-    assert default_cfg.exit_mode == "CASH_SETTLE"
+    assert default_cfg.guardrail_mode == "STRICT_SNIPER"
+    assert default_cfg.exit_mode == "THESIS_DEATH_STOP"
 
     updated = mgr.update_config(
-        VwapThetaConfigUpdate(guardrail_mode="STRICT_SNIPER", exit_mode="DEEP_BREACH_8PT", width_pts=15)
+        VwapThetaConfigUpdate(guardrail_mode="CORE", exit_mode="DEEP_BREACH_8PT", width_pts=15)
     )
-    assert updated.guardrail_mode == "STRICT_SNIPER"
+    assert updated.guardrail_mode == "CORE"
     assert updated.exit_mode == "DEEP_BREACH_8PT"
     reloaded = load_saved_vwap_theta_config(tmp_path)
-    assert reloaded.guardrail_mode == "STRICT_SNIPER"
+    assert reloaded.guardrail_mode == "CORE"
     assert reloaded.exit_mode == "DEEP_BREACH_8PT"
     assert reloaded.width_pts == 15
 
@@ -247,3 +248,163 @@ def test_vwap_theta_strict_sniper_blocks_0935_bear_call_on_green_open(tmp_path: 
     )
     assert len(ev_c) == 1
     assert ev_c[0].strategy == "BEAR_CALL_SPREAD"
+
+
+def test_strict_sniper_v2_gates_g1_through_g6():
+    # Base healthy T1_0935 Bull Put on a normal non-ME, non-NFP, non-half-day session (2026-07-15)
+    base_kwargs = dict(
+        tranche="T1_0935",
+        right="P",
+        mode="STRICT_SNIPER",
+        spot=6866.0,
+        vwap=6850.0,
+        open_0830=6865.0,
+        dvix_open=-0.50,
+        vw_slope15=1.50,
+        mom15=5.0,
+        em_pts=80.0,
+        session_date="2026-07-15",
+        delta_tier=15,
+        mom5=1.0,
+        prev_close=6860.0,
+        prev_vix_close=18.5,
+        vix_0830=18.5,
+        vix_cur=18.0,
+        straddle_vs_vix_em=0.50,
+        short_strike=6825.0,
+        t1_stressed=False,
+    )
+    ok_base, _ = check_vwap_theta_guardrails(**base_kwargs)
+    assert ok_base is True
+
+    # G1: Gap-Shock Underpriced Gamma Bull Put (Gap < -30% EM, VIX Gap >= +1.50, Strad/RemEM < 0.42)
+    ok_g1, gates_g1 = check_vwap_theta_guardrails(
+        **{**base_kwargs, "prev_close": 6940.0, "prev_vix_close": 16.0, "vix_0830": 20.0, "straddle_vs_vix_em": 0.40}
+    )
+    assert ok_g1 is False
+    assert any(g.key == "t1_gap_shock_gamma" and not g.passed for g in gates_g1)
+
+    # G2: 13:00 Afternoon VWAP Air-Pocket (VIX >= 17 & (VWAP - KS)/EM < 0.10 for 15Δ, < 0.14 for 12Δ)
+    t2_kwargs = {
+        **base_kwargs,
+        "tranche": "T2_1300",
+        "spot": 6831.0,
+        "vwap": 6813.0,
+        "open_0830": 6797.0,
+        "vix_cur": 22.0,
+        "em_pts": 95.0,
+        "short_strike": 6805.0,  # VWAP-KS = 8.0p = 8.4% EM < 10%
+    }
+    ok_g2, gates_g2 = check_vwap_theta_guardrails(**t2_kwargs)
+    assert ok_g2 is False
+    assert any(g.key == "t2_vwap_air_pocket" and not g.passed for g in gates_g2)
+
+    # G2 for 12Δ requires >= 14% EM cushion (12% EM passes 15Δ, fails 12Δ)
+    ok_g2_15d, _ = check_vwap_theta_guardrails(**{**t2_kwargs, "short_strike": 6801.5, "delta_tier": 15})
+    ok_g2_12d, _ = check_vwap_theta_guardrails(**{**t2_kwargs, "short_strike": 6801.5, "delta_tier": 12})
+    assert ok_g2_15d is True
+    assert ok_g2_12d is False
+
+    # G3: 09:35 Bull Put Short Strike > 08:30 Open + 5m Rollover <= -2.0p
+    ok_g3, gates_g3 = check_vwap_theta_guardrails(
+        **{**base_kwargs, "open_0830": 6820.0, "short_strike": 6825.0, "mom5": -3.5}
+    )
+    assert ok_g3 is False
+    assert any(g.key == "t1_bp_open_rollover" and not g.passed for g in gates_g3)
+
+    # G4: Compressed 0DTE Vol-Spring (VIX >= 20 & Straddle/Rem_VIX_EM < 0.30)
+    ok_g4, gates_g4 = check_vwap_theta_guardrails(
+        **{**base_kwargs, "vix_cur": 21.0, "straddle_vs_vix_em": 0.28}
+    )
+    assert ok_g4 is False
+    assert any(g.key == "t1_vol_spring" and not g.passed for g in gates_g4)
+
+    # G5: Surgical Calendar Hygiene (Half-Day, FOMC 13:00, Month-End 09:35, NFP 09:35)
+    ok_hd, _ = check_vwap_theta_guardrails(**{**base_kwargs, "session_date": "2026-11-27"})
+    ok_fomc_t2, _ = check_vwap_theta_guardrails(**{**t2_kwargs, "short_strike": 6790.0, "session_date": "2026-03-18"})
+    ok_me_t1, _ = check_vwap_theta_guardrails(**{**base_kwargs, "session_date": "2026-04-30"})
+    ok_nfp_t1, _ = check_vwap_theta_guardrails(**{**base_kwargs, "session_date": "2026-05-01"})
+    assert ok_hd is False
+    assert ok_fomc_t2 is False
+    assert ok_me_t1 is False
+    assert ok_nfp_t1 is False
+
+    # G6: Cross-Tranche T1 -> T2 Stress Circuit Breaker
+    ok_g6, gates_g6 = check_vwap_theta_guardrails(
+        **{**t2_kwargs, "short_strike": 6790.0, "t1_stressed": True}
+    )
+    assert ok_g6 is False
+    assert any(g.key == "t2_cross_tranche_cb" and not g.passed for g in gates_g6)
+
+
+def test_thesis_death_stop_fires_in_neg_gex_and_spares_pos_gex(tmp_path: Path):
+    def _chain_with_gex(exp: str, spot: float, put_debit: float, neg_gex: bool) -> pl.DataFrame:
+        kp = 5970.0
+        kl = 5950.0
+        # For neg_gex=True: large Put OI at 6000 + smaller Call OI at 6050 -> total Net GEX < 0 & Gamma Flip ~6033 > spot (6005)
+        # For neg_gex=False: large Call OI at 6000 & 6050 -> total Net GEX > 0
+        p6000_oi = 80000.0 if neg_gex else 100.0
+        c6000_oi = 100.0 if neg_gex else 80000.0
+        p6050_oi = 100.0
+        c6050_oi = 40000.0
+        # Ensure short put bid/ask yields exact `put_debit` natural exit cost (as_ - bl = put_debit)
+        bl = 1.00
+        as_ = round(bl + put_debit, 2)
+        bs = max(0.10, round(as_ - 0.15, 2))
+        al = round(bl + 0.15, 2)
+        return pl.DataFrame(
+            {
+                "expiration": [exp] * 6,
+                "strike": [kp, kl, 6000.0, 6000.0, 6050.0, 6050.0],
+                "right": ["P", "P", "P", "C", "P", "C"],
+                "bid": [bs, bl, 14.0, 14.0, 50.0, 5.0],
+                "ask": [as_, al, 14.5, 14.5, 51.0, 5.5],
+                "mid": [(bs + as_) / 2, (bl + al) / 2, 14.25, 14.25, 50.5, 5.25],
+                "delta": [-0.15, -0.05, -0.50, 0.50, -0.80, 0.20],
+                "gamma": [0.01, 0.005, 0.02, 0.02, 0.02, 0.02],
+                "open_interest": [1000.0, 1000.0, p6000_oi, c6000_oi, p6050_oi, c6050_oi],
+                "iv": [0.18] * 6,
+            }
+        )
+
+    def _run_scenario(neg_gex: bool):
+        ks = VwapThetaKillSwitchManager(tmp_path / f"vt_td_{neg_gex}.json")
+        tracker = VwapThetaLiveTracker()
+        cfg = VwapThetaConfig(guardrail_mode="CORE", exit_mode="THESIS_DEATH_STOP")
+        exp = "2026-07-22"
+
+        # 08:30 open 6000 -> 09:35 entry at 6005 (Spot > VWAP, credit ~1.50)
+        def mk(hh: int, mm: int, sp: float, vx: float, deb: float) -> RawMarketSnapshot:
+            dt = datetime(2026, 7, 22, hh, mm, 10, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+            return RawMarketSnapshot(
+                ticker="SPX", timestamp=dt, spot=sp, vix=vx, vix1d=vx,
+                chain=_chain_with_gex(exp, sp, deb, neg_gex), source="THETADATA"
+            )
+
+        tracker.evaluate_and_step(mk(8, 30, 6000.0, 17.0, 1.50), cfg, ks.get_status(), False, True)
+        r_ent, ev_ent, _ = tracker.evaluate_and_step(mk(9, 35, 6005.0, 17.0, 1.50), cfg, ks.get_status(), False, True)
+        assert len(ev_ent) == 1
+        assert r_ent.tranche_0935.triggered is not None
+
+        # Push Spot below VWAP for 65 consecutive 1-minute bars (09:40..10:44) with VIX expanding +1.0
+        for offset in range(65):
+            tot_m = 9 * 60 + 40 + offset
+            hh, mm = tot_m // 60, tot_m % 60
+            deb_now = 3.00 if offset < 64 else 7.20  # First enters [6.50, 10.20] danger zone on bar 65!
+            r_step, ev_step, _ = tracker.evaluate_and_step(
+                mk(hh, mm, 5982.0, 18.0, deb_now), cfg, ks.get_status(), False, True
+            )
+            if ev_step:
+                return r_step, ev_step
+        return r_step, []
+
+    r_neg, ev_neg = _run_scenario(neg_gex=True)
+    assert len(ev_neg) == 1
+    assert ev_neg[0].event_type == "EXIT_STOP_LOSS"
+    assert r_neg.tranche_0935.triggered is not None
+    assert r_neg.tranche_0935.triggered.exit_reason == "Thesis-Death Stop"
+
+    r_pos, ev_pos = _run_scenario(neg_gex=False)
+    assert ev_pos == []
+    assert r_pos.tranche_0935.triggered is not None
+    assert r_pos.tranche_0935.triggered.settled is False

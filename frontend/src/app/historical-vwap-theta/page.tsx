@@ -19,7 +19,7 @@ type Instrument = "SPX" | "XSP";
 type WidthPts = 10 | 15 | 20;
 type DeltaTier = 12 | 15;
 type GuardrailMode = "CORE" | "STRICT_SNIPER" | "UNFILTERED";
-type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT";
+type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT" | "THESIS_DEATH_STOP";
 type TrancheFilter = "ALL" | "T1_0935" | "T2_1300";
 type SideFilter = "ALL" | "BULL_PUT" | "BEAR_CALL";
 type DatePreset = "1M" | "3M" | "6M" | "1Y" | "ALL" | "CUSTOM";
@@ -114,7 +114,7 @@ function fmtUsd(v: number, signed = true): string {
 
 const GUARDRAIL_DESC: Record<GuardrailMode, string> = {
   CORE: "Core Pareto: 15m VWAP Slope Agreement (±0.30p) + Intraday ΔVIX <= +0.80 vs 08:30 Open",
-  STRICT_SNIPER: "Strict Sniper: Core Pareto + 15m Mom (±4p) + 09:35 BC <= Open+10% EM + 13:00 Green-vs-Open <= 30% EM",
+  STRICT_SNIPER: "Strict Sniper v2: Core Pareto + 15m Mom (±4p) + Straddle/VIX Vol-Spring & Gap-Shock + VWAP/Open Cushions + Macro/Cross-Tranche Guards",
   UNFILTERED: "Unfiltered Baseline: All Intraday VWAP signals enabled",
 };
 
@@ -122,8 +122,8 @@ export default function HistoricalVwapThetaPage() {
   const [instrument, setInstrument] = useState<Instrument>("SPX");
   const [widthPts, setWidthPts] = useState<WidthPts>(20);
   const [deltaTier, setDeltaTier] = useState<DeltaTier>(15);
-  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("CORE");
-  const [exitMode, setExitMode] = useState<ExitMode>("CASH_SETTLE");
+  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("STRICT_SNIPER");
+  const [exitMode, setExitMode] = useState<ExitMode>("THESIS_DEATH_STOP");
   const [trancheFilter, setTrancheFilter] = useState<TrancheFilter>("ALL");
   const [sideFilter, setSideFilter] = useState<SideFilter>("ALL");
   const [preset, setPreset] = useState<DatePreset>("ALL");
@@ -135,7 +135,7 @@ export default function HistoricalVwapThetaPage() {
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
-  const cacheKey = `vwap_theta_hist_v4:${instrument}:${widthPts}:${deltaTier}:${guardrailMode}:${exitMode}`;
+  const cacheKey = `vwap_theta_hist_v5:${instrument}:${widthPts}:${deltaTier}:${guardrailMode}:${exitMode}`;
 
   const fetchFull = useCallback(
     async (force = false) => {
@@ -347,7 +347,9 @@ export default function HistoricalVwapThetaPage() {
             </div>
             <p className="mt-1 text-xs text-slate-400">
               09:35 CST Post-IB VWAP + 13:00 CST Afternoon Bull Put →{" "}
-              {exitMode === "DEEP_BREACH_8PT"
+              {exitMode === "THESIS_DEATH_STOP"
+                ? "15:00 Settle / Neg-GEX Thesis-Death Stop (+1m Honest OPRA Fill)"
+                : exitMode === "DEEP_BREACH_8PT"
                 ? "15:00 Settle / -8pt Short-Strike Breach Stop (+1m Honest OPRA Fill)"
                 : "15:00 CST Cash Settle"}
               . Cached locally for instant filtering.
@@ -435,8 +437,8 @@ export default function HistoricalVwapThetaPage() {
             <div className="flex rounded-md border border-slate-800 bg-[#070b11] p-0.5 text-[11px]">
               {(
                 [
-                  { k: "CORE", lbl: "Core Pareto (Default)" },
-                  { k: "STRICT_SNIPER", lbl: "Strict Sniper" },
+                  { k: "CORE", lbl: "Core Pareto" },
+                  { k: "STRICT_SNIPER", lbl: "Strict Sniper (Default)" },
                   { k: "UNFILTERED", lbl: "Unfiltered" },
                 ] as Array<{ k: GuardrailMode; lbl: string }>
               ).map((gm) => (
@@ -481,6 +483,17 @@ export default function HistoricalVwapThetaPage() {
                 }`}
               >
                 -8pt Breach Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => setExitMode("THESIS_DEATH_STOP")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "THESIS_DEATH_STOP"
+                    ? "bg-rose-500/25 text-rose-200"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Neg-GEX Stop (Default)
               </button>
             </div>
           </div>
@@ -697,7 +710,11 @@ export default function HistoricalVwapThetaPage() {
             <div className="text-xs font-bold uppercase tracking-wider text-slate-200">
               Annual Attribution ({instrument} · {deltaTier}Δ /{" "}
               {instrument === "XSP" ? `$${widthPts / 10}w` : `${widthPts}w`} · {guardrailMode} ·{" "}
-              {exitMode === "DEEP_BREACH_8PT" ? "-8pt Stop" : "15:00 Settle"})
+              {exitMode === "THESIS_DEATH_STOP"
+                ? "Neg-GEX Stop"
+                : exitMode === "DEEP_BREACH_8PT"
+                ? "-8pt Stop"
+                : "15:00 Settle"})
             </div>
             <div className="overflow-x-auto rounded-lg border border-slate-800/90">
               <table className="w-full text-left font-mono-num text-xs">

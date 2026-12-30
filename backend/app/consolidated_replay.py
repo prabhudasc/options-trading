@@ -944,7 +944,11 @@ def _run_sync_desk_backtest(
                     max_risk_contract=round(max(50.0, tr.max_risk_usd), 2),
                     limit_pnl=round(tr.limit_pnl, 2),
                     natural_pnl=round(tr.natural_pnl, 2),
-                    exit_reason="STOP_LOSS_8PT" if tr.exit_reason == "-8pt Breach Stop" else "CASH_SETTLE",
+                    exit_reason=(
+                        "STOP_LOSS_THESIS_DEATH"
+                        if tr.exit_reason == "Thesis-Death Stop"
+                        else ("STOP_LOSS_8PT" if tr.exit_reason == "-8pt Breach Stop" else "CASH_SETTLE")
+                    ),
                     is_win=tr.won,
                     detail_note=(
                         f"{tr.tranche_label} ({vt_cfg.guardrail_mode}) · "

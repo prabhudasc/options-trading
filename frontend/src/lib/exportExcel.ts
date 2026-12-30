@@ -885,7 +885,12 @@ export function exportVwapThetaToExcel(opts: {
   const startDate = sorted[0].date;
   const endDate = sorted[sorted.length - 1].date;
   const gmTag = (guardrailMode || "core").toLowerCase();
-  const emTag = exitMode === "DEEP_BREACH_8PT" ? "_stop8pt" : "";
+  const emTag =
+    exitMode === "THESIS_DEATH_STOP"
+      ? "_stop_neggex"
+      : exitMode === "DEEP_BREACH_8PT"
+      ? "_stop8pt"
+      : "";
   XLSX.writeFile(
     wb,
     `vwap_theta_${instrument.toLowerCase()}_${deltaTier}d_${widthPts}w_${gmTag}${emTag}_${startDate}_to_${endDate}.xlsx`

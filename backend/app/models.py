@@ -6771,15 +6771,15 @@ VwapThetaTrancheId = Literal["T1_0935", "T2_1300"]
 VwapThetaTrancheFilter = Literal["ALL", "T1_0935", "T2_1300"]
 VwapThetaSideFilter = Literal["ALL", "BULL_PUT", "BEAR_CALL"]
 VwapThetaGuardrailMode = Literal["CORE", "STRICT_SNIPER", "UNFILTERED"]
-VwapThetaExitMode = Literal["CASH_SETTLE", "DEEP_BREACH_8PT"]
+VwapThetaExitMode = Literal["CASH_SETTLE", "DEEP_BREACH_8PT", "THESIS_DEATH_STOP"]
 
 
 class VwapThetaConfig(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     enable_0935: bool = True
     enable_1300: bool = True
     updated_at: Optional[str] = None
@@ -6828,8 +6828,8 @@ class VwapThetaTriggeredTicket(BaseModel):
     vix_at_trigger: float
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     spx_short_strike: float
     spx_long_strike: float
     xsp_short_strike: float
@@ -6842,6 +6842,9 @@ class VwapThetaTriggeredTicket(BaseModel):
     xsp_credit_cob: float
     max_risk_spx_usd: float
     gap_up_trap_overlap: bool = False
+    net_gex_at_trigger: float = 0.0
+    gamma_flip_at_trigger: float = 0.0
+    entered_danger_zone: bool = False
     order_ticket_text: str
     xsp_order_ticket_text: str
     settled: bool = False
@@ -6876,8 +6879,8 @@ class VwapThetaLiveResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     config: VwapThetaConfig
     spot: float = 0.0
     vwap: float = 0.0
@@ -6891,6 +6894,11 @@ class VwapThetaLiveResponse(BaseModel):
     vwap_slope_15m: float = 0.0
     mom_15m: float = 0.0
     em_pts: float = 25.0
+    net_gex: Optional[float] = None
+    gamma_flip: Optional[float] = None
+    straddle_em: Optional[float] = None
+    prev_close: Optional[float] = None
+    vix_gap: Optional[float] = None
     gap_up_trap_active: bool = False
     tranche_0935: VwapThetaTrancheLiveStatus
     tranche_1300: VwapThetaTrancheLiveStatus
@@ -6914,6 +6922,9 @@ class VwapThetaTradeRecord(BaseModel):
     vix: float
     dvix_open: float = 0.0
     vwap_slope_15m: float = 0.0
+    net_gex: Optional[float] = None
+    straddle_vs_vix_em: Optional[float] = None
+    vix_gap: Optional[float] = None
     short_strike: float
     long_strike: float
     width_pts: float
@@ -6966,8 +6977,8 @@ class VwapThetaBacktestRequest(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     tranche_filter: VwapThetaTrancheFilter = "ALL"
     side_filter: VwapThetaSideFilter = "ALL"
     start_date: Optional[str] = None
@@ -6978,8 +6989,8 @@ class VwapThetaBacktestResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     tranche_filter: VwapThetaTrancheFilter
     side_filter: VwapThetaSideFilter
     start_date: str
@@ -7008,8 +7019,8 @@ class VwapThetaSimRequest(BaseModel):
     instrument: VwapThetaInstrument = "SPX"
     width_pts: VwapThetaWidth = 20
     delta_tier: VwapThetaDeltaTier = 15
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
 
 
 class VwapThetaSimResponse(BaseModel):
@@ -7017,8 +7028,8 @@ class VwapThetaSimResponse(BaseModel):
     instrument: VwapThetaInstrument
     width_pts: VwapThetaWidth
     delta_tier: VwapThetaDeltaTier
-    guardrail_mode: VwapThetaGuardrailMode = "CORE"
-    exit_mode: VwapThetaExitMode = "CASH_SETTLE"
+    guardrail_mode: VwapThetaGuardrailMode = "STRICT_SNIPER"
+    exit_mode: VwapThetaExitMode = "THESIS_DEATH_STOP"
     available_dates: list[str] = Field(default_factory=list)
     open_0830: float = 0.0
     close_1500: float = 0.0

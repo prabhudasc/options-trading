@@ -10,7 +10,7 @@ type Instrument = "SPX" | "XSP";
 type WidthPts = 10 | 15 | 20;
 type DeltaTier = 12 | 15;
 type GuardrailMode = "CORE" | "STRICT_SNIPER" | "UNFILTERED";
-type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT";
+type ExitMode = "CASH_SETTLE" | "DEEP_BREACH_8PT" | "THESIS_DEATH_STOP";
 
 interface SimFrame {
   bar_index: number;
@@ -71,8 +71,8 @@ export default function SimulatedVwapThetaPage() {
   const [instrument, setInstrument] = useState<Instrument>("SPX");
   const [widthPts, setWidthPts] = useState<WidthPts>(20);
   const [deltaTier, setDeltaTier] = useState<DeltaTier>(15);
-  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("CORE");
-  const [exitMode, setExitMode] = useState<ExitMode>("CASH_SETTLE");
+  const [guardrailMode, setGuardrailMode] = useState<GuardrailMode>("STRICT_SNIPER");
+  const [exitMode, setExitMode] = useState<ExitMode>("THESIS_DEATH_STOP");
   const [sim, setSim] = useState<SimResponse | null>(null);
   const [cursor, setCursor] = useState<number>(0);
   const [playing, setPlaying] = useState<boolean>(false);
@@ -256,7 +256,7 @@ export default function SimulatedVwapThetaPage() {
               {(
                 [
                   { k: "CORE", lbl: "Core Pareto" },
-                  { k: "STRICT_SNIPER", lbl: "Strict Sniper" },
+                  { k: "STRICT_SNIPER", lbl: "Strict Sniper (Default)" },
                   { k: "UNFILTERED", lbl: "Unfiltered" },
                 ] as Array<{ k: GuardrailMode; lbl: string }>
               ).map((gm) => (
@@ -300,6 +300,17 @@ export default function SimulatedVwapThetaPage() {
                 }`}
               >
                 -8pt Breach Stop
+              </button>
+              <button
+                type="button"
+                onClick={() => setExitMode("THESIS_DEATH_STOP")}
+                className={`rounded px-2.5 py-1 font-bold ${
+                  exitMode === "THESIS_DEATH_STOP"
+                    ? "bg-rose-500/25 text-rose-200"
+                    : "text-slate-400 hover:text-white"
+                }`}
+              >
+                Neg-GEX Stop (Default)
               </button>
             </div>
           </div>
