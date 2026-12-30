@@ -68,6 +68,8 @@ from app.models import (
     PostMocTriggeredAlert,
     WallBreakLiveResponse,
     WallBreakTriggeredAlert,
+    VwapThetaLiveResponse,
+    VwapThetaTriggeredTicket,
 )
 from app.strategy import parse_iron_condor_strikes
 
@@ -504,6 +506,70 @@ def normalize_opening_dip_fade_alert(tr: OpeningDipFadeTriggeredAlert) -> Consol
             f"VIX {tr.vix:.1f}",
         ],
         webhook_dispatched=True,
+    )
+
+
+def normalize_vwap_theta_alert(tr: VwapThetaTriggeredTicket) -> ConsolidatedAlertItem:
+    opt_type: Literal["CALL", "PUT"] = "PUT" if tr.right == "P" else "CALL"
+    direction: ConsolidatedDirection = "BULLISH" if tr.side == "BULL_PUT" else "BEARISH"
+    side_lbl = "Bull Put" if tr.side == "BULL_PUT" else "Bear Call"
+    status: ConsolidatedAlertStatus = "SETTLED" if tr.settled else "ACTIVE"
+    legs = [
+        ConsolidatedOrderLeg(
+            action="SELL",
+            option_type=opt_type,
+            strike=float(tr.spx_short_strike),
+            role=f"Short ~{int(round(abs(tr.short_delta) * 100))}Δ {opt_type.title()} ({tr.tranche_label})",
+        ),
+        ConsolidatedOrderLeg(
+            action="BUY",
+            option_type=opt_type,
+            strike=float(tr.spx_long_strike),
+            role=f"Outer {int(tr.width_pts)}-pt protective wing",
+        ),
+    ]
+    tags = [
+        f"SPX {tr.spot_at_trigger:.2f} vs VWAP {tr.vwap_at_trigger:.2f}",
+        f"{tr.tranche_label}",
+        f"VIX {tr.vix_at_trigger:.1f}",
+        f"XSP {_fk(tr.xsp_short_strike)}/{_fk(tr.xsp_long_strike)}{tr.right} (${int(tr.xsp_width_pts)}w)",
+    ]
+    if tr.gap_up_trap_overlap:
+        tags.append("Advisory: Gap-Up Trap Bear Call Active")
+    return ConsolidatedAlertItem(
+        uid=f"vwap_theta:{tr.session_date}:{tr.tranche}",
+        strategy_id="VWAP_THETA",
+        strategy_label="VWAP Theta Desk",
+        strategy_href="/vwap-theta",
+        session_date=tr.session_date,
+        triggered_at=tr.triggered_at,
+        triggered_time_cst=_format_cst_time(tr.triggered_at, tr.triggered_time_cst),
+        ticker="SPX",
+        direction=direction,
+        structure_label=f"0DTE {int(tr.width_pts)}w {side_lbl} ({tr.tranche_label})",
+        status=status,
+        status_detail=(
+            f"Cash Settled @ {tr.settled_spot:.2f}"
+            if tr.settled and tr.settled_spot is not None
+            else "Hold to 15:00 CST Cash Settle"
+        ),
+        spot_at_trigger=tr.spot_at_trigger,
+        headline=f"VWAP Theta ({tr.tranche_label}) · {side_lbl} {_fk(tr.spx_short_strike)}/{_fk(tr.spx_long_strike)}{tr.right} ({int(tr.width_pts)}w)",
+        order_ticket_text=tr.order_ticket_text,
+        order_side="CREDIT",
+        robinhood_strategy_name=f"{side_lbl} Credit Spread",
+        entry_price_label=f"${tr.spx_credit_cob:.2f} COB (Nat ${tr.spx_credit_nat:.2f} · XSP ${tr.xsp_credit_cob:.2f})",
+        max_risk_label=f"${tr.max_risk_spx_usd:,.0f} / ct",
+        exit_rule_label="Hold to 15:00 CST Cash Settle ($0 exit slippage)",
+        exit_price_label=f"Settle {tr.settled_spot:.2f}" if tr.settled_spot is not None else None,
+        live_pnl=tr.spx_nat_pnl,
+        live_pnl_pct=(
+            round((tr.spx_nat_pnl / tr.max_risk_spx_usd) * 100.0, 1)
+            if (tr.spx_nat_pnl is not None and tr.max_risk_spx_usd > 0)
+            else None
+        ),
+        legs=legs,
+        context_tags=tags,
     )
 
 
@@ -1956,6 +2022,8 @@ def build_consolidated_live_alerts(
     overnight_fear_dip_fired: Optional[OvernightFearDipTriggeredAlert] = None,
     opening_bell_scalp_live: Optional[OpeningBellScalpLiveResponse] = None,
     opening_bell_scalp_ticket: Optional[OpeningBellScalpActiveTicket] = None,
+    vwap_theta_live: Optional[VwapThetaLiveResponse] = None,
+    vwap_theta_tickets: list[VwapThetaTriggeredTicket] = (),  # type: ignore[assignment]
     ic_kill_switch: Optional[IronCondorKillSwitchState] = None,
     recent_db_alerts: list[AlertEvent] = (),  # type: ignore[assignment]
 ) -> ConsolidatedLiveAlertsResponse:
@@ -2018,6 +2086,10 @@ def build_consolidated_live_alerts(
     if opening_bell_scalp_ticket is not None and opening_bell_scalp_ticket.session_date == session_date:
         item = normalize_opening_bell_scalp_alert(opening_bell_scalp_ticket)
         items_by_uid[item.uid] = item
+    for vt_tr in vwap_theta_tickets or ():
+        if vt_tr.session_date == session_date:
+            item = normalize_vwap_theta_alert(vt_tr)
+            items_by_uid[item.uid] = item
     for bwb_tr in bwb_fired or []:
         if bwb_tr.session_date == session_date:
             item = normalize_bwb_alert(bwb_tr)
@@ -2094,6 +2166,7 @@ def build_consolidated_live_alerts(
         "GAP_UP_TRAP": 0,
         "OVERNIGHT_FEAR_DIP": 0,
         "OPENING_BELL_SCALP": 0,
+        "VWAP_THETA": 0,
     }
     active_by_strat: dict[str, int] = {k: 0 for k in counts_by_strat}
     for a in all_alerts:
@@ -2981,7 +3054,39 @@ def build_consolidated_live_alerts(
         )
     )
 
-    # Order all 22 desks chronologically from 08:30 AM CST to 03:00 PM CST
+    # Desk 23: VWAP Theta Desk (09:35 Post-IB VWAP + 13:00 Afternoon Bull Put)
+    vt_fired_cnt = counts_by_strat["VWAP_THETA"]
+    vt_active_cnt = active_by_strat["VWAP_THETA"]
+    if vt_fired_cnt > 0:
+        vt_state: ConsolidatedDeskState = "FIRED"
+        vt_text = f"ACTIVE ({vt_active_cnt})" if vt_active_cnt > 0 else f"SETTLED ({vt_fired_cnt})"
+        vt_detail = f"{vt_fired_cnt} tranche(s) fired · Hold to 15:00 CST Cash Settle"
+    elif vwap_theta_live is not None:
+        vt_state = _map_readiness(vwap_theta_live.state)
+        vt_text = vwap_theta_live.state.replace("_", " ")
+        vt_detail = (
+            f"Spot {vwap_theta_live.spot:,.1f} vs VWAP {vwap_theta_live.vwap:,.1f} · "
+            f"{vwap_theta_live.delta_tier}Δ/{vwap_theta_live.width_pts}w"
+        )
+    else:
+        vt_state = "OFFLINE"
+        vt_text = "OFFLINE"
+        vt_detail = "Awaiting SPX intraday VWAP & 0DTE chain"
+    desks.append(
+        ConsolidatedDeskStatus(
+            strategy_id="VWAP_THETA",
+            label="VWAP Theta Desk",
+            window_label="09:35 & 13:00 CST",
+            href="/vwap-theta",
+            status=vt_state,
+            status_text=vt_text,
+            detail=vt_detail,
+            fired_count=vt_fired_cnt,
+            active_count=vt_active_cnt,
+        )
+    )
+
+    # Order all 23 desks chronologically from 08:30 AM CST to 03:00 PM CST
     _desk_chrono_order = {
         "OPENING_BELL_SCALP": -2, # 08:32–08:50 CST (Flat <= 08:59 CST)
         "OPENING_DIP_FADE": -1, # 08:34–08:45 CST
@@ -2992,6 +3097,7 @@ def build_consolidated_live_alerts(
         "CALENDAR_DESK": 4,     # 09:00 / 11:00 / 13:00 CST
         "VERTICAL_DESK": 5,     # 09:30 / 12:00 / 13:30 CST
         "GAP_UP_TRAP": 5.5,     # 09:30 CST (Gap-Up Bull-Trap Bear Call)
+        "VWAP_THETA": 5.7,      # 09:35 & 13:00 CST (Dual-Tranche VWAP Theta)
         "IRON_CONDOR": 6,       # 09:45 & 12:45 CST
         "MID_MORNING_GEX": 6.5, # 10:00 & 10:30 CST (Incubation)
         "CONVEX_CALL_1DTE": 6.8,# 10:30 & 14:45 CST ($25K+ SPX / XSP)

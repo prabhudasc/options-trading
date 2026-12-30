@@ -215,6 +215,12 @@ const STRATEGY_META: Record<
     accentBorder: "border-l-amber-400",
     Icon: Flame,
   },
+  VWAP_THETA: {
+    shortLabel: "VWAP Theta",
+    badgeCls: "border-indigo-400/45 bg-indigo-500/15 text-indigo-200",
+    accentBorder: "border-l-indigo-400",
+    Icon: TrendingUp,
+  },
   WALL_BREAK: {
     shortLabel: "Wall-Break",
     badgeCls: "border-amber-500/40 bg-amber-500/15 text-amber-300",

@@ -2036,6 +2036,7 @@ ConsolidatedStrategyId = Literal[
     "GAP_UP_TRAP",
     "OVERNIGHT_FEAR_DIP",
     "OPENING_BELL_SCALP",
+    "VWAP_THETA",
 ]
 ConsolidatedDeskState = Literal[
     "FIRED",
@@ -6757,6 +6758,243 @@ class OpeningBellScalpSimResponse(BaseModel):
     open_0830: float = 0.0
     trade: Optional[OpeningBellScalpTradeRecord] = None
     frames: list[OpeningBellScalpSimFrame] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# VWAP Theta Desk (09:35 Post-IB VWAP + 13:00 Afternoon Bull Put · 0DTE)
+# ---------------------------------------------------------------------------
+
+VwapThetaInstrument = Literal["SPX", "XSP"]
+VwapThetaWidth = Literal[10, 15, 20]
+VwapThetaDeltaTier = Literal[12, 15]
+VwapThetaTrancheId = Literal["T1_0935", "T2_1300"]
+VwapThetaTrancheFilter = Literal["ALL", "T1_0935", "T2_1300"]
+VwapThetaSideFilter = Literal["ALL", "BULL_PUT", "BEAR_CALL"]
+
+
+class VwapThetaConfig(BaseModel):
+    instrument: VwapThetaInstrument = "SPX"
+    width_pts: VwapThetaWidth = 20
+    delta_tier: VwapThetaDeltaTier = 15
+    enable_0935: bool = True
+    enable_1300: bool = True
+    updated_at: Optional[str] = None
+
+
+class VwapThetaConfigUpdate(BaseModel):
+    instrument: Optional[VwapThetaInstrument] = None
+    width_pts: Optional[VwapThetaWidth] = None
+    delta_tier: Optional[VwapThetaDeltaTier] = None
+    enable_0935: Optional[bool] = None
+    enable_1300: Optional[bool] = None
+
+
+class VwapThetaCandidate(BaseModel):
+    tranche: VwapThetaTrancheId
+    tranche_label: str
+    side: Literal["BULL_PUT", "BEAR_CALL"]
+    right: Literal["P", "C"]
+    instrument: VwapThetaInstrument
+    expiration: str
+    spx_short_strike: float
+    spx_long_strike: float
+    display_short_strike: float
+    display_long_strike: float
+    display_width_pts: float
+    short_delta: float
+    credit_nat: float
+    credit_cob: float
+    max_risk_nat_usd: float
+    order_ticket_text: str
+    xsp_order_ticket_text: str
+
+
+class VwapThetaTriggeredTicket(BaseModel):
+    session_date: str
+    tranche: VwapThetaTrancheId
+    tranche_label: str
+    side: Literal["BULL_PUT", "BEAR_CALL"]
+    right: Literal["P", "C"]
+    triggered_at: str
+    triggered_time_cst: str
+    spot_at_trigger: float
+    vwap_at_trigger: float
+    vix_at_trigger: float
+    width_pts: VwapThetaWidth
+    delta_tier: VwapThetaDeltaTier
+    spx_short_strike: float
+    spx_long_strike: float
+    xsp_short_strike: float
+    xsp_long_strike: float
+    xsp_width_pts: float
+    short_delta: float
+    spx_credit_nat: float
+    spx_credit_cob: float
+    xsp_credit_nat: float
+    xsp_credit_cob: float
+    max_risk_spx_usd: float
+    gap_up_trap_overlap: bool = False
+    order_ticket_text: str
+    xsp_order_ticket_text: str
+    settled: bool = False
+    settled_spot: Optional[float] = None
+    spx_nat_pnl: Optional[float] = None
+    spx_cob_pnl: Optional[float] = None
+    xsp_nat_pnl: Optional[float] = None
+
+
+class VwapThetaTrancheLiveStatus(BaseModel):
+    tranche: VwapThetaTrancheId
+    label: str
+    window_cst: str
+    enabled: bool = True
+    state: DeskSimpleState
+    state_label: str
+    gates: list[SimpleGateItem] = Field(default_factory=list)
+    candidate: Optional[VwapThetaCandidate] = None
+    triggered: Optional[VwapThetaTriggeredTicket] = None
+    gap_up_trap_overlap: bool = False
+
+
+class VwapThetaLiveResponse(BaseModel):
+    session_date: str
+    timestamp: str
+    time_cst: str
+    state: DeskSimpleState
+    state_label: str
+    instrument: VwapThetaInstrument
+    width_pts: VwapThetaWidth
+    delta_tier: VwapThetaDeltaTier
+    config: VwapThetaConfig
+    spot: float = 0.0
+    vwap: float = 0.0
+    spot_vs_vwap_pts: float = 0.0
+    open_0830: Optional[float] = None
+    ib_high: Optional[float] = None
+    ib_low: Optional[float] = None
+    vix: float = 0.0
+    gap_up_trap_active: bool = False
+    tranche_0935: VwapThetaTrancheLiveStatus
+    tranche_1300: VwapThetaTrancheLiveStatus
+    kill_switch: SimpleKillSwitchStatus
+    rationale: str = ""
+
+
+class VwapThetaTradeRecord(BaseModel):
+    date: str
+    tranche: VwapThetaTrancheId
+    tranche_label: str
+    side: Literal["BULL_PUT", "BEAR_CALL"]
+    right: Literal["P", "C"]
+    instrument: VwapThetaInstrument
+    entry_time_cst: str
+    exit_time_cst: str = "15:00 CST"
+    spot_entry: float
+    vwap_entry: float
+    spot_settle: float
+    vix: float
+    short_strike: float
+    long_strike: float
+    width_pts: float
+    short_delta: float
+    credit_nat: float
+    credit_cob: float
+    max_risk_usd: float
+    natural_pnl: float
+    limit_pnl: float
+    delay1m_pnl: float
+    won: bool
+    contract: str
+
+
+class VwapThetaSubStats(BaseModel):
+    trades: int = 0
+    wins: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    profit_factor: float = 0.0
+
+
+class VwapThetaBacktestSummary(BaseModel):
+    instrument: VwapThetaInstrument = "SPX"
+    width_pts: float = 20.0
+    delta_tier: VwapThetaDeltaTier = 15
+    total_trades: int = 0
+    wins: int = 0
+    losses: int = 0
+    win_rate_pct: float = 0.0
+    net_nat_pnl: float = 0.0
+    net_cob_pnl: float = 0.0
+    net_delay1m_pnl: float = 0.0
+    profit_factor_nat: float = 0.0
+    profit_factor_cob: float = 0.0
+    max_dd_nat: float = 0.0
+    calmar: float = 0.0
+    avg_risk_usd: float = 0.0
+    green_years: int = 0
+    total_years: int = 0
+    t_stat: float = 0.0
+    t1_0935: VwapThetaSubStats = Field(default_factory=VwapThetaSubStats)
+    t2_1300: VwapThetaSubStats = Field(default_factory=VwapThetaSubStats)
+    bull_puts: VwapThetaSubStats = Field(default_factory=VwapThetaSubStats)
+    bear_calls: VwapThetaSubStats = Field(default_factory=VwapThetaSubStats)
+
+
+class VwapThetaBacktestRequest(BaseModel):
+    instrument: VwapThetaInstrument = "SPX"
+    width_pts: VwapThetaWidth = 20
+    delta_tier: VwapThetaDeltaTier = 15
+    tranche_filter: VwapThetaTrancheFilter = "ALL"
+    side_filter: VwapThetaSideFilter = "ALL"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+
+
+class VwapThetaBacktestResponse(BaseModel):
+    instrument: VwapThetaInstrument
+    width_pts: VwapThetaWidth
+    delta_tier: VwapThetaDeltaTier
+    tranche_filter: VwapThetaTrancheFilter
+    side_filter: VwapThetaSideFilter
+    start_date: str
+    end_date: str
+    fee_round_trip_usd: float = 2.60
+    summary: VwapThetaBacktestSummary
+    equity_curve: list[Last30mEquityPoint] = Field(default_factory=list)
+    yearly: list[Last30mPeriodPnl] = Field(default_factory=list)
+    trades: list[VwapThetaTradeRecord] = Field(default_factory=list)
+
+
+class VwapThetaSimFrame(BaseModel):
+    bar_index: int
+    time_cst: str
+    spot: float
+    vwap: float
+    vix: float
+    t1_mtm_pnl: float = 0.0
+    t2_mtm_pnl: float = 0.0
+    total_mtm_pnl: float = 0.0
+    event_note: Optional[str] = None
+
+
+class VwapThetaSimRequest(BaseModel):
+    date: str
+    instrument: VwapThetaInstrument = "SPX"
+    width_pts: VwapThetaWidth = 20
+    delta_tier: VwapThetaDeltaTier = 15
+
+
+class VwapThetaSimResponse(BaseModel):
+    date: str
+    instrument: VwapThetaInstrument
+    width_pts: VwapThetaWidth
+    delta_tier: VwapThetaDeltaTier
+    available_dates: list[str] = Field(default_factory=list)
+    open_0830: float = 0.0
+    close_1500: float = 0.0
+    trades: list[VwapThetaTradeRecord] = Field(default_factory=list)
+    frames: list[VwapThetaSimFrame] = Field(default_factory=list)
 
 
 

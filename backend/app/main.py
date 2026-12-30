@@ -216,6 +216,14 @@ from app.opening_bell_scalp import (
     run_opening_bell_scalp_backtest,
     simulate_opening_bell_scalp_day,
 )
+from app.vwap_theta import (
+    VwapThetaConfigManager,
+    VwapThetaKillSwitchManager,
+    VwapThetaLiveTracker,
+    list_vwap_theta_dates,
+    run_vwap_theta_backtest,
+    simulate_vwap_theta_day,
+)
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -384,6 +392,16 @@ from app.models import (
     OpeningScalpBracket,
     OpeningScalpDeltaTier,
     OpeningScalpInstrument,
+    VwapThetaBacktestRequest,
+    VwapThetaBacktestResponse,
+    VwapThetaConfig,
+    VwapThetaConfigUpdate,
+    VwapThetaDeltaTier,
+    VwapThetaInstrument,
+    VwapThetaLiveResponse,
+    VwapThetaSimRequest,
+    VwapThetaSimResponse,
+    VwapThetaWidth,
     SimpleKillSwitchStatus,
     MidMorningKillSwitchStatus,
     MidMorningSimRequest,
@@ -659,6 +677,14 @@ class EngineRuntime:
         )
         self._opening_bell_scalp_tracker = OpeningBellScalpLiveTracker()
         self._opening_bell_scalp_ks_recorded: set[str] = set()
+        self._vwap_theta_cfg = VwapThetaConfigManager(
+            config_path=self.settings.resolved_database_path.parent / "vwap_theta_config.json",
+        )
+        self._vwap_theta_ks = VwapThetaKillSwitchManager(
+            state_path=self.settings.resolved_database_path.parent / "vwap_theta_kill_switch_state.json",
+        )
+        self._vwap_theta_tracker = VwapThetaLiveTracker()
+        self._vwap_theta_ks_recorded: set[str] = set()
         self._seeded_intraday_dates: set[str] = set()
         self._wall_break_ks = WallBreakKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "wall_break_kill_switch_state.json",
@@ -1041,6 +1067,7 @@ class EngineRuntime:
                 warmup_feed=self.ingestion.live_feed,
             )
             await self._evaluate_opening_bell_scalp_auto_alert(snapshot, snap_utc)
+            await self._evaluate_vwap_theta_auto_alert(snapshot, snap_utc)
             await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
             await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
             await self._evaluate_convex_call_1dte_auto_alert(snapshot, snap_utc)
@@ -1354,6 +1381,34 @@ class EngineRuntime:
         ):
             self._opening_bell_scalp_ks.record_trade(session_date, resp.active_ticket.spx_net_pnl)
             self._opening_bell_scalp_ks_recorded.add(session_date)
+
+    async def _evaluate_vwap_theta_auto_alert(
+        self,
+        snapshot: RawMarketSnapshot,
+        snap_utc: datetime,
+    ) -> None:
+        if snapshot.ticker.upper() != "SPX":
+            return
+        dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
+        if not (8 * 60 + 30 <= cur_mins <= 15 * 60 + 5):
+            return
+        gap_active = session_date in self._gap_up_trap_fired_by_date
+        _, events, settled_ks = await asyncio.to_thread(
+            self._vwap_theta_tracker.evaluate_and_step,
+            snapshot,
+            self._vwap_theta_cfg.get_config(),
+            self._vwap_theta_ks.get_status(),
+            gap_active,
+            True,
+        )
+        for ev in events:
+            await self.alerts.emit(ev)
+        for tk_key, pnl_val in settled_ks:
+            if tk_key not in self._vwap_theta_ks_recorded:
+                self._vwap_theta_ks.record_trade(tk_key, pnl_val)
+                self._vwap_theta_ks_recorded.add(tk_key)
 
     async def _evaluate_convex_call_1dte_auto_alert(
         self,
@@ -4063,12 +4118,13 @@ def create_app(
     async def get_opening_bell_scalp_live(
         instrument: Optional[OpeningScalpInstrument] = Query(default=None),
         bracket: Optional[OpeningScalpBracket] = Query(default=None),
-        delta_tier: Optional[OpeningScalpDeltaTier] = Query(default=None),
+        delta_tier: Optional[int] = Query(default=None),
     ) -> OpeningBellScalpLiveResponse:
         rt: EngineRuntime = app.state.runtime
         snap = rt.latest_snapshots.get("SPX")
         if snap is None:
             raise HTTPException(status_code=503, detail="Awaiting live SPX 0DTE opening chain.")
+        dt_val: Optional[OpeningScalpDeltaTier] = delta_tier if delta_tier in (50, 45, 35) else None  # type: ignore[assignment]
         dt_cst = (
             snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
         ).astimezone(CENTRAL_TZ)
@@ -4084,7 +4140,7 @@ def create_app(
             False,
             instrument,
             bracket,
-            delta_tier,
+            dt_val,
         )
         return resp
 
@@ -4113,6 +4169,69 @@ def create_app(
     ) -> OpeningBellScalpSimResponse:
         rt: EngineRuntime = app.state.runtime
         return await asyncio.to_thread(simulate_opening_bell_scalp_day, req, rt.settings.resolved_cache_dir)
+
+    # --- VWAP Theta Desk (09:35 Post-IB VWAP + 13:00 Afternoon Bull Put) Endpoints ---
+    @app.get("/api/vwap-theta/config", response_model=VwapThetaConfig)
+    async def get_vwap_theta_config() -> VwapThetaConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._vwap_theta_cfg.get_config()
+
+    @app.post("/api/vwap-theta/config", response_model=VwapThetaConfig)
+    async def post_vwap_theta_config(upd: VwapThetaConfigUpdate) -> VwapThetaConfig:
+        rt: EngineRuntime = app.state.runtime
+        return rt._vwap_theta_cfg.update_config(upd)
+
+    @app.get("/api/vwap-theta/live", response_model=VwapThetaLiveResponse)
+    async def get_vwap_theta_live(
+        instrument: Optional[VwapThetaInstrument] = Query(default=None),
+        width_pts: Optional[int] = Query(default=None),
+        delta_tier: Optional[int] = Query(default=None),
+    ) -> VwapThetaLiveResponse:
+        rt: EngineRuntime = app.state.runtime
+        snap = rt.latest_snapshots.get("SPX")
+        if snap is None:
+            raise HTTPException(status_code=503, detail="Awaiting live SPX 0DTE chain.")
+        w_val: Optional[VwapThetaWidth] = width_pts if width_pts in (10, 15, 20) else None  # type: ignore[assignment]
+        dt_val: Optional[VwapThetaDeltaTier] = delta_tier if delta_tier in (12, 15) else None  # type: ignore[assignment]
+        dt_cst = (
+            snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
+        ).astimezone(CENTRAL_TZ)
+        today_cst = dt_cst.strftime("%Y-%m-%d")
+        gap_active = today_cst in rt._gap_up_trap_fired_by_date
+        resp, _, _ = await asyncio.to_thread(
+            rt._vwap_theta_tracker.evaluate_and_step,
+            snap,
+            rt._vwap_theta_cfg.get_config(),
+            rt._vwap_theta_ks.get_status(),
+            gap_active,
+            False,
+            instrument,
+            w_val,
+            dt_val,
+        )
+        return resp
+
+    @app.post("/api/vwap-theta/kill-switch/reset", response_model=SimpleKillSwitchStatus)
+    async def post_vwap_theta_ks_reset() -> SimpleKillSwitchStatus:
+        rt: EngineRuntime = app.state.runtime
+        return rt._vwap_theta_ks.reset()
+
+    @app.post("/api/vwap-theta/backtest", response_model=VwapThetaBacktestResponse)
+    async def post_vwap_theta_backtest(req: VwapThetaBacktestRequest) -> VwapThetaBacktestResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(run_vwap_theta_backtest, req, rt.settings.resolved_cache_dir)
+
+    @app.get("/api/vwap-theta/simulate/dates")
+    async def get_vwap_theta_sim_dates() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        dates = await asyncio.to_thread(list_vwap_theta_dates, rt.settings.resolved_cache_dir, "SPX")
+        rev = list(reversed(dates))
+        return {"ticker": "SPX", "available_dates": rev, "latest_date": rev[0] if rev else None}
+
+    @app.post("/api/vwap-theta/simulate", response_model=VwapThetaSimResponse)
+    async def post_vwap_theta_simulate(req: VwapThetaSimRequest) -> VwapThetaSimResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await asyncio.to_thread(simulate_vwap_theta_day, req, rt.settings.resolved_cache_dir)
 
     @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
     async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
@@ -4848,6 +4967,18 @@ def create_app(
                 pass
 
             try:
+                vt = rt._vwap_theta_ks.get_status()
+                _add(
+                    "VWAP_THETA",
+                    "VWAP Theta Desk (09:35 & 13:00)",
+                    "/vwap-theta",
+                    bool(vt.active),
+                    vt.reason or f"{vt.rolling_trades}/{vt.window_size}t ${vt.rolling_natural_pnl:+,.0f} ({vt.rolling_wr_pct:.1f}% WR)",
+                )
+            except Exception:
+                pass
+
+            try:
                 ofd = rt._overnight_fear_dip_ks.get_status()
                 _add(
                     "OVERNIGHT_FEAR_DIP",
@@ -4957,6 +5088,8 @@ def create_app(
             rt._overnight_fear_dip_ks.reset()
         elif did == "OPENING_BELL_SCALP":
             rt._opening_bell_scalp_ks.reset()
+        elif did == "VWAP_THETA":
+            rt._vwap_theta_ks.reset()
         elif did == "NON_ME_STRANGLE":
             await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
         elif did == "LAST_30_MINS":
@@ -5838,7 +5971,19 @@ def create_app(
         gap_live: Optional[GapUpTrapLiveResponse] = None
         ofd_live: Optional[OvernightFearDipLiveResponse] = None
         obs_live: Optional[OpeningBellScalpLiveResponse] = None
+        vt_live: Optional[VwapThetaLiveResponse] = None
         if snap is not None:
+            try:
+                vt_live, _, _ = await asyncio.to_thread(
+                    rt._vwap_theta_tracker.evaluate_and_step,
+                    snap,
+                    rt._vwap_theta_cfg.get_config(),
+                    rt._vwap_theta_ks.get_status(),
+                    today_cst in rt._gap_up_trap_fired_by_date,
+                    False,
+                )
+            except Exception:
+                vt_live = None
             try:
                 obs_pdh, obs_pdl = await asyncio.to_thread(
                     get_prior_day_hl, rt.settings.resolved_cache_dir, today_cst, "SPX"
@@ -5938,6 +6083,8 @@ def create_app(
             overnight_fear_dip_fired=rt._overnight_fear_dip_fired_by_date.get(today_cst),
             opening_bell_scalp_live=obs_live,
             opening_bell_scalp_ticket=rt._opening_bell_scalp_tracker.get_ticket(today_cst),
+            vwap_theta_live=vt_live,
+            vwap_theta_tickets=rt._vwap_theta_tracker.get_tickets(today_cst),
             ic_kill_switch=rt._iron_condor_ks.get_state(),
             recent_db_alerts=recent_db_alerts,
         )

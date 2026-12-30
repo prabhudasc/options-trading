@@ -54,6 +54,7 @@ from app.mid_morning_gex import run_mid_morning_gex_backtest
 from app.gap_up_trap import run_gap_up_trap_backtest
 from app.overnight_fear_dip import run_overnight_fear_dip_backtest
 from app.opening_bell_scalp import run_opening_bell_scalp_backtest
+from app.vwap_theta import run_vwap_theta_backtest
 from app.convex_call_1dte import run_convex_call_1dte_backtest
 from app.models import (
     ConsolidatedBacktestRequest,
@@ -89,6 +90,7 @@ from app.models import (
     GapUpTrapBacktestRequest,
     OpeningBellScalpBacktestRequest,
     OvernightFearDipBacktestRequest,
+    VwapThetaBacktestRequest,
     WallBreakBacktestRequest,
 )
 from app.wall_break import run_wall_break_backtest
@@ -101,6 +103,7 @@ ALL_CONSOLIDATED_STRATEGIES: list[ConsolidatedStrategyId] = [
     "GAMMA_FLIP",
     "LIVE_ALERTS",
     "GAP_UP_TRAP",
+    "VWAP_THETA",
     "IRON_CONDOR",
     "MID_MORNING_GEX",
     "CONVEX_CALL_1DTE",
@@ -126,6 +129,7 @@ STRATEGY_DISPLAY_META: dict[ConsolidatedStrategyId, tuple[str, str]] = {
     "GAMMA_FLIP": ("Gamma-Flip Cross", "08:55–11:00 CST"),
     "LIVE_ALERTS": ("Long OTM (Live Alerts)", "09:00–11:00 CST"),
     "GAP_UP_TRAP": ("Gap-Up Trap", "09:30 CST (Gap-Up Fail · 10w Bear Call)"),
+    "VWAP_THETA": ("VWAP Theta Desk", "09:35 Post-IB VWAP & 13:00 Bull Put (15Δ/20w)"),
     "IRON_CONDOR": ("Iron Condor", "09:45 & 12:45 CST ($10k+ Cap)"),
     "MID_MORNING_GEX": ("Mid-Morning GEX (Incubation)", "10:00 BCS & 10:30 Euro-Close BPS"),
     "CONVEX_CALL_1DTE": ("1DTE Convex Calls ($25K+ SPX / XSP)", "10:30 3-Red-Days & 14:45 VIX1D>VIX"),
@@ -891,6 +895,51 @@ def _run_sync_desk_backtest(
                     exit_reason=tr.exit_reason,
                     is_win=tr.natural_pnl > 0.0,
                     detail_note=f"Dip {tr.ret_open_pct:+.2f}% · VIX {tr.vix:.1f} · 15:00 Cash Settle",
+                )
+            )
+        return out
+
+    if strategy_id == "VWAP_THETA":
+        res = run_vwap_theta_backtest(
+            VwapThetaBacktestRequest(
+                instrument="SPX",
+                width_pts=20,
+                delta_tier=15,
+                tranche_filter="ALL",
+                side_filter="ALL",
+                start_date=start_date,
+                end_date=end_date,
+            ),
+            cache_dir=cache_dir,
+        )
+        for idx, tr in enumerate(res.trades):
+            ent_m = 575 if tr.tranche == "T1_0935" else 780
+            out.append(
+                ConsolidatedHistoricalTrade(
+                    id=f"{tr.date}:VWAP_THETA:{tr.tranche}:{idx}",
+                    date=tr.date,
+                    strategy_id="VWAP_THETA",
+                    strategy_label="VWAP Theta Desk",
+                    direction="BULLISH" if tr.side == "BULL_PUT" else "BEARISH",
+                    order_side="CREDIT",
+                    contract=tr.contract,
+                    entry_time_cst=tr.entry_time_cst,
+                    exit_time_cst="15:00 CST",
+                    entry_mins_cst=ent_m,
+                    exit_mins_cst=900,
+                    spot_entry=round(tr.spot_entry, 2),
+                    spot_exit=round(tr.spot_settle, 2),
+                    entry_price=round(tr.credit_cob, 2),
+                    exit_value=round(max(0.0, tr.credit_cob - tr.limit_pnl / 100.0), 2),
+                    max_risk_contract=round(max(50.0, tr.max_risk_usd), 2),
+                    limit_pnl=round(tr.limit_pnl, 2),
+                    natural_pnl=round(tr.natural_pnl, 2),
+                    exit_reason="CASH_SETTLE",
+                    is_win=tr.won,
+                    detail_note=(
+                        f"{tr.tranche_label} · Spot {tr.spot_entry:,.1f} vs VWAP {tr.vwap_entry:,.1f} · "
+                        f"VIX {tr.vix:.1f} · 15Δ/20w"
+                    ),
                 )
             )
         return out
@@ -1964,6 +2013,7 @@ async def _load_recorded_live_sqlite_alerts(
         "GAP_UP_TRAP": "GAP_UP_TRAP",
         "OVERNIGHT_FEAR_DIP": "OVERNIGHT_FEAR_DIP",
         "OPENING_BELL_SCALP": "OPENING_BELL_SCALP",
+        "VWAP_THETA": "VWAP_THETA",
         "WALL_BREAK": "WALL_BREAK",
         "CROWDED_FLOW": "CROWDED_FLOW",
         "LAST_30_MINS": "LAST_30_MINS",

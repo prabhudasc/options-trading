@@ -1824,6 +1824,7 @@ export type ConsolidatedStrategyId =
   | "GAP_UP_TRAP"
   | "OVERNIGHT_FEAR_DIP"
   | "OPENING_BELL_SCALP"
+  | "VWAP_THETA"
   | "WALL_BREAK"
   | "LAST_30_MINS"
   | "POST_MOC"

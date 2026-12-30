@@ -128,6 +128,11 @@ const STRATEGY_STYLE: Record<
     badge: "border-amber-400/45 bg-amber-500/15 text-amber-200",
     dotColor: "#fbbf24",
   },
+  VWAP_THETA: {
+    short: "VWAP Theta",
+    badge: "border-indigo-400/45 bg-indigo-500/15 text-indigo-200",
+    dotColor: "#818cf8",
+  },
   WALL_BREAK: {
     short: "Wall-Break",
     badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",

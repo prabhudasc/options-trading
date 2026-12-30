@@ -29,6 +29,7 @@ type TradeFilter = "ALL" | "WINS" | "LOSSES";
 
 const ALL_STRATEGIES: ConsolidatedStrategyId[] = [
   "OPENING_BELL_SCALP",
+  "VWAP_THETA",
   "OPENING_DIP_FADE",
   "GAMMA_FLIP",
   "LIVE_ALERTS",
@@ -91,6 +92,10 @@ const STRATEGY_STYLE: Record<
   OPENING_BELL_SCALP: {
     short: "08:30 Scalp",
     badge: "border-amber-400/45 bg-amber-500/15 text-amber-200",
+  },
+  VWAP_THETA: {
+    short: "VWAP Theta",
+    badge: "border-indigo-400/45 bg-indigo-500/15 text-indigo-200",
   },
   LONG_STRANGLE_ME: {
     short: "Strangle ME",
