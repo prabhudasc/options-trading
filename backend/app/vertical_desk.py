@@ -812,18 +812,19 @@ def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict
         if t_up in _INDEX_MEM_CACHE:
             return _INDEX_MEM_CACHE[t_up]
         p = _index_path(cache_dir, t_up)
+        from app.cache_manifest import fast_pickle_dump_atomic, fast_pickle_load, list_cached_1m_dates_fast
+
         idx_data: dict[str, dict[str, Any]] = {}
         if p.exists():
             try:
-                with p.open("rb") as fh:
-                    loaded = pickle.load(fh)
+                loaded = fast_pickle_load(p)
                 if isinstance(loaded, dict):
                     idx_data = loaded
             except Exception:
                 idx_data = {}
 
-        folders = sorted(cache_dir.glob(f"{t_up}_202[2-9]-*_1m"))
-        missing = [f for f in folders if f.name.split("_")[1] not in idx_data]
+        all_d = [d for d in list_cached_1m_dates_fast(cache_dir, t_up) if d >= "2022-01-01"]
+        missing = [cache_dir / f"{t_up}_{d}_1m" for d in all_d if d not in idx_data]
         if missing:
             prev_map, sma_map = _compute_daily_regime_maps(cache_dir, t_up)
             with ThreadPoolExecutor(max_workers=4) as ex:
@@ -842,8 +843,7 @@ def _load_or_build_index(cache_dir: Path, ticker: str = "SPX") -> dict[str, dict
                     if rec:
                         idx_data[rec["date"]] = rec
             try:
-                with p.open("wb") as fh:
-                    pickle.dump(idx_data, fh)
+                fast_pickle_dump_atomic(idx_data, p)
             except Exception:
                 pass
         _INDEX_MEM_CACHE[t_up] = idx_data

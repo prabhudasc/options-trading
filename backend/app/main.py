@@ -779,9 +779,11 @@ class EngineRuntime:
         self._otm_daily_counts: dict[tuple[str, str], int] = {}
         self._otm_consecutive_losses: dict[tuple[str, str], int] = {}
         self._eval_task: Optional[asyncio.Task[None]] = None
+        self._prewarm_task: Optional[asyncio.Task[None]] = None
         self.eod_backfill = EodBackfillScheduler(
             self.settings,
             loader=self.simulation._loader,
+            on_backfill_complete=self._schedule_challenge_prewarm,
         )
 
     async def start(self) -> None:
@@ -860,9 +862,49 @@ class EngineRuntime:
             asyncio.create_task(_seed_kill_switches_sequentially(), name="seed-kill-switches")
         else:
             logger.info("Skipping heavy startup Parquet kill-switch seeding (SKIP_STARTUP_KS_SEED=true)")
+
+        if not self.settings.mock_mode:
+            self._schedule_challenge_prewarm()
+
         logger.info("EngineRuntime started (mock_mode=%s)", self.settings.mock_mode)
 
+    def _schedule_challenge_prewarm(self, _downloaded_dates: Optional[list[str]] = None) -> None:
+        if self._prewarm_task is not None and not self._prewarm_task.done():
+            return
+        self._prewarm_task = asyncio.create_task(
+            self._run_challenge_prewarm(),
+            name="prewarm-3k-5k-historical",
+        )
+
+    async def _run_challenge_prewarm(self) -> None:
+        from app.consolidated_replay import prewarm_challenge_historical_caches
+
+        await asyncio.sleep(1.5)
+        try:
+            timings = await prewarm_challenge_historical_caches(
+                cache_dir=self.settings.resolved_cache_dir,
+                ticker="SPX",
+                sim_manager=self.simulation,
+                live_ticks_dir=self.settings.resolved_live_ticks_dir,
+            )
+            logger.info(
+                "Pre-warmed Historical 3K & 5K Challenge caches (3K=%.2fs, 5K=%.2fs)",
+                timings.get("3K", 0.0),
+                timings.get("5K", 0.0),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background 3K/5K historical cache pre-warm skipped: %s", exc)
+
     async def stop(self) -> None:
+        if self._prewarm_task is not None:
+            self._prewarm_task.cancel()
+            try:
+                await self._prewarm_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._prewarm_task = None
         await self.eod_backfill.stop()
         await self.execution.stop()
         await self.live_alerts.stop()
@@ -6436,6 +6478,9 @@ def create_app(
         if not has_parquet and req.fetch_if_missing:
             try:
                 await rt.simulation.ensure_day_cached(t_upper, target_date, "1m")
+                from app.cache_manifest import invalidate_cache_manifest
+
+                invalidate_cache_manifest()
             except SimulationDataError as fetch_exc:
                 has_live_ticks = (
                     rt.settings.resolved_live_ticks_dir / f"{t_upper}_{target_date}_ticks.jsonl"

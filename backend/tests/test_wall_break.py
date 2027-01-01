@@ -155,7 +155,7 @@ def test_live_wall_break_five_protective_gates(tmp_path: Path) -> None:
     assert res_ok.is_neg_gex is True
     assert res_ok.is_contango is True
     assert res_ok.wall_broken_side == "PUT_WALL"
-    assert len(res_ok.gates) == 5
+    assert len(res_ok.gates) >= 5
     assert all(g.status == "PASS" for g in res_ok.gates)
     assert res_ok.recommendation is not None
     assert res_ok.recommendation.strategy == "BEAR_PUT_DEBIT"

@@ -30,6 +30,66 @@ import type {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+// 0ms Instant-Paint Stale-While-Revalidate Cache (in-memory across Next.js navigations + sessionStorage across reloads)
+const _MEM_CHALLENGE_HIST_CACHE = new Map<string, ConsolidatedBacktestResponse>();
+const _HIST_STORAGE_PREFIX = "zdte_challenge_hist_v2:";
+
+function _histCacheKey(profileId: ChallengeProfileId, startIso: string, endIso: string): string {
+  return `${profileId}:${startIso || "ALL"}:${endIso || "ALL"}`;
+}
+
+function readCachedChallengeBacktest(
+  profileId: ChallengeProfileId,
+  startIso: string,
+  endIso: string
+): ConsolidatedBacktestResponse | null {
+  const key = _histCacheKey(profileId, startIso, endIso);
+  const mem = _MEM_CHALLENGE_HIST_CACHE.get(key);
+  if (mem) return mem;
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(_HIST_STORAGE_PREFIX + key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ConsolidatedBacktestResponse;
+    if (parsed && Array.isArray(parsed.trades) && parsed.summary) {
+      _MEM_CHALLENGE_HIST_CACHE.set(key, parsed);
+      return parsed;
+    }
+  } catch {
+    // Ignore storage parse/quota issues
+  }
+  return null;
+}
+
+function writeCachedChallengeBacktest(
+  profileId: ChallengeProfileId,
+  startIso: string,
+  endIso: string,
+  data: ConsolidatedBacktestResponse
+): void {
+  const exactKey = _histCacheKey(profileId, startIso, endIso);
+  _MEM_CHALLENGE_HIST_CACHE.set(exactKey, data);
+  const isFullRange =
+    (!startIso || startIso === data.available_start_date) &&
+    (!endIso || endIso === data.available_end_date);
+  if (isFullRange) {
+    _MEM_CHALLENGE_HIST_CACHE.set(_histCacheKey(profileId, "", ""), data);
+  }
+  if (typeof window === "undefined") return;
+  try {
+    const serialized = JSON.stringify(data);
+    window.sessionStorage.setItem(_HIST_STORAGE_PREFIX + exactKey, serialized);
+    if (isFullRange) {
+      window.sessionStorage.setItem(
+        _HIST_STORAGE_PREFIX + _histCacheKey(profileId, "", ""),
+        serialized
+      );
+    }
+  } catch {
+    // Ignore sessionStorage quota overflow on constrained browsers
+  }
+}
+
 type RangePreset = "1M" | "3M" | "6M" | "1Y" | "ALL";
 type TradeFilter = "ALL" | "WINS" | "LOSSES";
 type LedgerMode = "MONTHLY_RESET" | "CUMULATIVE";
@@ -146,8 +206,13 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
   const [rangePreset, setRangePreset] = useState<RangePreset>("ALL");
   const [startDate, setStartDate] = useState<string>("");
   const [endDate, setEndDate] = useState<string>("");
-  const [btData, setBtData] = useState<ConsolidatedBacktestResponse | null>(null);
-  const [btLoading, setBtLoading] = useState<boolean>(true);
+  const [btData, setBtData] = useState<ConsolidatedBacktestResponse | null>(() =>
+    readCachedChallengeBacktest(profileId, "", "")
+  );
+  const [btLoading, setBtLoading] = useState<boolean>(
+    () => readCachedChallengeBacktest(profileId, "", "") === null
+  );
+  const [btSyncing, setBtSyncing] = useState<boolean>(false);
   const [btError, setBtError] = useState<string | null>(null);
 
   const [enabledRanks, setEnabledRanks] = useState<Set<ConsolidatedStrategyId>>(
@@ -166,10 +231,20 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
       const controller = new AbortController();
       abortRef.current = controller;
 
-      setBtLoading(true);
-      setBtError(null);
       const sDate = overrideStart !== undefined ? overrideStart : startDate;
       const eDate = overrideEnd !== undefined ? overrideEnd : endDate;
+      const cachedHit = readCachedChallengeBacktest(profileId, sDate, eDate);
+      if (cachedHit) {
+        setBtData(cachedHit);
+        if (!sDate && cachedHit.available_start_date) setStartDate(cachedHit.available_start_date);
+        if (!eDate && cachedHit.available_end_date) setEndDate(cachedHit.available_end_date);
+        setBtLoading(false);
+        setBtSyncing(true);
+      } else {
+        setBtLoading(true);
+        setBtSyncing(false);
+      }
+      setBtError(null);
 
       try {
         const res = await fetch(`${API_BASE}/api/consolidated-alerts/backtest`, {
@@ -189,6 +264,7 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
         }
         const json = (await res.json()) as ConsolidatedBacktestResponse;
         if (controller.signal.aborted) return;
+        writeCachedChallengeBacktest(profileId, sDate, eDate, json);
         setBtData(json);
         setSelectedMonth((prev) =>
           prev && json.monthly.some((m) => m.period === prev) ? prev : null
@@ -205,10 +281,11 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
       } finally {
         if (abortRef.current === controller) {
           setBtLoading(false);
+          setBtSyncing(false);
         }
       }
     },
-    [startDate, endDate, profile]
+    [startDate, endDate, profile, profileId]
   );
 
   useEffect(() => {
@@ -581,7 +658,7 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
             />
             <button
               type="button"
-              disabled={btLoading}
+              disabled={btLoading || btSyncing}
               onClick={() => void runBacktest(startDate, endDate)}
               className={`inline-flex items-center gap-1 rounded border px-2.5 py-1 text-xs font-bold disabled:opacity-50 ${
                 isEmerald
@@ -589,12 +666,12 @@ export function ChallengeHistoricalView({ profileId }: { profileId: ChallengePro
                   : "border-amber-500/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
               }`}
             >
-              {btLoading ? (
+              {btLoading || btSyncing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              Run
+              {btSyncing ? "Syncing" : "Run"}
             </button>
           </div>
         </div>

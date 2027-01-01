@@ -1711,13 +1711,9 @@ def run_last30m_backtest(
     if req.delta_min >= req.delta_max:
         raise ValueError("delta_min must be strictly less than delta_max.")
 
-    all_dates = sorted(
-        p.name.split("_")[1]
-        for p in cache_dir.glob(f"{t_upper}_*_1m")
-        if len(p.name.split("_")) == 3
-        and (p / "bars.parquet").exists()
-        and (p / "chains.parquet").exists()
-    )
+    from app.cache_manifest import list_cached_1m_dates_fast
+
+    all_dates = list_cached_1m_dates_fast(cache_dir, t_upper)
     if not all_dates:
         empty_summary = Last30mBacktestSummary(
             total_days_scanned=0,
@@ -1777,82 +1773,71 @@ def run_last30m_backtest(
     index_dir = cache_dir / ".last30m_index_v1"
     bundle_path = index_dir / f"_bundle_{t_upper}_v3.pkl"
 
-    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s; also caches None for half-days so bundle isn't rewritten)
-    bundle_dirty = False
-    missing_dates: list[str] = []
-    skipped_half_days: set[str] = set()
-    mtimes_by_date: dict[str, tuple[float, int, int]] = {}
-    for d_str in target_dates:
+    # Zero-stat fast bundle hydration: trust historical bundle entries directly; only stat() trailing 3 sessions
+    recent_tail = set(all_dates[-3:])
+    tail_mtimes: dict[str, tuple[float, int, int]] = {}
+    for d_str in recent_tail:
         day_dir = cache_dir / f"{t_upper}_{d_str}_1m"
         bp = day_dir / "bars.parquet"
         cp = day_dir / "chains.parquet"
         if bp.exists() and cp.exists():
             cp_st = cp.stat()
-            bp_mt_ns = bp.stat().st_mtime_ns
-            mtimes_by_date[d_str] = (cp_st.st_mtime, bp_mt_ns, cp_st.st_mtime_ns)
-            with _DAY_CACHE_LOCK:
-                if (t_upper, d_str, cp_st.st_mtime) not in _DAY_CACHE:
-                    missing_dates.append(d_str)
+            tail_mtimes[d_str] = (cp_st.st_mtime, bp.stat().st_mtime_ns, cp_st.st_mtime_ns)
 
-    if missing_dates and bundle_path.exists():
+    from app.cache_manifest import fast_pickle_dump_atomic, fast_pickle_load
+
+    b_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = {}
+    bundle_dirty = False
+    if bundle_path.exists():
         try:
-            b_data = pickle.loads(bundle_path.read_bytes())
-            if isinstance(b_data, dict) and b_data.get("v") == 3:
-                b_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = b_data.get("days") or {}
-                hydrated: dict[tuple[str, str, float], dict[str, Any]] = {}
-                matched_count = 0
-                for ds in missing_dates:
-                    entry = b_days.get(ds)
-                    if entry is None:
-                        continue
-                    b_bp_ns, b_cp_ns, payload = entry
-                    cp_mt, bp_ns, cp_ns = mtimes_by_date[ds]
-                    if b_bp_ns == bp_ns and b_cp_ns == cp_ns:
-                        matched_count += 1
-                        if payload is not None:
-                            hydrated[(t_upper, ds, cp_mt)] = payload
-                        else:
-                            skipped_half_days.add(ds)
-                if hydrated:
-                    with _DAY_CACHE_LOCK:
-                        _DAY_CACHE.update(hydrated)
-                if matched_count < len(missing_dates):
-                    bundle_dirty = True
+            b_data = fast_pickle_load(bundle_path)
+            if isinstance(b_data, dict) and b_data.get("v") == 3 and isinstance(b_data.get("days"), dict):
+                b_days = b_data["days"]
             else:
                 bundle_dirty = True
         except Exception:
             bundle_dirty = True
-    elif missing_dates and not bundle_path.exists():
+    else:
         bundle_dirty = True
 
-    def _load_one(d_str: str) -> tuple[str, Optional[dict[str, Any]]]:
-        if d_str in skipped_half_days:
-            return d_str, None
-        return d_str, _load_cached_day_last35m(t_upper, d_str, cache_dir)
+    by_date_obj: dict[str, Optional[dict[str, Any]]] = {}
+    dates_to_build: list[str] = []
+    for ds in target_dates:
+        entry = b_days.get(ds)
+        if entry is not None:
+            b_bp_ns, b_cp_ns, payload = entry
+            if ds in tail_mtimes:
+                _, bp_ns, cp_ns = tail_mtimes[ds]
+                if b_bp_ns == bp_ns and b_cp_ns == cp_ns:
+                    by_date_obj[ds] = payload
+                    continue
+            else:
+                by_date_obj[ds] = payload
+                continue
+        dates_to_build.append(ds)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        loaded_pairs = list(pool.map(_load_one, target_dates))
-    loaded_days = [d for _, d in loaded_pairs if d is not None]
+    if dates_to_build:
+        bundle_dirty = True
 
-    # Atomically persist/refresh 1-file binary bundle when new or modified days were built
-    if bundle_dirty and loaded_pairs:
+        def _load_one(d_str: str) -> tuple[str, Optional[dict[str, Any]]]:
+            return d_str, _load_cached_day_last35m(t_upper, d_str, cache_dir)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            built_pairs = list(pool.map(_load_one, dates_to_build))
+        for ds, d_obj in built_pairs:
+            by_date_obj[ds] = d_obj
+            day_dir = cache_dir / f"{t_upper}_{ds}_1m"
+            bp = day_dir / "bars.parquet"
+            cp = day_dir / "chains.parquet"
+            if bp.exists() and cp.exists():
+                b_days[ds] = (bp.stat().st_mtime_ns, cp.stat().st_mtime_ns, d_obj)
+
+    loaded_days = [by_date_obj[ds] for ds in target_dates if by_date_obj.get(ds) is not None]  # type: ignore[misc]
+
+    # Atomically persist/refresh 1-file binary bundle only when new or modified days were built
+    if bundle_dirty and b_days:
         try:
-            existing_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = {}
-            if bundle_path.exists():
-                try:
-                    prev = pickle.loads(bundle_path.read_bytes())
-                    if isinstance(prev, dict) and prev.get("v") == 3 and isinstance(prev.get("days"), dict):
-                        existing_days.update(prev["days"])
-                except Exception:
-                    pass
-            for ds, d_obj in loaded_pairs:
-                if ds in mtimes_by_date:
-                    _, bp_ns, cp_ns = mtimes_by_date[ds]
-                    existing_days[ds] = (bp_ns, cp_ns, d_obj)
-            index_dir.mkdir(parents=True, exist_ok=True)
-            tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 3, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
-            tmp_b.replace(bundle_path)
+            fast_pickle_dump_atomic({"v": 3, "days": b_days}, bundle_path)
         except Exception:
             pass
 

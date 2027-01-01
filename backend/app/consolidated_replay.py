@@ -156,6 +156,134 @@ _CONSOLIDATED_BT_CACHE_LOCK = threading.Lock()
 _CONSOLIDATED_BT_CACHE: dict[tuple[Any, ...], ConsolidatedBacktestResponse] = {}
 _CONSOLIDATED_BT_DISK_CACHE_VERSION = "v2"
 
+_DESK_TRADES_CACHE_LOCK = threading.Lock()
+_DESK_FULL_TRADES_CACHE: dict[tuple[Any, ...], list[ConsolidatedHistoricalTrade]] = {}
+_DESK_TRADES_DISK_VERSION = "v2_plan2c"
+_CONSOLIDATED_SINGLEFLIGHT_LOCK = asyncio.Lock()
+
+
+def _evict_raw_desk_day_caches() -> None:
+    """Release multi-GB unpickled 1m option-chain dicts after building a compact ~30KB trade cache."""
+    for mod_name, attr_name in (
+        ("app.wall_break", "_WB_DAY_CACHE"),
+        ("app.midday_butterfly", "_FLY_DAY_CACHE"),
+        ("app.last30m", "_DAY_CACHE"),
+        ("app.gamma_flip", "_GF_DAY_CACHE"),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[attr_name])
+            d_cache = getattr(mod, attr_name, None)
+            if isinstance(d_cache, dict) and d_cache:
+                d_cache.clear()
+        except Exception:
+            pass
+    gc.collect()
+
+THREE_K_CHALLENGE_STRATEGIES: list[ConsolidatedStrategyId] = [
+    "VERTICAL_DESK",
+    "MIDDAY_BUTTERFLY",
+    "WALL_BREAK",
+    "LAST_30_MINS",
+    "GAMMA_FLIP",
+    "LONG_STRANGLE_ME",
+]
+
+FIVE_K_CHALLENGE_STRATEGIES: list[ConsolidatedStrategyId] = [
+    "MIDDAY_BUTTERFLY",
+    "LONG_STRANGLE_ME",
+    "VERTICAL_DESK",
+    "WALL_BREAK",
+    "LAST_30_MINS",
+    "MID_MORNING_GEX",
+]
+
+
+def _desk_trades_disk_path(cache_dir: Path, ticker: str, strategy_id: str) -> Path:
+    return cache_dir.parent / f"consolidated_desk_cache_{_DESK_TRADES_DISK_VERSION}" / f"{ticker}_{strategy_id}.pkl"
+
+
+def _load_or_compute_full_sync_desk_trades(
+    strategy_id: ConsolidatedStrategyId,
+    *,
+    ticker: str,
+    avail_start: str,
+    avail_end: str,
+    total_dates: int,
+    cache_dir: Path,
+    live_ticks_dir: Optional[Path],
+    cf_sig: tuple[int, int, int, int],
+    vt_sig: tuple[Any, ...],
+) -> list[ConsolidatedHistoricalTrade]:
+    """Load or compute full-history `[avail_start, avail_end]` normalized trades for a single strategy.
+
+    Shared across `/historical-3k-challenge`, `/historical-5k-challenge`, `/historical-consolidated-alerts`,
+    and all date sub-ranges (`1M`, `3M`, `6M`, `1Y`, `ALL`) while preserving 100% rolling Kill-Switch parity.
+    """
+    strat_sig: tuple[Any, ...] = (
+        cf_sig if strategy_id == "CROWDED_FLOW" else (vt_sig if strategy_id == "VWAP_THETA" else ())
+    )
+    resolved = str(cache_dir.resolve())
+    mem_key = (resolved, ticker, strategy_id, avail_start, avail_end, total_dates, strat_sig)
+    with _DESK_TRADES_CACHE_LOCK:
+        hit = _DESK_FULL_TRADES_CACHE.get(mem_key)
+        if hit is not None:
+            return hit
+
+    disk_path = _desk_trades_disk_path(cache_dir, ticker, strategy_id)
+    meta_expected = {
+        "v": _DESK_TRADES_DISK_VERSION,
+        "ticker": ticker,
+        "strategy_id": strategy_id,
+        "start": avail_start,
+        "end": avail_end,
+        "n_dates": total_dates,
+        "sig": list(strat_sig),
+    }
+    if disk_path.exists():
+        try:
+            raw_obj = pickle.loads(disk_path.read_bytes())
+            if isinstance(raw_obj, dict) and raw_obj.get("meta") == meta_expected:
+                raw_list = raw_obj.get("trades") or []
+                trades_loaded = [
+                    t if isinstance(t, ConsolidatedHistoricalTrade) else ConsolidatedHistoricalTrade.model_validate(t)
+                    for t in raw_list
+                ]
+                with _DESK_TRADES_CACHE_LOCK:
+                    _DESK_FULL_TRADES_CACHE[mem_key] = trades_loaded
+                return trades_loaded
+        except Exception:
+            pass
+
+    try:
+        computed = _run_sync_desk_backtest(
+            strategy_id,
+            ticker=ticker,
+            start_date=avail_start,
+            end_date=avail_end,
+            cache_dir=cache_dir,
+            live_ticks_dir=live_ticks_dir,
+        )
+    finally:
+        _evict_raw_desk_day_caches()
+    clean_trades = [tr for tr in computed if is_us_trading_day(tr.date)]
+
+    try:
+        disk_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_p = disk_path.with_name(f".{disk_path.name}.{threading.get_ident()}.tmp")
+        tmp_p.write_bytes(
+            pickle.dumps(
+                {"meta": meta_expected, "trades": [t.model_dump() for t in clean_trades]},
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        )
+        tmp_p.replace(disk_path)
+    except Exception:
+        pass
+
+    with _DESK_TRADES_CACHE_LOCK:
+        _DESK_FULL_TRADES_CACHE[mem_key] = clean_trades
+    return clean_trades
+
 
 def _disk_bt_cache_path(
     cache_dir: Path,
@@ -324,17 +452,9 @@ def list_consolidated_simulation_dates(
 
 
 def _list_cached_parquet_dates(ticker: str, cache_dir: Path) -> list[str]:
-    t_upper = ticker.strip().upper() or "SPX"
-    if not cache_dir.exists():
-        return []
-    return sorted(
-        p.name.split("_")[1]
-        for p in cache_dir.glob(f"{t_upper}_*_1m")
-        if len(p.name.split("_")) == 3
-        and len(p.name.split("_")[1]) == 10
-        and (p / "bars.parquet").exists()
-        and (p / "chains.parquet").exists()
-    )
+    from app.cache_manifest import list_cached_1m_dates_fast
+
+    return list_cached_1m_dates_fast(cache_dir, ticker)
 
 
 async def _load_or_build_long_otm_trades(
@@ -1562,87 +1682,72 @@ async def run_consolidated_alerts_backtest(
             ]
 
     if merged is None:
-        # Incremental delta update: if a previous full-history disk cache exists for these exact
-        # strategies (e.g. up to yesterday) and <= 20 new trading days were added, only simulate
-        # the new delta days instead of rescanning 1,200+ historical Parquet days!
-        base_trades: list[ConsolidatedHistoricalTrade] = []
-        run_start_d = start_d
-        run_target_dates = target_dates
-        if not is_sub_range and "CROWDED_FLOW" not in selected:
-            prev_full = await asyncio.to_thread(
-                _find_prev_full_disk_bt_cache,
-                cache_dir,
-                ticker=t_upper,
-                avail_start=avail_start,
-                avail_end=avail_end,
-                strategies=tuple(selected),
-            )
-            if prev_full is not None:
-                delta_dates = [d for d in all_dates if d > prev_full.end_date and d <= avail_end]
-                if 1 <= len(delta_dates) <= 20:
-                    base_trades = list(prev_full.trades)
-                    run_start_d = delta_dates[0]
-                    run_target_dates = delta_dates
+        async with _CONSOLIDATED_SINGLEFLIGHT_LOCK:
+            with _CONSOLIDATED_BT_CACHE_LOCK:
+                already_built = _CONSOLIDATED_BT_CACHE.get(bt_cache_key)
+            if already_built is not None:
+                return already_built
 
-        # Run sync Parquet desk engines (sequentially in low-RAM/Docker mode to avoid 5x peak RAM spike)
-        sync_desks = [s for s in selected if s != "LIVE_ALERTS"]
-        sequential_mode = os.environ.get("SEQUENTIAL_BT_DESKS", "").strip().lower() in {"1", "true", "yes"}
-        desk_results: list[Any] = []
-        if sequential_mode:
-            for sid in sync_desks:
-                try:
-                    res = await asyncio.to_thread(
-                        _run_sync_desk_backtest,
-                        sid,
-                        ticker=t_upper,
-                        start_date=run_start_d,
-                        end_date=end_d,
-                        cache_dir=cache_dir,
-                        live_ticks_dir=live_ticks_dir,
-                    )
-                    desk_results.append(res)
-                except Exception as exc:
-                    desk_results.append(exc)
-                gc.collect()
-            if "LIVE_ALERTS" in selected:
-                try:
-                    desk_results.append(
-                        await _load_or_build_long_otm_trades(
+            # Shared Per-Strategy Persistent Disk + RAM Trade Cache:
+            # Each desk computes (or loads from its per-strategy .pkl cache) once and is reused across
+            # 3K Challenge, 5K Challenge, Consolidated All-23, and any date sub-range slice!
+            sync_desks = [s for s in selected if s != "LIVE_ALERTS"]
+            sequential_mode = os.environ.get("SEQUENTIAL_BT_DESKS", "").strip().lower() in {"1", "true", "yes"}
+            desk_results: list[Any] = []
+            n_all_dates = len(all_dates)
+            s_lo, s_hi = target_dates[0], target_dates[-1]
+
+            def _fetch_one_sync(sid: ConsolidatedStrategyId) -> list[ConsolidatedHistoricalTrade]:
+                full_trs = _load_or_compute_full_sync_desk_trades(
+                    sid,
+                    ticker=t_upper,
+                    avail_start=avail_start,
+                    avail_end=avail_end,
+                    total_dates=n_all_dates,
+                    cache_dir=cache_dir,
+                    live_ticks_dir=live_ticks_dir,
+                    cf_sig=cf_sig,
+                    vt_sig=vt_sig,
+                )
+                if is_sub_range:
+                    return [tr for tr in full_trs if s_lo <= tr.date <= s_hi]
+                return list(full_trs)
+
+            if sequential_mode:
+                for sid in sync_desks:
+                    try:
+                        res = await asyncio.to_thread(_fetch_one_sync, sid)
+                        desk_results.append(res)
+                    except Exception as exc:
+                        desk_results.append(exc)
+                if "LIVE_ALERTS" in selected:
+                    try:
+                        desk_results.append(
+                            await _load_or_build_long_otm_trades(
+                                ticker=t_upper,
+                                target_dates=target_dates,
+                                cache_dir=cache_dir,
+                                sim_manager=sim_manager,
+                            )
+                        )
+                    except Exception as exc:
+                        desk_results.append(exc)
+            else:
+                tasks: list[Any] = [asyncio.to_thread(_fetch_one_sync, sid) for sid in sync_desks]
+                if "LIVE_ALERTS" in selected:
+                    tasks.append(
+                        _load_or_build_long_otm_trades(
                             ticker=t_upper,
-                            target_dates=run_target_dates,
+                            target_dates=target_dates,
                             cache_dir=cache_dir,
                             sim_manager=sim_manager,
                         )
                     )
-                except Exception as exc:
-                    desk_results.append(exc)
-        else:
-            tasks: list[Any] = [
-                asyncio.to_thread(
-                    _run_sync_desk_backtest,
-                    sid,
-                    ticker=t_upper,
-                    start_date=run_start_d,
-                    end_date=end_d,
-                    cache_dir=cache_dir,
-                    live_ticks_dir=live_ticks_dir,
-                )
-                for sid in sync_desks
-            ]
-            if "LIVE_ALERTS" in selected:
-                tasks.append(
-                    _load_or_build_long_otm_trades(
-                        ticker=t_upper,
-                        target_dates=run_target_dates,
-                        cache_dir=cache_dir,
-                        sim_manager=sim_manager,
-                    )
-                )
-            desk_results = list(await asyncio.gather(*tasks, return_exceptions=True))
-        merged = list(base_trades)
-        for res in desk_results:
-            if isinstance(res, list):
-                merged.extend(tr for tr in res if is_us_trading_day(tr.date))
+                desk_results = list(await asyncio.gather(*tasks, return_exceptions=True))
+            merged = []
+            for res in desk_results:
+                if isinstance(res, list):
+                    merged.extend(tr for tr in res if is_us_trading_day(tr.date))
 
     # Sort chronologically by (date, entry_mins_cst, exit_mins_cst, strategy_id)
     merged.sort(key=lambda t: (t.date, t.entry_mins_cst, t.exit_mins_cst, t.strategy_id))
@@ -1825,6 +1930,32 @@ async def run_consolidated_alerts_backtest(
         _CONSOLIDATED_BT_CACHE[bt_cache_key] = resp
     await asyncio.to_thread(_save_disk_bt_cache, disk_cache_path, resp)
     return resp
+
+
+async def prewarm_challenge_historical_caches(
+    *,
+    cache_dir: Path,
+    ticker: str = "SPX",
+    sim_manager: Any = None,
+    live_ticks_dir: Optional[Path] = None,
+) -> dict[str, float]:
+    """Pre-warm both 3K Challenge and 5K Challenge full-history backtest caches in RAM & on disk."""
+    import time
+
+    timings: dict[str, float] = {}
+    for label, strats in (
+        ("3K", THREE_K_CHALLENGE_STRATEGIES),
+        ("5K", FIVE_K_CHALLENGE_STRATEGIES),
+    ):
+        t0 = time.perf_counter()
+        await run_consolidated_alerts_backtest(
+            ConsolidatedBacktestRequest(ticker=ticker, strategies=strats),
+            cache_dir=cache_dir,
+            sim_manager=sim_manager,
+            live_ticks_dir=live_ticks_dir,
+        )
+        timings[label] = round(time.perf_counter() - t0, 3)
+    return timings
 
 
 def _load_day_timeline_bars(

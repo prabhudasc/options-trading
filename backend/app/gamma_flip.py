@@ -81,49 +81,22 @@ GAMMA_FLIP_SMA_MIN_WARMUP = 10
 
 def _load_daily_close_series(cache_dir: Path, ticker: str = "SPX") -> tuple[list[str], list[float]]:
     """Load sorted (dates, daily_closes) for ticker from cached 1m bars.parquet sessions."""
-    if not cache_dir or not cache_dir.exists():
-        return [], []
-    t_up = ticker.strip().upper() or "SPX"
-    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
-    if not folders:
-        return [], []
-    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
-    with _SMA50_LOCK:
-        cached = _SMA50_RAW_SERIES_CACHE.get(sig)
-        if cached is not None:
-            return cached
+    from app.cache_manifest import load_daily_closes_fast
 
-    daily_close: dict[str, float] = {}
-    for folder in folders:
-        parts = folder.name.split("_")
-        if len(parts) != 3 or len(parts[1]) != 10:
-            continue
-        bp = folder / "bars.parquet"
-        if not bp.exists():
-            continue
-        try:
-            bdf = pl.read_parquet(bp, columns=["bar_epoch", "close"]).sort("bar_epoch")
-            if len(bdf) > 0:
-                daily_close[parts[1]] = float(bdf["close"][-1])
-        except Exception:
-            continue
-
-    s_dates = sorted(daily_close.keys())
-    closes = [daily_close[d] for d in s_dates]
-    with _SMA50_LOCK:
-        _SMA50_RAW_SERIES_CACHE[sig] = (s_dates, closes)
-    return s_dates, closes
+    return load_daily_closes_fast(cache_dir, ticker)
 
 
 def _compute_sma50_map(cache_dir: Path, ticker: str = "SPX") -> dict[str, tuple[float, float, bool, bool]]:
     """Strictly causal map: date -> (prev_day_close, sma50, prev_close <= sma50, has_history)."""
+    from app.cache_manifest import list_cached_1m_dates_fast
+
     if not cache_dir or not cache_dir.exists():
         return {}
     t_up = ticker.strip().upper() or "SPX"
-    folders = sorted(cache_dir.glob(f"{t_up}_*_1m"))
-    if not folders:
+    all_d = list_cached_1m_dates_fast(cache_dir, t_up)
+    if not all_d:
         return {}
-    sig = (t_up, str(cache_dir.resolve()), len(folders), folders[-1].name)
+    sig = (t_up, str(cache_dir.resolve()), len(all_d), all_d[-1])
     with _SMA50_LOCK:
         cached = _SMA50_CACHE.get(sig)
         if cached is not None:
@@ -2863,22 +2836,10 @@ def run_gamma_flip_backtest(
     start_mins = _parse_cst_mins(req.window_start_cst, 535)
     end_mins = _parse_cst_mins(req.window_end_cst, 660)
 
-    prefix = f"{t_upper}_"
-    suffix = "_1m"
-    all_dates: list[str] = []
-    if cache_dir.exists():
-        for p in cache_dir.iterdir():
-            if (
-                p.is_dir()
-                and p.name.startswith(prefix)
-                and p.name.endswith(suffix)
-                and (p / "bars.parquet").exists()
-                and (p / "chains.parquet").exists()
-            ):
-                d_str = p.name[len(prefix) : -len(suffix)]
-                if len(d_str) == 10:
-                    all_dates.append(d_str)
-    all_dates.sort()
+    from app.cache_manifest import list_cached_1m_dates_fast
+    import pickle
+
+    all_dates = list_cached_1m_dates_fast(cache_dir, t_upper)
     if not all_dates:
         raise ValueError(f"No cached 1m sessions found for {t_upper} in {cache_dir}.")
 
@@ -2889,9 +2850,56 @@ def run_gamma_flip_backtest(
     if not target_dates:
         raise ValueError(f"No cached 1m sessions in range {sel_start}..{sel_end}.")
 
-    # Parallel cold cache load (returns immediately on warm cache)
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        parsed_days = list(ex.map(lambda d: _load_cached_day_gamma_flip(t_upper, d, cache_dir), target_dates))
+    # Fast 1-file binary bundle hydration for Gamma-Flip v4 index (eliminates 1,250+ JSON file reads across bind mounts)
+    resolved_cache = str(cache_dir.resolve())
+    index_dir = cache_dir / ".gamma_flip_scalp_index_v4"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v1.pkl"
+    recent_tail = set(all_dates[-3:])
+    with _GF_CACHE_LOCK:
+        missing_in_ram = [d for d in target_dates if (resolved_cache, t_upper, d) not in _GF_DAY_CACHE]
+
+    bundle_dirty = False
+    b_days_gf: dict[str, Optional[dict[str, Any]]] = {}
+    if missing_in_ram and bundle_path.exists():
+        try:
+            with bundle_path.open("rb") as _bfh:
+                b_data = pickle.load(_bfh)
+            if isinstance(b_data, dict) and b_data.get("v") == 1 and isinstance(b_data.get("days"), dict):
+                b_days_gf = b_data["days"]
+                hydrated_gf: dict[tuple[str, str, str], Optional[dict[str, Any]]] = {}
+                for ds in missing_in_ram:
+                    if ds in b_days_gf and ds not in recent_tail:
+                        hydrated_gf[(resolved_cache, t_upper, ds)] = b_days_gf[ds]
+                if hydrated_gf:
+                    with _GF_CACHE_LOCK:
+                        _GF_DAY_CACHE.update(hydrated_gf)
+            else:
+                bundle_dirty = True
+        except Exception:
+            bundle_dirty = True
+    elif missing_in_ram and not bundle_path.exists():
+        bundle_dirty = True
+
+    with _GF_CACHE_LOCK:
+        still_missing_gf = [d for d in target_dates if (resolved_cache, t_upper, d) not in _GF_DAY_CACHE]
+    if still_missing_gf:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            built_gf = list(ex.map(lambda d: (d, _load_cached_day_gamma_flip(t_upper, d, cache_dir)), still_missing_gf))
+        for ds, d_val in built_gf:
+            if b_days_gf.get(ds) is not d_val:
+                b_days_gf[ds] = d_val
+                bundle_dirty = True
+        if bundle_dirty and b_days_gf:
+            try:
+                index_dir.mkdir(parents=True, exist_ok=True)
+                tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
+                tmp_b.write_bytes(pickle.dumps({"v": 1, "days": b_days_gf}, protocol=pickle.HIGHEST_PROTOCOL))
+                tmp_b.replace(bundle_path)
+            except Exception:
+                pass
+
+    with _GF_CACHE_LOCK:
+        parsed_days = [_GF_DAY_CACHE.get((resolved_cache, t_upper, d)) for d in target_dates]
 
     valid_days = [d for d in parsed_days if d is not None]
     sma50_map = _compute_sma50_map(cache_dir, t_upper) if req.require_below_50dma else {}

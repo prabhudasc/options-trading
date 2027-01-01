@@ -121,22 +121,20 @@ def list_missing_cache_dates(
 
 
 def latest_cached_date(cache_dir: Path, ticker: str = "SPX") -> Optional[str]:
-    t_up = ticker.strip().upper() or "SPX"
-    if not cache_dir.exists():
-        return None
-    dates: list[str] = []
-    for folder in cache_dir.glob(f"{t_up}_*_1m"):
-        if not folder.is_dir():
-            continue
-        if (folder / "bars.parquet").exists() and (folder / "chains.parquet").exists():
-            parts = folder.name.split("_")
-            if len(parts) >= 3 and len(parts[1]) == 10:
-                dates.append(parts[1])
-    return max(dates) if dates else None
+    from app.cache_manifest import list_cached_1m_dates_fast
+
+    dates = list_cached_1m_dates_fast(cache_dir, ticker)
+    return dates[-1] if dates else None
 
 
 def invalidate_desk_memory_caches() -> None:
     """Clear in-memory desk index caches so newly backfilled days appear without a server restart."""
+    try:
+        from app.cache_manifest import invalidate_cache_manifest
+
+        invalidate_cache_manifest()
+    except Exception:
+        pass
     try:
         from app import vertical_desk
         with vertical_desk._INDEX_LOCK:
@@ -195,6 +193,7 @@ class EodBackfillScheduler:
         lookback_days: int = DEFAULT_LOOKBACK_CALENDAR_DAYS,
         state_path: Optional[Path] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
+        on_backfill_complete: Optional[Callable[[list[str]], Any]] = None,
     ) -> None:
         self._settings = settings
         self._loader = loader or ThetaDataHistoricalLoader(settings)
@@ -203,6 +202,7 @@ class EodBackfillScheduler:
         self._cache_dir = settings.resolved_cache_dir
         self._state_path = state_path or (self._cache_dir.parent / "eod_backfill_state.json")
         self._now_provider = now_provider or (lambda: datetime.now(CENTRAL_TZ))
+        self._on_backfill_complete = on_backfill_complete
         self._task: Optional[asyncio.Task[None]] = None
         self._run_lock = asyncio.Lock()
         self._known_no_data_dates: set[str] = set()
@@ -330,6 +330,13 @@ class EodBackfillScheduler:
                     await asyncio.to_thread(sync_crowded_flow_dates, self._settings, self._ticker, res.downloaded)
                 except Exception:
                     pass
+                if self._on_backfill_complete is not None:
+                    try:
+                        cb_res = self._on_backfill_complete(list(res.downloaded))
+                        if asyncio.iscoroutine(cb_res):
+                            await cb_res
+                    except Exception as exc:
+                        logger.warning("[EOD-BACKFILL] Post-backfill callback warning: %s", exc)
 
             res.finished_at_iso = datetime.now(timezone.utc).isoformat()
             res.latest_cached_date = latest_cached_date(self._cache_dir, self._ticker)

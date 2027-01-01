@@ -62,7 +62,8 @@ from app.quant_engine import compute_gex_metrics
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 _WB_CACHE_LOCK = threading.Lock()
-_WB_DAY_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
+_WB_DAY_CACHE: dict[tuple[str, str, str], Optional[dict[str, Any]]] = {}
+_WB_MISSING_SENTINEL: Any = object()
 
 # Pack S+ — Ultra-Sniper Stand-Down + Dead-Tape Floor constants (5-year walk-forward verified 2022-2026)
 SNIPER_MIN_NORM_GEX = 60.0            # -Net_GEX / Spot^2 >= 60 (~-$3.0B @ SPX 7070, ~-$1.5B @ SPX 5000)
@@ -1731,30 +1732,35 @@ def _load_cached_day_wall_break(
     em_1130 = max(10.0, float(snaps[0]["em"]))
 
     # 2. Persist compact v2 on-disk index: all per-minute GEX/wall/OHLC rows + sparse near-ATM chains on breach (+5m) bars
-    try:
-        need_chain_indices: set[int] = set()
-        n_snaps = len(snaps)
-        for idx, s in enumerate(snaps):
-            pw_v, cw_v, sp_v = s["pw"], s["cw"], s["spot"]
-            if (pw_v > 0.0 and sp_v <= pw_v) or (cw_v > 0.0 and sp_v >= cw_v):
-                for j in range(idx, min(n_snaps, idx + 6)):  # covers fill_delay_minutes 0..5
-                    need_chain_indices.add(j)
+    need_chain_indices: set[int] = set()
+    n_snaps = len(snaps)
+    for idx, s in enumerate(snaps):
+        pw_v, cw_v, sp_v = s["pw"], s["cw"], s["spot"]
+        if (pw_v > 0.0 and sp_v <= pw_v) or (cw_v > 0.0 and sp_v >= cw_v):
+            for j in range(idx, min(n_snaps, idx + 6)):  # covers fill_delay_minutes 0..5
+                need_chain_indices.add(j)
 
+    # Trim in-memory snaps z_chain to qualifying wall-break minutes and +/-65 pts around spot
+    # (matches JSON index 1:1 and shrinks bundle RAM/disk footprint by ~25x: 1.4 GB -> ~55 MB)
+    empty_z_chain: dict[str, dict[float, tuple[float, float, float, float]]] = {"C": {}, "P": {}}
+    for idx, s in enumerate(snaps):
+        if idx not in need_chain_indices:
+            s["z_chain"] = empty_z_chain
+        else:
+            sp_v = s["spot"]
+            zc = s["z_chain"]
+            s["z_chain"] = {
+                "C": {k: vals for k, vals in zc.get("C", {}).items() if abs(k - sp_v) <= 65.0},
+                "P": {k: vals for k, vals in zc.get("P", {}).items() if abs(k - sp_v) <= 65.0},
+            }
+
+    try:
         z_serialized: dict[str, dict[str, list[list[float]]]] = {}
         for idx in sorted(need_chain_indices):
             s = snaps[idx]
-            sp_v = s["spot"]
             zc = s["z_chain"]
-            c_rows = [
-                [k, vals[0], vals[1], vals[2], vals[3]]
-                for k, vals in zc.get("C", {}).items()
-                if abs(k - sp_v) <= 65.0
-            ]
-            p_rows = [
-                [k, vals[0], vals[1], vals[2], vals[3]]
-                for k, vals in zc.get("P", {}).items()
-                if abs(k - sp_v) <= 65.0
-            ]
+            c_rows = [[k, vals[0], vals[1], vals[2], vals[3]] for k, vals in zc.get("C", {}).items()]
+            p_rows = [[k, vals[0], vals[1], vals[2], vals[3]] for k, vals in zc.get("P", {}).items()]
             z_serialized[str(s["ep"])] = {"C": c_rows, "P": p_rows}
 
         disk_payload = {
@@ -1857,13 +1863,9 @@ def run_wall_break_backtest(
     if start_mins >= end_mins:
         raise ValueError("window_start_cst must be earlier than window_end_cst.")
 
-    all_dates = sorted(
-        p.name.split("_")[1]
-        for p in cache_dir.glob(f"{t_upper}_*_1m")
-        if len(p.name.split("_")) == 3
-        and (p / "bars.parquet").exists()
-        and (p / "chains.parquet").exists()
-    )
+    from app.cache_manifest import list_cached_1m_dates_fast
+
+    all_dates = list_cached_1m_dates_fast(cache_dir, t_upper)
     empty_side = _side_stats([])
     if not all_dates:
         today_s = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
@@ -1918,74 +1920,111 @@ def run_wall_break_backtest(
     target_dates = [d for d in all_dates if start_d <= d <= end_d]
     resolved_cache = str(cache_dir.resolve())
     index_dir = cache_dir / ".wall_break_index_v2"
-    bundle_path = index_dir / f"_bundle_{t_upper}_v2.pkl"
+    bundle_path = index_dir / f"_bundle_{t_upper}_v3.pkl"
+    empty_sidecar_path = index_dir / f"_empty_dates_{t_upper}_v2.json"
 
-    # Fast 1-file binary bundle hydration on cold RAM (loads ~1,200 days in ~1s after backend restart)
+    # Zero-stat fast bundle hydration: trust historical bundle entries + lightweight empty-half-day sidecar
+    recent_tail = set(all_dates[-3:])
+    b_days: dict[str, tuple[int, int, Optional[dict[str, Any]]]] = {}
+    empty_days: dict[str, list[int]] = {}
     bundle_dirty = False
-    with _WB_CACHE_LOCK:
-        missing_in_ram = [
-            d
-            for d in target_dates
-            if (resolved_cache, t_upper, d) not in _WB_DAY_CACHE
-            or "em_1130" not in _WB_DAY_CACHE[(resolved_cache, t_upper, d)]
-        ]
-
-    if missing_in_ram and bundle_path.exists():
+    empty_dirty = False
+    if empty_sidecar_path.exists():
         try:
-            b_data = pickle.loads(bundle_path.read_bytes())
-            if isinstance(b_data, dict) and b_data.get("v") == 2:
-                b_days: dict[str, tuple[int, int, dict[str, Any]]] = b_data.get("days") or {}
-                hydrated: dict[tuple[str, str, str], dict[str, Any]] = {}
-                for ds in missing_in_ram:
-                    entry = b_days.get(ds)
-                    if entry is None:
-                        continue
-                    b_bp_mt, b_cp_mt, payload = entry
-                    day_dir = cache_dir / f"{t_upper}_{ds}_1m"
-                    bp = day_dir / "bars.parquet"
-                    cp = day_dir / "chains.parquet"
-                    if bp.exists() and cp.exists():
-                        if bp.stat().st_mtime_ns == b_bp_mt and cp.stat().st_mtime_ns == b_cp_mt:
-                            hydrated[(resolved_cache, t_upper, ds)] = payload
-                if hydrated:
-                    with _WB_CACHE_LOCK:
-                        _WB_DAY_CACHE.update(hydrated)
-                    if len(hydrated) < len(missing_in_ram):
-                        bundle_dirty = True
+            raw_emp = json.loads(empty_sidecar_path.read_text(encoding="utf-8"))
+            if isinstance(raw_emp, dict):
+                empty_days = raw_emp
+        except Exception:
+            pass
+    from app.cache_manifest import fast_pickle_dump_atomic, fast_pickle_load
+
+    if bundle_path.exists():
+        try:
+            b_data = fast_pickle_load(bundle_path)
+            if isinstance(b_data, dict) and b_data.get("v") == 3 and isinstance(b_data.get("days"), dict):
+                b_days = b_data["days"]
             else:
                 bundle_dirty = True
         except Exception:
             bundle_dirty = True
-    elif missing_in_ram and not bundle_path.exists():
+    else:
         bundle_dirty = True
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        loaded_days = [
-            d for d in pool.map(lambda ds: _load_cached_day_wall_break(t_upper, ds, cache_dir), target_dates) if d is not None
-        ]
-
-    # Persist/refresh 1-file binary bundle when new days were built (atomic replace)
-    if bundle_dirty and loaded_days:
-        try:
-            existing_days: dict[str, tuple[int, int, dict[str, Any]]] = {}
-            if bundle_path.exists():
-                try:
-                    prev = pickle.loads(bundle_path.read_bytes())
-                    if isinstance(prev, dict) and prev.get("v") == 2 and isinstance(prev.get("days"), dict):
-                        existing_days.update(prev["days"])
-                except Exception:
-                    pass
-            for d_obj in loaded_days:
-                ds = d_obj["date"]
+    by_date_wb: dict[str, Optional[dict[str, Any]]] = {}
+    still_missing: list[str] = []
+    for ds in target_dates:
+        with _WB_CACHE_LOCK:
+            ram_hit = _WB_DAY_CACHE.get((resolved_cache, t_upper, ds), _WB_MISSING_SENTINEL)
+        if ram_hit is not _WB_MISSING_SENTINEL and (ram_hit is None or "em_1130" in ram_hit):
+            by_date_wb[ds] = ram_hit
+            continue
+        if ds in b_days:
+            b_bp_mt, b_cp_mt, payload = b_days[ds]
+            if ds in recent_tail:
                 day_dir = cache_dir / f"{t_upper}_{ds}_1m"
                 bp = day_dir / "bars.parquet"
                 cp = day_dir / "chains.parquet"
-                if bp.exists() and cp.exists():
-                    existing_days[ds] = (bp.stat().st_mtime_ns, cp.stat().st_mtime_ns, d_obj)
+                if not (bp.exists() and cp.exists() and bp.stat().st_mtime_ns == b_bp_mt and cp.stat().st_mtime_ns == b_cp_mt):
+                    still_missing.append(ds)
+                    continue
+            if payload is None or "em_1130" in payload:
+                by_date_wb[ds] = payload
+                with _WB_CACHE_LOCK:
+                    _WB_DAY_CACHE[(resolved_cache, t_upper, ds)] = payload
+                continue
+        if ds in empty_days:
+            emp_mts = empty_days[ds]
+            if ds in recent_tail and isinstance(emp_mts, list) and len(emp_mts) == 2:
+                day_dir = cache_dir / f"{t_upper}_{ds}_1m"
+                bp = day_dir / "bars.parquet"
+                cp = day_dir / "chains.parquet"
+                if not (bp.exists() and cp.exists() and bp.stat().st_mtime_ns == emp_mts[0] and cp.stat().st_mtime_ns == emp_mts[1]):
+                    still_missing.append(ds)
+                    continue
+            by_date_wb[ds] = None
+            with _WB_CACHE_LOCK:
+                _WB_DAY_CACHE[(resolved_cache, t_upper, ds)] = None
+            continue
+        still_missing.append(ds)
+
+    if still_missing:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            built_wb = list(pool.map(lambda ds: (ds, _load_cached_day_wall_break(t_upper, ds, cache_dir)), still_missing))
+        for ds, d_obj in built_wb:
+            by_date_wb[ds] = d_obj
+            with _WB_CACHE_LOCK:
+                _WB_DAY_CACHE[(resolved_cache, t_upper, ds)] = d_obj
+            day_dir = cache_dir / f"{t_upper}_{ds}_1m"
+            bp = day_dir / "bars.parquet"
+            cp = day_dir / "chains.parquet"
+            if bp.exists() and cp.exists():
+                bp_mt = bp.stat().st_mtime_ns
+                cp_mt = cp.stat().st_mtime_ns
+                if d_obj is None:
+                    empty_days[ds] = [bp_mt, cp_mt]
+                    empty_dirty = True
+                else:
+                    b_days[ds] = (bp_mt, cp_mt, d_obj)
+                    bundle_dirty = True
+                    if ds in empty_days:
+                        del empty_days[ds]
+                        empty_dirty = True
+
+    loaded_days = [by_date_wb[ds] for ds in target_dates if by_date_wb.get(ds) is not None]  # type: ignore[misc]
+
+    if empty_dirty:
+        try:
             index_dir.mkdir(parents=True, exist_ok=True)
-            tmp_b = index_dir / f"._bundle_{t_upper}_{threading.get_ident()}.tmp"
-            tmp_b.write_bytes(pickle.dumps({"v": 2, "days": existing_days}, protocol=pickle.HIGHEST_PROTOCOL))
-            tmp_b.replace(bundle_path)
+            tmp_e = index_dir / f"._empty_dates_{t_upper}_{threading.get_ident()}.tmp"
+            tmp_e.write_text(json.dumps(empty_days, separators=(",", ":")), encoding="utf-8")
+            tmp_e.replace(empty_sidecar_path)
+        except Exception:
+            pass
+
+    # Persist/refresh 1-file binary bundle ONLY when non-empty trading days were added or modified
+    if bundle_dirty and b_days:
+        try:
+            fast_pickle_dump_atomic({"v": 3, "days": b_days}, bundle_path)
         except Exception:
             pass
 
