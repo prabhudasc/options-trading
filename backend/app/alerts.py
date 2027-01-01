@@ -658,11 +658,13 @@ class AlertDispatcher:
                 return False
             payload_data = dict(data or {})
             payload_data.setdefault("channel", "ALPACA_EXECUTION")
+            lane_lbl = str(payload_data.get("account_lane") or "").strip().upper()
+            push_prefix = f"[ALPACA {lane_lbl}]" if lane_lbl else "[ALPACA]"
             messages = [
                 {
                     "to": tok,
                     "sound": "default",
-                    "title": f"[ALPACA] {title}"[:160],
+                    "title": f"{push_prefix} {title}"[:160],
                     "body": body[:320],
                     "priority": "high",
                     "channelId": "trading-alerts",
@@ -686,9 +688,11 @@ class AlertDispatcher:
     ) -> EmailMessage:
         sender = self._settings.gmail_smtp_user.strip()
         recipients = self._settings.gmail_recipients
+        lane_tag = str(data.get("account_lane") or "").strip().upper()
         env_tag = str(data.get("env") or "ALPACA").upper()
         ev_code = str(data.get("event") or "EXECUTION").upper()
-        subject = f"[ALPACA {env_tag}] {title}" if not title.upper().startswith("[ALPACA") else title
+        header_scope = f"{lane_tag} {env_tag}".strip() if lane_tag else env_tag
+        subject = f"[ALPACA {header_scope}] {title}" if not title.upper().startswith("[ALPACA") else title
         ts_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).strftime("%Y-%m-%d %H:%M:%S CST")
 
         display_rows = [
@@ -707,8 +711,11 @@ class AlertDispatcher:
             f"Time: {ts_cst}",
         ]
 
-        is_bad = any(tok in ev_code for tok in ("REJECT", "BLOCK", "BREAKER", "EXPIRED", "FLATTEN"))
-        is_warn = "APPROVAL" in ev_code or "SUBMITTED" in ev_code
+        is_bad = (
+            "CRITICAL" in ev_code
+            or any(tok in ev_code for tok in ("REJECT", "BLOCK", "BREAKER", "EXPIRED", "FLATTEN", "FAILED"))
+        )
+        is_warn = "APPROVAL" in ev_code or "SUBMITTED" in ev_code or "WARNING" in ev_code
         accent = "#ef4444" if is_bad else ("#f59e0b" if is_warn else "#10b981")
 
         rows_html = "".join(

@@ -73,7 +73,7 @@ def _sample_spx_snapshot(session_date: str = "2026-12-30", spot: float = 7330.0)
             }
         )
     return RawMarketSnapshot(
-        timestamp=datetime(2026, 12, 30, 18, 0, 0, tzinfo=timezone.utc),
+        timestamp=datetime.now(timezone.utc),
         ticker="SPX",
         spot=spot,
         vix=16.2,
@@ -118,7 +118,7 @@ def _sample_xsp_snapshot(session_date: str = "2026-12-30", spot: float = 733.0) 
             }
         )
     return RawMarketSnapshot(
-        timestamp=datetime(2026, 12, 30, 18, 0, 0, tzinfo=timezone.utc),
+        timestamp=datetime.now(timezone.utc),
         ticker="XSP",
         spot=spot,
         vix=16.2,
@@ -229,16 +229,20 @@ def test_occ_symbol_cboe_ticks_xsp_snap_and_mleg_payload():
 
 @pytest.mark.asyncio
 async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_path: Path):
+    from zoneinfo import ZoneInfo
+
+    today_iso = datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d")
     db = Database(tmp_path / "exec_shadow.db")
     await db.init()
     try:
-        spx_snap = _sample_spx_snapshot("2026-12-30", 7330.0)
-        xsp_snap = _sample_xsp_snapshot("2026-12-30", 733.0)
+        spx_snap = _sample_spx_snapshot(today_iso, 7330.0)
+        xsp_snap = _sample_xsp_snapshot(today_iso, 733.0)
         engine = AlpacaExecutionEngine(
             settings=Settings(),
             db=db,
             get_latest_snapshot=lambda sym: spx_snap if sym == "SPX" else None,
             fetch_xsp_snapshot=lambda: _async_return(xsp_snap),
+            alpaca_client=_FakeAlpacaClient(),  # type: ignore[arg-type]
         )
         await engine.start()
         await engine.update_config(
@@ -251,7 +255,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
 
         # 1. Fire Midday Butterfly (4-leg Short Iron Butterfly: +7310P / -7330P / -7330C / +7350C)
         fly_ev = AlertEvent(
-            timestamp="2026-12-30T18:00:05Z",
+            timestamp=f"{today_iso}T18:00:05Z",
             ticker="SPX",
             event_type="NEW_TICKET",
             strategy="IRON_BUTTERFLY",
@@ -259,7 +263,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
             message="Short Iron Butterfly @ $11.20 Credit",
             details={
                 "source_tag": "MIDDAY_BUTTERFLY",
-                "session_date": "2026-12-30",
+                "session_date": today_iso,
                 "primary_20w": "Buy 7310P / Sell 7330P+C / Buy 7350C",
             },
         )
@@ -271,7 +275,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
 
         # 2. Fire Vertical Desk touching 7310P on the OPPOSITE side (SELL 7310P / BUY 7300P) -> must block!
         colliding_vert = AlertEvent(
-            timestamp="2026-12-30T19:30:05Z",
+            timestamp=f"{today_iso}T19:30:05Z",
             ticker="SPX",
             event_type="NEW_TICKET",
             strategy="BULL_PUT_SPREAD",
@@ -279,7 +283,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
             message="Sell 7310P / Buy 7300P",
             details={
                 "source_tag": "VERTICAL_DESK",
-                "session_date": "2026-12-30",
+                "session_date": today_iso,
                 "tranche": "V4_1330_PUT_CREDIT",
                 "option_type": "PUT",
                 "order_side": "CREDIT",
@@ -308,7 +312,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
             )
         )
         wb_ev = AlertEvent(
-            timestamp="2026-12-30T19:45:00Z",
+            timestamp=f"{today_iso}T19:45:00Z",
             ticker="SPX",
             event_type="NEW_TICKET",
             strategy="BULL_CALL_DEBIT",
@@ -316,7 +320,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
             message="Buy 7335/7350C",
             details={
                 "source_tag": "WALL_BREAK",
-                "session_date": "2026-12-30",
+                "session_date": today_iso,
                 "primary_ticket": "Buy 7335/7350C",
                 "direction": "CALL",
             },
@@ -328,7 +332,7 @@ async def test_shadow_butterfly_entry_strike_collision_and_cash_settlement(tmp_p
         assert all(lg.root_symbol == "XSP" for lg in intent3.legs)
 
         # 4. Cash-settle both open structures at 15:00 CST pin spot = 7330.0
-        settled = await engine.finalize_cash_settlement_for_date("2026-12-30", 7330.0)
+        settled = await engine.finalize_cash_settlement_for_date(today_iso, 7330.0)
         assert settled == 2
         st_after = await engine.get_status()
         assert len(st_after.open_structures) == 0
@@ -575,6 +579,7 @@ async def test_paper_approval_reprice_smart_walk_stop_exit_and_flatten(tmp_path:
 
 
 def test_closing_order_never_blocked_by_daily_loss_breaker():
+    assert ExecutionConfig().max_risk_per_trade_usd == 1600.0
     spx_snap = _sample_spx_snapshot("2026-12-30", 7330.0)
     cfg = ExecutionConfig(mode="SHADOW", max_daily_loss_usd=500.0)
     ev = AlertEvent(
@@ -717,5 +722,401 @@ async def test_mleg_422_replace_cancel_and_resubmit_fallback(tmp_path: Path):
         st = await engine.get_status()
         assert len(st.open_structures) == 1
         await engine.stop()
+    finally:
+        await db.close()
+
+
+class _RaceFillAlpacaClient(_FakeAlpacaClient):
+    """Simulates TradingStream WebSocket FILL arriving *before* REST submit_order returns ACCEPTED."""
+
+    def __init__(self, *, fill_on_entry: bool = True, never_fill_close: bool = False) -> None:
+        super().__init__()
+        self.engine_ref: Optional[AlpacaExecutionEngine] = None
+        self.fill_on_entry = fill_on_entry
+        self.never_fill_close = never_fill_close
+
+    async def submit_order(
+        self,
+        env: AlpacaEnv,
+        order_or_payload: LimitOrderRequest | dict[str, Any],
+    ) -> dict[str, Any]:
+        assert isinstance(order_or_payload, LimitOrderRequest)
+        self.submitted_sdk_requests.append(order_or_payload)
+        aid = f"alp_{len(self.submitted) + 1}"
+        cid = str(order_or_payload.client_order_id or "")
+        lim_str = f"{float(order_or_payload.limit_price):.2f}"
+        self.submitted.append({"client_order_id": cid, "limit_price": lim_str})
+        is_resting_tp = "_tp" in cid.lower()
+        is_open = "_o" in cid.lower()
+
+        if is_open and self.fill_on_entry and self.engine_ref is not None:
+            fill_rec = {
+                "id": aid,
+                "client_order_id": cid,
+                "status": "FILLED",
+                "limit_price": lim_str,
+                "filled_qty": "1",
+                "filled_avg_price": str(abs(float(lim_str))),
+            }
+            self._orders[aid] = dict(fill_rec)
+            # Fire WebSocket fill BEFORE submit_order returns stale "ACCEPTED"!
+            await self.engine_ref.handle_alpaca_trade_update(env, {"event": "fill", "order": dict(fill_rec)})
+            return {
+                "id": aid,
+                "client_order_id": cid,
+                "status": "ACCEPTED",
+                "limit_price": lim_str,
+                "filled_qty": "0",
+                "filled_avg_price": None,
+            }
+
+        rec = {
+            "id": aid,
+            "client_order_id": cid,
+            "status": "NEW" if (is_resting_tp or self.never_fill_close) else "NEW",
+            "limit_price": lim_str,
+            "filled_qty": "0",
+            "filled_avg_price": None,
+        }
+        self._orders[aid] = dict(rec)
+        return dict(rec)
+
+    async def replace_order_limit(
+        self,
+        env: AlpacaEnv,
+        alpaca_order_id: str,
+        *,
+        new_signed_limit_price: str,
+        qty: Optional[int] = None,
+    ) -> dict[str, Any]:
+        if self.never_fill_close:
+            rec = self._orders[alpaca_order_id]
+            rec["limit_price"] = new_signed_limit_price
+            self.replaced.append((alpaca_order_id, new_signed_limit_price))
+            return dict(rec)
+        return await super().replace_order_limit(
+            env,
+            alpaca_order_id,
+            new_signed_limit_price=new_signed_limit_price,
+            qty=qty,
+        )
+
+
+@pytest.mark.asyncio
+async def test_fast_ws_fill_race_resting_tp_be_armed_ignore_and_be_lock_cancel(tmp_path: Path):
+    """Proves Bug #1 (WSS vs REST race never duplicates structures), Bug #2 (BE_ARMED ignored),
+    and Gap #6a (Resting +200% TP placed automatically on PRIMARY_1030 and cancelled before BE_LOCK close).
+    """
+    import asyncio
+
+    db = Database(tmp_path / "exec_race_tp.db")
+    await db.init()
+    try:
+        spx_snap = _sample_spx_snapshot("2026-11-30", 7330.0)
+        race_client = _RaceFillAlpacaClient(fill_on_entry=True)
+        engine = AlpacaExecutionEngine(
+            settings=Settings(mock_mode=True),
+            db=db,
+            account_lane="5K",
+            get_latest_snapshot=lambda sym: spx_snap if sym == "SPX" else None,
+            alpaca_client=race_client,  # type: ignore[arg-type]
+        )
+        race_client.engine_ref = engine
+        await engine.start()
+        await engine.update_config(
+            ExecutionConfigUpdate(
+                mode="PAPER",
+                require_approval=False,
+                resting_tp_enabled=True,
+                walk_step_seconds=1.0,
+                walk_ttl_seconds=4.0,
+            )
+        )
+
+        # 1. Fire LONG_STRANGLE_ME PRIMARY_1030 -> WSS fill beats REST ACCEPTED return!
+        ls_open = AlertEvent(
+            timestamp="2026-11-30T16:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · PRIMARY 10:30) • BUY 7350C + 7310P",
+            message="BUY 1 SPX 7350C + BUY 1 SPX 7310P",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "session_date": "2026-11-30",
+                "tranche": "PRIMARY_1030",
+                "call_strike": 7350.0,
+                "put_strike": 7310.0,
+            },
+        )
+        await engine.on_alert_event(ls_open)
+        st = await engine.get_status()
+        # Strictly 1 structure (never 2!) with exact PRIMARY_1030 tranche_key and resting +200% TP linked!
+        assert len(st.open_structures) == 1
+        open_st = st.open_structures[0]
+        assert open_st.tranche_key == "PRIMARY_1030"
+        assert open_st.resting_tp_order_id is not None
+        assert open_st.resting_tp_alpaca_id == "alp_2"
+        assert open_st.resting_tp_price is not None
+        assert abs(open_st.resting_tp_price - round_cboe_tick(open_st.entry_price * 3.0, "SPXW", is_mleg=True)) < 0.06
+
+        # 2. Fire advisory BE_ARMED (+75% MFE) -> MUST be ignored so position stays OPEN!
+        be_armed = AlertEvent(
+            timestamp="2026-11-30T17:45:00Z",
+            ticker="SPX",
+            event_type="EXIT_TAKE_PROFIT",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (PRIMARY 10:30) • BE RATCHET ARMED (+75% MFE)",
+            message="Keep resting +200% TP and set +10% floor",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "alert_kind": "BE_ARMED",
+                "session_date": "2026-11-30",
+                "tranche": "PRIMARY_1030",
+                "status": "OPEN",
+            },
+        )
+        ignored = await engine.on_alert_event(be_armed)
+        assert ignored is None
+        st_still_open = await engine.get_status()
+        assert len(st_still_open.open_structures) == 1
+
+        # 3. Fire BE_LOCK (+10% floor hit) -> MUST cancel resting TP ("alp_2") BEFORE submitting urgent close ("alp_3")!
+        be_lock = AlertEvent(
+            timestamp="2026-11-30T18:10:00Z",
+            ticker="SPX",
+            event_type="EXIT_TAKE_PROFIT",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (PRIMARY 10:30) • BE LOCK EXIT (+10% Floor Hit)",
+            message="Close both legs",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "alert_kind": "BE_LOCK",
+                "session_date": "2026-11-30",
+                "tranche": "PRIMARY_1030",
+                "status": "BE_LOCK",
+            },
+        )
+        close_res = await engine.on_alert_event(be_lock)
+        assert close_res is not None and close_res.action == "CLOSE"
+        assert "alp_2" in race_client.cancelled
+        await asyncio.sleep(1.5)
+        st_closed = await engine.get_status()
+        assert len(st_closed.open_structures) == 0
+        await engine.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_dual_lane_manager_tranche_parity_and_60pct_deployed_cap(tmp_path: Path):
+    """Proves simultaneous 5K + 3K parallel routing, V1 / 3K-10:30 exclusions, and 60% Challenge Ledger cap."""
+    from app.execution.order_worker import AlpacaMultiAccountManager
+
+    db = Database(tmp_path / "exec_dual_lanes.db")
+    await db.init()
+    try:
+        spx_snap = _sample_spx_snapshot("2026-11-30", 7330.0)
+        mgr = AlpacaMultiAccountManager(
+            settings=Settings(mock_mode=True),
+            db=db,
+            get_latest_snapshot=lambda sym: spx_snap if sym == "SPX" else None,
+            alpaca_clients={
+                "5K": _FakeAlpacaClient(),  # type: ignore[dict-item]
+                "3K": _FakeAlpacaClient(),  # type: ignore[dict-item]
+            },
+        )
+        await mgr.start()
+        await mgr.update_config(ExecutionConfigUpdate(mode="SHADOW"), "5K")
+        await mgr.update_config(ExecutionConfigUpdate(mode="SHADOW"), "3K")
+
+        # 1. VERTICAL_DESK V1 (09:30 Call Debit) -> excluded from BOTH 5K and 3K Challenge presets!
+        v1_ev = AlertEvent(
+            timestamp="2026-11-30T15:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_CALL_DEBIT",
+            title="VERTICAL DESK · V1 · 09:30 Bull Call Debit (Buy 7330C / Sell 7340C)",
+            message="Buy 7330C / Sell 7340C",
+            details={
+                "source_tag": "VERTICAL_DESK",
+                "session_date": "2026-11-30",
+                "tranche": "V1_0930_CALL_DEBIT",
+                "option_type": "CALL",
+                "order_side": "DEBIT",
+                "long_strike": 7330.0,
+                "short_strike": 7340.0,
+            },
+        )
+        r_v1 = await mgr.on_alert_event(v1_ev)
+        assert r_v1["5K"] is None and r_v1["3K"] is None
+
+        # 2. LONG_STRANGLE_ME PRIMARY_1030 -> executes on 5K, excluded on 3K!
+        ls_1030 = AlertEvent(
+            timestamp="2026-11-30T16:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · PRIMARY 10:30) • BUY 7350C + 7310P",
+            message="BUY 7350C + 7310P",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "session_date": "2026-11-30",
+                "tranche": "PRIMARY_1030",
+                "call_strike": 7350.0,
+                "put_strike": 7310.0,
+            },
+        )
+        r_ls = await mgr.on_alert_event(ls_1030)
+        assert r_ls["5K"] is not None and r_ls["5K"].verdict == "PASSED"
+        assert r_ls["3K"] is None
+
+        # 3. MIDDAY_BUTTERFLY -> executes on BOTH 5K and 3K simultaneously!
+        fly_ev = AlertEvent(
+            timestamp="2026-11-30T18:00:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="IRON_BUTTERFLY",
+            title="Midday Butterfly: Buy 7310P / Sell 7330P+C / Buy 7350C",
+            message="Short Iron Butterfly",
+            details={
+                "source_tag": "MIDDAY_BUTTERFLY",
+                "session_date": "2026-11-30",
+                "primary_20w": "Buy 7310P / Sell 7330P+C / Buy 7350C",
+            },
+        )
+        r_fly = await mgr.on_alert_event(fly_ev)
+        assert r_fly["5K"] is not None and r_fly["3K"] is not None
+        # Note: on 5K, 7350C + 7310P are BOTH LONG in ls_1030 and BOTH LONG wings in fly_ev (same side = no opposite collision!),
+        # so both pass unless deployed cap ($3,000 on 5K, $1,800 on 3K) is exceeded.
+        multi_st = await mgr.get_multi_status()
+        assert multi_st.lanes["3K"].max_deployed_cap_usd == 1800.0
+        assert multi_st.lanes["5K"].max_deployed_cap_usd == 3000.0
+        assert len(multi_st.lanes["3K"].open_structures) == 1
+
+        # 4. Attempt a 2nd ~$1,150 trade on 3K (< $1,550 per-trade cap, but butterfly + new > $1,800 60% deployed cap) -> BLOCKED_MAX_DEPLOYED_CAPITAL!
+        v4_ev = AlertEvent(
+            timestamp="2026-11-30T19:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_PUT_SPREAD",
+            title="VERTICAL DESK · V4 Put Credit (Sell 7325P / Buy 7310P)",
+            message="Sell 7325P / Buy 7310P",
+            details={
+                "source_tag": "VERTICAL_DESK",
+                "session_date": "2026-11-30",
+                "tranche": "V4_1330_PUT_CREDIT",
+                "option_type": "PUT",
+                "order_side": "CREDIT",
+                "short_strike": 7325.0,
+                "long_strike": 7310.0,
+            },
+        )
+        r_v4 = await mgr.on_alert_event(v4_ev)
+        assert r_v4["3K"] is not None
+        assert r_v4["3K"].verdict == "BLOCKED_MAX_DEPLOYED_CAPITAL"
+
+        await mgr.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_stale_opra_gate_3_round_exit_retry_and_midnight_breaker_reset(tmp_path: Path):
+    """Proves 15s OPRA quote staleness block, 3-round urgent exit retry escalation, and midnight circuit-breaker reset."""
+    import asyncio
+    from dataclasses import replace
+
+    db = Database(tmp_path / "exec_resilience.db")
+    await db.init()
+    try:
+        # 1. Stale OPRA snapshot (> 15s old when mock_mode=False) blocks entry with BLOCKED_STALE_OPRA_QUOTES
+        stale_snap = replace(
+            _sample_spx_snapshot("2026-12-30", 7330.0),
+            timestamp=datetime(2026, 12, 30, 18, 0, 0, tzinfo=timezone.utc),
+        )
+        no_fill_close_client = _RaceFillAlpacaClient(fill_on_entry=True, never_fill_close=True)
+        pushes: list[tuple[str, str]] = []
+
+        async def _cap_push(t: str, b: str, d: dict[str, Any]) -> None:
+            pushes.append((t, b))
+
+        live_engine = AlpacaExecutionEngine(
+            settings=Settings(mock_mode=False),
+            db=db,
+            account_lane="5K",
+            get_latest_snapshot=lambda sym: stale_snap if sym == "SPX" else None,
+            push_notify=_cap_push,
+            alpaca_client=no_fill_close_client,  # type: ignore[arg-type]
+        )
+        no_fill_close_client.engine_ref = live_engine
+        await live_engine.start()
+        await live_engine.update_config(
+            ExecutionConfigUpdate(
+                mode="PAPER",
+                enabled_desks=["VWAP_THETA"],
+                walk_step_seconds=1.0,
+                walk_ttl_seconds=4.0,
+                urgent_exit_max_retries=1,
+            )
+        )
+
+        vt_entry = AlertEvent(
+            timestamp="2026-12-30T15:35:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_PUT_SPREAD",
+            title="VWAP Theta: Sell 7320P / Buy 7310P",
+            message="Sell 7320P / Buy 7310P",
+            details={
+                "source_tag": "VWAP_THETA",
+                "session_date": "2026-12-30",
+                "tranche": "T1_0935",
+                "side": "BULL_PUT",
+                "short_strike": 7320.0,
+                "long_strike": 7310.0,
+            },
+        )
+        stale_res = await live_engine.on_alert_event(vt_entry)
+        assert stale_res is not None and stale_res.verdict == "BLOCKED_STALE_OPRA_QUOTES"
+
+        # 2. Refresh snapshot to right now -> entry passes & fills; then fire urgent STOP_LOSS that never fills -> escalates to Retry Round 1 (`r1c`)!
+        fresh_snap = replace(stale_snap, timestamp=datetime.now(timezone.utc))
+        live_engine._get_latest_snapshot = lambda sym: fresh_snap if sym == "SPX" else None  # type: ignore[method-assign]
+        vt_entry2 = vt_entry.model_copy(
+            update={"details": {**vt_entry.details, "tranche": "T2_1300"}}
+        )
+        open_res = await live_engine.on_alert_event(vt_entry2)
+        assert open_res is not None and open_res.verdict == "PASSED"
+
+        vt_stop = AlertEvent(
+            timestamp="2026-12-30T16:10:00Z",
+            ticker="SPX",
+            event_type="EXIT_STOP_LOSS",
+            strategy="BULL_PUT_SPREAD",
+            title="VWAP Theta STOP",
+            message="Close 7320/7310P",
+            details={
+                "source_tag": "VWAP_THETA",
+                "session_date": "2026-12-30",
+                "tranche": "T2_1300",
+                "exit_reason": "Thesis-Death Stop",
+            },
+        )
+        await live_engine.on_alert_event(vt_stop)
+        # Wait ~4.8s for Round 0 (4s TTL) -> escalates to Retry Round 1 (`_r1c`)!
+        await asyncio.sleep(4.8)
+        cids = [x["client_order_id"] for x in no_fill_close_client.submitted]
+        assert any("_r1c" in cid for cid in cids), f"Expected escalated retry order in {cids}"
+
+        # 3. Simulate yesterday's circuit breaker tripped -> verify get_status() auto-clears it on date rollover!
+        live_engine._daily_halt_tripped = True
+        live_engine._daily_halt_date = "2020-01-01"
+        live_engine._daily_halt_reason = "Old day halt"
+        st_today = await live_engine.get_status()
+        assert st_today.daily_halt_tripped is False
+        assert st_today.daily_halt_reason is None
+
+        await live_engine.stop()
     finally:
         await db.close()

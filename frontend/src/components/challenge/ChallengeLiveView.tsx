@@ -222,7 +222,7 @@ export function ChallengeLiveView({ profileId }: { profileId: ChallengeProfileId
   const [rankFilter, setRankFilter] = useState<ConsolidatedStrategyId | "ALL">("ALL");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "CLOSED">("ALL");
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
-  const alpacaExecSnap = useAlpacaExecSnapshot(6000);
+  const alpacaExecSnap = useAlpacaExecSnapshot(6000, profileId);
   const [expandedLegs, setExpandedLegs] = useState<Record<string, boolean>>({});
   const [freshUids, setFreshUids] = useState<Record<string, number>>({});
 

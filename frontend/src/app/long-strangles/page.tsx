@@ -400,24 +400,24 @@ export default function LiveLongStranglesPage() {
         </div>
       )}
 
-      {/* 5Y Plan 2B Live Parity Lock Summary Strip */}
+      {/* 5Y Plan 2C Live Parity Lock Summary Strip */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         <div className="rounded-xl border border-violet-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-violet-300">
-            <span>Primary Retail Pick (10:30 CST · Plan 2B)</span>
+            <span>Primary Retail Pick (10:30 CST · Plan 2C)</span>
             <ShieldCheck className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-slate-100">
             25Δ Strangle · +200% TP + BE Ratchet (+75%→+10%)
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            No-FOMC · No POS-GEX Pin (N=37) · <span className="text-emerald-300 font-semibold">62.2% WR · +87.2% ROI · PF 4.44 · t=+3.32</span> · $2,375 Max DD
+            Non-Dec NYE · AM Exhaust &lt;1.9× · No-FOMC · No +GEX Pin (N=32) · <span className="text-emerald-300 font-semibold">68.8% WR · PF 6.00 · t=+3.79</span> · +$34,735 Nat
           </div>
         </div>
 
         <div className="rounded-xl border border-emerald-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-emerald-300">
-            <span>Ultra-Low-Cost Bonus (14:45 CST · Plan 2B)</span>
+            <span>Ultra-Low-Cost Bonus (14:45 CST · Plan 2C)</span>
             <Clock className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-slate-100">
@@ -430,14 +430,14 @@ export default function LiveLongStranglesPage() {
 
         <div className="rounded-xl border border-sky-500/30 bg-slate-900/75 p-3.5">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase text-sky-300">
-            <span>Combined 2-Tranche 5Y Portfolio (Plan 2B)</span>
+            <span>Combined 2-Tranche 5Y Portfolio (Plan 2C)</span>
             <Sparkles className="h-4 w-4" />
           </div>
           <div className="mt-1 text-base font-bold text-emerald-300">
-            +$49,130 Natural · 5/5 Green Years · OOS PF 10.55
+            +$51,405 Natural · 5/5 Green Years · PF 7.77
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            61 trades (43W/18L) · <span className="text-slate-200 font-semibold">70.5% WR · +107.9% ROI · PF 5.88 · t=+4.76</span> · $2,660 Max DD
+            56 trades (42W/14L) · <span className="text-slate-200 font-semibold">75.0% WR · PF 7.77</span> · Zero +200% Winners Lost vs Plan 2B
           </div>
         </div>
       </div>
@@ -561,7 +561,7 @@ export default function LiveLongStranglesPage() {
           <TrancheCard
             tranche={data.primary_1030}
             accent="violet"
-            statsBanner="Plan 2B: No-FOMC · No POS-GEX Pin · +200% TP + BE Ratchet (+75%→+10%) · 62.2% WR · PF 4.44"
+            statsBanner="Plan 2C: Non-Dec NYE · AM Exhaust <1.9× · No-FOMC · No POS-GEX Pin · +200% TP + BE Ratchet · 68.8% WR · PF 6.00"
             copiedKey={copiedKey}
             onCopy={handleCopy}
           />

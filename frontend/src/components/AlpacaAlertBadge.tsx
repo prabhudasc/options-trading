@@ -7,25 +7,34 @@ import type { ConsolidatedAlertItem } from "@/types/market";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+export type AlpacaAccountLane = "5K" | "3K";
+
 interface RawExecOrder {
   client_order_id: string;
   alpaca_order_id?: string | null;
+  account_lane?: AlpacaAccountLane;
+  session_date?: string;
+  tranche_key?: string;
+  order_role?: "ENTRY" | "RESTING_TP" | "EXIT";
   env: "SHADOW" | "PAPER" | "LIVE";
   source_tag: string;
   action: "OPEN" | "CLOSE";
   current_limit_price: number;
   filled_avg_price?: number | null;
   walk_step: number;
+  retry_round?: number;
   status: string;
   created_at: string;
 }
 
 interface RawExecStructure {
   structure_id: string;
+  account_lane?: AlpacaAccountLane;
   session_date: string;
   env: "SHADOW" | "PAPER" | "LIVE";
   source_tag: string;
   tranche_key: string;
+  resting_tp_price?: number | null;
   entry_price: number;
   unrealized_pnl_usd: number;
   status: string;
@@ -33,6 +42,7 @@ interface RawExecStructure {
 
 interface RawExecIntent {
   intent_id: string;
+  account_lane?: AlpacaAccountLane;
   session_date: string;
   source_tag: string;
   tranche_key: string;
@@ -42,6 +52,7 @@ interface RawExecIntent {
 }
 
 export interface AlpacaExecFeedSnapshot {
+  lane: AlpacaAccountLane | "ALL";
   mode: string;
   open_structures: RawExecStructure[];
   pending_approvals: RawExecIntent[];
@@ -49,7 +60,10 @@ export interface AlpacaExecFeedSnapshot {
   recent_intents: RawExecIntent[];
 }
 
-export function useAlpacaExecSnapshot(pollMs = 6000): AlpacaExecFeedSnapshot | null {
+export function useAlpacaExecSnapshot(
+  pollMs = 6000,
+  lane: AlpacaAccountLane | "ALL" = "ALL"
+): AlpacaExecFeedSnapshot | null {
   const [snap, setSnap] = useState<AlpacaExecFeedSnapshot | null>(null);
 
   useEffect(() => {
@@ -57,11 +71,46 @@ export function useAlpacaExecSnapshot(pollMs = 6000): AlpacaExecFeedSnapshot | n
     let alive = true;
     const load = async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/execution/status`, { cache: "no-store" });
+        if (lane === "ALL") {
+          const res = await fetch(`${API_BASE}/api/execution/multi-status`, { cache: "no-store" });
+          if (!res.ok || !alive) return;
+          const json = await res.json();
+          const l5 = json?.lanes?.["5K"];
+          const l3 = json?.lanes?.["3K"];
+          if (!alive || (!l5 && !l3)) return;
+          const m5 = l5?.config?.mode || "OFF";
+          const m3 = l3?.config?.mode || "OFF";
+          setSnap({
+            lane: "ALL",
+            mode: m5 !== "OFF" ? m5 : m3,
+            open_structures: [
+              ...(Array.isArray(l5?.open_structures) ? l5.open_structures : []),
+              ...(Array.isArray(l3?.open_structures) ? l3.open_structures : []),
+            ],
+            pending_approvals: [
+              ...(Array.isArray(l5?.pending_approvals) ? l5.pending_approvals : []),
+              ...(Array.isArray(l3?.pending_approvals) ? l3.pending_approvals : []),
+            ],
+            recent_orders: [
+              ...(Array.isArray(l5?.recent_orders) ? l5.recent_orders : []),
+              ...(Array.isArray(l3?.recent_orders) ? l3.recent_orders : []),
+            ],
+            recent_intents: [
+              ...(Array.isArray(l5?.recent_intents) ? l5.recent_intents : []),
+              ...(Array.isArray(l3?.recent_intents) ? l3.recent_intents : []),
+            ],
+          });
+          return;
+        }
+
+        const res = await fetch(`${API_BASE}/api/execution/status?lane=${lane}`, {
+          cache: "no-store",
+        });
         if (!res.ok || !alive) return;
         const json = await res.json();
         if (!alive || !json?.config) return;
         setSnap({
+          lane,
           mode: json.config.mode || "OFF",
           open_structures: Array.isArray(json.open_structures) ? json.open_structures : [],
           pending_approvals: Array.isArray(json.pending_approvals) ? json.pending_approvals : [],
@@ -78,7 +127,7 @@ export function useAlpacaExecSnapshot(pollMs = 6000): AlpacaExecFeedSnapshot | n
       alive = false;
       clearInterval(id);
     };
-  }, [pollMs]);
+  }, [pollMs, lane]);
 
   return snap;
 }
@@ -107,15 +156,16 @@ export function AlpacaAlertBadge({
     (p) => p.source_tag === tag && p.session_date === sDate
   );
   if (pending) {
+    const ln = pending.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
     return (
       <Link
-        href="/alpaca-execution"
+        href={`/alpaca-execution?lane=${ln}`}
         onClick={(e) => e.stopPropagation()}
         title={pending.verdict_detail}
         className="inline-flex items-center gap-1 rounded border border-amber-400/70 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 animate-pulse hover:bg-amber-500/30"
       >
         <Zap className="h-2.5 w-2.5" />
-        <span>ALPACA {pending.mode}: APPROVE</span>
+        <span>ALPACA {ln} {pending.mode}: APPROVE</span>
       </Link>
     );
   }
@@ -127,29 +177,35 @@ export function AlpacaAlertBadge({
   const openSt =
     openMatches.find((s) => uidUpper.includes(s.tranche_key)) || openMatches[0];
   if (openSt) {
+    const ln = openSt.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
     const pnlSign = openSt.unrealized_pnl_usd >= 0 ? "+" : "-";
     const pnlTxt = `${pnlSign}$${Math.abs(Math.round(openSt.unrealized_pnl_usd))}`;
+    const tpTxt = openSt.resting_tp_price ? ` · TP $${openSt.resting_tp_price.toFixed(2)}` : "";
     return (
       <Link
-        href="/alpaca-execution"
+        href={`/alpaca-execution?lane=${ln}`}
         onClick={(e) => e.stopPropagation()}
-        title={`Open on Alpaca ${openSt.env} (${openSt.structure_id})`}
+        title={`Open on Alpaca ${ln} ${openSt.env} (${openSt.structure_id})`}
         className="inline-flex items-center gap-1 rounded border border-emerald-400/60 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/30"
       >
         <Zap className="h-2.5 w-2.5 text-emerald-300" />
         <span>
-          ALPACA {openSt.env}: FILLED @ ${openSt.entry_price.toFixed(2)} ({pnlTxt})
+          ALPACA {ln} {openSt.env}: FILLED @ ${openSt.entry_price.toFixed(2)} ({pnlTxt}){tpTxt}
         </span>
       </Link>
     );
   }
 
-  // 3. Check recent orders for today's date
+  // 3. Check recent non-resting orders for today's date
   const ymd = sDate.replace(/-/g, "");
   const order = execSnap.recent_orders.find(
-    (o) => o.source_tag === tag && o.client_order_id.includes(ymd)
+    (o) =>
+      o.source_tag === tag &&
+      o.order_role !== "RESTING_TP" &&
+      (o.session_date === sDate || o.client_order_id.includes(ymd))
   );
   if (order) {
+    const ln = order.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
     const st = order.status.toUpperCase();
     const isFilled = st === "FILLED";
     const isBad = st === "REJECTED" || st === "CANCELED" || st === "EXPIRED";
@@ -159,15 +215,15 @@ export function AlpacaAlertBadge({
       ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
       : "border-sky-400/60 bg-sky-500/20 text-sky-200";
     const label = isFilled
-      ? `ALPACA ${order.env}: ${order.action === "CLOSE" ? "CLOSED" : "FILLED"} @ $${(
+      ? `ALPACA ${ln} ${order.env}: ${order.action === "CLOSE" ? "CLOSED" : "FILLED"} @ $${(
           order.filled_avg_price ?? order.current_limit_price
         ).toFixed(2)}`
       : isBad
-      ? `ALPACA ${order.env}: ${st}`
-      : `ALPACA ${order.env}: WORKING #${order.walk_step} @ $${order.current_limit_price.toFixed(2)}`;
+      ? `ALPACA ${ln} ${order.env}: ${st}`
+      : `ALPACA ${ln} ${order.env}: WORKING #${order.walk_step} @ $${order.current_limit_price.toFixed(2)}`;
     return (
       <Link
-        href="/alpaca-execution"
+        href={`/alpaca-execution?lane=${ln}`}
         onClick={(e) => e.stopPropagation()}
         title={`Alpaca Order ${order.alpaca_order_id || order.client_order_id}`}
         className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-bold hover:opacity-90 ${cls}`}
@@ -183,16 +239,17 @@ export function AlpacaAlertBadge({
     (it) => it.source_tag === tag && it.session_date === sDate && it.verdict.startsWith("BLOCKED")
   );
   if (intent) {
+    const ln = intent.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
     const shortReason = intent.verdict.replace("BLOCKED_", "").replace(/_/g, " ");
     return (
       <Link
-        href="/alpaca-execution"
+        href={`/alpaca-execution?lane=${ln}`}
         onClick={(e) => e.stopPropagation()}
         title={intent.verdict_detail}
         className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-bold text-rose-300 hover:bg-rose-500/25"
       >
         <Zap className="h-2.5 w-2.5" />
-        <span>ALPACA: BLOCKED ({shortReason})</span>
+        <span>ALPACA {ln}: BLOCKED ({shortReason})</span>
       </Link>
     );
   }

@@ -1,8 +1,18 @@
-"""In-process async Alpaca Execution Engine: Smart Mid-Walk, Approvals, MTM & Crash Recovery."""
+"""In-process async Alpaca Execution Engine & Dual-Lane (5K + 3K) Supervisor.
+
+Production-hardened capabilities:
+- Dual-lane parallel execution (`5K` Challenge + `3K` Challenge accounts sharing 1 ThetaData OPRA feed).
+- Monotonic terminal-status order state machine + idempotent fill ledger (eliminates fast-fill WebSocket vs REST duplicate structures).
+- Exact 1:1 5K/3K tranche parity (`VERTICAL_DESK V1` excluded; `3K` restricted to `LONG_STRANGLE_ME 14:45` Bonus) & ignores advisory `BE_ARMED` alerts.
+- Dynamic `60%` Challenge Ledger deployed-capital cap (`starting_capital_usd + realized_pnl`) + `15s` OPRA quote freshness gate.
+- Resting `+200%` (`3.0x`) Take-Profit limit order on Alpaca for `LONG_STRANGLE_ME PRIMARY_1030` with safe cancel-and-confirm before `BE_LOCK` / manual close.
+- 3-round escalating urgent-exit retry loop (`1..3` Cboe ticks past Natural Bid/Ask) + `08:25 CST` failure-only pre-market readiness check.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime, timezone
@@ -25,20 +35,27 @@ from app.execution.intent_builder import (
     build_available_desk_rules,
     build_close_intent_for_structure,
     build_entry_intent,
+    build_resting_tp_legs_and_price,
+     compute_structure_max_risk_usd,
+    default_config_for_lane,
     extract_alert_tranche_key,
+    is_preset_tranche_excluded,
     price_legs_from_snapshot,
     resolve_desk_settings,
 )
 from app.execution.risk_gate import evaluate_pre_trade_risk
+from app.market_calendar import is_us_trading_day
 from app.models import (
     AlertEvent,
     AlpacaAccountSnapshot,
+    ExecutionAccountLane,
     ExecutionConfig,
     ExecutionConfigUpdate,
     ExecutionFlattenResponse,
-    ExecutionInstrument,
     ExecutionIntentRecord,
+    ExecutionMultiStatusResponse,
     ExecutionOrderRecord,
+    ExecutionOrderRole,
     ExecutionStatusResponse,
     ExecutionStructureRecord,
     RawMarketSnapshot,
@@ -46,21 +63,32 @@ from app.models import (
 
 logger = logging.getLogger(__name__)
 CENTRAL_TZ = ZoneInfo("America/Chicago")
-EXEC_CONFIG_SETTING_KEY = "alpaca_execution_config_v1"
+
+LEGACY_EXEC_CONFIG_SETTING_KEY = "alpaca_execution_config_v1"
+_TERMINAL_ORDER_STATUSES = frozenset({"FILLED", "CANCELED", "EXPIRED", "REJECTED"})
 
 SnapshotProvider = Callable[[str], Optional[RawMarketSnapshot]]
 OnDemandXspFetcher = Callable[[], Awaitable[Optional[RawMarketSnapshot]]]
 PushNotifyCallback = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 
+def _config_setting_key(lane: ExecutionAccountLane) -> str:
+    return f"alpaca_execution_config_{lane.lower()}_v2"
+
+
+def _halt_setting_key(lane: ExecutionAccountLane) -> str:
+    return f"alpaca_execution_halt_{lane.lower()}_v1"
+
+
 class AlpacaExecutionEngine:
-    """Decoupled ThetaData-Signal -> Alpaca-Execution Supervisor."""
+    """Decoupled ThetaData-Signal -> Alpaca-Execution Supervisor for a single Challenge lane (`5K` or `3K`)."""
 
     def __init__(
         self,
         settings: Settings,
         db: Database,
         *,
+        account_lane: ExecutionAccountLane = "5K",
         get_latest_snapshot: SnapshotProvider,
         fetch_xsp_snapshot: Optional[OnDemandXspFetcher] = None,
         push_notify: Optional[PushNotifyCallback] = None,
@@ -68,30 +96,45 @@ class AlpacaExecutionEngine:
     ) -> None:
         self._settings = settings
         self._db = db
+        self._account_lane: ExecutionAccountLane = account_lane
         self._get_latest_snapshot = get_latest_snapshot
         self._fetch_xsp_snapshot = fetch_xsp_snapshot
         self._push_notify = push_notify
         self._alpaca = alpaca_client or AlpacaTradingClient(
             settings,
             on_trade_update=self.handle_alpaca_trade_update,
+            account_lane=account_lane,
         )
 
-        self._config = ExecutionConfig()
+        self._config: ExecutionConfig = default_config_for_lane(account_lane)
         self._daily_halt_tripped = False
         self._daily_halt_reason: Optional[str] = None
         self._daily_halt_date: str = ""
 
         self._pending_approvals: dict[str, ExecutionIntentRecord] = {}
+        self._intents_by_id: dict[str, ExecutionIntentRecord] = {}
         self._active_orders: dict[str, ExecutionOrderRecord] = {}
         self._alpaca_id_to_client_id: dict[str, str] = {}
         self._open_structures: dict[str, ExecutionStructureRecord] = {}
         self._processed_open_intents: set[str] = set()
+        self._filled_order_tokens: set[str] = set()
+        self._order_state_lock = asyncio.Lock()
+
+        self._last_readiness_date: str = ""
+        self._last_readiness_at: Optional[str] = None
+        self._last_readiness_ok: bool = True
+        self._last_readiness_detail: str = ""
 
         self._cached_xsp_snap: Optional[RawMarketSnapshot] = None
         self._cached_xsp_mono: float = 0.0
         self._walk_tasks: set[asyncio.Task[None]] = set()
+        self._walked_order_ids: set[str] = set()
         self._bg_task: Optional[asyncio.Task[None]] = None
         self._running = False
+
+    @property
+    def account_lane(self) -> ExecutionAccountLane:
+        return self._account_lane
 
     @property
     def alpaca(self) -> AlpacaTradingClient:
@@ -107,12 +150,18 @@ class AlpacaExecutionEngine:
     def _now_iso(self) -> str:
         return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+    def _canonical_open_key(self, session_date: str, source_tag: str, tranche_key: str) -> str:
+        return f"{self._account_lane}:{session_date}:{source_tag}:{tranche_key}:OPEN"
+
     async def start(self) -> None:
         self._running = True
         await self._load_persisted_state()
         await self._alpaca.start()
         await self.reconcile_on_startup()
-        self._bg_task = asyncio.create_task(self._housekeeping_loop(), name="alpaca-exec-housekeeping")
+        self._bg_task = asyncio.create_task(
+            self._housekeeping_loop(),
+            name=f"alpaca-exec-housekeeping-{self._account_lane.lower()}",
+        )
 
     async def stop(self) -> None:
         self._running = False
@@ -128,48 +177,134 @@ class AlpacaExecutionEngine:
         for t in list(self._walk_tasks):
             try:
                 await t
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
         self._walk_tasks.clear()
+        self._walked_order_ids.clear()
         await self._alpaca.stop()
 
+    async def _persist_halt_state(self) -> None:
+        payload = json.dumps(
+            {
+                "tripped": self._daily_halt_tripped,
+                "date": self._daily_halt_date,
+                "reason": self._daily_halt_reason,
+            }
+        )
+        await self._db.set_app_setting(_halt_setting_key(self._account_lane), payload, self._now_iso())
+
+    def _clear_expired_daily_halt_if_needed(self, today_cst: str) -> bool:
+        """Auto-clear circuit breaker whenever the CST session date rolls over."""
+        if self._daily_halt_tripped and self._daily_halt_date and self._daily_halt_date != today_cst:
+            self._daily_halt_tripped = False
+            self._daily_halt_reason = None
+            self._daily_halt_date = ""
+            return True
+        return False
+
+    async def _deduplicate_legacy_structures_on_startup(self) -> None:
+        """Remove any phantom duplicate structure rows created by the pre-v2 WSS/REST fast-fill race."""
+        all_structs = await self._db.list_execution_structures(
+            account_lane=self._account_lane,
+            limit=500,
+        )
+        by_entry_oid: dict[str, list[ExecutionStructureRecord]] = {}
+        for st in all_structs:
+            if st.entry_order_id:
+                by_entry_oid.setdefault(st.entry_order_id, []).append(st)
+
+        for entry_oid, group in by_entry_oid.items():
+            if len(group) <= 1:
+                continue
+            # Prefer specific tranche_key (e.g. PRIMARY_1030) over fallback "PRIMARY"
+            ranked = sorted(
+                group,
+                key=lambda s: (0 if s.tranche_key != "PRIMARY" else 1, s.opened_at),
+            )
+            keeper = ranked[0]
+            for dup in ranked[1:]:
+                logger.warning(
+                    "Removing duplicate phantom execution structure %s (shares entry_order_id=%s with %s)",
+                    dup.structure_id,
+                    entry_oid,
+                    keeper.structure_id,
+                )
+                await self._db.delete_execution_structure(dup.structure_id)
+
     async def _load_persisted_state(self) -> None:
-        raw_cfg = await self._db.get_app_setting(EXEC_CONFIG_SETTING_KEY)
+        cfg_key = _config_setting_key(self._account_lane)
+        raw_cfg = await self._db.get_app_setting(cfg_key)
+        if not raw_cfg and self._account_lane == "5K":
+            # Seamless migration from single-account v1 key
+            raw_cfg = await self._db.get_app_setting(LEGACY_EXEC_CONFIG_SETTING_KEY)
         if raw_cfg:
             try:
-                self._config = ExecutionConfig.model_validate_json(raw_cfg)
+                loaded = ExecutionConfig.model_validate_json(raw_cfg)
+                self._config = loaded.model_copy(update={"account_lane": self._account_lane})
             except Exception as exc:
-                logger.warning("Failed to parse persisted Alpaca ExecutionConfig: %s", exc)
+                logger.warning("Failed to parse persisted %s ExecutionConfig: %s", self._account_lane, exc)
+
+        await self._deduplicate_legacy_structures_on_startup()
 
         today = self._today_cst()
-        open_structs = await self._db.list_execution_structures(only_open=True, limit=100)
+        raw_halt = await self._db.get_app_setting(_halt_setting_key(self._account_lane))
+        if raw_halt:
+            try:
+                hd = json.loads(raw_halt)
+                if bool(hd.get("tripped")) and str(hd.get("date") or "") == today:
+                    self._daily_halt_tripped = True
+                    self._daily_halt_date = today
+                    self._daily_halt_reason = str(hd.get("reason") or "Daily loss circuit breaker active.")
+            except Exception:
+                pass
+
+        open_structs = await self._db.list_execution_structures(
+            only_open=True,
+            account_lane=self._account_lane,
+            limit=100,
+        )
         for st in open_structs:
             self._open_structures[st.structure_id] = st
             self._processed_open_intents.add(
-                f"{st.session_date}:{st.source_tag}:{st.tranche_key}:OPEN"
+                self._canonical_open_key(st.session_date, st.source_tag, st.tranche_key)
             )
+            if st.entry_order_id:
+                self._filled_order_tokens.add(st.entry_order_id)
 
-        intents = await self._db.list_execution_intents(limit=120)
+        intents = await self._db.list_execution_intents(
+            limit=150,
+            account_lane=self._account_lane,
+        )
+        now_iso = self._now_iso()
         for it in intents:
+            self._intents_by_id[it.intent_id] = it
             if (
                 it.session_date == today
                 and it.action == "OPEN"
-                and it.verdict in ("PASSED", "SHADOW_FILLED", "SUBMITTED", "PENDING_APPROVAL")
+                and it.verdict in ("PASSED", "APPROVED", "SHADOW_FILLED", "SUBMITTED", "PENDING_APPROVAL")
             ):
                 self._processed_open_intents.add(it.intent_id)
-            if it.verdict == "PENDING_APPROVAL" and it.expires_at:
-                if it.expires_at > self._now_iso():
-                    self._pending_approvals[it.intent_id] = it
+                self._processed_open_intents.add(
+                    self._canonical_open_key(it.session_date, it.source_tag, it.tranche_key)
+                )
+            if it.verdict == "PENDING_APPROVAL" and it.expires_at and it.expires_at > now_iso:
+                self._pending_approvals[it.intent_id] = it
 
-        orders = await self._db.list_execution_orders(limit=80)
+        orders = await self._db.list_execution_orders(
+            limit=120,
+            account_lane=self._account_lane,
+        )
         for od in orders:
             self._active_orders[od.client_order_id] = od
             if od.alpaca_order_id:
                 self._alpaca_id_to_client_id[od.alpaca_order_id] = od.client_order_id
+            if od.status == "FILLED":
+                self._filled_order_tokens.add(od.client_order_id)
+                if od.alpaca_order_id:
+                    self._filled_order_tokens.add(od.alpaca_order_id)
 
     async def update_config(self, upd: ExecutionConfigUpdate) -> ExecutionConfig:
         patch = upd.model_dump(exclude_unset=True)
-        # Apply preset desk list automatically when preset changes unless custom enabled_desks also passed
         if "preset" in patch and "enabled_desks" not in patch:
             if patch["preset"] == "FIVE_K_CHALLENGE":
                 patch["enabled_desks"] = list(FIVE_K_PRESET_DESKS)
@@ -178,55 +313,141 @@ class AlpacaExecutionEngine:
 
         now_iso = self._now_iso()
         patch["updated_at"] = now_iso
+        patch["account_lane"] = self._account_lane
         merged = ExecutionConfig.model_validate({**self._config.model_dump(), **patch})
 
-        # Validate credentials exist before allowing LIVE or PAPER arming
         if merged.mode == "PAPER" and not self._alpaca.is_configured("PAPER"):
-            raise ValueError("Cannot switch to PAPER mode: ALPACA_PAPER_API_KEY / SECRET_KEY missing in backend/.env.")
+            key_lbl = "ALPACA_3K_PAPER_API_KEY" if self._account_lane == "3K" else "ALPACA_5K_PAPER_API_KEY (or ALPACA_PAPER_API_KEY)"
+            raise ValueError(
+                f"Cannot switch {self._account_lane} lane to PAPER mode: {key_lbl} / SECRET_KEY missing in backend/.env."
+            )
         if merged.mode == "LIVE" and not self._alpaca.is_configured("LIVE"):
-            raise ValueError("Cannot switch to LIVE mode: ALPACA_LIVE_API_KEY / SECRET_KEY missing in backend/.env.")
+            key_lbl = "ALPACA_3K_LIVE_API_KEY" if self._account_lane == "3K" else "ALPACA_5K_LIVE_API_KEY (or ALPACA_LIVE_API_KEY)"
+            raise ValueError(
+                f"Cannot switch {self._account_lane} lane to LIVE mode: {key_lbl} / SECRET_KEY missing in backend/.env."
+            )
 
         self._config = merged
-        await self._db.set_app_setting(EXEC_CONFIG_SETTING_KEY, self._config.model_dump_json(), now_iso)
+        await self._db.set_app_setting(_config_setting_key(self._account_lane), self._config.model_dump_json(), now_iso)
         return self._config
 
     def reset_circuit_breaker(self) -> None:
         self._daily_halt_tripped = False
         self._daily_halt_reason = None
+        self._daily_halt_date = ""
+        if self._running:
+            asyncio.create_task(self._persist_halt_state())
+
+    async def reset_challenge_ledger(self) -> ExecutionConfig:
+        """Reset cumulative Challenge Ledger baseline to `starting_capital_usd` from right now forward."""
+        now_iso = self._now_iso()
+        self._config = self._config.model_copy(
+            update={"ledger_reset_at": now_iso, "updated_at": now_iso}
+        )
+        await self._db.set_app_setting(
+            _config_setting_key(self._account_lane),
+            self._config.model_dump_json(),
+            now_iso,
+        )
+        return self._config
+
+    def _order_belongs_to_lane(self, client_order_id: str) -> bool:
+        cid = client_order_id.lower()
+        lane_tag = f"zdte_{self._account_lane.lower()}_"
+        if cid.startswith(lane_tag):
+            return True
+        # Legacy pre-v2 orders (`zdte_2026...`) belong strictly to 5K lane
+        if self._account_lane == "5K" and cid.startswith("zdte_") and not cid.startswith("zdte_3k_"):
+            return True
+        return False
 
     async def reconcile_on_startup(self) -> None:
-        """Passive crash-recovery: sync open `zdte_*` orders & positions from Alpaca without force-closing."""
+        """Passive crash-recovery: sync open `zdte_*` orders, re-link resting TP orders, & resume in-flight walks."""
         for env_name in ("PAPER", "LIVE"):
             env: AlpacaEnv = env_name  # type: ignore[assignment]
             if not self._alpaca.is_configured(env):
                 continue
             try:
                 open_orders = await self._alpaca.list_open_orders(env)
-                open_ids = set()
+                open_ids: set[str] = set()
                 for bo in open_orders:
                     cid = str(bo.get("client_order_id") or "")
                     aid = str(bo.get("id") or "")
-                    if aid and cid.startswith("zdte_"):
-                        open_ids.add(cid)
-                        self._alpaca_id_to_client_id[aid] = cid
-                # Reconcile any active orders that filled while backend was restarting
+                    if not (aid and self._order_belongs_to_lane(cid)):
+                        continue
+                    open_ids.add(cid)
+                    self._alpaca_id_to_client_id[aid] = cid
+
+                    od_existing = self._active_orders.get(cid)
+                    if od_existing is not None:
+                        # Re-link resting TP order onto its open structure, or resume price-walk for non-resting orders
+                        if od_existing.order_role == "RESTING_TP" or "_tp" in cid.lower():
+                            if od_existing.structure_id and od_existing.structure_id in self._open_structures:
+                                st = self._open_structures[od_existing.structure_id]
+                                self._open_structures[st.structure_id] = st.model_copy(
+                                    update={
+                                        "resting_tp_order_id": cid,
+                                        "resting_tp_alpaca_id": aid,
+                                    }
+                                )
+                        else:
+                            intent = self._intents_by_id.get(od_existing.intent_id)
+                            self._spawn_price_walk_if_needed(env, cid, intent)
+
+                # Reconcile any active orders that filled or cancelled while backend was restarting
                 for cid, od in list(self._active_orders.items()):
-                    if od.env != env or od.status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                    if od.env != env or od.status in _TERMINAL_ORDER_STATUSES or od.status == "REPLACED":
                         continue
                     if od.alpaca_order_id and cid not in open_ids:
                         try:
                             remote = await self._alpaca.get_order(env, od.alpaca_order_id)
-                            await self._apply_remote_order_state(od, remote)
+                            await self._apply_remote_order_state(
+                                od,
+                                remote,
+                                intent=self._intents_by_id.get(od.intent_id),
+                            )
                         except Exception:
                             pass
                 logger.info(
-                    "Alpaca %s startup reconciliation complete (%d open zdte orders, %d tracked structures)",
+                    "Alpaca %s (%s) startup reconciliation complete (%d open zdte orders, %d tracked structures)",
+                    self._account_lane,
                     env,
                     len(open_ids),
                     len(self._open_structures),
                 )
             except Exception as exc:
-                logger.warning("Alpaca %s startup reconciliation skipped: %s", env, exc)
+                logger.warning("Alpaca %s (%s) startup reconciliation skipped: %s", self._account_lane, env, exc)
+
+    def _spawn_price_walk_if_needed(
+        self,
+        env: AlpacaEnv,
+        client_order_id: str,
+        intent: Optional[ExecutionIntentRecord],
+        *,
+        ttl_override_seconds: Optional[float] = None,
+    ) -> None:
+        if client_order_id in self._walked_order_ids:
+            return
+        od = self._active_orders.get(client_order_id)
+        if od is None or od.order_role == "RESTING_TP" or od.status in _TERMINAL_ORDER_STATUSES:
+            return
+        self._walked_order_ids.add(client_order_id)
+        task = asyncio.create_task(
+            self._run_smart_price_walk(
+                env,
+                client_order_id,
+                intent,
+                ttl_override_seconds=ttl_override_seconds,
+            ),
+            name=f"walk-{self._account_lane.lower()}-{client_order_id}",
+        )
+        self._walk_tasks.add(task)
+
+        def _cleanup(t: asyncio.Task[None]) -> None:
+            self._walk_tasks.discard(t)
+            self._walked_order_ids.discard(client_order_id)
+
+        task.add_done_callback(_cleanup)
 
     async def _get_xsp_snapshot_cached(self) -> Optional[RawMarketSnapshot]:
         snap = self._get_latest_snapshot("XSP")
@@ -246,10 +467,65 @@ class AlpacaExecutionEngine:
                 logger.warning("On-demand ThetaData XSP chain fetch failed: %s", exc)
         return self._cached_xsp_snap
 
+    async def _compute_challenge_ledger_metrics(self) -> tuple[float, float, float, float, float]:
+        """Return `(cumulative_realized_pnl, challenge_equity, max_deployed_cap, current_deployed_risk, remaining_cap)`."""
+        active_env = self._config.mode if self._config.mode in ("SHADOW", "PAPER", "LIVE") else None
+        hist_structs = await self._db.list_execution_structures(
+            account_lane=self._account_lane,
+            limit=2000,
+        )
+        reset_cutoff = self._config.ledger_reset_at or ""
+        seen_entry_oids: set[str] = set()
+        cum_pnl = 0.0
+        for s in hist_structs:
+            if active_env and s.env != active_env:
+                continue
+            if s.status not in ("CLOSED", "CASH_SETTLED") or s.realized_pnl_usd is None:
+                continue
+            if reset_cutoff and (s.closed_at or s.opened_at) < reset_cutoff:
+                continue
+            if s.entry_order_id:
+                if s.entry_order_id in seen_entry_oids:
+                    continue
+                seen_entry_oids.add(s.entry_order_id)
+            cum_pnl += s.realized_pnl_usd
+
+        cum_pnl = round(cum_pnl, 2)
+        equity = round(max(0.0, self._config.starting_capital_usd + cum_pnl), 2)
+        max_cap = round(equity * (self._config.max_deployed_pct / 100.0), 2)
+
+        open_struct_risk = sum(
+            s.max_risk_usd
+            for s in self._open_structures.values()
+            if s.status in ("OPEN", "CLOSING") and (not active_env or s.env == active_env)
+        )
+        # Also count in-flight working ENTRY orders that have not yet created an open structure
+        open_entry_oids = {s.entry_order_id for s in self._open_structures.values() if s.entry_order_id}
+        working_order_risk = sum(
+            od.max_risk_usd
+            for od in self._active_orders.values()
+            if od.action == "OPEN"
+            and od.order_role == "ENTRY"
+            and (not active_env or od.env == active_env)
+            and od.status not in _TERMINAL_ORDER_STATUSES
+            and od.status != "REPLACED"
+            and od.client_order_id not in open_entry_oids
+        )
+        cur_deployed = round(open_struct_risk + working_order_risk, 2)
+        rem_cap = round(max(0.0, max_cap - cur_deployed), 2)
+        return cum_pnl, equity, max_cap, cur_deployed, rem_cap
+
     async def _compute_today_pnl(self, session_date: str) -> tuple[float, float, float]:
+        today_cst = self._today_cst()
+        if self._clear_expired_daily_halt_if_needed(today_cst):
+            await self._persist_halt_state()
+
         await self._refresh_open_structures_mtm()
-        structs = await self._db.list_execution_structures(session_date=session_date, limit=100)
-        # Merge live in-memory open structures so MTM is up-to-date
+        structs = await self._db.list_execution_structures(
+            session_date=session_date,
+            account_lane=self._account_lane,
+            limit=100,
+        )
         by_id = {s.structure_id: s for s in structs}
         for sid, live_s in self._open_structures.items():
             if live_s.session_date == session_date:
@@ -258,24 +534,32 @@ class AlpacaExecutionEngine:
         active_env = self._config.mode if self._config.mode in ("SHADOW", "PAPER", "LIVE") else None
         realized = 0.0
         unrealized = 0.0
+        seen_entry_oids: set[str] = set()
         for s in by_id.values():
             if active_env and s.env != active_env:
                 continue
+            if s.entry_order_id:
+                if s.entry_order_id in seen_entry_oids:
+                    continue
+                seen_entry_oids.add(s.entry_order_id)
             if s.status in ("CLOSED", "CASH_SETTLED") and s.realized_pnl_usd is not None:
                 realized += s.realized_pnl_usd
             elif s.status in ("OPEN", "CLOSING"):
                 unrealized += s.unrealized_pnl_usd
         total = round(realized + unrealized, 2)
         if (
-            self._config.mode != "OFF"
+            session_date == today_cst
+            and self._config.mode != "OFF"
             and total <= -abs(self._config.max_daily_loss_usd)
             and not self._daily_halt_tripped
         ):
             self._daily_halt_tripped = True
             self._daily_halt_date = session_date
             self._daily_halt_reason = (
-                f"Daily P&L (${total:+,.0f}) hit -${abs(self._config.max_daily_loss_usd):,.0f} circuit breaker."
+                f"{self._account_lane} Daily P&L (${total:+,.0f}) hit "
+                f"-${abs(self._config.max_daily_loss_usd):,.0f} circuit breaker."
             )
+            await self._persist_halt_state()
             await self._notify(
                 "EXECUTION CIRCUIT BREAKER TRIPPED",
                 self._daily_halt_reason,
@@ -325,9 +609,16 @@ class AlpacaExecutionEngine:
         if not tag or tag.startswith("TEST_"):
             return None
 
+        # Fix Bug #2: Ignore advisory Breakeven Ratchet arming notifications (`BE_ARMED`) where position stays OPEN
+        alert_kind = str(d.get("alert_kind") or "").strip().upper()
+        if alert_kind == "BE_ARMED":
+            return None
+        if event.event_type in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS") and str(d.get("status") or "").strip().upper() == "OPEN":
+            return None
+
         today = self._today_cst()
-        if self._daily_halt_tripped and self._daily_halt_date and self._daily_halt_date != today:
-            self.reset_circuit_breaker()
+        if self._clear_expired_daily_halt_if_needed(today):
+            await self._persist_halt_state()
 
         if event.event_type == "NEW_TICKET":
             return await self._handle_entry_alert(event, tag)
@@ -342,6 +633,10 @@ class AlpacaExecutionEngine:
     ) -> Optional[ExecutionIntentRecord]:
         enabled, inst, qty, req_approval = resolve_desk_settings(self._config, source_tag)
         if not enabled:
+            return None
+
+        # Fix Bug #3: Enforce exact 1:1 tranche parity (e.g., block VERTICAL_DESK V1 in 5K/3K & PRIMARY_1030 in 3K)
+        if is_preset_tranche_excluded(self._config.preset, event) is not None:
             return None
 
         spx_snap = self._get_latest_snapshot("SPX")
@@ -367,6 +662,8 @@ class AlpacaExecutionEngine:
             return None
 
         _, _, today_total = await self._compute_today_pnl(intent.session_date)
+        _, _, max_deployed_cap, current_deployed_risk, _ = await self._compute_challenge_ledger_metrics()
+
         acct: Optional[AlpacaAccountSnapshot] = None
         broker_positions: list[dict[str, Any]] = []
         if active_env is not None:
@@ -387,12 +684,16 @@ class AlpacaExecutionEngine:
             daily_halt_tripped=self._daily_halt_tripped,
             account=acct,
             broker_positions=broker_positions,
+            enforce_quote_freshness=(not self._settings.mock_mode),
+            max_deployed_cap_usd=max_deployed_cap,
+            current_deployed_risk_usd=current_deployed_risk,
         )
 
         if not verdict.passed:
             rejected = intent.model_copy(
                 update={"verdict": verdict.code, "verdict_detail": verdict.detail}
             )
+            self._intents_by_id[rejected.intent_id] = rejected
             await self._db.upsert_execution_intent(rejected)
             await self._notify(
                 f"EXEC BLOCKED • {source_tag}",
@@ -402,6 +703,9 @@ class AlpacaExecutionEngine:
             return rejected
 
         self._processed_open_intents.add(intent.intent_id)
+        self._processed_open_intents.add(
+            self._canonical_open_key(intent.session_date, intent.source_tag, intent.tranche_key)
+        )
 
         if req_approval and self._config.mode in ("PAPER", "LIVE"):
             pending = intent.model_copy(
@@ -411,6 +715,7 @@ class AlpacaExecutionEngine:
                 }
             )
             self._pending_approvals[pending.intent_id] = pending
+            self._intents_by_id[pending.intent_id] = pending
             await self._db.upsert_execution_intent(pending)
             await self._notify(
                 f"APPROVAL NEEDED ({self._config.mode}) • {source_tag}",
@@ -420,8 +725,9 @@ class AlpacaExecutionEngine:
             return pending
 
         approved = intent.model_copy(update={"verdict": "PASSED", "verdict_detail": verdict.detail})
+        self._intents_by_id[approved.intent_id] = approved
         await self._db.upsert_execution_intent(approved)
-        await self._dispatch_intent(approved)
+        await self._dispatch_intent(approved, order_role="ENTRY", retry_round=0)
         return approved
 
     async def _handle_exit_alert(
@@ -431,7 +737,6 @@ class AlpacaExecutionEngine:
     ) -> Optional[ExecutionIntentRecord]:
         tranche_key = extract_alert_tranche_key(event)
         session_date = str((event.details or {}).get("session_date") or self._today_cst()).strip()[:10]
-        # Match open structure for (session_date, source_tag, tranche_key) or fallback (session_date, source_tag)
         candidates = [
             s
             for s in self._open_structures.values()
@@ -442,8 +747,10 @@ class AlpacaExecutionEngine:
         exact = [s for s in candidates if s.tranche_key == tranche_key]
         target = exact[0] if exact else candidates[0]
 
-        urgent = event.event_type == "EXIT_STOP_LOSS"
-        reason = str((event.details or {}).get("exit_reason") or event.event_type)
+        alert_kind = str((event.details or {}).get("alert_kind") or "").strip().upper()
+        # Urgent marketable execution applies to Stop-Losses AND Breakeven Ratchet Floor Locks (`BE_LOCK`)
+        urgent = event.event_type == "EXIT_STOP_LOSS" or alert_kind == "BE_LOCK" or event.event_type == "EXIT_TAKE_PROFIT"
+        reason = str((event.details or {}).get("exit_reason") or alert_kind or event.event_type)
         return await self.close_structure(target.structure_id, reason=reason, urgent_marketable=urgent)
 
     async def approve_intent(self, intent_id: str) -> ExecutionIntentRecord:
@@ -454,10 +761,10 @@ class AlpacaExecutionEngine:
             expired = pending.model_copy(
                 update={"verdict": "EXPIRED_APPROVAL", "verdict_detail": "60s approval window expired."}
             )
+            self._intents_by_id[expired.intent_id] = expired
             await self._db.upsert_execution_intent(expired)
             raise ValueError("Approval window expired (60s TTL); stale signal discarded for safety.")
 
-        # Re-price live off current ThetaData OPRA snapshot at click-time!
         spx_snap = self._get_latest_snapshot("SPX")
         xsp_snap = (await self._get_xsp_snapshot_cached()) if pending.instrument == "XSP" else None
         target_snap = xsp_snap if pending.instrument == "XSP" else spx_snap
@@ -468,11 +775,10 @@ class AlpacaExecutionEngine:
             target_snap,
             fallback_spx_snapshot=spx_snap,
         )
-        from app.execution.intent_builder import compute_structure_max_risk_usd
-
         _, fresh_risk = compute_structure_max_risk_usd(
             priced_legs, pending.order_side, pending.qty, net_mid, net_nat
         )
+        _, _, max_deployed_cap, current_deployed_risk, _ = await self._compute_challenge_ledger_metrics()
         if fresh_risk > self._config.max_risk_per_trade_usd:
             blocked = pending.model_copy(
                 update={
@@ -484,8 +790,26 @@ class AlpacaExecutionEngine:
                     "verdict_detail": f"Live re-priced risk ${fresh_risk:,.0f} exceeds ${self._config.max_risk_per_trade_usd:,.0f} cap.",
                 }
             )
+            self._intents_by_id[blocked.intent_id] = blocked
             await self._db.upsert_execution_intent(blocked)
             raise ValueError(blocked.verdict_detail)
+        if max_deployed_cap > 0 and (current_deployed_risk + fresh_risk) > max_deployed_cap + 1e-6:
+            blocked_cap = pending.model_copy(
+                update={
+                    "legs": priced_legs,
+                    "net_mid": net_mid,
+                    "net_natural": net_nat,
+                    "max_risk_usd": fresh_risk,
+                    "verdict": "BLOCKED_MAX_DEPLOYED_CAPITAL",
+                    "verdict_detail": (
+                        f"Live re-priced deployed risk (${current_deployed_risk + fresh_risk:,.0f}) exceeds "
+                        f"60% Challenge cap (${max_deployed_cap:,.0f})."
+                    ),
+                }
+            )
+            self._intents_by_id[blocked_cap.intent_id] = blocked_cap
+            await self._db.upsert_execution_intent(blocked_cap)
+            raise ValueError(blocked_cap.verdict_detail)
 
         refreshed = pending.model_copy(
             update={
@@ -498,8 +822,9 @@ class AlpacaExecutionEngine:
                 "verdict_detail": f"Approved & re-priced live @ ${net_mid:.2f} Mid.",
             }
         )
+        self._intents_by_id[refreshed.intent_id] = refreshed
         await self._db.upsert_execution_intent(refreshed)
-        await self._dispatch_intent(refreshed)
+        await self._dispatch_intent(refreshed, order_role="ENTRY", retry_round=0)
         return refreshed
 
     async def reject_intent(self, intent_id: str) -> ExecutionIntentRecord:
@@ -509,8 +834,75 @@ class AlpacaExecutionEngine:
         rejected = pending.model_copy(
             update={"verdict": "REJECTED_BY_USER", "verdict_detail": "Dismissed manually in UI."}
         )
+        self._intents_by_id[rejected.intent_id] = rejected
         await self._db.upsert_execution_intent(rejected)
         return rejected
+
+    async def _cancel_resting_tp_before_close(self, st: ExecutionStructureRecord) -> bool:
+        """If `st` has an open resting `+200%` TP order on Alpaca, cancel & confirm before closing.
+
+        Returns `True` if the resting TP order ALREADY filled during check/cancel (meaning no new close order is needed!).
+        """
+        tp_cid = st.resting_tp_order_id
+        tp_aid = st.resting_tp_alpaca_id
+        if not tp_cid and not tp_aid:
+            return False
+
+        env: Optional[AlpacaEnv] = st.env if st.env in ("PAPER", "LIVE") else None  # type: ignore[assignment]
+        tp_od = self._active_orders.get(tp_cid) if tp_cid else None
+        if tp_od is not None and tp_od.status == "FILLED":
+            return True
+
+        if env is not None and tp_aid:
+            try:
+                chk0 = await self._alpaca.get_order(env, tp_aid)
+                if tp_od is not None:
+                    await self._apply_remote_order_state(tp_od, chk0)
+                    tp_od = self._active_orders.get(tp_od.client_order_id, tp_od)
+                if str(chk0.get("status") or "").upper() == "FILLED" or (tp_od and tp_od.status == "FILLED"):
+                    return True
+            except Exception:
+                pass
+
+            try:
+                await self._alpaca.cancel_order(env, tp_aid)
+            except Exception as c_exc:
+                logger.info("Cancel resting TP order %s warning: %s", tp_aid, c_exc)
+
+            # Await terminal CANCELED confirmation (up to 3.0s) so Alpaca unlocks the option legs
+            for _ in range(6):
+                await asyncio.sleep(0.5)
+                try:
+                    chk = await self._alpaca.get_order(env, tp_aid)
+                    if tp_od is not None:
+                        await self._apply_remote_order_state(tp_od, chk)
+                        tp_od = self._active_orders.get(tp_od.client_order_id, tp_od)
+                    st_up = str(chk.get("status") or "").upper()
+                    if st_up == "FILLED" or (tp_od and tp_od.status == "FILLED"):
+                        return True
+                    if st_up in ("CANCELED", "EXPIRED", "REJECTED"):
+                        break
+                except Exception:
+                    break
+
+        if tp_od is not None and tp_od.status not in _TERMINAL_ORDER_STATUSES:
+            cancelled_tp = tp_od.model_copy(
+                update={
+                    "status": "CANCELED",
+                    "status_detail": "Resting +200% TP cancelled prior to active exit.",
+                    "updated_at": self._now_iso(),
+                }
+            )
+            self._active_orders[tp_od.client_order_id] = cancelled_tp
+            await self._db.upsert_execution_order(cancelled_tp)
+
+        if st.structure_id in self._open_structures:
+            cleared = self._open_structures[st.structure_id].model_copy(
+                update={"resting_tp_order_id": None, "resting_tp_alpaca_id": None}
+            )
+            self._open_structures[st.structure_id] = cleared
+            await self._db.upsert_execution_structure(cleared)
+        return False
 
     async def close_structure(
         self,
@@ -518,10 +910,20 @@ class AlpacaExecutionEngine:
         *,
         reason: str = "MANUAL_CLOSE",
         urgent_marketable: bool = True,
-    ) -> ExecutionIntentRecord:
+        extra_ticks_past_natural: int = 0,
+        retry_round: int = 0,
+    ) -> Optional[ExecutionIntentRecord]:
         st = self._open_structures.get(structure_id)
         if st is None or st.status not in ("OPEN", "CLOSING"):
+            if retry_round > 0:
+                return None
             raise ValueError(f"Open structure {structure_id} not found.")
+
+        # Ensure any resting +200% TP order is cancelled & confirmed first so Alpaca releases the legs
+        already_filled = await self._cancel_resting_tp_before_close(st)
+        if already_filled or structure_id not in self._open_structures:
+            return None
+        st = self._open_structures[structure_id]
 
         spx_snap = self._get_latest_snapshot("SPX")
         xsp_snap = (await self._get_xsp_snapshot_cached()) if st.instrument == "XSP" else None
@@ -532,6 +934,7 @@ class AlpacaExecutionEngine:
             urgent_marketable=urgent_marketable,
             spx_snapshot=spx_snap,
             xsp_snapshot=xsp_snap,
+            extra_ticks_past_natural=extra_ticks_past_natural,
         )
         approved = close_intent.model_copy(
             update={"verdict": "PASSED", "verdict_detail": f"Closing structure ({reason})."}
@@ -539,17 +942,28 @@ class AlpacaExecutionEngine:
         self._open_structures[structure_id] = st.model_copy(
             update={"status": "CLOSING", "exit_reason": reason}
         )
+        self._intents_by_id[approved.intent_id] = approved
         await self._db.upsert_execution_structure(self._open_structures[structure_id])
         await self._db.upsert_execution_intent(approved)
-        await self._dispatch_intent(approved)
+        ttl_override = 12.0 if retry_round > 0 else None
+        await self._dispatch_intent(
+            approved,
+            order_role="EXIT",
+            retry_round=retry_round,
+            ttl_override_seconds=ttl_override,
+        )
         return approved
 
     async def flatten_all(self) -> ExecutionFlattenResponse:
-        """Emergency Halt & Flatten All: disarm to OFF, cancel working orders, close open positions."""
+        """Emergency Halt & Flatten All for this Challenge lane."""
         prev_mode = self._config.mode
         now_iso = self._now_iso()
         self._config = self._config.model_copy(update={"mode": "OFF", "updated_at": now_iso})
-        await self._db.set_app_setting(EXEC_CONFIG_SETTING_KEY, self._config.model_dump_json(), now_iso)
+        await self._db.set_app_setting(
+            _config_setting_key(self._account_lane),
+            self._config.model_dump_json(),
+            now_iso,
+        )
 
         for t in list(self._walk_tasks):
             t.cancel()
@@ -568,19 +982,20 @@ class AlpacaExecutionEngine:
                 c_res = await self._alpaca.cancel_all_orders(target_env)
                 cancelled = len(c_res)
             except Exception as exc:
-                logger.warning("Flatten cancel_all_orders warning: %s", exc)
+                logger.warning("Flatten (%s) cancel_all_orders warning: %s", self._account_lane, exc)
             try:
                 p_res = await self._alpaca.close_all_positions(target_env, cancel_orders=True)
                 closed = len(p_res)
             except Exception as exc:
-                logger.warning("Flatten close_all_positions warning: %s", exc)
+                logger.warning("Flatten (%s) close_all_positions warning: %s", self._account_lane, exc)
 
-        # Mark all open in-memory structures CLOSED in SHADOW or emergency flatten
         for sid, st in list(self._open_structures.items()):
             if st.status in ("OPEN", "CLOSING"):
                 fin = st.model_copy(
                     update={
                         "status": "CLOSED",
+                        "resting_tp_order_id": None,
+                        "resting_tp_alpaca_id": None,
                         "exit_reason": "EMERGENCY_FLATTEN_ALL",
                         "exit_price": st.current_mark if st.current_mark is not None else st.entry_price,
                         "realized_pnl_usd": st.unrealized_pnl_usd,
@@ -593,8 +1008,8 @@ class AlpacaExecutionEngine:
                     closed += 1
 
         detail = (
-            f"Execution disarmed ({prev_mode} -> OFF). Cancelled {cancelled} working orders; "
-            f"flattened {closed} open positions."
+            f"{self._account_lane} execution disarmed ({prev_mode} -> OFF). "
+            f"Cancelled {cancelled} working orders; flattened {closed} open positions."
         )
         await self._notify(
             "EMERGENCY HALT & FLATTEN ALL",
@@ -603,23 +1018,56 @@ class AlpacaExecutionEngine:
         )
         return ExecutionFlattenResponse(
             ok=True,
+            account_lane=self._account_lane,
             mode_after="OFF",
             cancelled_orders=cancelled,
             closed_positions=closed,
             detail=detail,
         )
 
-    def _make_client_order_id(self, intent: ExecutionIntentRecord, step: int = 0) -> str:
-        ymd = intent.session_date.replace("-", "")
-        desk = intent.source_tag[:12].lower()
-        tr = intent.tranche_key[:10].lower()
-        act = "o" if intent.action == "OPEN" else "c"
+    def _make_client_order_id_for_role(
+        self,
+        session_date: str,
+        source_tag: str,
+        tranche_key: str,
+        *,
+        role: str,
+        step: int = 0,
+    ) -> str:
+        ymd = session_date.replace("-", "")
+        lane = self._account_lane.lower()
+        desk = source_tag[:10].lower()
+        tr = tranche_key[:8].lower()
         ms = int(time.time() * 1000) % 100000
-        return f"zdte_{ymd}_{desk}_{tr}_{act}{step}_{ms}"[:48]
+        return f"zdte_{lane}_{ymd}_{desk}_{tr}_{role}{step}_{ms}"[:48]
 
-    async def _dispatch_intent(self, intent: ExecutionIntentRecord) -> None:
+    def _make_client_order_id(self, intent: ExecutionIntentRecord, step: int = 0) -> str:
+        role = "o" if intent.action == "OPEN" else "c"
+        return self._make_client_order_id_for_role(
+            intent.session_date,
+            intent.source_tag,
+            intent.tranche_key,
+            role=role,
+            step=step,
+        )
+
+    async def _dispatch_intent(
+        self,
+        intent: ExecutionIntentRecord,
+        *,
+        order_role: ExecutionOrderRole = "ENTRY",
+        retry_round: int = 0,
+        ttl_override_seconds: Optional[float] = None,
+    ) -> None:
         now_iso = self._now_iso()
-        cid = self._make_client_order_id(intent, step=0)
+        role_code = "o" if intent.action == "OPEN" else (f"r{retry_round}c" if retry_round > 0 else "c")
+        cid = self._make_client_order_id_for_role(
+            intent.session_date,
+            intent.source_tag,
+            intent.tranche_key,
+            role=role_code,
+            step=0,
+        )
 
         # SHADOW mode: instant deterministic simulated fill at ThetaData mid (or natural on urgent stop)
         if intent.mode == "SHADOW" or self._config.mode == "SHADOW":
@@ -627,6 +1075,10 @@ class AlpacaExecutionEngine:
             shadow_order = ExecutionOrderRecord(
                 client_order_id=cid,
                 alpaca_order_id=f"shadow_{cid}",
+                account_lane=self._account_lane,
+                session_date=intent.session_date,
+                tranche_key=intent.tranche_key,
+                order_role=order_role,
                 intent_id=intent.intent_id,
                 structure_id=intent.structure_id,
                 env="SHADOW",
@@ -640,9 +1092,11 @@ class AlpacaExecutionEngine:
                 initial_mid=intent.net_mid,
                 natural_price=intent.net_natural,
                 current_limit_price=fill_px,
+                max_risk_usd=intent.max_risk_usd,
                 filled_avg_price=fill_px,
                 filled_qty=intent.qty,
                 walk_step=0,
+                retry_round=retry_round,
                 status="FILLED",
                 status_detail=f"SHADOW simulated fill @ ${fill_px:.2f} (ThetaData OPRA).",
                 created_at=now_iso,
@@ -650,15 +1104,21 @@ class AlpacaExecutionEngine:
             )
             self._active_orders[cid] = shadow_order
             await self._db.upsert_execution_order(shadow_order)
-            await self._db.upsert_execution_intent(
-                intent.model_copy(update={"verdict": "SHADOW_FILLED", "verdict_detail": shadow_order.status_detail})
+            filled_intent = intent.model_copy(
+                update={"verdict": "SHADOW_FILLED", "verdict_detail": shadow_order.status_detail}
             )
-            await self._on_order_filled(shadow_order, intent)
+            self._intents_by_id[filled_intent.intent_id] = filled_intent
+            await self._db.upsert_execution_intent(filled_intent)
+            await self._on_order_filled(shadow_order, filled_intent)
             return
 
         env: AlpacaEnv = "LIVE" if intent.mode == "LIVE" else "PAPER"
         order_rec = ExecutionOrderRecord(
             client_order_id=cid,
+            account_lane=self._account_lane,
+            session_date=intent.session_date,
+            tranche_key=intent.tranche_key,
+            order_role=order_role,
             intent_id=intent.intent_id,
             structure_id=intent.structure_id,
             env=env,
@@ -672,7 +1132,9 @@ class AlpacaExecutionEngine:
             initial_mid=intent.net_mid,
             natural_price=intent.net_natural,
             current_limit_price=intent.initial_limit_price,
+            max_risk_usd=intent.max_risk_usd,
             walk_step=0,
+            retry_round=retry_round,
             status="PENDING_NEW",
             status_detail=f"Submitting {intent.order_class} {intent.order_side} @ ${intent.initial_limit_price:.2f}",
             created_at=now_iso,
@@ -709,24 +1171,37 @@ class AlpacaExecutionEngine:
             return
 
         aid = str(remote.get("id") or "")
-        submitted = order_rec.model_copy(
-            update={
-                "alpaca_order_id": aid or None,
-                "status": "SUBMITTED",
-                "status_detail": f"Working on Alpaca {env} @ ${order_rec.current_limit_price:.2f} (step 0)",
-                "updated_at": self._now_iso(),
-            }
-        )
-        self._active_orders[cid] = submitted
         if aid:
             self._alpaca_id_to_client_id[aid] = cid
-        await self._db.upsert_execution_order(submitted)
+
+        # Fix Bug #1: Re-read latest order state under lock before applying `SUBMITTED` or REST `remote`
+        # so an ultra-fast WebSocket `FILLED` update can NEVER be downgraded back to `SUBMITTED`/`ACCEPTED`!
+        cur_before_submit = self._active_orders.get(cid, order_rec)
+        if cur_before_submit.status not in _TERMINAL_ORDER_STATUSES:
+            submitted = cur_before_submit.model_copy(
+                update={
+                    "alpaca_order_id": aid or cur_before_submit.alpaca_order_id,
+                    "status": "SUBMITTED",
+                    "status_detail": f"Working on Alpaca {env} @ ${order_rec.current_limit_price:.2f} (step 0)",
+                    "updated_at": self._now_iso(),
+                }
+            )
+            self._active_orders[cid] = submitted
+            await self._db.upsert_execution_order(submitted)
+        elif aid and not cur_before_submit.alpaca_order_id:
+            patched_aid = cur_before_submit.model_copy(update={"alpaca_order_id": aid})
+            self._active_orders[cid] = patched_aid
+            await self._db.upsert_execution_order(patched_aid)
+
+        await self._apply_remote_order_state(self._active_orders[cid], remote, intent=intent)
+
         legs_txt = " / ".join(
             f"{'+' if lg.side == 'buy' else '-'}{lg.ratio_qty if lg.ratio_qty > 1 else ''}{lg.occ_symbol}"
             for lg in intent.legs
         )
+        retry_lbl = f" [Retry #{retry_round}]" if retry_round > 0 else ""
         await self._notify(
-            f"ORDER SUBMITTED ({env}) • {intent.source_tag}",
+            f"ORDER SUBMITTED ({env}) • {intent.source_tag}{retry_lbl}",
             f"{intent.action} {intent.qty}x {intent.instrument} ({intent.order_side}) accepted @ ${order_rec.current_limit_price:.2f} Limit (Nat ${intent.net_natural:.2f})",
             {
                 "event": "ORDER_SUBMITTED",
@@ -740,43 +1215,151 @@ class AlpacaExecutionEngine:
                 "max_risk_usd": f"${intent.max_risk_usd:,.2f}",
             },
         )
-        await self._apply_remote_order_state(submitted, remote, intent=intent)
 
-        latest = self._active_orders.get(cid, submitted)
-        if latest.status not in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
-            task = asyncio.create_task(
-                self._run_smart_price_walk(env, cid, intent),
-                name=f"walk-{cid}",
+        latest = self._active_orders.get(cid)
+        if latest is not None and latest.status not in _TERMINAL_ORDER_STATUSES:
+            self._spawn_price_walk_if_needed(
+                env,
+                cid,
+                intent,
+                ttl_override_seconds=ttl_override_seconds,
             )
-            self._walk_tasks.add(task)
-            task.add_done_callback(self._walk_tasks.discard)
+
+    async def _submit_resting_tp_for_structure(
+        self,
+        struct: ExecutionStructureRecord,
+    ) -> None:
+        """Auto-place a resting DAY `+200%` (`3.0x` fill) Limit Sell order on Alpaca for `LONG_STRANGLE_ME PRIMARY_1030`."""
+        if (
+            not self._config.resting_tp_enabled
+            or struct.env not in ("PAPER", "LIVE")
+            or struct.source_tag != "LONG_STRANGLE_ME"
+            or "BONUS" in struct.tranche_key.upper()
+            or "1445" in struct.tranche_key.upper()
+        ):
+            return
+        if struct.resting_tp_order_id:
+            return
+
+        env: AlpacaEnv = "LIVE" if struct.env == "LIVE" else "PAPER"
+        tp_legs, tp_px = build_resting_tp_legs_and_price(struct, tp_multiple=3.0)
+        tp_cid = self._make_client_order_id_for_role(
+            struct.session_date,
+            struct.source_tag,
+            struct.tranche_key,
+            role="tp",
+            step=0,
+        )
+        now_iso = self._now_iso()
+        tp_rec = ExecutionOrderRecord(
+            client_order_id=tp_cid,
+            account_lane=self._account_lane,
+            session_date=struct.session_date,
+            tranche_key=struct.tranche_key,
+            order_role="RESTING_TP",
+            intent_id=f"{struct.structure_id}:RESTING_TP",
+            structure_id=struct.structure_id,
+            env=env,
+            source_tag=struct.source_tag,
+            action="CLOSE",
+            instrument=struct.instrument,
+            order_class=struct.order_class,
+            order_side="CREDIT",
+            qty=struct.qty,
+            legs=tp_legs,
+            initial_mid=tp_px,
+            natural_price=tp_px,
+            current_limit_price=tp_px,
+            walk_step=0,
+            status="PENDING_NEW",
+            status_detail=f"Submitting resting +200% TP Limit Sell @ ${tp_px:.2f}",
+            created_at=now_iso,
+            updated_at=now_iso,
+        )
+        self._active_orders[tp_cid] = tp_rec
+        await self._db.upsert_execution_order(tp_rec)
+
+        tp_req = build_alpaca_order_request(
+            client_order_id=tp_cid,
+            order_class=struct.order_class,
+            order_side="CREDIT",
+            qty=struct.qty,
+            limit_price=tp_px,
+            legs=tp_legs,
+        )
+        try:
+            remote = await self._alpaca.submit_order(env, tp_req)
+        except Exception as exc:
+            rej = tp_rec.model_copy(
+                update={"status": "REJECTED", "status_detail": f"Resting TP rejected: {exc}", "updated_at": self._now_iso()}
+            )
+            self._active_orders[tp_cid] = rej
+            await self._db.upsert_execution_order(rej)
+            logger.warning("Resting +200%% TP order rejected on %s: %s", struct.structure_id, exc)
+            return
+
+        tp_aid = str(remote.get("id") or "")
+        if tp_aid:
+            self._alpaca_id_to_client_id[tp_aid] = tp_cid
+
+        cur_tp = self._active_orders.get(tp_cid, tp_rec)
+        if cur_tp.status not in _TERMINAL_ORDER_STATUSES:
+            sub_tp = cur_tp.model_copy(
+                update={
+                    "alpaca_order_id": tp_aid or cur_tp.alpaca_order_id,
+                    "status": "SUBMITTED",
+                    "status_detail": f"Resting +200% TP working on Alpaca {env} @ ${tp_px:.2f}",
+                    "updated_at": self._now_iso(),
+                }
+            )
+            self._active_orders[tp_cid] = sub_tp
+            await self._db.upsert_execution_order(sub_tp)
+
+        if struct.structure_id in self._open_structures:
+            linked = self._open_structures[struct.structure_id].model_copy(
+                update={
+                    "resting_tp_order_id": tp_cid,
+                    "resting_tp_alpaca_id": tp_aid or None,
+                    "resting_tp_price": tp_px,
+                }
+            )
+            self._open_structures[struct.structure_id] = linked
+            await self._db.upsert_execution_structure(linked)
+
+        await self._apply_remote_order_state(self._active_orders[tp_cid], remote)
 
     async def _run_smart_price_walk(
         self,
         env: AlpacaEnv,
         client_order_id: str,
-        intent: ExecutionIntentRecord,
+        intent: Optional[ExecutionIntentRecord],
+        *,
+        ttl_override_seconds: Optional[float] = None,
     ) -> None:
         """Walk limit price 1 Cboe tick every `walk_step_seconds` toward live ThetaData Natural up to `walk_ttl_seconds`."""
         step_sec = max(1.0, float(self._config.walk_step_seconds))
-        ttl_sec = max(step_sec, float(self._config.walk_ttl_seconds))
+        ttl_sec = max(
+            step_sec,
+            float(ttl_override_seconds if ttl_override_seconds is not None else self._config.walk_ttl_seconds),
+        )
         max_steps = max(1, int(round(ttl_sec / step_sec)))
-        is_mleg = intent.order_class == "mleg"
         cur_cid = client_order_id
+        od0 = self._active_orders.get(cur_cid)
+        is_mleg = (intent.order_class == "mleg") if intent is not None else (od0.order_class == "mleg" if od0 else True)
+        is_urgent = bool(intent.urgent_marketable) if intent is not None else (od0.retry_round > 0 if od0 else False)
 
         for step_idx in range(1, max_steps + 1):
             await asyncio.sleep(step_sec)
             od = self._active_orders.get(cur_cid)
-            if od is None or od.status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+            if od is None or od.status in _TERMINAL_ORDER_STATUSES:
                 return
 
-            # Poll order status directly in case WSS had a momentary drop
             if od.alpaca_order_id:
                 try:
                     remote = await self._alpaca.get_order(env, od.alpaca_order_id)
                     await self._apply_remote_order_state(od, remote, intent=intent)
                     od = self._active_orders.get(cur_cid, od)
-                    if od.status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                    if od.status in _TERMINAL_ORDER_STATUSES:
                         return
                 except Exception:
                     pass
@@ -784,7 +1367,6 @@ class AlpacaExecutionEngine:
             if step_idx >= max_steps:
                 break
 
-            # Refresh live OPRA quotes from ThetaData
             spx_snap = self._get_latest_snapshot("SPX")
             xsp_snap = (await self._get_xsp_snapshot_cached()) if od.instrument == "XSP" else None
             target_snap = xsp_snap if od.instrument == "XSP" else spx_snap
@@ -798,16 +1380,17 @@ class AlpacaExecutionEngine:
 
             tick = cboe_tick_size(od.current_limit_price, od.instrument, is_mleg=is_mleg)
             slip_frac = min(1.0, max(0.0, self._config.max_slippage_pct_of_spread / 100.0))
+            extra_ticks = max(2, 2 + od.retry_round)
 
             if od.order_side == "DEBIT":
                 worst_cap = live_mid + (max(live_mid, live_nat) - live_mid) * slip_frac
-                if intent.urgent_marketable:
-                    worst_cap = live_nat + tick
+                if is_urgent:
+                    worst_cap = live_nat + extra_ticks * tick
                 next_px = min(worst_cap, od.current_limit_price + tick)
             else:
                 worst_cap = max(tick, live_mid - (live_mid - min(live_mid, live_nat)) * slip_frac)
-                if intent.urgent_marketable:
-                    worst_cap = max(tick, live_nat - tick)
+                if is_urgent:
+                    worst_cap = max(tick, live_nat - extra_ticks * tick)
                 next_px = max(worst_cap, od.current_limit_price - tick)
 
             next_rounded = round_cboe_tick(
@@ -833,7 +1416,10 @@ class AlpacaExecutionEngine:
                 )
                 new_aid = str(rep.get("id") or od.alpaca_order_id)
                 new_cid = str(rep.get("client_order_id") or cur_cid)
-                walked = od.model_copy(
+                latest_od = self._active_orders.get(cur_cid, od)
+                if latest_od.status in _TERMINAL_ORDER_STATUSES:
+                    return
+                walked = latest_od.model_copy(
                     update={
                         "client_order_id": new_cid,
                         "alpaca_order_id": new_aid,
@@ -847,12 +1433,12 @@ class AlpacaExecutionEngine:
                 )
                 self._active_orders[new_cid] = walked
                 if new_cid != cur_cid:
-                    self._active_orders[cur_cid] = od.model_copy(update={"status": "REPLACED"})
+                    self._active_orders[cur_cid] = latest_od.model_copy(update={"status": "REPLACED"})
                     cur_cid = new_cid
                 self._alpaca_id_to_client_id[new_aid] = cur_cid
                 await self._db.upsert_execution_order(walked)
                 await self._apply_remote_order_state(walked, rep, intent=intent)
-                if self._active_orders[cur_cid].status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+                if self._active_orders[cur_cid].status in _TERMINAL_ORDER_STATUSES:
                     return
             except AlpacaApiError as exc:
                 if exc.status_code == 422 and od.alpaca_order_id:
@@ -873,12 +1459,22 @@ class AlpacaExecutionEngine:
 
         # TTL reached: cancel if still unfilled
         od_final = self._active_orders.get(cur_cid)
-        if od_final and od_final.status not in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+        if od_final and od_final.status not in _TERMINAL_ORDER_STATUSES:
             if od_final.alpaca_order_id:
                 try:
                     await self._alpaca.cancel_order(env, od_final.alpaca_order_id)
                 except Exception:
                     pass
+                # Re-check in case it filled right before cancel landed
+                try:
+                    chk_end = await self._alpaca.get_order(env, od_final.alpaca_order_id)
+                    await self._apply_remote_order_state(od_final, chk_end, intent=intent)
+                    od_final = self._active_orders.get(cur_cid, od_final)
+                    if od_final.status == "FILLED":
+                        return
+                except Exception:
+                    pass
+
             cancelled = od_final.model_copy(
                 update={
                     "status": "CANCELED",
@@ -888,12 +1484,64 @@ class AlpacaExecutionEngine:
             )
             self._active_orders[cur_cid] = cancelled
             await self._db.upsert_execution_order(cancelled)
-            # If a CLOSE order timed out, revert structure status back to OPEN so user can retry/flatten
-            if intent.action == "CLOSE" and intent.structure_id in self._open_structures:
-                st = self._open_structures[intent.structure_id]
+
+            # 3-Round Urgent Exit Escalation Loop (Gap #6b)
+            struct_id = od_final.structure_id or (intent.structure_id if intent else None)
+            if (
+                self._running
+                and od_final.action == "CLOSE"
+                and is_urgent
+                and struct_id
+                and struct_id in self._open_structures
+            ):
+                max_retries = int(self._config.urgent_exit_max_retries)
+                if od_final.retry_round < max_retries:
+                    next_round = od_final.retry_round + 1
+                    st_cur = self._open_structures[struct_id]
+                    base_rsn = (st_cur.exit_reason or "URGENT_EXIT").split("_RETRY_")[0]
+                    logger.warning(
+                        "Urgent exit %s unfilled on round %d; escalating to retry round %d/%d (+%d ticks past Natural)",
+                        struct_id,
+                        od_final.retry_round,
+                        next_round,
+                        max_retries,
+                        next_round + 1,
+                    )
+                    await self.close_structure(
+                        struct_id,
+                        reason=f"{base_rsn}_RETRY_{next_round}",
+                        urgent_marketable=True,
+                        extra_ticks_past_natural=next_round,
+                        retry_round=next_round,
+                    )
+                    return
+
+                # Exhausted all urgent exit retry rounds -> revert to OPEN & send CRITICAL alert
+                st_exhausted = self._open_structures[struct_id]
+                if st_exhausted.status == "CLOSING":
+                    self._open_structures[struct_id] = st_exhausted.model_copy(update={"status": "OPEN"})
+                    await self._db.upsert_execution_structure(self._open_structures[struct_id])
+                await self._notify(
+                    f"CRITICAL: UNFILLED URGENT EXIT ({env}) • {od_final.source_tag}",
+                    (
+                        f"Urgent CLOSE for {struct_id} remained unfilled after {max_retries + 1} walk attempts. "
+                        f"Position remains OPEN on Alpaca — intervene or click HALT & FLATTEN ALL."
+                    ),
+                    {
+                        "event": "CRITICAL_UNFILLED_EXIT",
+                        "structure_id": struct_id,
+                        "client_order_id": cur_cid,
+                        "retry_rounds": max_retries,
+                    },
+                )
+                return
+
+            if od_final.action == "CLOSE" and struct_id and struct_id in self._open_structures:
+                st = self._open_structures[struct_id]
                 if st.status == "CLOSING":
-                    self._open_structures[intent.structure_id] = st.model_copy(update={"status": "OPEN"})
-                    await self._db.upsert_execution_structure(self._open_structures[intent.structure_id])
+                    self._open_structures[struct_id] = st.model_copy(update={"status": "OPEN"})
+                    await self._db.upsert_execution_structure(self._open_structures[struct_id])
+
             await self._notify(
                 f"ORDER TTL EXPIRED ({env}) • {od_final.source_tag}",
                 cancelled.status_detail,
@@ -906,7 +1554,7 @@ class AlpacaExecutionEngine:
         env: AlpacaEnv,
         cur_cid: str,
         od: ExecutionOrderRecord,
-        intent: ExecutionIntentRecord,
+        intent: Optional[ExecutionIntentRecord],
         next_rounded: float,
         live_nat: float,
         step_idx: int,
@@ -928,7 +1576,6 @@ class AlpacaExecutionEngine:
         except Exception as c_exc:
             logger.info("422 fallback cancel warning on %s: %s", cur_cid, c_exc)
 
-        # Wait up to 2.0s for terminal CANCELED confirmation (preventing cancel-race double fill)
         confirmed_cancel = False
         for _ in range(4):
             await asyncio.sleep(0.5)
@@ -948,7 +1595,14 @@ class AlpacaExecutionEngine:
         if not confirmed_cancel:
             return cur_cid
 
-        new_cid = self._make_client_order_id(intent, step=step_idx)
+        role_code = "o" if od.action == "OPEN" else (f"r{od.retry_round}c" if od.retry_round > 0 else "c")
+        new_cid = self._make_client_order_id_for_role(
+            od.session_date or self._today_cst(),
+            od.source_tag,
+            od.tranche_key,
+            role=role_code,
+            step=step_idx,
+        )
         new_req = build_alpaca_order_request(
             client_order_id=new_cid,
             order_class=od.order_class,
@@ -959,6 +1613,9 @@ class AlpacaExecutionEngine:
         )
         resub = await self._alpaca.submit_order(env, new_req)
         new_aid = str(resub.get("id") or "")
+        if new_aid:
+            self._alpaca_id_to_client_id[new_aid] = new_cid
+
         walked = od.model_copy(
             update={
                 "client_order_id": new_cid,
@@ -972,12 +1629,11 @@ class AlpacaExecutionEngine:
             }
         )
         self._active_orders[cur_cid] = od.model_copy(update={"status": "REPLACED"})
-        self._active_orders[new_cid] = walked
-        if new_aid:
-            self._alpaca_id_to_client_id[new_aid] = new_cid
-        await self._db.upsert_execution_order(walked)
-        await self._apply_remote_order_state(walked, resub, intent=intent)
-        if self._active_orders[new_cid].status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+        if new_cid not in self._active_orders or self._active_orders[new_cid].status not in _TERMINAL_ORDER_STATUSES:
+            self._active_orders[new_cid] = walked
+            await self._db.upsert_execution_order(walked)
+        await self._apply_remote_order_state(self._active_orders[new_cid], resub, intent=intent)
+        if self._active_orders[new_cid].status in _TERMINAL_ORDER_STATUSES:
             return None
         return new_cid
 
@@ -994,7 +1650,11 @@ class AlpacaExecutionEngine:
                 od = self._active_orders.get(cid_mapped)
         if od is None:
             return
-        await self._apply_remote_order_state(od, order_obj)
+        await self._apply_remote_order_state(
+            od,
+            order_obj,
+            intent=self._intents_by_id.get(od.intent_id),
+        )
 
     async def _apply_remote_order_state(
         self,
@@ -1003,33 +1663,70 @@ class AlpacaExecutionEngine:
         *,
         intent: Optional[ExecutionIntentRecord] = None,
     ) -> None:
-        st_raw = str(remote.get("status") or od.status).upper()
-        was_filled = od.status == "FILLED"
-        fill_px_raw = remote.get("filled_avg_price")
-        fill_px = abs(float(fill_px_raw)) if fill_px_raw not in (None, "") else od.filled_avg_price
-        try:
-            filled_qty = int(float(remote.get("filled_qty") or od.filled_qty))
-        except (TypeError, ValueError):
-            filled_qty = od.filled_qty
+        fill_to_process: Optional[tuple[ExecutionOrderRecord, Optional[ExecutionIntentRecord]]] = None
+        async with self._order_state_lock:
+            cur = self._active_orders.get(od.client_order_id, od)
+            aid = str(remote.get("id") or cur.alpaca_order_id or "") or None
+            if aid:
+                self._alpaca_id_to_client_id[aid] = cur.client_order_id
 
-        updated = od.model_copy(
-            update={
-                "status": st_raw,
-                "filled_avg_price": round(fill_px, 4) if fill_px is not None else None,
-                "filled_qty": filled_qty,
-                "status_detail": (
-                    f"FILLED @ ${abs(fill_px):.2f}"
-                    if (st_raw == "FILLED" and fill_px is not None)
-                    else f"Alpaca status: {st_raw}"
-                ),
-                "updated_at": self._now_iso(),
-            }
-        )
-        self._active_orders[od.client_order_id] = updated
-        await self._db.upsert_execution_order(updated)
+            st_raw = str(remote.get("status") or cur.status).upper()
+            was_terminal = cur.status in _TERMINAL_ORDER_STATUSES
+            was_filled = (
+                cur.status == "FILLED"
+                or cur.client_order_id in self._filled_order_tokens
+                or (aid is not None and aid in self._filled_order_tokens)
+            )
 
-        if st_raw == "FILLED" and not was_filled:
-            await self._on_order_filled(updated, intent)
+            # Monotonic terminal-status guard: NEVER downgrade a FILLED/CANCELED/REJECTED order back to NEW/ACCEPTED!
+            if was_terminal and st_raw not in _TERMINAL_ORDER_STATUSES:
+                if aid and not cur.alpaca_order_id:
+                    patched = cur.model_copy(update={"alpaca_order_id": aid})
+                    self._active_orders[cur.client_order_id] = patched
+                    await self._db.upsert_execution_order(patched)
+                return
+
+            # Even if `cur.status` was CANCELED, if broker later reports FILLED (cancel lost race), FILLED wins!
+            if cur.status in ("CANCELED", "EXPIRED") and st_raw != "FILLED":
+                st_effective = cur.status
+            elif cur.status == "FILLED":
+                st_effective = "FILLED"
+            else:
+                st_effective = st_raw
+
+            fill_px_raw = remote.get("filled_avg_price")
+            fill_px = abs(float(fill_px_raw)) if fill_px_raw not in (None, "") else cur.filled_avg_price
+            try:
+                filled_qty = int(float(remote.get("filled_qty") or cur.filled_qty))
+            except (TypeError, ValueError):
+                filled_qty = cur.filled_qty
+
+            updated = cur.model_copy(
+                update={
+                    "alpaca_order_id": aid,
+                    "status": st_effective,
+                    "filled_avg_price": round(fill_px, 4) if fill_px is not None else None,
+                    "filled_qty": filled_qty,
+                    "status_detail": (
+                        f"FILLED @ ${abs(fill_px):.2f}"
+                        if (st_effective == "FILLED" and fill_px is not None)
+                        else f"Alpaca status: {st_effective}"
+                    ),
+                    "updated_at": self._now_iso(),
+                }
+            )
+            self._active_orders[cur.client_order_id] = updated
+            await self._db.upsert_execution_order(updated)
+
+            if st_effective == "FILLED" and not was_filled:
+                self._filled_order_tokens.add(updated.client_order_id)
+                if aid:
+                    self._filled_order_tokens.add(aid)
+                resolved_intent = intent or self._intents_by_id.get(updated.intent_id)
+                fill_to_process = (updated, resolved_intent)
+
+        if fill_to_process is not None:
+            await self._on_order_filled(fill_to_process[0], fill_to_process[1])
 
     async def _on_order_filled(
         self,
@@ -1040,12 +1737,31 @@ class AlpacaExecutionEngine:
         now_iso = self._now_iso()
 
         if order.action == "OPEN":
-            tranche_key = intent.tranche_key if intent is not None else "PRIMARY"
-            session_date = intent.session_date if intent is not None else self._today_cst()
-            sid = f"{session_date}:{order.env}:{order.source_tag}:{tranche_key}"
-            max_risk = intent.max_risk_usd if intent is not None else round(fill_px * 100.0 * order.qty, 2)
+            tranche_key = (
+                (intent.tranche_key if intent is not None else None)
+                or order.tranche_key
+                or "PRIMARY"
+            )
+            session_date = (
+                (intent.session_date if intent is not None else None)
+                or order.session_date
+                or self._today_cst()
+            )
+            sid = f"{self._account_lane}:{session_date}:{order.env}:{order.source_tag}:{tranche_key}"
+            # Strict idempotency check: never create a 2nd structure for the same sid or entry_order_id
+            if sid in self._open_structures or any(
+                s.entry_order_id == order.client_order_id for s in self._open_structures.values()
+            ):
+                return
+
+            max_risk = (
+                intent.max_risk_usd
+                if (intent is not None and intent.max_risk_usd > 0)
+                else (order.max_risk_usd if order.max_risk_usd > 0 else round(fill_px * 100.0 * order.qty, 2))
+            )
             struct = ExecutionStructureRecord(
                 structure_id=sid,
+                account_lane=self._account_lane,
                 session_date=session_date,
                 env=order.env,
                 source_tag=order.source_tag,
@@ -1080,9 +1796,11 @@ class AlpacaExecutionEngine:
                     "walk_step": order.walk_step,
                 },
             )
+            # Auto-place resting +200% TP limit order on Alpaca for Month-End Primary 10:30 Long Strangle
+            await self._submit_resting_tp_for_structure(struct)
             return
 
-        # CLOSE fill
+        # CLOSE fill (either active EXIT order or exchange-filled RESTING_TP order!)
         sid = order.structure_id or (intent.structure_id if intent else None)
         st = self._open_structures.pop(sid, None) if sid else None
         if st is not None:
@@ -1090,10 +1808,18 @@ class AlpacaExecutionEngine:
                 realized = round((fill_px - st.entry_price) * 100.0 * st.qty, 2)
             else:
                 realized = round((st.entry_price - fill_px) * 100.0 * st.qty, 2)
+            exit_rsn = (
+                "TP_+200%_RESTING"
+                if order.order_role == "RESTING_TP"
+                else (st.exit_reason or "CLOSED")
+            )
             closed_st = st.model_copy(
                 update={
                     "status": "CLOSED",
+                    "resting_tp_order_id": None,
+                    "resting_tp_alpaca_id": None,
                     "exit_order_id": order.client_order_id,
+                    "exit_reason": exit_rsn,
                     "exit_price": fill_px,
                     "current_mark": fill_px,
                     "unrealized_pnl_usd": 0.0,
@@ -1105,12 +1831,13 @@ class AlpacaExecutionEngine:
             await self._compute_today_pnl(closed_st.session_date)
             await self._notify(
                 f"POSITION CLOSED ({order.env}) • {order.source_tag}",
-                f"CLOSED @ ${fill_px:.2f} (Entry ${st.entry_price:.2f}) · Realized P&L ${realized:+,.2f}",
+                f"CLOSED ({exit_rsn}) @ ${fill_px:.2f} (Entry ${st.entry_price:.2f}) · Realized P&L ${realized:+,.2f}",
                 {
                     "event": "POSITION_CLOSED",
                     "env": order.env,
                     "source_tag": order.source_tag,
                     "structure_id": closed_st.structure_id,
+                    "exit_reason": exit_rsn,
                     "alpaca_order_id": order.alpaca_order_id or "",
                     "fill_price": f"${fill_px:.2f}",
                     "realized_pnl": f"${realized:+,.2f}",
@@ -1149,6 +1876,8 @@ class AlpacaExecutionEngine:
             fin = st.model_copy(
                 update={
                     "status": "CASH_SETTLED",
+                    "resting_tp_order_id": None,
+                    "resting_tp_alpaca_id": None,
                     "exit_reason": "15:00_CASH_SETTLEMENT",
                     "exit_price": round(settle_px, 4),
                     "current_mark": round(settle_px, 4),
@@ -1160,13 +1889,90 @@ class AlpacaExecutionEngine:
             self._open_structures.pop(sid, None)
             await self._db.upsert_execution_structure(fin)
             settled_count += 1
+        if settled_count > 0:
+            await self._compute_today_pnl(session_date)
         return settled_count
+
+    async def run_premarket_readiness_check(self, *, notify_on_failure: bool = True) -> tuple[bool, str]:
+        """Run 08:25 CST pre-market readiness check for armed (`PAPER`/`LIVE`) lane; notify ONLY on failure."""
+        now_iso = self._now_iso()
+        if self._config.mode not in ("PAPER", "LIVE"):
+            self._last_readiness_at = now_iso
+            self._last_readiness_ok = True
+            self._last_readiness_detail = f"Lane in {self._config.mode} mode (broker check skipped)."
+            return True, self._last_readiness_detail
+
+        env: AlpacaEnv = "LIVE" if self._config.mode == "LIVE" else "PAPER"
+        issues: list[str] = []
+
+        # 1. ThetaData SPX snapshot check
+        spx_snap = self._get_latest_snapshot("SPX")
+        if spx_snap is None or spx_snap.spot <= 0:
+            issues.append("ThetaData SPX snapshot missing/offline")
+        elif not self._settings.mock_mode and spx_snap.timestamp is not None:
+            snap_ts = (
+                spx_snap.timestamp.replace(tzinfo=timezone.utc)
+                if spx_snap.timestamp.tzinfo is None
+                else spx_snap.timestamp.astimezone(timezone.utc)
+            )
+            age_s = (datetime.now(timezone.utc) - snap_ts).total_seconds()
+            if age_s > max(60.0, self._config.max_quote_age_seconds * 4.0):
+                issues.append(f"ThetaData SPX quote stale ({age_s:.0f}s old)")
+
+        # 2. Alpaca REST & WebSocket & Buying Power check
+        known_occ = {
+            lg.occ_symbol.upper()
+            for st in self._open_structures.values()
+            for lg in st.legs
+        }
+        acct = await self._alpaca.get_account_snapshot(env, known_open_occ_symbols=known_occ)
+        if not acct.configured:
+            issues.append(f"Alpaca {self._account_lane} {env} API keys unset")
+        elif not acct.connected:
+            issues.append(f"Alpaca REST auth failed ({acct.error or 'disconnected'})")
+        else:
+            if acct.status and acct.status.upper() != "ACTIVE":
+                issues.append(f"Alpaca account status is {acct.status}")
+            if acct.options_approved_level > 0 and acct.options_approved_level < 3:
+                issues.append(f"Options approval Level {acct.options_approved_level} < required Level 3 (mleg)")
+            if acct.options_buying_power < 500.0:
+                issues.append(f"Low options buying power (${acct.options_buying_power:,.0f})")
+            if not acct.ws_connected:
+                issues.append("Alpaca TradingStream WebSocket disconnected")
+            if acct.orphan_broker_symbols:
+                issues.append(f"Unmapped broker positions present ({', '.join(acct.orphan_broker_symbols[:4])})")
+
+        ok = len(issues) == 0
+        detail = (
+            f"All pre-market checks green ({self._account_lane} {env} Acct #{acct.account_number or '--'} · L{acct.options_approved_level} · WSS Live)."
+            if ok
+            else " | ".join(issues)
+        )
+        self._last_readiness_at = now_iso
+        self._last_readiness_ok = ok
+        self._last_readiness_detail = detail
+
+        if not ok and notify_on_failure:
+            await self._notify(
+                f"PRE-MARKET READINESS WARNING ({env})",
+                f"{self._account_lane} Challenge lane failed 08:25 CST check: {detail}",
+                {"event": "PREMARKET_READINESS_FAILED", "issues": detail},
+            )
+        return ok, detail
 
     async def _housekeeping_loop(self) -> None:
         while self._running:
             try:
                 await asyncio.sleep(5.0)
-                now_iso = self._now_iso()
+                now_utc = datetime.now(timezone.utc)
+                now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+                now_cst = now_utc.astimezone(CENTRAL_TZ)
+                today_str = now_cst.strftime("%Y-%m-%d")
+
+                # 0. Auto-clear daily circuit breaker on midnight date rollover
+                if self._clear_expired_daily_halt_if_needed(today_str):
+                    await self._persist_halt_state()
+
                 # 1. Expire stale 1-click approvals past 60s TTL
                 for iid, pend in list(self._pending_approvals.items()):
                     if pend.expires_at and pend.expires_at < now_iso:
@@ -1177,11 +1983,21 @@ class AlpacaExecutionEngine:
                                 "verdict_detail": "Auto-expired after approval TTL.",
                             }
                         )
+                        self._intents_by_id[exp.intent_id] = exp
                         await self._db.upsert_execution_intent(exp)
 
-                # 2. Auto cash-settle open 0DTE index structures after 15:01 CST during live sessions
-                now_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ)
-                today_str = now_cst.strftime("%Y-%m-%d")
+                # 2. 08:25 CST failure-only pre-market readiness check on US trading days
+                if (
+                    not self._settings.mock_mode
+                    and self._last_readiness_date != today_str
+                    and now_cst.hour == 8
+                    and 25 <= now_cst.minute <= 29
+                    and is_us_trading_day(now_cst.date())
+                ):
+                    self._last_readiness_date = today_str
+                    await self.run_premarket_readiness_check(notify_on_failure=True)
+
+                # 3. Auto cash-settle open 0DTE index structures after 15:01 CST during live sessions
                 if (
                     not self._settings.mock_mode
                     and (now_cst.hour > 15 or (now_cst.hour == 15 and now_cst.minute >= 1))
@@ -1193,11 +2009,12 @@ class AlpacaExecutionEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.debug("Execution housekeeping tick warning: %s", exc)
+                logger.debug("Execution (%s) housekeeping tick warning: %s", self._account_lane, exc)
 
     async def get_status(self) -> ExecutionStatusResponse:
         today = self._today_cst()
         realized, unrealized, total = await self._compute_today_pnl(today)
+        cum_pnl, ch_equity, max_dep_cap, cur_dep_risk, rem_dep_cap = await self._compute_challenge_ledger_metrics()
 
         active_acct: Optional[AlpacaAccountSnapshot] = None
         known_occ = {
@@ -1216,10 +2033,17 @@ class AlpacaExecutionEngine:
                 known_open_occ_symbols=known_occ,
             )
 
-        recent_orders = await self._db.list_execution_orders(limit=50)
-        recent_intents = await self._db.list_execution_intents(limit=50)
+        recent_orders = await self._db.list_execution_orders(
+            limit=50,
+            account_lane=self._account_lane,
+        )
+        recent_intents = await self._db.list_execution_intents(
+            limit=50,
+            account_lane=self._account_lane,
+        )
 
         return ExecutionStatusResponse(
+            account_lane=self._account_lane,
             config=self._config,
             paper_configured=self._alpaca.is_configured("PAPER"),
             live_configured=self._alpaca.is_configured("LIVE"),
@@ -1230,6 +2054,15 @@ class AlpacaExecutionEngine:
             today_realized_pnl_usd=realized,
             today_unrealized_pnl_usd=unrealized,
             today_total_pnl_usd=total,
+            challenge_starting_capital_usd=self._config.starting_capital_usd,
+            challenge_cumulative_pnl_usd=cum_pnl,
+            challenge_equity_usd=ch_equity,
+            max_deployed_cap_usd=max_dep_cap,
+            current_deployed_risk_usd=cur_dep_risk,
+            remaining_deployed_cap_usd=rem_dep_cap,
+            last_readiness_check_at=self._last_readiness_at,
+            last_readiness_ok=self._last_readiness_ok,
+            last_readiness_detail=self._last_readiness_detail,
             open_structures=sorted(
                 self._open_structures.values(),
                 key=lambda s: s.opened_at,
@@ -1249,8 +2082,156 @@ class AlpacaExecutionEngine:
         if self._push_notify is not None:
             payload = dict(data)
             payload.setdefault("env", self._config.mode)
+            payload.setdefault("account_lane", self._account_lane)
             payload["send_email"] = bool(self._config.email_notifications_enabled)
             try:
                 await self._push_notify(title, body, payload)
             except Exception as exc:
-                logger.debug("Execution push/email notify warning: %s", exc)
+                logger.debug("Execution (%s) push/email notify warning: %s", self._account_lane, exc)
+
+
+class AlpacaMultiAccountManager:
+    """Simultaneous Dual-Account (`5K` Challenge + `3K` Challenge) Execution Supervisor."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        *,
+        get_latest_snapshot: SnapshotProvider,
+        fetch_xsp_snapshot: Optional[OnDemandXspFetcher] = None,
+        push_notify: Optional[PushNotifyCallback] = None,
+        alpaca_clients: Optional[dict[ExecutionAccountLane, AlpacaTradingClient]] = None,
+    ) -> None:
+        clients = alpaca_clients or {}
+        self._lanes: dict[ExecutionAccountLane, AlpacaExecutionEngine] = {
+            "5K": AlpacaExecutionEngine(
+                settings=settings,
+                db=db,
+                account_lane="5K",
+                get_latest_snapshot=get_latest_snapshot,
+                fetch_xsp_snapshot=fetch_xsp_snapshot,
+                push_notify=push_notify,
+                alpaca_client=clients.get("5K"),
+            ),
+            "3K": AlpacaExecutionEngine(
+                settings=settings,
+                db=db,
+                account_lane="3K",
+                get_latest_snapshot=get_latest_snapshot,
+                fetch_xsp_snapshot=fetch_xsp_snapshot,
+                push_notify=push_notify,
+                alpaca_client=clients.get("3K"),
+            ),
+        }
+
+    def lane(self, account_lane: Optional[str] = None) -> AlpacaExecutionEngine:
+        norm = str(account_lane or "5K").strip().upper()
+        return self._lanes["3K"] if norm == "3K" else self._lanes["5K"]
+
+    async def start(self) -> None:
+        await asyncio.gather(*(eng.start() for eng in self._lanes.values()))
+
+    async def stop(self) -> None:
+        await asyncio.gather(*(eng.stop() for eng in self._lanes.values()))
+
+    async def on_alert_event(
+        self,
+        event: AlertEvent,
+    ) -> dict[ExecutionAccountLane, Optional[ExecutionIntentRecord]]:
+        """Fan out incoming live AlertEvent concurrently to both `5K` and `3K` Challenge lanes."""
+        res_5k, res_3k = await asyncio.gather(
+            self._lanes["5K"].on_alert_event(event),
+            self._lanes["3K"].on_alert_event(event),
+        )
+        return {"5K": res_5k, "3K": res_3k}
+
+    async def get_multi_status(self) -> ExecutionMultiStatusResponse:
+        st_5k, st_3k = await asyncio.gather(
+            self._lanes["5K"].get_status(),
+            self._lanes["3K"].get_status(),
+        )
+        return ExecutionMultiStatusResponse(lanes={"5K": st_5k, "3K": st_3k})
+
+    async def get_status(self, account_lane: Optional[str] = None) -> ExecutionStatusResponse:
+        return await self.lane(account_lane).get_status()
+
+    async def update_config(
+        self,
+        upd: ExecutionConfigUpdate,
+        account_lane: Optional[str] = None,
+    ) -> ExecutionConfig:
+        return await self.lane(account_lane).update_config(upd)
+
+    async def approve_intent(
+        self,
+        intent_id: str,
+        account_lane: Optional[str] = None,
+    ) -> ExecutionIntentRecord:
+        inferred = "3K" if intent_id.upper().startswith("3K:") else (account_lane or "5K")
+        return await self.lane(inferred).approve_intent(intent_id)
+
+    async def reject_intent(
+        self,
+        intent_id: str,
+        account_lane: Optional[str] = None,
+    ) -> ExecutionIntentRecord:
+        inferred = "3K" if intent_id.upper().startswith("3K:") else (account_lane or "5K")
+        return await self.lane(inferred).reject_intent(intent_id)
+
+    async def close_structure(
+        self,
+        structure_id: str,
+        *,
+        reason: str = "MANUAL_CLOSE",
+        urgent_marketable: bool = True,
+        account_lane: Optional[str] = None,
+    ) -> Optional[ExecutionIntentRecord]:
+        inferred = "3K" if structure_id.upper().startswith("3K:") else (account_lane or "5K")
+        return await self.lane(inferred).close_structure(
+            structure_id,
+            reason=reason,
+            urgent_marketable=urgent_marketable,
+        )
+
+    async def flatten_all(
+        self,
+        account_lane: Optional[str] = None,
+    ) -> ExecutionFlattenResponse:
+        """Flatten a single lane (`5K` or `3K`), or flatten BOTH lanes simultaneously when `account_lane` is None/`ALL`."""
+        norm = str(account_lane or "").strip().upper()
+        if norm in ("5K", "3K"):
+            return await self.lane(norm).flatten_all()
+        r5, r3 = await asyncio.gather(
+            self._lanes["5K"].flatten_all(),
+            self._lanes["3K"].flatten_all(),
+        )
+        return ExecutionFlattenResponse(
+            ok=r5.ok and r3.ok,
+            account_lane=None,
+            mode_after="OFF",
+            cancelled_orders=r5.cancelled_orders + r3.cancelled_orders,
+            closed_positions=r5.closed_positions + r3.closed_positions,
+            detail=f"{r5.detail} | {r3.detail}",
+        )
+
+    def reset_circuit_breaker(self, account_lane: Optional[str] = None) -> None:
+        norm = str(account_lane or "").strip().upper()
+        if norm in ("5K", "3K"):
+            self.lane(norm).reset_circuit_breaker()
+        else:
+            for eng in self._lanes.values():
+                eng.reset_circuit_breaker()
+
+    async def reset_challenge_ledger(
+        self,
+        account_lane: Optional[str] = None,
+    ) -> ExecutionConfig:
+        return await self.lane(account_lane).reset_challenge_ledger()
+
+    async def finalize_cash_settlement_for_date(self, session_date: str, settlement_spot: float) -> int:
+        c5, c3 = await asyncio.gather(
+            self._lanes["5K"].finalize_cash_settlement_for_date(session_date, settlement_spot),
+            self._lanes["3K"].finalize_cash_settlement_for_date(session_date, settlement_spot),
+        )
+        return c5 + c3

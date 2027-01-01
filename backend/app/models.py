@@ -3570,6 +3570,8 @@ class LongStrangleSimRequest(BaseModel):
     structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
     primary_exit_mode: LongStranglePrimaryExitMode = "TP_200_BE"
     primary_skip_fomc: bool = True
+    primary_skip_dec_year_end: bool = True
+    primary_max_am_exhaust_ratio: float = Field(default=1.90, ge=0.0, le=10.0)
     primary_skip_pos_gex_pin: bool = True
     primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
@@ -3630,6 +3632,8 @@ class LongStrangleSimResponse(BaseModel):
     structure_mode: LongStrangleStructureMode
     primary_exit_mode: LongStranglePrimaryExitMode
     primary_skip_fomc: bool = True
+    primary_skip_dec_year_end: bool = True
+    primary_max_am_exhaust_ratio: float = 1.90
     primary_skip_pos_gex_pin: bool = True
     primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode
@@ -3654,6 +3658,8 @@ class LongStrangleBacktestRequest(BaseModel):
     structure_mode: LongStrangleStructureMode = "STRANGLE_25D"
     primary_exit_mode: LongStranglePrimaryExitMode = "TP_200_BE"
     primary_skip_fomc: bool = True
+    primary_skip_dec_year_end: bool = True
+    primary_max_am_exhaust_ratio: float = Field(default=1.90, ge=0.0, le=10.0)
     primary_skip_pos_gex_pin: bool = True
     primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode = "HTC"
@@ -3752,6 +3758,8 @@ class LongStrangleBacktestResponse(BaseModel):
     structure_mode: LongStrangleStructureMode
     primary_exit_mode: LongStranglePrimaryExitMode
     primary_skip_fomc: bool = True
+    primary_skip_dec_year_end: bool = True
+    primary_max_am_exhaust_ratio: float = 1.90
     primary_skip_pos_gex_pin: bool = True
     primary_pos_gex_min_b: float = 1.0
     bonus_exit_mode: LongStrangleBonusExitMode
@@ -7289,11 +7297,13 @@ class LongOtmSimResponse(BaseModel):
 # Decoupled Alpaca Execution Engine Models ($0/mo Basic Tier + ThetaData OPRA)
 # ---------------------------------------------------------------------------
 
+ExecutionAccountLane = Literal["5K", "3K"]
 ExecutionMode = Literal["OFF", "SHADOW", "PAPER", "LIVE"]
 ExecutionPreset = Literal["FIVE_K_CHALLENGE", "THREE_K_CHALLENGE", "CUSTOM"]
 ExecutionInstrument = Literal["SPXW", "XSP"]
 ExecutionOrderSide = Literal["DEBIT", "CREDIT"]
 ExecutionIntentAction = Literal["OPEN", "CLOSE"]
+ExecutionOrderRole = Literal["ENTRY", "RESTING_TP", "EXIT"]
 
 
 class ExecutionDeskRule(BaseModel):
@@ -7306,6 +7316,7 @@ class ExecutionDeskRule(BaseModel):
 
 
 class ExecutionConfig(BaseModel):
+    account_lane: ExecutionAccountLane = "5K"
     mode: ExecutionMode = "OFF"
     preset: ExecutionPreset = "FIVE_K_CHALLENGE"
     default_instrument: ExecutionInstrument = "SPXW"
@@ -7313,13 +7324,19 @@ class ExecutionConfig(BaseModel):
     require_approval: bool = False
     email_notifications_enabled: bool = True
     approval_ttl_seconds: int = Field(default=60, ge=15, le=300)
-    max_risk_per_trade_usd: float = Field(default=1000.0, ge=25.0, le=50000.0)
+    starting_capital_usd: float = Field(default=5000.0, ge=500.0, le=1000000.0)
+    max_deployed_pct: float = Field(default=60.0, ge=10.0, le=100.0)
+    max_risk_per_trade_usd: float = Field(default=1600.0, ge=25.0, le=50000.0)
     max_daily_loss_usd: float = Field(default=1200.0, ge=50.0, le=100000.0)
     max_concurrent_positions: int = Field(default=3, ge=1, le=20)
     max_spread_pct: float = Field(default=35.0, ge=2.0, le=100.0)
+    max_quote_age_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
+    resting_tp_enabled: bool = True
+    urgent_exit_max_retries: int = Field(default=3, ge=0, le=5)
     walk_step_seconds: float = Field(default=4.0, ge=1.0, le=30.0)
     walk_ttl_seconds: float = Field(default=20.0, ge=4.0, le=120.0)
     max_slippage_pct_of_spread: float = Field(default=100.0, ge=0.0, le=100.0)
+    ledger_reset_at: Optional[str] = None
     enabled_desks: list[str] = Field(
         default_factory=lambda: [
             "MIDDAY_BUTTERFLY",
@@ -7342,13 +7359,19 @@ class ExecutionConfigUpdate(BaseModel):
     require_approval: Optional[bool] = None
     email_notifications_enabled: Optional[bool] = None
     approval_ttl_seconds: Optional[int] = Field(default=None, ge=15, le=300)
+    starting_capital_usd: Optional[float] = Field(default=None, ge=500.0, le=1000000.0)
+    max_deployed_pct: Optional[float] = Field(default=None, ge=10.0, le=100.0)
     max_risk_per_trade_usd: Optional[float] = Field(default=None, ge=25.0, le=50000.0)
     max_daily_loss_usd: Optional[float] = Field(default=None, ge=50.0, le=100000.0)
     max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=20)
     max_spread_pct: Optional[float] = Field(default=None, ge=2.0, le=100.0)
+    max_quote_age_seconds: Optional[float] = Field(default=None, ge=2.0, le=120.0)
+    resting_tp_enabled: Optional[bool] = None
+    urgent_exit_max_retries: Optional[int] = Field(default=None, ge=0, le=5)
     walk_step_seconds: Optional[float] = Field(default=None, ge=1.0, le=30.0)
     walk_ttl_seconds: Optional[float] = Field(default=None, ge=4.0, le=120.0)
     max_slippage_pct_of_spread: Optional[float] = Field(default=None, ge=0.0, le=100.0)
+    ledger_reset_at: Optional[str] = None
     enabled_desks: Optional[list[str]] = None
     desk_overrides: Optional[dict[str, ExecutionDeskRule]] = None
 
@@ -7370,6 +7393,7 @@ class ExecutionLegSpec(BaseModel):
 
 class ExecutionIntentRecord(BaseModel):
     intent_id: str
+    account_lane: ExecutionAccountLane = "5K"
     session_date: str
     created_at: str
     expires_at: Optional[str] = None
@@ -7387,6 +7411,7 @@ class ExecutionIntentRecord(BaseModel):
     initial_limit_price: float = 0.0
     max_risk_usd: float = 0.0
     spread_width_pts: float = 0.0
+    quote_age_seconds: Optional[float] = None
     urgent_marketable: bool = False
     verdict: str = "PENDING"
     verdict_detail: str = ""
@@ -7397,6 +7422,10 @@ class ExecutionIntentRecord(BaseModel):
 class ExecutionOrderRecord(BaseModel):
     client_order_id: str
     alpaca_order_id: Optional[str] = None
+    account_lane: ExecutionAccountLane = "5K"
+    session_date: str = ""
+    tranche_key: str = "PRIMARY"
+    order_role: ExecutionOrderRole = "ENTRY"
     intent_id: str
     structure_id: Optional[str] = None
     env: Literal["SHADOW", "PAPER", "LIVE"]
@@ -7410,9 +7439,11 @@ class ExecutionOrderRecord(BaseModel):
     initial_mid: float = 0.0
     natural_price: float = 0.0
     current_limit_price: float = 0.0
+    max_risk_usd: float = 0.0
     filled_avg_price: Optional[float] = None
     filled_qty: int = 0
     walk_step: int = 0
+    retry_round: int = 0
     status: str = "NEW"
     status_detail: str = ""
     created_at: str
@@ -7421,6 +7452,7 @@ class ExecutionOrderRecord(BaseModel):
 
 class ExecutionStructureRecord(BaseModel):
     structure_id: str
+    account_lane: ExecutionAccountLane = "5K"
     session_date: str
     env: Literal["SHADOW", "PAPER", "LIVE"]
     source_tag: str
@@ -7431,6 +7463,9 @@ class ExecutionStructureRecord(BaseModel):
     qty: int = 1
     legs: list[ExecutionLegSpec] = Field(default_factory=list)
     entry_order_id: str
+    resting_tp_order_id: Optional[str] = None
+    resting_tp_alpaca_id: Optional[str] = None
+    resting_tp_price: Optional[float] = None
     exit_order_id: Optional[str] = None
     entry_price: float = 0.0
     current_mark: Optional[float] = None
@@ -7463,6 +7498,7 @@ class AlpacaAccountSnapshot(BaseModel):
 
 
 class ExecutionStatusResponse(BaseModel):
+    account_lane: ExecutionAccountLane = "5K"
     config: ExecutionConfig
     paper_configured: bool = False
     live_configured: bool = False
@@ -7473,6 +7509,15 @@ class ExecutionStatusResponse(BaseModel):
     today_realized_pnl_usd: float = 0.0
     today_unrealized_pnl_usd: float = 0.0
     today_total_pnl_usd: float = 0.0
+    challenge_starting_capital_usd: float = 5000.0
+    challenge_cumulative_pnl_usd: float = 0.0
+    challenge_equity_usd: float = 5000.0
+    max_deployed_cap_usd: float = 3000.0
+    current_deployed_risk_usd: float = 0.0
+    remaining_deployed_cap_usd: float = 3000.0
+    last_readiness_check_at: Optional[str] = None
+    last_readiness_ok: bool = True
+    last_readiness_detail: str = ""
     open_structures: list[ExecutionStructureRecord] = Field(default_factory=list)
     pending_approvals: list[ExecutionIntentRecord] = Field(default_factory=list)
     recent_orders: list[ExecutionOrderRecord] = Field(default_factory=list)
@@ -7480,8 +7525,13 @@ class ExecutionStatusResponse(BaseModel):
     available_desks: list[ExecutionDeskRule] = Field(default_factory=list)
 
 
+class ExecutionMultiStatusResponse(BaseModel):
+    lanes: dict[ExecutionAccountLane, ExecutionStatusResponse]
+
+
 class ExecutionFlattenResponse(BaseModel):
     ok: bool = True
+    account_lane: Optional[ExecutionAccountLane] = None
     mode_after: ExecutionMode = "OFF"
     cancelled_orders: int = 0
     closed_positions: int = 0

@@ -3174,6 +3174,8 @@ export interface LongStrangleSimResponse {
   structure_mode: LongStrangleStructureMode;
   primary_exit_mode: LongStranglePrimaryExitMode;
   primary_skip_fomc?: boolean;
+  primary_skip_dec_year_end?: boolean;
+  primary_max_am_exhaust_ratio?: number;
   primary_skip_pos_gex_pin?: boolean;
   primary_pos_gex_min_b?: number;
   bonus_exit_mode: LongStrangleBonusExitMode;
@@ -3276,6 +3278,8 @@ export interface LongStrangleBacktestResponse {
   structure_mode: LongStrangleStructureMode;
   primary_exit_mode: LongStranglePrimaryExitMode;
   primary_skip_fomc?: boolean;
+  primary_skip_dec_year_end?: boolean;
+  primary_max_am_exhaust_ratio?: number;
   primary_skip_pos_gex_pin?: boolean;
   primary_pos_gex_min_b?: number;
   bonus_exit_mode: LongStrangleBonusExitMode;

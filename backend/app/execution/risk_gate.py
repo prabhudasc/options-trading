@@ -63,8 +63,11 @@ def evaluate_pre_trade_risk(
     daily_halt_tripped: bool,
     account: Optional[AlpacaAccountSnapshot] = None,
     broker_positions: Optional[list[dict]] = None,
+    enforce_quote_freshness: bool = False,
+    max_deployed_cap_usd: Optional[float] = None,
+    current_deployed_risk_usd: float = 0.0,
 ) -> RiskVerdict:
-    """Run all 9 deterministic pre-trade checks.
+    """Run all deterministic pre-trade checks (including 15s OPRA freshness & 60% Challenge Ledger deployed cap).
 
     Closing orders (`intent.action == "CLOSE"`) bypass exposure caps so stops and
     flattening orders are never blocked by risk limits.
@@ -124,6 +127,34 @@ def evaluate_pre_trade_risk(
             "BLOCKED_MAX_RISK_PER_TRADE",
             f"Trade max risk ${intent.max_risk_usd:,.0f} exceeds cap ${cfg.max_risk_per_trade_usd:,.0f}.",
         )
+
+    # 5b. 60% Challenge Ledger total concurrent deployed capital cap (open structures + working entry orders)
+    if max_deployed_cap_usd is not None and max_deployed_cap_usd > 0.0:
+        projected_deployed = round(current_deployed_risk_usd + intent.max_risk_usd, 2)
+        if projected_deployed > max_deployed_cap_usd + 1e-6:
+            return RiskVerdict(
+                False,
+                "BLOCKED_MAX_DEPLOYED_CAPITAL",
+                (
+                    f"Total deployed risk (${current_deployed_risk_usd:,.0f} active + "
+                    f"${intent.max_risk_usd:,.0f} new = ${projected_deployed:,.0f}) exceeds "
+                    f"{cfg.max_deployed_pct:.0f}% {cfg.account_lane} Challenge cap (${max_deployed_cap_usd:,.0f})."
+                ),
+            )
+
+    # 5c. OPRA quote freshness gate (live RTH protection against lagged/frozen ThetaData snapshots)
+    if enforce_quote_freshness:
+        if intent.quote_age_seconds is None or intent.quote_age_seconds > cfg.max_quote_age_seconds:
+            age_lbl = (
+                "missing timestamp"
+                if intent.quote_age_seconds is None
+                else f"{intent.quote_age_seconds:.1f}s old"
+            )
+            return RiskVerdict(
+                False,
+                "BLOCKED_STALE_OPRA_QUOTES",
+                f"ThetaData OPRA quotes ({age_lbl}) exceed {cfg.max_quote_age_seconds:.0f}s freshness limit.",
+            )
 
     # 6. Opposite-side OCC strike collision guard (prevents un-winging an open spread/butterfly)
     held_map = collect_open_leg_sides(open_structures, broker_positions)

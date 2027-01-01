@@ -42,6 +42,7 @@ from alpaca.trading.stream import TradingStream
 from app.config import Settings
 from app.models import (
     AlpacaAccountSnapshot,
+    ExecutionAccountLane,
     ExecutionInstrument,
     ExecutionLegSpec,
     ExecutionOrderSide,
@@ -321,14 +322,17 @@ def _wrap_sdk_error(exc: Exception) -> AlpacaApiError:
 
 
 class AlpacaTradingClient:
-    """Async dual-environment (`PAPER` + `LIVE`) adapter around official `alpaca-py` SDK."""
+    """Async dual-environment (`PAPER` + `LIVE`) adapter around official `alpaca-py` SDK for a single Challenge lane (`5K` or `3K`)."""
 
     def __init__(
         self,
         settings: Settings,
         on_trade_update: Optional[TradeUpdateCallback] = None,
+        *,
+        account_lane: ExecutionAccountLane = "5K",
     ) -> None:
         self._settings = settings
+        self._account_lane: ExecutionAccountLane = account_lane
         self._on_trade_update = on_trade_update
         self._trading_clients: dict[AlpacaEnv, TradingClient] = {}
         self._streams: dict[AlpacaEnv, TradingStream] = {}
@@ -337,10 +341,12 @@ class AlpacaTradingClient:
         self._contracts_cache: dict[tuple[str, str, str], dict[tuple[str, float], str]] = {}
         self._running = False
 
+    @property
+    def account_lane(self) -> ExecutionAccountLane:
+        return self._account_lane
+
     def is_configured(self, env: AlpacaEnv) -> bool:
-        if env == "PAPER":
-            return self._settings.alpaca_paper_configured
-        return self._settings.alpaca_live_configured
+        return self._settings.alpaca_lane_configured(self._account_lane, env)
 
     def ws_connected(self, env: AlpacaEnv) -> bool:
         stream = self._streams.get(env)
@@ -349,19 +355,8 @@ class AlpacaTradingClient:
         return self._ws_connected.get(env, False)
 
     def _creds(self, env: AlpacaEnv) -> tuple[str, str, str, bool]:
-        if env == "PAPER":
-            return (
-                self._settings.alpaca_paper_base_url.rstrip("/"),
-                self._settings.alpaca_paper_api_key.strip(),
-                self._settings.alpaca_paper_secret_key.strip(),
-                True,
-            )
-        return (
-            self._settings.alpaca_live_base_url.rstrip("/"),
-            self._settings.alpaca_live_api_key.strip(),
-            self._settings.alpaca_live_secret_key.strip(),
-            False,
-        )
+        base_url, key_id, secret = self._settings.alpaca_credentials_for(self._account_lane, env)
+        return (base_url, key_id, secret, env == "PAPER")
 
     def _build_trading_client(self, env: AlpacaEnv) -> TradingClient:
         base_url, key_id, secret, is_paper = self._creds(env)
@@ -380,7 +375,7 @@ class AlpacaTradingClient:
             if not self.is_configured(env):
                 raise AlpacaApiError(
                     401,
-                    f"Alpaca {env} credentials are not configured in backend/.env.",
+                    f"Alpaca {self._account_lane} {env} credentials are not configured in backend/.env.",
                 )
             tc = self._build_trading_client(env)
             self._trading_clients[env] = tc
@@ -396,7 +391,7 @@ class AlpacaTradingClient:
             if self._on_trade_update is not None:
                 self._ws_tasks[env] = asyncio.create_task(
                     self._run_trading_stream(env),
-                    name=f"alpaca-py-stream-{env.lower()}",
+                    name=f"alpaca-py-stream-{self._account_lane.lower()}-{env.lower()}",
                 )
 
     async def stop(self) -> None:
@@ -432,12 +427,17 @@ class AlpacaTradingClient:
     ) -> AlpacaAccountSnapshot:
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         if not self.is_configured(env):
+            key_hint = (
+                f"ALPACA_3K_{env}_API_KEY / SECRET_KEY"
+                if self._account_lane == "3K"
+                else f"ALPACA_5K_{env}_API_KEY (or ALPACA_{env}_API_KEY)"
+            )
             return AlpacaAccountSnapshot(
                 env=env,
                 configured=False,
                 connected=False,
                 ws_connected=False,
-                error=f"ALPACA_{env}_API_KEY / SECRET_KEY not set in backend/.env",
+                error=f"{key_hint} not set in backend/.env",
                 fetched_at=now_iso,
             )
         try:
@@ -672,6 +672,20 @@ class AlpacaTradingClient:
 
     async def _run_trading_stream(self, env: AlpacaEnv) -> None:
         """Run official `alpaca-py` `TradingStream._run_forever()` inside FastAPI's event loop."""
+        try:
+            tc = self._require_trading_client(env)
+            await asyncio.to_thread(tc.get_account)
+        except Exception as auth_exc:
+            wrapped = _wrap_sdk_error(auth_exc)
+            if wrapped.status_code in (401, 403):
+                logger.info(
+                    "alpaca-py %s TradingStream not started (credentials unauthorized/inactive: HTTP %s)",
+                    env,
+                    wrapped.status_code,
+                )
+                self._ws_connected[env] = False
+                return
+
         base_url, key_id, secret, is_paper = self._creds(env)
         default_url = _DEFAULT_PAPER_URL if is_paper else _DEFAULT_LIVE_URL
         ws_override: Optional[str] = None

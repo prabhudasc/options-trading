@@ -39,6 +39,8 @@ export default function HistoricalLongStranglesPage() {
   const [structureMode, setStructureMode] = useState<LongStrangleStructureMode>("STRANGLE_25D");
   const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200_BE");
   const [primarySkipFomc, setPrimarySkipFomc] = useState(true);
+  const [primarySkipDecYearEnd, setPrimarySkipDecYearEnd] = useState(true);
+  const [primaryMaxAmExhaust, setPrimaryMaxAmExhaust] = useState(1.9);
   const [primarySkipPosGexPin, setPrimarySkipPosGexPin] = useState(true);
   const [bonusExit, setBonusExit] = useState<LongStrangleBonusExitMode>("HTC");
   const [bonusSkipQE, setBonusSkipQE] = useState(true);
@@ -69,6 +71,8 @@ export default function HistoricalLongStranglesPage() {
           structure_mode: researchMode ? structureMode : "STRANGLE_25D",
           primary_exit_mode: researchMode ? primaryExit : "TP_200_BE",
           primary_skip_fomc: researchMode ? primarySkipFomc : true,
+          primary_skip_dec_year_end: researchMode ? primarySkipDecYearEnd : true,
+          primary_max_am_exhaust_ratio: researchMode ? primaryMaxAmExhaust : 1.9,
           primary_skip_pos_gex_pin: researchMode ? primarySkipPosGexPin : true,
           primary_pos_gex_min_b: 1.0,
           bonus_exit_mode: researchMode ? bonusExit : "HTC",
@@ -99,6 +103,8 @@ export default function HistoricalLongStranglesPage() {
     structureMode,
     primaryExit,
     primarySkipFomc,
+    primarySkipDecYearEnd,
+    primaryMaxAmExhaust,
     primarySkipPosGexPin,
     bonusExit,
     bonusSkipQE,
@@ -214,18 +220,57 @@ export default function HistoricalLongStranglesPage() {
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setResearchMode((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
-              researchMode
-                ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-            }`}
-          >
-            {researchMode ? <SlidersHorizontal className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (Plan 2B: GEX/Vol Guards + BE Ratchet)"}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setResearchMode(false);
+                setPrimarySkipDecYearEnd(true);
+                setPrimaryMaxAmExhaust(1.9);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                !researchMode
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Plan 2C Lock (Default · Non-Dec NYE + AM &lt;1.9×)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setResearchMode(true);
+                setTrancheMode("BOTH");
+                setStructureMode("STRANGLE_25D");
+                setPrimaryExit("TP_200_BE");
+                setPrimarySkipFomc(true);
+                setPrimarySkipDecYearEnd(false);
+                setPrimaryMaxAmExhaust(0);
+                setPrimarySkipPosGexPin(true);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                researchMode && !primarySkipDecYearEnd && primaryMaxAmExhaust === 0
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                  : "border-slate-700 bg-slate-950 text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Compare Legacy Plan 2B
+            </button>
+            <button
+              type="button"
+              onClick={() => setResearchMode((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                researchMode
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-slate-700 bg-slate-950 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Custom Guards
+            </button>
+          </div>
         </div>
 
         {researchMode && (
@@ -286,6 +331,23 @@ export default function HistoricalLongStranglesPage() {
               <option value={1.6}>14:45 IV/VIX ≤1.6×</option>
               <option value={0}>14:45 IV/VIX OFF</option>
             </select>
+            <select
+              value={primaryMaxAmExhaust}
+              onChange={(e) => setPrimaryMaxAmExhaust(Number(e.target.value))}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            >
+              <option value={1.9}>10:30 AM &lt;1.9× EM</option>
+              <option value={1.75}>10:30 AM &lt;1.75× EM</option>
+              <option value={0}>10:30 AM Exhaust OFF</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipDecYearEnd}
+                onChange={(e) => setPrimarySkipDecYearEnd(e.target.checked)}
+              />
+              10:30 Skip Dec NYE
+            </label>
             <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
               <input
                 type="checkbox"

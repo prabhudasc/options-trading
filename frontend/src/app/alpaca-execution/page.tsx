@@ -2,15 +2,19 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlertOctagon,
   AlertTriangle,
   CheckCircle2,
   Clock,
   KeyRound,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Sliders,
+  Target,
+  Wallet,
   Wifi,
   WifiOff,
   XCircle,
@@ -19,6 +23,7 @@ import {
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
+type AccountLane = "5K" | "3K";
 type ExecutionMode = "OFF" | "SHADOW" | "PAPER" | "LIVE";
 type ExecutionPreset = "FIVE_K_CHALLENGE" | "THREE_K_CHALLENGE" | "CUSTOM";
 type ExecutionInstrument = "SPXW" | "XSP";
@@ -33,6 +38,7 @@ interface ExecutionDeskRule {
 }
 
 interface ExecutionConfig {
+  account_lane: AccountLane;
   mode: ExecutionMode;
   preset: ExecutionPreset;
   default_instrument: ExecutionInstrument;
@@ -40,13 +46,19 @@ interface ExecutionConfig {
   require_approval: boolean;
   email_notifications_enabled: boolean;
   approval_ttl_seconds: number;
+  starting_capital_usd: number;
+  max_deployed_pct: number;
   max_risk_per_trade_usd: number;
   max_daily_loss_usd: number;
   max_concurrent_positions: number;
   max_spread_pct: number;
+  max_quote_age_seconds: number;
+  resting_tp_enabled: boolean;
+  urgent_exit_max_retries: number;
   walk_step_seconds: number;
   walk_ttl_seconds: number;
   max_slippage_pct_of_spread: number;
+  ledger_reset_at?: string | null;
   enabled_desks: string[];
   desk_overrides: Record<string, ExecutionDeskRule>;
   updated_at?: string | null;
@@ -69,6 +81,7 @@ interface ExecutionLegSpec {
 
 interface ExecutionIntentRecord {
   intent_id: string;
+  account_lane: AccountLane;
   session_date: string;
   created_at: string;
   expires_at?: string | null;
@@ -86,6 +99,7 @@ interface ExecutionIntentRecord {
   initial_limit_price: number;
   max_risk_usd: number;
   spread_width_pts: number;
+  quote_age_seconds?: number | null;
   urgent_marketable: boolean;
   verdict: string;
   verdict_detail: string;
@@ -96,6 +110,10 @@ interface ExecutionIntentRecord {
 interface ExecutionOrderRecord {
   client_order_id: string;
   alpaca_order_id?: string | null;
+  account_lane: AccountLane;
+  session_date: string;
+  tranche_key: string;
+  order_role: "ENTRY" | "RESTING_TP" | "EXIT";
   intent_id: string;
   structure_id?: string | null;
   env: "SHADOW" | "PAPER" | "LIVE";
@@ -109,9 +127,11 @@ interface ExecutionOrderRecord {
   initial_mid: number;
   natural_price: number;
   current_limit_price: number;
+  max_risk_usd: number;
   filled_avg_price?: number | null;
   filled_qty: number;
   walk_step: number;
+  retry_round: number;
   status: string;
   status_detail: string;
   created_at: string;
@@ -120,6 +140,7 @@ interface ExecutionOrderRecord {
 
 interface ExecutionStructureRecord {
   structure_id: string;
+  account_lane: AccountLane;
   session_date: string;
   env: "SHADOW" | "PAPER" | "LIVE";
   source_tag: string;
@@ -130,6 +151,9 @@ interface ExecutionStructureRecord {
   qty: number;
   legs: ExecutionLegSpec[];
   entry_order_id: string;
+  resting_tp_order_id?: string | null;
+  resting_tp_alpaca_id?: string | null;
+  resting_tp_price?: number | null;
   exit_order_id?: string | null;
   entry_price: number;
   current_mark?: number | null;
@@ -162,6 +186,7 @@ interface AlpacaAccountSnapshot {
 }
 
 interface ExecutionStatusResponse {
+  account_lane: AccountLane;
   config: ExecutionConfig;
   paper_configured: boolean;
   live_configured: boolean;
@@ -172,11 +197,24 @@ interface ExecutionStatusResponse {
   today_realized_pnl_usd: number;
   today_unrealized_pnl_usd: number;
   today_total_pnl_usd: number;
+  challenge_starting_capital_usd: number;
+  challenge_cumulative_pnl_usd: number;
+  challenge_equity_usd: number;
+  max_deployed_cap_usd: number;
+  current_deployed_risk_usd: number;
+  remaining_deployed_cap_usd: number;
+  last_readiness_check_at?: string | null;
+  last_readiness_ok: boolean;
+  last_readiness_detail: string;
   open_structures: ExecutionStructureRecord[];
   pending_approvals: ExecutionIntentRecord[];
   recent_orders: ExecutionOrderRecord[];
   recent_intents: ExecutionIntentRecord[];
   available_desks: ExecutionDeskRule[];
+}
+
+interface ExecutionMultiStatusResponse {
+  lanes: Record<AccountLane, ExecutionStatusResponse>;
 }
 
 function fmtUsd(val: number, signed = false): string {
@@ -198,8 +236,16 @@ function fmtLegsCompact(legs: ExecutionLegSpec[]): string {
     .join(" / ");
 }
 
+function modeBadgeCls(m: ExecutionMode): string {
+  if (m === "LIVE") return "border-emerald-400/60 bg-emerald-500/20 text-emerald-200";
+  if (m === "PAPER") return "border-sky-400/60 bg-sky-500/20 text-sky-200";
+  if (m === "SHADOW") return "border-indigo-400/60 bg-indigo-500/20 text-indigo-200";
+  return "border-slate-700 bg-slate-800/80 text-slate-400";
+}
+
 export default function AlpacaExecutionPage() {
-  const [status, setStatus] = useState<ExecutionStatusResponse | null>(null);
+  const [activeLane, setActiveLane] = useState<AccountLane>("5K");
+  const [multi, setMulti] = useState<ExecutionMultiStatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -209,45 +255,71 @@ export default function AlpacaExecutionPage() {
   const [confirmFlattenModal, setConfirmFlattenModal] = useState(false);
   const [nowEpochMs, setNowEpochMs] = useState<number>(() => Date.now());
 
-  // Editable guardrail form state
-  const [riskPerTrade, setRiskPerTrade] = useState<number>(1000);
+  // Editable guardrail form state synced per activeLane
+  const [startingCap, setStartingCap] = useState<number>(5000);
+  const [maxDeployedPct, setMaxDeployedPct] = useState<number>(60);
+  const [riskPerTrade, setRiskPerTrade] = useState<number>(1600);
   const [dailyLoss, setDailyLoss] = useState<number>(1200);
   const [maxConcurrent, setMaxConcurrent] = useState<number>(3);
   const [defaultQty, setDefaultQty] = useState<number>(1);
   const [maxSpreadPct, setMaxSpreadPct] = useState<number>(35);
+  const [maxQuoteAgeSec, setMaxQuoteAgeSec] = useState<number>(15);
+  const [restingTpEnabled, setRestingTpEnabled] = useState<boolean>(true);
+  const [urgentRetries, setUrgentRetries] = useState<number>(3);
   const [walkStepSec, setWalkStepSec] = useState<number>(4);
   const [walkTtlSec, setWalkTtlSec] = useState<number>(20);
   const [slippagePct, setSlippagePct] = useState<number>(100);
-  const [formSyncedAt, setFormSyncedAt] = useState<string | null>(null);
+  const [formSyncedKey, setFormSyncedKey] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const q = new URLSearchParams(window.location.search).get("lane");
+    if (q && q.toUpperCase() === "3K") {
+      setActiveLane("3K");
+    } else if (q && q.toUpperCase() === "5K") {
+      setActiveLane("5K");
+    }
+  }, []);
 
   const fetchStatus = useCallback(async () => {
     try {
-      const res = await fetch(`${API_BASE}/api/execution/status`, { cache: "no-store" });
+      const res = await fetch(`${API_BASE}/api/execution/multi-status`, { cache: "no-store" });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `HTTP ${res.status}`);
       }
-      const json = (await res.json()) as ExecutionStatusResponse;
-      setStatus(json);
+      const json = (await res.json()) as ExecutionMultiStatusResponse;
+      setMulti(json);
       setError(null);
-      const updKey = json.config.updated_at || "initial";
-      if (updKey !== formSyncedAt) {
-        setRiskPerTrade(json.config.max_risk_per_trade_usd);
-        setDailyLoss(json.config.max_daily_loss_usd);
-        setMaxConcurrent(json.config.max_concurrent_positions);
-        setDefaultQty(json.config.default_qty);
-        setMaxSpreadPct(json.config.max_spread_pct);
-        setWalkStepSec(json.config.walk_step_seconds);
-        setWalkTtlSec(json.config.walk_ttl_seconds);
-        setSlippagePct(json.config.max_slippage_pct_of_spread);
-        setFormSyncedAt(updKey);
-      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to fetch Alpaca execution status");
     } finally {
       setLoading(false);
     }
-  }, [formSyncedAt]);
+  }, []);
+
+  const status: ExecutionStatusResponse | null = multi?.lanes?.[activeLane] ?? null;
+
+  useEffect(() => {
+    if (!status) return;
+    const syncKey = `${activeLane}:${status.config.updated_at || "initial"}`;
+    if (syncKey !== formSyncedKey) {
+      setStartingCap(status.config.starting_capital_usd);
+      setMaxDeployedPct(status.config.max_deployed_pct);
+      setRiskPerTrade(status.config.max_risk_per_trade_usd);
+      setDailyLoss(status.config.max_daily_loss_usd);
+      setMaxConcurrent(status.config.max_concurrent_positions);
+      setDefaultQty(status.config.default_qty);
+      setMaxSpreadPct(status.config.max_spread_pct);
+      setMaxQuoteAgeSec(status.config.max_quote_age_seconds);
+      setRestingTpEnabled(status.config.resting_tp_enabled);
+      setUrgentRetries(status.config.urgent_exit_max_retries);
+      setWalkStepSec(status.config.walk_step_seconds);
+      setWalkTtlSec(status.config.walk_ttl_seconds);
+      setSlippagePct(status.config.max_slippage_pct_of_spread);
+      setFormSyncedKey(syncKey);
+    }
+  }, [activeLane, status, formSyncedKey]);
 
   useEffect(() => {
     void fetchStatus();
@@ -264,7 +336,7 @@ export default function AlpacaExecutionPage() {
       setBusy(true);
       setError(null);
       try {
-        const res = await fetch(`${API_BASE}/api/execution/config`, {
+        const res = await fetch(`${API_BASE}/api/execution/config?lane=${activeLane}`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(patch),
@@ -275,7 +347,7 @@ export default function AlpacaExecutionPage() {
         }
         await fetchStatus();
         if (msg) {
-          setToast(msg);
+          setToast(`[${activeLane} Lane] ${msg}`);
           setTimeout(() => setToast(null), 4000);
         }
       } catch (err) {
@@ -284,7 +356,7 @@ export default function AlpacaExecutionPage() {
         setBusy(false);
       }
     },
-    [fetchStatus]
+    [activeLane, fetchStatus]
   );
 
   const handleModeClick = (nextMode: ExecutionMode) => {
@@ -295,19 +367,20 @@ export default function AlpacaExecutionPage() {
     void patchConfig({ mode: nextMode }, `Execution mode switched to ${nextMode}`);
   };
 
-  const handleApprove = async (intentId: string) => {
+  const handleApprove = async (intentId: string, laneOverride?: AccountLane) => {
+    const ln = laneOverride || activeLane;
     setBusy(true);
     setError(null);
     try {
       const res = await fetch(
-        `${API_BASE}/api/execution/approvals/${encodeURIComponent(intentId)}/approve`,
+        `${API_BASE}/api/execution/approvals/${encodeURIComponent(intentId)}/approve?lane=${ln}`,
         { method: "POST" }
       );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `HTTP ${res.status}`);
       }
-      setToast("Approved & re-priced live off ThetaData OPRA");
+      setToast(`[${ln} Lane] Approved & re-priced live off ThetaData OPRA`);
       setTimeout(() => setToast(null), 4000);
       await fetchStatus();
     } catch (err) {
@@ -317,11 +390,12 @@ export default function AlpacaExecutionPage() {
     }
   };
 
-  const handleReject = async (intentId: string) => {
+  const handleReject = async (intentId: string, laneOverride?: AccountLane) => {
+    const ln = laneOverride || activeLane;
     setBusy(true);
     try {
       await fetch(
-        `${API_BASE}/api/execution/approvals/${encodeURIComponent(intentId)}/reject`,
+        `${API_BASE}/api/execution/approvals/${encodeURIComponent(intentId)}/reject?lane=${ln}`,
         { method: "POST" }
       );
       await fetchStatus();
@@ -335,14 +409,14 @@ export default function AlpacaExecutionPage() {
     setError(null);
     try {
       const res = await fetch(
-        `${API_BASE}/api/execution/structures/${encodeURIComponent(structureId)}/close`,
+        `${API_BASE}/api/execution/structures/${encodeURIComponent(structureId)}/close?lane=${activeLane}`,
         { method: "POST" }
       );
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `HTTP ${res.status}`);
       }
-      setToast("Closing order submitted");
+      setToast(`[${activeLane} Lane] Closing order submitted (resting TP auto-cleared if present)`);
       setTimeout(() => setToast(null), 4000);
       await fetchStatus();
     } catch (err) {
@@ -352,22 +426,23 @@ export default function AlpacaExecutionPage() {
     }
   };
 
-  const handleFlattenAll = async () => {
+  const handleFlatten = async (scope: AccountLane | "ALL") => {
     setConfirmFlattenModal(false);
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch(`${API_BASE}/api/execution/flatten-all`, { method: "POST" });
+      const q = scope === "ALL" ? "" : `?lane=${scope}`;
+      const res = await fetch(`${API_BASE}/api/execution/flatten-all${q}`, { method: "POST" });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.detail || `HTTP ${res.status}`);
       }
       const out = await res.json();
-      setToast(out.detail || "Emergency Halt & Flatten All executed");
+      setToast(out.detail || "Emergency Halt & Flatten executed");
       setTimeout(() => setToast(null), 6000);
       await fetchStatus();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Flatten All failed");
+      setError(err instanceof Error ? err.message : "Flatten failed");
     } finally {
       setBusy(false);
     }
@@ -376,7 +451,50 @@ export default function AlpacaExecutionPage() {
   const handleResetBreaker = async () => {
     setBusy(true);
     try {
-      await fetch(`${API_BASE}/api/execution/circuit-breaker/reset`, { method: "POST" });
+      await fetch(`${API_BASE}/api/execution/circuit-breaker/reset?lane=${activeLane}`, {
+        method: "POST",
+      });
+      await fetchStatus();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResetLedger = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/execution/ledger/reset?lane=${activeLane}`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        setToast(
+          `[${activeLane} Lane] Challenge Ledger baseline reset to ${fmtUsd(
+            status?.config.starting_capital_usd || (activeLane === "5K" ? 5000 : 3000)
+          )}`
+        );
+        setTimeout(() => setToast(null), 4000);
+      }
+      await fetchStatus();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReadinessCheck = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/execution/readiness/check?lane=${activeLane}`, {
+        method: "POST",
+      });
+      if (res.ok) {
+        const st = (await res.json()) as ExecutionStatusResponse;
+        setToast(
+          `[${activeLane} Readiness] ${st.last_readiness_ok ? "PASS" : "WARNING"}: ${
+            st.last_readiness_detail
+          }`
+        );
+        setTimeout(() => setToast(null), 6000);
+      }
       await fetchStatus();
     } finally {
       setBusy(false);
@@ -419,31 +537,187 @@ export default function AlpacaExecutionPage() {
 
   const lossRatioPct = useMemo(() => {
     if (!status || !cfg || status.today_total_pnl_usd >= 0) return 0;
-    return Math.min(100, (Math.abs(status.today_total_pnl_usd) / Math.max(1, cfg.max_daily_loss_usd)) * 100);
+    return Math.min(
+      100,
+      (Math.abs(status.today_total_pnl_usd) / Math.max(1, cfg.max_daily_loss_usd)) * 100
+    );
   }, [status, cfg]);
+
+  const deployedRatioPct = useMemo(() => {
+    if (!status || status.max_deployed_cap_usd <= 0) return 0;
+    return Math.min(
+      100,
+      (status.current_deployed_risk_usd / Math.max(1, status.max_deployed_cap_usd)) * 100
+    );
+  }, [status]);
 
   return (
     <div className="min-h-screen bg-[#070b11] text-slate-100 p-4 md:p-6 space-y-5">
-      {/* Header & Mode Switcher */}
+      {/* Header & Global Controls */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/90 pb-4">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <Zap className="h-6 w-6 text-emerald-400" />
             <h1 className="text-xl md:text-2xl font-bold tracking-tight">
-              Alpaca Execution Engine
+              Alpaca Dual-Account Execution Cockpit
             </h1>
             <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-              ThetaData OPRA Quotes → Alpaca $0/mo Trading API
+              1 ThetaData OPRA Feed → Parallel 5K &amp; 3K Alpaca Accounts
             </span>
           </div>
           <p className="text-xs md:text-sm text-slate-400 mt-1">
-            Atomic Multi-Leg (`mleg`) &amp; Single-Leg Cash-Settled `SPXW` / `XSP` Execution · Smart 4s Mid-to-Natural Walk · Deterministic Strike-Collision &amp; Daily-Loss Circuit Breakers
+            Race-Proof `mleg` Execution · 60% Challenge Ledger Cap · 15s OPRA Freshness Gate · Resting +200% TP &amp; 3-Round Urgent Exit Escalation · 08:25 CST Pre-Market Self-Check
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            disabled={busy}
+            onClick={() => void handleReadinessCheck()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 px-3 py-2 text-xs font-semibold text-sky-200"
+          >
+            <Activity className="h-3.5 w-3.5" />
+            Check {activeLane} Readiness
+          </button>
+
+          <button
+            onClick={() => void fetchStatus()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0b111b] px-3 py-2 text-xs font-medium hover:bg-slate-800"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </button>
+
+          <button
+            disabled={busy}
+            onClick={() => setConfirmFlattenModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/70 bg-rose-600 hover:bg-rose-500 px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-rose-950/50"
+          >
+            <AlertOctagon className="h-4 w-4" />
+            HALT &amp; FLATTEN
+          </button>
+        </div>
+      </div>
+
+      {/* Dual-Lane Account Selector Cards (5K & 3K Side-by-Side Live Overview) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        {(["5K", "3K"] as AccountLane[]).map((ln) => {
+          const st = multi?.lanes?.[ln];
+          const isSelected = activeLane === ln;
+          const ac = st?.active_account;
+          const m = st?.config.mode || "OFF";
+          const accentBorder = isSelected
+            ? ln === "5K"
+              ? "border-emerald-500/70 bg-emerald-950/20 shadow-lg shadow-emerald-950/30"
+              : "border-amber-500/70 bg-amber-950/20 shadow-lg shadow-amber-950/30"
+            : "border-slate-800 bg-[#0b111b] hover:border-slate-700";
+
+          return (
+            <button
+              key={ln}
+              type="button"
+              onClick={() => setActiveLane(ln)}
+              className={`w-full text-left rounded-xl border-2 p-4 transition-all space-y-2.5 ${accentBorder}`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`rounded-md px-2 py-0.5 text-xs font-extrabold ${
+                      ln === "5K"
+                        ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                        : "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                    }`}
+                  >
+                    {ln} CHALLENGE ACCOUNT
+                  </span>
+                  <span className="text-xs text-slate-400 font-mono">
+                    {st?.config.default_qty || 1}x {st?.config.default_instrument || "SPXW"}
+                  </span>
+                  {st?.daily_halt_tripped && (
+                    <span className="rounded bg-rose-500/25 border border-rose-500/50 px-1.5 py-0.5 text-[10px] font-bold text-rose-200">
+                      BREAKER HALT
+                    </span>
+                  )}
+                  {(st?.pending_approvals.length || 0) > 0 && (
+                    <span className="rounded bg-amber-500/25 border border-amber-400/60 px-1.5 py-0.5 text-[10px] font-bold text-amber-200 animate-pulse">
+                      {st?.pending_approvals.length} APPROVAL
+                    </span>
+                  )}
+                </div>
+
+                <span className={`rounded-md border px-2.5 py-0.5 text-xs font-bold ${modeBadgeCls(m)}`}>
+                  MODE: {m}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2 text-xs pt-1">
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Challenge Ledger</div>
+                  <div className="font-mono font-bold text-slate-100">
+                    {st ? fmtUsd(st.challenge_equity_usd) : ln === "5K" ? "$5,000.00" : "$3,000.00"}
+                  </div>
+                  <div className="text-[10px] text-slate-500 font-mono">
+                    Cum {st ? fmtUsd(st.challenge_cumulative_pnl_usd, true) : "+$0.00"}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Deployed (60% Cap)</div>
+                  <div className="font-mono font-bold text-sky-300">
+                    {st
+                      ? `${fmtUsd(st.current_deployed_risk_usd)} / ${fmtUsd(st.max_deployed_cap_usd)}`
+                      : "--"}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {st?.open_structures.length || 0}/{st?.config.max_concurrent_positions || (ln === "5K" ? 3 : 2)} open pos
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[10px] uppercase text-slate-400">Today P&amp;L / Broker</div>
+                  <div
+                    className={`font-mono font-bold ${
+                      (st?.today_total_pnl_usd || 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                    }`}
+                  >
+                    {st ? fmtUsd(st.today_total_pnl_usd, true) : "$0.00"}
+                  </div>
+                  <div className="text-[10px] text-slate-500 truncate">
+                    {ac?.connected
+                      ? `Acct #${ac.account_number} · L${ac.options_approved_level}${ac.ws_connected ? " · WSS" : ""}`
+                      : st?.paper_configured
+                      ? "Keys Ready"
+                      : `Set ALPACA_${ln}_PAPER_*`}
+                  </div>
+                </div>
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Active Lane Control Toolbar */}
+      <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs font-bold">
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${
+              activeLane === "5K" ? "bg-emerald-400" : "bg-amber-400"
+            }`}
+          />
+          <span>Configuring Active Lane: {activeLane} Challenge Account</span>
+          {status?.last_readiness_detail && (
+            <span
+              className={`ml-2 rounded px-2 py-0.5 text-[11px] font-normal border ${
+                status.last_readiness_ok
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                  : "border-rose-500/40 bg-rose-500/15 text-rose-200"
+              }`}
+            >
+              {status.last_readiness_detail}
+            </span>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           {/* 4-State Mode Bar */}
-          <div className="flex rounded-lg border border-slate-800 bg-[#0b111b] p-1">
+          <div className="flex rounded-lg border border-slate-800 bg-[#070b11] p-1">
             {(["OFF", "SHADOW", "PAPER", "LIVE"] as ExecutionMode[]).map((m) => {
               const active = cfg?.mode === m;
               const colorCls = active
@@ -468,8 +742,8 @@ export default function AlpacaExecutionPage() {
             })}
           </div>
 
-          {/* Instrument Selector (SPXW vs XSP 1/10th) */}
-          <div className="flex rounded-lg border border-slate-800 bg-[#0b111b] p-1">
+          {/* Instrument Selector */}
+          <div className="flex rounded-lg border border-slate-800 bg-[#070b11] p-1">
             {(["SPXW", "XSP"] as ExecutionInstrument[]).map((inst) => {
               const active = cfg?.default_instrument === inst;
               return (
@@ -501,10 +775,10 @@ export default function AlpacaExecutionPage() {
                 `1-Click Approval ${!cfg?.require_approval ? "ENABLED" : "DISABLED"}`
               )
             }
-            className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
               cfg?.require_approval
                 ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
-                : "border-slate-800 bg-[#0b111b] text-slate-400 hover:text-slate-200"
+                : "border-slate-800 bg-[#070b11] text-slate-400 hover:text-slate-200"
             }`}
           >
             {cfg?.require_approval ? "1-Click Approval: ON" : "Auto-Fire: ON"}
@@ -519,31 +793,13 @@ export default function AlpacaExecutionPage() {
                 `Gmail Execution Receipts ${!cfg?.email_notifications_enabled ? "ENABLED" : "MUTED"}`
               )
             }
-            className={`rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+            className={`rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors ${
               cfg?.email_notifications_enabled
                 ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-200"
-                : "border-slate-800 bg-[#0b111b] text-slate-400 hover:text-slate-200"
+                : "border-slate-800 bg-[#070b11] text-slate-400 hover:text-slate-200"
             }`}
           >
             {cfg?.email_notifications_enabled ? "Gmail Receipts: ON" : "Gmail Receipts: OFF"}
-          </button>
-
-          {/* Refresh */}
-          <button
-            onClick={() => void fetchStatus()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0b111b] px-3 py-2 text-xs font-medium hover:bg-slate-800"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-          </button>
-
-          {/* Emergency Halt & Flatten All */}
-          <button
-            disabled={busy}
-            onClick={() => setConfirmFlattenModal(true)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/70 bg-rose-600 hover:bg-rose-500 px-3.5 py-2 text-xs font-bold text-white shadow-lg shadow-rose-950/50"
-          >
-            <AlertOctagon className="h-4 w-4" />
-            HALT &amp; FLATTEN ALL
           </button>
         </div>
       </div>
@@ -569,7 +825,7 @@ export default function AlpacaExecutionPage() {
             <ShieldAlert className="h-5 w-5 text-rose-400 animate-pulse shrink-0" />
             <div>
               <div className="text-sm font-bold text-rose-200">
-                DAILY LOSS CIRCUIT BREAKER TRIPPED
+                {activeLane} DAILY LOSS CIRCUIT BREAKER TRIPPED
               </div>
               <div className="text-xs text-rose-300/90">{status.daily_halt_reason}</div>
             </div>
@@ -578,7 +834,7 @@ export default function AlpacaExecutionPage() {
             onClick={() => void handleResetBreaker()}
             className="rounded-lg border border-rose-400/50 bg-rose-900/60 hover:bg-rose-800 px-3 py-1.5 text-xs font-semibold text-rose-100"
           >
-            Reset Daily Circuit Breaker
+            Reset {activeLane} Circuit Breaker
           </button>
         </div>
       )}
@@ -588,7 +844,7 @@ export default function AlpacaExecutionPage() {
         <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-3.5 text-xs text-amber-200 flex items-center gap-2.5">
           <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
           <span>
-            <strong>Unmapped Alpaca Option Legs Detected:</strong>{" "}
+            <strong>Unmapped {activeLane} Alpaca Option Legs Detected:</strong>{" "}
             {acct.orphan_broker_symbols.join(", ")} (held in Alpaca outside active `zdte_*` structures; strike-collision guard still protects them).
           </span>
         </div>
@@ -599,7 +855,9 @@ export default function AlpacaExecutionPage() {
         <div className="rounded-xl border-2 border-amber-400/70 bg-amber-950/30 p-4 space-y-3">
           <div className="flex items-center gap-2 text-sm font-bold text-amber-200">
             <Clock className="h-4 w-4 text-amber-400 animate-pulse" />
-            <span>Pending 1-Click Approvals ({status.pending_approvals.length}) — Re-Prices Live on Click</span>
+            <span>
+              {activeLane} Pending 1-Click Approvals ({status.pending_approvals.length}) — Re-Prices Live on Click
+            </span>
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
             {status.pending_approvals.map((p) => {
@@ -620,9 +878,7 @@ export default function AlpacaExecutionPage() {
                         {remSec}s left
                       </span>
                     </div>
-                    <div className="text-xs text-slate-200 font-mono">
-                      {fmtLegsCompact(p.legs)}
-                    </div>
+                    <div className="text-xs text-slate-200 font-mono">{fmtLegsCompact(p.legs)}</div>
                     <div className="text-[11px] text-slate-400">
                       Mid <strong>{fmtUsd(p.net_mid)}</strong> · Nat{" "}
                       <strong>{fmtUsd(p.net_natural)}</strong> · Max Risk{" "}
@@ -652,12 +908,12 @@ export default function AlpacaExecutionPage() {
         </div>
       )}
 
-      {/* Account, Credentials & Daily Circuit Breaker Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-        {/* Dual .env Key Status */}
+      {/* 6-Card Account, Challenge Ledger & Circuit Breaker Strip */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        {/* Server .env Key Status */}
         <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5 space-y-1.5">
           <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400">
-            <span>Server `.env` Keys</span>
+            <span>{activeLane} `.env` Keys</span>
             <KeyRound className="h-3.5 w-3.5 text-slate-500" />
           </div>
           <div className="flex items-center gap-2 text-xs">
@@ -695,40 +951,67 @@ export default function AlpacaExecutionPage() {
           </div>
         </div>
 
-        {/* Alpaca Equity */}
+        {/* Challenge Ledger Equity */}
         <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5">
-          <div className="text-[11px] uppercase tracking-wider text-slate-400">
-            Alpaca {acct?.env || "PAPER"} Equity
+          <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400">
+            <span>{activeLane} Challenge Ledger</span>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleResetLedger()}
+              title="Reset cumulative Challenge Ledger baseline to Starting Capital"
+              className="text-slate-400 hover:text-emerald-300"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
           </div>
-          <div className="text-lg font-bold font-mono mt-1">
-            {acct?.connected ? fmtUsd(acct.equity) : "--"}
+          <div className="text-lg font-bold font-mono mt-1 text-emerald-300">
+            {status ? fmtUsd(status.challenge_equity_usd) : "--"}
           </div>
-          <div className="text-[11px] text-slate-400">
-            {acct?.connected
-              ? `Acct #${acct.account_number || "--"} · ${acct.status || "ACTIVE"}`
-              : acct?.error || "Configure ALPACA_PAPER_* in backend/.env"}
+          <div className="text-[11px] text-slate-400 font-mono">
+            Base {fmtUsd(status?.challenge_starting_capital_usd || 5000)} · Cum{" "}
+            {fmtUsd(status?.challenge_cumulative_pnl_usd || 0, true)}
           </div>
         </div>
 
-        {/* Options Buying Power & Level */}
+        {/* 60% Deployed Capital Cap */}
+        <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5">
+          <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400">
+            <span>Deployed ({cfg?.max_deployed_pct || 60}% Cap)</span>
+            <Wallet className="h-3.5 w-3.5 text-sky-400" />
+          </div>
+          <div className="text-sm font-bold font-mono mt-1.5 text-sky-300">
+            {status
+              ? `${fmtUsd(status.current_deployed_risk_usd)} / ${fmtUsd(status.max_deployed_cap_usd)}`
+              : "--"}
+          </div>
+          <div className="mt-1.5 h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
+            <div
+              className="h-full bg-sky-400 transition-all"
+              style={{ width: `${deployedRatioPct}%` }}
+            />
+          </div>
+        </div>
+
+        {/* Alpaca Broker Equity & Buying Power */}
         <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">
-            Options Buying Power
+            Broker {acct?.env || "PAPER"} Buying Power
           </div>
-          <div className="text-lg font-bold font-mono mt-1 text-sky-300">
+          <div className="text-lg font-bold font-mono mt-1">
             {acct?.connected ? fmtUsd(acct.options_buying_power) : "--"}
           </div>
-          <div className="text-[11px] text-slate-400">
+          <div className="text-[11px] text-slate-400 truncate">
             {acct?.connected
-              ? `Options Level ${acct.options_approved_level} (mleg requires L3)`
-              : "Level 3 required for mleg spreads"}
+              ? `Acct #${acct.account_number || "--"} · L${acct.options_approved_level}`
+              : acct?.error || `Set ALPACA_${activeLane}_PAPER_*`}
           </div>
         </div>
 
         {/* Today's P&L vs Daily Loss Stop */}
         <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5">
           <div className="flex items-center justify-between text-[11px] uppercase tracking-wider text-slate-400">
-            <span>Today&apos;s Execution P&amp;L</span>
+            <span>Today&apos;s P&amp;L</span>
             <span className="font-mono">Stop -{fmtUsd(cfg?.max_daily_loss_usd || 1200)}</span>
           </div>
           <div
@@ -749,7 +1032,7 @@ export default function AlpacaExecutionPage() {
         {/* Open Structures */}
         <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-3.5">
           <div className="text-[11px] uppercase tracking-wider text-slate-400">
-            Active Open Structures
+            Open Structures
           </div>
           <div className="text-lg font-bold font-mono mt-1">
             {status?.open_structures.length || 0} / {cfg?.max_concurrent_positions || 3}
@@ -763,19 +1046,19 @@ export default function AlpacaExecutionPage() {
 
       {/* Active Open Structures Table */}
       <div className="rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-bold">
             <ShieldCheck className="h-4 w-4 text-emerald-400" />
-            <span>Open Strategy Structures (Live ThetaData Mark-to-Market)</span>
+            <span>{activeLane} Open Strategy Structures (Live ThetaData Mark-to-Market)</span>
           </div>
           <span className="text-xs text-slate-400">
-            Hold-to-expiry SPXW/XSP spreads auto cash-settle at 15:00 CST
+            Primary 10:30 Strangle auto-places resting +200% TP on Alpaca · Hold-to-close spreads settle at 15:00 CST
           </span>
         </div>
 
         {!status || status.open_structures.length === 0 ? (
           <div className="rounded-lg border border-slate-800/70 bg-[#070b11] p-6 text-center text-xs text-slate-500">
-            No active open execution structures right now.
+            No active open execution structures on {activeLane} lane right now.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -787,6 +1070,7 @@ export default function AlpacaExecutionPage() {
                   <th className="py-2 pr-3">Structure &amp; Legs</th>
                   <th className="py-2 pr-3">Entry</th>
                   <th className="py-2 pr-3">Live Mark</th>
+                  <th className="py-2 pr-3">Resting TP</th>
                   <th className="py-2 pr-3">Unrealized P&amp;L</th>
                   <th className="py-2 pr-3">Max Risk</th>
                   <th className="py-2 text-right">Action</th>
@@ -813,6 +1097,16 @@ export default function AlpacaExecutionPage() {
                     <td className="py-2.5 pr-3">{fmtUsd(st.entry_price)}</td>
                     <td className="py-2.5 pr-3">
                       {st.current_mark != null ? fmtUsd(st.current_mark) : "--"}
+                    </td>
+                    <td className="py-2.5 pr-3 font-sans">
+                      {st.resting_tp_price ? (
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                          <Target className="h-2.5 w-2.5" />
+                          +200% @ {fmtUsd(st.resting_tp_price)}
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-slate-500">15:00 Cash</span>
+                      )}
                     </td>
                     <td
                       className={`py-2.5 pr-3 font-bold ${
@@ -841,14 +1135,32 @@ export default function AlpacaExecutionPage() {
 
       {/* Two-Column Configuration: Guardrails & Smart Walk + Desk Routing Matrix */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* Left: Risk Circuit Breakers & Smart Mid-Walk */}
+        {/* Left: Risk Circuit Breakers, Challenge Ledger & Smart Mid-Walk */}
         <div className="xl:col-span-5 rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold">
             <Sliders className="h-4 w-4 text-sky-400" />
-            <span>Hard Circuit Breakers &amp; Smart Mid-Walk</span>
+            <span>{activeLane} Guardrails, 60% Ledger &amp; Exit Resilience</span>
           </div>
 
           <div className="grid grid-cols-2 gap-3 text-xs">
+            <label className="space-y-1">
+              <span className="text-slate-400">Challenge Base Capital ($)</span>
+              <input
+                type="number"
+                value={startingCap}
+                onChange={(e) => setStartingCap(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-slate-400">Max Total Deployed (%)</span>
+              <input
+                type="number"
+                value={maxDeployedPct}
+                onChange={(e) => setMaxDeployedPct(Number(e.target.value))}
+                className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
+              />
+            </label>
             <label className="space-y-1">
               <span className="text-slate-400">Max Risk / Trade ($)</span>
               <input
@@ -877,7 +1189,7 @@ export default function AlpacaExecutionPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Default Contracts (Qty)</span>
+              <span className="text-slate-400">Locked Contracts (Qty)</span>
               <input
                 type="number"
                 value={defaultQty}
@@ -886,70 +1198,110 @@ export default function AlpacaExecutionPage() {
               />
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Walk Step Interval (s)</span>
+              <span className="text-slate-400">OPRA Freshness Gate (s)</span>
               <input
                 type="number"
-                value={walkStepSec}
-                onChange={(e) => setWalkStepSec(Number(e.target.value))}
+                value={maxQuoteAgeSec}
+                onChange={(e) => setMaxQuoteAgeSec(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Walk Order TTL (s)</span>
+              <span className="text-slate-400">Urgent Exit Retry Rounds</span>
               <input
                 type="number"
-                value={walkTtlSec}
-                onChange={(e) => setWalkTtlSec(Number(e.target.value))}
+                min={0}
+                max={5}
+                value={urgentRetries}
+                onChange={(e) => setUrgentRetries(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Max Slippage (% Spread)</span>
-              <input
-                type="number"
-                value={slippagePct}
-                onChange={(e) => setSlippagePct(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
-              />
+              <span className="text-slate-400">Walk Step / TTL (s)</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="number"
+                  value={walkStepSec}
+                  onChange={(e) => setWalkStepSec(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2 py-1.5 font-mono text-slate-100"
+                />
+                <input
+                  type="number"
+                  value={walkTtlSec}
+                  onChange={(e) => setWalkTtlSec(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2 py-1.5 font-mono text-slate-100"
+                />
+              </div>
             </label>
             <label className="space-y-1">
-              <span className="text-slate-400">Max Bid-Ask Width (%)</span>
-              <input
-                type="number"
-                value={maxSpreadPct}
-                onChange={(e) => setMaxSpreadPct(Number(e.target.value))}
-                className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2.5 py-1.5 font-mono text-slate-100"
-              />
+              <span className="text-slate-400">Max Spread (%) / Slip (%)</span>
+              <div className="grid grid-cols-2 gap-1.5">
+                <input
+                  type="number"
+                  value={maxSpreadPct}
+                  onChange={(e) => setMaxSpreadPct(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2 py-1.5 font-mono text-slate-100"
+                />
+                <input
+                  type="number"
+                  value={slippagePct}
+                  onChange={(e) => setSlippagePct(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-[#070b11] px-2 py-1.5 font-mono text-slate-100"
+                />
+              </div>
             </label>
           </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer pt-1">
+            <input
+              type="checkbox"
+              checked={restingTpEnabled}
+              onChange={(e) => setRestingTpEnabled(e.target.checked)}
+              className="h-4 w-4 accent-emerald-500 rounded"
+            />
+            <span>
+              Auto-place Resting <strong>+200% TP Limit Order</strong> on Alpaca for Primary 10:30 Strangle (auto-cancels before `BE_LOCK`)
+            </span>
+          </label>
 
           <button
             disabled={busy}
             onClick={() =>
               void patchConfig(
                 {
+                  starting_capital_usd: startingCap,
+                  max_deployed_pct: maxDeployedPct,
                   max_risk_per_trade_usd: riskPerTrade,
                   max_daily_loss_usd: dailyLoss,
                   max_concurrent_positions: maxConcurrent,
                   default_qty: defaultQty,
+                  max_quote_age_seconds: maxQuoteAgeSec,
+                  resting_tp_enabled: restingTpEnabled,
+                  urgent_exit_max_retries: urgentRetries,
                   walk_step_seconds: walkStepSec,
                   walk_ttl_seconds: walkTtlSec,
                   max_slippage_pct_of_spread: slippagePct,
                   max_spread_pct: maxSpreadPct,
                 },
-                "Saved risk circuit breakers & Smart Mid-Walk parameters"
+                "Saved guardrails, 60% Challenge Ledger & exit resilience settings"
               )
             }
             className="w-full rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-50 py-2 text-xs font-bold text-slate-950"
           >
-            Save Risk Guardrails &amp; Walk Settings
+            Save {activeLane} Risk Guardrails &amp; Exit Settings
           </button>
         </div>
 
         {/* Right: Strategy Routing Matrix */}
         <div className="xl:col-span-7 rounded-xl border border-slate-800 bg-[#0b111b] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-sm font-bold">Strategy Routing Allowlist</div>
+            <div>
+              <div className="text-sm font-bold">{activeLane} Strategy Routing Allowlist</div>
+              <div className="text-[11px] text-slate-400">
+                1:1 Challenge Tranche Parity Active: `VERTICAL_DESK V1` excluded; `3K` preset trades `ME Strangle 14:45 Bonus` only
+              </div>
+            </div>
             <div className="flex items-center gap-1.5">
               {(
                 [
@@ -975,7 +1327,7 @@ export default function AlpacaExecutionPage() {
             </div>
           </div>
 
-          <div className="max-h-[340px] overflow-y-auto divide-y divide-slate-800/60 pr-1">
+          <div className="max-h-[380px] overflow-y-auto divide-y divide-slate-800/60 pr-1">
             {(status?.available_desks || []).map((d) => (
               <div
                 key={d.source_tag}
@@ -1041,7 +1393,7 @@ export default function AlpacaExecutionPage() {
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Order Walk Blotter ({status?.recent_orders.length || 0})
+              {activeLane} Order Walk Blotter ({status?.recent_orders.length || 0})
             </button>
             <button
               onClick={() => setBlotterTab("INTENTS")}
@@ -1051,7 +1403,7 @@ export default function AlpacaExecutionPage() {
                   : "text-slate-400 hover:text-slate-200"
               }`}
             >
-              Signal &amp; Risk Gate Audit ({status?.recent_intents.length || 0})
+              {activeLane} Signal &amp; Risk Gate Audit ({status?.recent_intents.length || 0})
             </button>
           </div>
         </div>
@@ -1064,9 +1416,9 @@ export default function AlpacaExecutionPage() {
                   <th className="py-2 pr-3">Time</th>
                   <th className="py-2 pr-3">Env</th>
                   <th className="py-2 pr-3">Desk</th>
-                  <th className="py-2 pr-3">Action / Legs</th>
+                  <th className="py-2 pr-3">Role / Legs</th>
                   <th className="py-2 pr-3">Mid → Limit → Fill</th>
-                  <th className="py-2 pr-3">Walk Step</th>
+                  <th className="py-2 pr-3">Walk</th>
                   <th className="py-2">Status</th>
                 </tr>
               </thead>
@@ -1075,14 +1427,27 @@ export default function AlpacaExecutionPage() {
                   <tr key={od.client_order_id}>
                     <td className="py-2 pr-3 text-slate-400">{od.updated_at.slice(11, 19)}Z</td>
                     <td className="py-2 pr-3">{od.env}</td>
-                    <td className="py-2 pr-3 font-sans font-semibold">{od.source_tag}</td>
+                    <td className="py-2 pr-3 font-sans font-semibold">
+                      {od.source_tag}
+                      {od.tranche_key && od.tranche_key !== "PRIMARY" && (
+                        <span className="ml-1 text-[10px] text-slate-500">({od.tranche_key})</span>
+                      )}
+                    </td>
                     <td className="py-2 pr-3">
                       <span
                         className={
-                          od.action === "OPEN" ? "text-emerald-300 mr-1.5" : "text-amber-300 mr-1.5"
+                          od.order_role === "RESTING_TP"
+                            ? "text-cyan-300 mr-1.5"
+                            : od.action === "OPEN"
+                            ? "text-emerald-300 mr-1.5"
+                            : "text-amber-300 mr-1.5"
                         }
                       >
-                        {od.action}
+                        {od.order_role === "RESTING_TP"
+                          ? "RESTING_TP"
+                          : od.retry_round > 0
+                          ? `EXIT_R${od.retry_round}`
+                          : od.action}
                       </span>
                       {od.qty}x {od.instrument} {fmtLegsCompact(od.legs)}
                     </td>
@@ -1162,13 +1527,14 @@ export default function AlpacaExecutionPage() {
           <div className="max-w-md w-full rounded-xl border border-emerald-500/50 bg-[#0b111b] p-5 space-y-4">
             <div className="flex items-center gap-2.5 text-base font-bold text-emerald-300">
               <ShieldAlert className="h-5 w-5 text-emerald-400" />
-              <span>Arm LIVE Real-Money Alpaca Execution?</span>
+              <span>Arm LIVE Real-Money Execution on {activeLane} Account?</span>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Switching to <strong>LIVE</strong> will route real-money{" "}
+              Switching <strong>{activeLane}</strong> to <strong>LIVE</strong> will route real-money{" "}
               <strong>{cfg?.default_instrument}</strong> orders to{" "}
-              <code>api.alpaca.markets</code> whenever enabled desks fire during RTH, subject to
-              your <strong>{fmtUsd(cfg?.max_risk_per_trade_usd || 1000)}</strong> per-trade cap and{" "}
+              <code>api.alpaca.markets</code> whenever enabled {activeLane} desks fire during RTH,
+              subject to your <strong>{fmtUsd(status?.max_deployed_cap_usd || 3000)}</strong> (60%
+              Challenge Ledger) deployed cap and{" "}
               <strong>-{fmtUsd(cfg?.max_daily_loss_usd || 1200)}</strong> daily loss circuit
               breaker.
             </p>
@@ -1186,27 +1552,27 @@ export default function AlpacaExecutionPage() {
                 }}
                 className="rounded-lg bg-emerald-500 hover:bg-emerald-400 px-4 py-1.5 text-xs font-bold text-slate-950"
               >
-                Confirm &amp; Arm LIVE
+                Confirm &amp; Arm {activeLane} LIVE
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Confirmation Modal for Emergency Flatten All */}
+      {/* Confirmation Modal for Emergency Flatten */}
       {confirmFlattenModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="max-w-md w-full rounded-xl border border-rose-500/70 bg-[#0b111b] p-5 space-y-4">
+          <div className="max-w-lg w-full rounded-xl border border-rose-500/70 bg-[#0b111b] p-5 space-y-4">
             <div className="flex items-center gap-2.5 text-base font-bold text-rose-300">
               <AlertOctagon className="h-5 w-5 text-rose-400" />
-              <span>Emergency Halt &amp; Flatten All?</span>
+              <span>Emergency Halt &amp; Flatten</span>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              This will immediately disarm execution to <strong>OFF</strong>, cancel all open
-              working orders, and submit closing orders for all open positions in the active Alpaca
-              environment.
+              Choose whether to disarm and flatten only the currently selected{" "}
+              <strong>{activeLane} Challenge Account</strong>, or halt and flatten{" "}
+              <strong>BOTH (5K + 3K)</strong> accounts simultaneously.
             </p>
-            <div className="flex justify-end gap-2">
+            <div className="flex flex-wrap justify-end gap-2">
               <button
                 onClick={() => setConfirmFlattenModal(false)}
                 className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold"
@@ -1214,10 +1580,16 @@ export default function AlpacaExecutionPage() {
                 Cancel
               </button>
               <button
-                onClick={() => void handleFlattenAll()}
+                onClick={() => void handleFlatten(activeLane)}
+                className="rounded-lg border border-amber-500/60 bg-amber-600 hover:bg-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950"
+              >
+                Flatten {activeLane} Only
+              </button>
+              <button
+                onClick={() => void handleFlatten("ALL")}
                 className="rounded-lg bg-rose-600 hover:bg-rose-500 px-4 py-1.5 text-xs font-bold text-white"
               >
-                HALT &amp; FLATTEN NOW
+                HALT &amp; FLATTEN BOTH (5K + 3K)
               </button>
             </div>
           </div>

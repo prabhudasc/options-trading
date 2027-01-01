@@ -202,19 +202,86 @@ class Settings(BaseSettings):
         description="Skip heavy multi-year Parquet kill-switch seeding on startup (recommended in Docker)",
     )
 
-    # Alpaca Trading API — Dual Environment (Execution only; OPRA quotes come from ThetaData)
-    alpaca_paper_api_key: str = Field(default="", description="Alpaca Paper API Key ID")
-    alpaca_paper_secret_key: str = Field(default="", description="Alpaca Paper Secret Key")
+    # Alpaca Trading API — Dual Environment & Dual Challenge Accounts (5K + 3K; OPRA quotes come from ThetaData)
+    alpaca_paper_api_key: str = Field(default="", description="Alpaca Paper API Key ID (5K default/fallback)")
+    alpaca_paper_secret_key: str = Field(default="", description="Alpaca Paper Secret Key (5K default/fallback)")
     alpaca_paper_base_url: str = Field(
         default="https://paper-api.alpaca.markets",
         description="Alpaca Paper Trading REST base URL",
     )
-    alpaca_live_api_key: str = Field(default="", description="Alpaca Live API Key ID")
-    alpaca_live_secret_key: str = Field(default="", description="Alpaca Live Secret Key")
+    alpaca_live_api_key: str = Field(default="", description="Alpaca Live API Key ID (5K default/fallback)")
+    alpaca_live_secret_key: str = Field(default="", description="Alpaca Live Secret Key (5K default/fallback)")
     alpaca_live_base_url: str = Field(
         default="https://api.alpaca.markets",
         description="Alpaca Live Trading REST base URL",
     )
+
+    # Dedicated 5K Challenge Account overrides (falls back to ALPACA_PAPER_* / ALPACA_LIVE_* when blank)
+    alpaca_5k_paper_api_key: str = Field(default="", description="Alpaca 5K Challenge Paper API Key ID")
+    alpaca_5k_paper_secret_key: str = Field(default="", description="Alpaca 5K Challenge Paper Secret Key")
+    alpaca_5k_paper_base_url: str = Field(default="https://paper-api.alpaca.markets")
+    alpaca_5k_live_api_key: str = Field(default="", description="Alpaca 5K Challenge Live API Key ID")
+    alpaca_5k_live_secret_key: str = Field(default="", description="Alpaca 5K Challenge Live Secret Key")
+    alpaca_5k_live_base_url: str = Field(default="https://api.alpaca.markets")
+
+    # Dedicated 3K Challenge Account credentials (strictly isolated from 5K account)
+    alpaca_3k_paper_api_key: str = Field(default="", description="Alpaca 3K Challenge Paper API Key ID")
+    alpaca_3k_paper_secret_key: str = Field(default="", description="Alpaca 3K Challenge Paper Secret Key")
+    alpaca_3k_paper_base_url: str = Field(default="https://paper-api.alpaca.markets")
+    alpaca_3k_live_api_key: str = Field(default="", description="Alpaca 3K Challenge Live API Key ID")
+    alpaca_3k_live_secret_key: str = Field(default="", description="Alpaca 3K Challenge Live Secret Key")
+    alpaca_3k_live_base_url: str = Field(default="https://api.alpaca.markets")
+
+    def alpaca_credentials_for(
+        self,
+        lane: Literal["5K", "3K"],
+        env: Literal["PAPER", "LIVE"],
+    ) -> tuple[str, str, str]:
+        """Return `(base_url, api_key, secret_key)` for `(lane, env)`.
+
+        `5K` uses `ALPACA_5K_*` if set, otherwise falls back to `ALPACA_PAPER_*` / `ALPACA_LIVE_*`.
+        `3K` strictly uses `ALPACA_3K_*` so it never collides with the 5K account.
+        """
+        if lane == "3K":
+            if env == "PAPER":
+                return (
+                    self.alpaca_3k_paper_base_url.rstrip("/"),
+                    self.alpaca_3k_paper_api_key.strip(),
+                    self.alpaca_3k_paper_secret_key.strip(),
+                )
+            return (
+                self.alpaca_3k_live_base_url.rstrip("/"),
+                self.alpaca_3k_live_api_key.strip(),
+                self.alpaca_3k_live_secret_key.strip(),
+            )
+
+        if env == "PAPER":
+            k5 = self.alpaca_5k_paper_api_key.strip()
+            s5 = self.alpaca_5k_paper_secret_key.strip()
+            if k5 and s5:
+                return (self.alpaca_5k_paper_base_url.rstrip("/"), k5, s5)
+            return (
+                self.alpaca_paper_base_url.rstrip("/"),
+                self.alpaca_paper_api_key.strip(),
+                self.alpaca_paper_secret_key.strip(),
+            )
+        k5_l = self.alpaca_5k_live_api_key.strip()
+        s5_l = self.alpaca_5k_live_secret_key.strip()
+        if k5_l and s5_l:
+            return (self.alpaca_5k_live_base_url.rstrip("/"), k5_l, s5_l)
+        return (
+            self.alpaca_live_base_url.rstrip("/"),
+            self.alpaca_live_api_key.strip(),
+            self.alpaca_live_secret_key.strip(),
+        )
+
+    def alpaca_lane_configured(
+        self,
+        lane: Literal["5K", "3K"],
+        env: Literal["PAPER", "LIVE"],
+    ) -> bool:
+        _, key_id, secret = self.alpaca_credentials_for(lane, env)
+        return bool(key_id and secret)
 
     @property
     def ticker_list(self) -> List[str]:

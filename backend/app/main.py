@@ -56,14 +56,17 @@ from app.long_strangle import (
     PRIMARY_WINDOW_END_MINS,
     LongStrangleKillSwitchManager,
     build_long_strangle_signal,
+    compute_am_exhaust_ratio,
     compute_prior_day_mtd_return_pct,
     evaluate_long_strangle_live,
     format_long_strangle_alert_event,
     format_long_strangle_ratchet_event,
     is_bonus_iv_vix_blocked,
     is_bonus_neg_gex_up_month_blocked,
+    is_december_year_end_date,
     is_fomc_month_end_date,
     is_month_end_trading_date,
+    is_primary_am_exhaustion_blocked,
     is_primary_pos_gex_pin_blocked,
     is_quarter_end_date,
     list_long_strangle_dates,
@@ -232,7 +235,7 @@ from app.long_otm import (
     run_long_otm_backtest as run_long_otm_desk_backtest,
     simulate_long_otm_day,
 )
-from app.execution.order_worker import AlpacaExecutionEngine
+from app.execution.order_worker import AlpacaExecutionEngine, AlpacaMultiAccountManager
 from app.gamma_flip import (
     SCALP_TIME_STOP_MINUTES,
     GammaFlipKillSwitchManager,
@@ -423,9 +426,12 @@ from app.models import (
     LongOtmSimRequest,
     LongOtmSimResponse,
     ExecutionConfig,
+    ExecutionAccountLane,
+    ExecutionConfig,
     ExecutionConfigUpdate,
     ExecutionFlattenResponse,
     ExecutionIntentRecord,
+    ExecutionMultiStatusResponse,
     ExecutionStatusResponse,
     SimpleKillSwitchStatus,
     MidMorningKillSwitchStatus,
@@ -625,7 +631,7 @@ class EngineRuntime:
 
         self.latest_states: dict[str, MarketStatePayload] = {}
         self.latest_snapshots: dict[str, RawMarketSnapshot] = {}
-        self.execution = AlpacaExecutionEngine(
+        self.execution = AlpacaMultiAccountManager(
             settings=settings,
             db=self.db,
             get_latest_snapshot=lambda sym: self.latest_snapshots.get(sym.strip().upper()),
@@ -2609,15 +2615,17 @@ class EngineRuntime:
             return
 
         is_qe = is_quarter_end_date(cst_date_str)
+        is_dec_nye = is_december_year_end_date(cst_date_str)
         is_fomc_today = is_fomc_month_end_date(cst_date_str)
         if is_fomc_today:
             return
 
         mtd_ret_pct = await self._resolve_long_strangle_mtd_pct(t_upper, cst_date_str)
+        day_open_ls = await self._resolve_session_day_open(t_upper, snap_utc, snapshot.spot)
 
-        tranches_to_check: list[tuple[str, int, int]] = [
-            ("PRIMARY_1030", PRIMARY_ENTRY_MINS, PRIMARY_WINDOW_END_MINS),
-        ]
+        tranches_to_check: list[tuple[str, int, int]] = []
+        if not is_dec_nye:
+            tranches_to_check.append(("PRIMARY_1030", PRIMARY_ENTRY_MINS, PRIMARY_WINDOW_END_MINS))
         if not is_qe:
             tranches_to_check.append(("BONUS_1445", BONUS_ENTRY_MINS, BONUS_WINDOW_END_MINS))
 
@@ -2642,15 +2650,24 @@ class EngineRuntime:
             )
             if sig is None:
                 continue
-            if tr_name == "PRIMARY_1030" and is_primary_pos_gex_pin_blocked(
-                sig.net_gex_0dte_b, sig.spot_in_walls
-            ):
-                logger.info(
-                    "Blocked Primary 10:30 Long Strangle on %s due to Dealer Positive-Gamma Wall Pin (GEX %+.2fB)",
-                    cst_date_str,
-                    sig.net_gex_0dte_b or 0.0,
-                )
-                continue
+            if tr_name == "PRIMARY_1030":
+                if is_primary_am_exhaustion_blocked(
+                    sig.spot_at_entry, day_open_ls, sig.implied_move_pct
+                ):
+                    am_r = compute_am_exhaust_ratio(sig.spot_at_entry, day_open_ls, sig.implied_move_pct) or 0.0
+                    logger.info(
+                        "Blocked Primary 10:30 Long Strangle on %s due to Morning Move Exhaustion (%.2fx Rem EM >= 1.90x)",
+                        cst_date_str,
+                        am_r,
+                    )
+                    continue
+                if is_primary_pos_gex_pin_blocked(sig.net_gex_0dte_b, sig.spot_in_walls):
+                    logger.info(
+                        "Blocked Primary 10:30 Long Strangle on %s due to Dealer Positive-Gamma Wall Pin (GEX %+.2fB)",
+                        cst_date_str,
+                        sig.net_gex_0dte_b or 0.0,
+                    )
+                    continue
             if tr_name == "BONUS_1445":
                 if sig.spread_pct > BONUS_DEFAULT_MAX_SPREAD_PCT:
                     logger.info(
@@ -4384,54 +4401,98 @@ def create_app(
         rt: EngineRuntime = app.state.runtime
         return await asyncio.to_thread(simulate_long_otm_day, req, rt.settings.resolved_cache_dir)
 
-    # --- Decoupled Alpaca Execution Engine Endpoints ($0/mo Basic Tier + ThetaData OPRA) ---
-    @app.get("/api/execution/status", response_model=ExecutionStatusResponse)
-    async def get_alpaca_execution_status() -> ExecutionStatusResponse:
+    # --- Decoupled Alpaca Dual-Lane (5K + 3K) Execution Engine Endpoints ($0/mo Basic Tier + ThetaData OPRA) ---
+    @app.get("/api/execution/multi-status", response_model=ExecutionMultiStatusResponse)
+    async def get_alpaca_execution_multi_status() -> ExecutionMultiStatusResponse:
         rt: EngineRuntime = app.state.runtime
-        return await rt.execution.get_status()
+        return await rt.execution.get_multi_status()
+
+    @app.get("/api/execution/status", response_model=ExecutionStatusResponse)
+    async def get_alpaca_execution_status(
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionStatusResponse:
+        rt: EngineRuntime = app.state.runtime
+        return await rt.execution.get_status(lane)
 
     @app.put("/api/execution/config", response_model=ExecutionConfig)
-    async def put_alpaca_execution_config(upd: ExecutionConfigUpdate) -> ExecutionConfig:
+    async def put_alpaca_execution_config(
+        upd: ExecutionConfigUpdate,
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionConfig:
         rt: EngineRuntime = app.state.runtime
         try:
-            return await rt.execution.update_config(upd)
+            return await rt.execution.update_config(upd, lane)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/execution/approvals/{intent_id}/approve", response_model=ExecutionIntentRecord)
-    async def post_alpaca_execution_approve(intent_id: str) -> ExecutionIntentRecord:
+    async def post_alpaca_execution_approve(
+        intent_id: str,
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionIntentRecord:
         rt: EngineRuntime = app.state.runtime
         try:
-            return await rt.execution.approve_intent(intent_id)
+            return await rt.execution.approve_intent(intent_id, lane)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/execution/approvals/{intent_id}/reject", response_model=ExecutionIntentRecord)
-    async def post_alpaca_execution_reject(intent_id: str) -> ExecutionIntentRecord:
+    async def post_alpaca_execution_reject(
+        intent_id: str,
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionIntentRecord:
         rt: EngineRuntime = app.state.runtime
         try:
-            return await rt.execution.reject_intent(intent_id)
+            return await rt.execution.reject_intent(intent_id, lane)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/execution/structures/{structure_id}/close", response_model=ExecutionIntentRecord)
-    async def post_alpaca_execution_close_structure(structure_id: str) -> ExecutionIntentRecord:
+    @app.post("/api/execution/structures/{structure_id}/close", response_model=Optional[ExecutionIntentRecord])
+    async def post_alpaca_execution_close_structure(
+        structure_id: str,
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> Optional[ExecutionIntentRecord]:
         rt: EngineRuntime = app.state.runtime
         try:
-            return await rt.execution.close_structure(structure_id, reason="MANUAL_UI_CLOSE", urgent_marketable=True)
+            return await rt.execution.close_structure(
+                structure_id,
+                reason="MANUAL_UI_CLOSE",
+                urgent_marketable=True,
+                account_lane=lane,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/execution/flatten-all", response_model=ExecutionFlattenResponse)
-    async def post_alpaca_execution_flatten_all() -> ExecutionFlattenResponse:
+    async def post_alpaca_execution_flatten_all(
+        lane: Optional[str] = Query(default=None, description="5K, 3K, or omit/ALL to flatten both lanes"),
+    ) -> ExecutionFlattenResponse:
         rt: EngineRuntime = app.state.runtime
-        return await rt.execution.flatten_all()
+        return await rt.execution.flatten_all(lane)
 
     @app.post("/api/execution/circuit-breaker/reset", response_model=ExecutionStatusResponse)
-    async def post_alpaca_execution_reset_cb() -> ExecutionStatusResponse:
+    async def post_alpaca_execution_reset_cb(
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionStatusResponse:
         rt: EngineRuntime = app.state.runtime
-        rt.execution.reset_circuit_breaker()
-        return await rt.execution.get_status()
+        rt.execution.reset_circuit_breaker(lane)
+        return await rt.execution.get_status(lane)
+
+    @app.post("/api/execution/ledger/reset", response_model=ExecutionStatusResponse)
+    async def post_alpaca_execution_reset_ledger(
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionStatusResponse:
+        rt: EngineRuntime = app.state.runtime
+        await rt.execution.reset_challenge_ledger(lane)
+        return await rt.execution.get_status(lane)
+
+    @app.post("/api/execution/readiness/check", response_model=ExecutionStatusResponse)
+    async def post_alpaca_execution_readiness_check(
+        lane: ExecutionAccountLane = Query(default="5K"),
+    ) -> ExecutionStatusResponse:
+        rt: EngineRuntime = app.state.runtime
+        await rt.execution.lane(lane).run_premarket_readiness_check(notify_on_failure=False)
+        return await rt.execution.get_status(lane)
 
     @app.get("/api/convex-call-1dte/config", response_model=ConvexCallLiveConfig)
     async def get_convex_call_1dte_config() -> ConvexCallLiveConfig:
@@ -5665,6 +5726,14 @@ def create_app(
         today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         data_src = "LIVE_FEED" if snap is not None else "EMPTY"
         mtd_ret_pct = await rt._resolve_long_strangle_mtd_pct(t_upper, today_cst)
+        ls_day_open: Optional[float] = None
+        if snap is not None:
+            s_utc = (
+                snap.timestamp.replace(tzinfo=timezone.utc)
+                if snap.timestamp.tzinfo is None
+                else snap.timestamp.astimezone(timezone.utc)
+            )
+            ls_day_open = await rt._resolve_session_day_open(t_upper, s_utc, snap.spot)
         ks_status = await asyncio.to_thread(rt._long_strangle_ks.evaluate)
         return evaluate_long_strangle_live(
             ticker=t_upper,
@@ -5674,6 +5743,7 @@ def create_app(
             fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
             mtd_ret_pct=mtd_ret_pct,
+            day_open=ls_day_open,
             kill_switch_status=ks_status,
         )
 
@@ -5849,6 +5919,14 @@ def create_app(
         ]
         ls_data_src = "LIVE_FEED" if snap is not None else "EMPTY"
         ls_mtd_ret_pct = await rt._resolve_long_strangle_mtd_pct("SPX", today_cst)
+        ls_open_cons: Optional[float] = None
+        if snap is not None:
+            s_utc_c = (
+                snap.timestamp.replace(tzinfo=timezone.utc)
+                if snap.timestamp.tzinfo is None
+                else snap.timestamp.astimezone(timezone.utc)
+            )
+            ls_open_cons = await rt._resolve_session_day_open("SPX", s_utc_c, snap.spot)
         ls_live = evaluate_long_strangle_live(
             ticker="SPX",
             snapshot=snap,
@@ -5857,6 +5935,7 @@ def create_app(
             fired_primary=rt._long_strangle_fired_by_key.get((today_cst, "PRIMARY_1030")),
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
             mtd_ret_pct=ls_mtd_ret_pct,
+            day_open=ls_open_cons,
         )
         if snap is not None:
             snap_utc = (

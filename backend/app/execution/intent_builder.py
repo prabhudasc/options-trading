@@ -17,12 +17,14 @@ from app.execution.alpaca_client import (
 )
 from app.models import (
     AlertEvent,
+    ExecutionAccountLane,
     ExecutionConfig,
     ExecutionDeskRule,
     ExecutionInstrument,
     ExecutionIntentRecord,
     ExecutionLegSpec,
     ExecutionOrderSide,
+    ExecutionPreset,
     ExecutionStructureRecord,
     RawMarketSnapshot,
 )
@@ -97,6 +99,87 @@ class RawLegBlueprint:
         self.spx_strike = float(spx_strike)
         self.ratio_qty = int(ratio_qty)
         self.role = role
+
+
+def default_config_for_lane(lane: ExecutionAccountLane) -> ExecutionConfig:
+    """Return locked production default ExecutionConfig for `5K` or `3K` Challenge lane."""
+    if lane == "3K":
+        return ExecutionConfig(
+            account_lane="3K",
+            mode="OFF",
+            preset="THREE_K_CHALLENGE",
+            default_instrument="SPXW",
+            default_qty=1,
+            starting_capital_usd=3000.0,
+            max_deployed_pct=60.0,
+            max_risk_per_trade_usd=1550.0,
+            max_daily_loss_usd=750.0,
+            max_concurrent_positions=2,
+            max_quote_age_seconds=15.0,
+            resting_tp_enabled=True,
+            urgent_exit_max_retries=3,
+            enabled_desks=list(THREE_K_PRESET_DESKS),
+        )
+    return ExecutionConfig(
+        account_lane="5K",
+        mode="OFF",
+        preset="FIVE_K_CHALLENGE",
+        default_instrument="SPXW",
+        default_qty=1,
+        starting_capital_usd=5000.0,
+        max_deployed_pct=60.0,
+        max_risk_per_trade_usd=1600.0,
+        max_daily_loss_usd=1200.0,
+        max_concurrent_positions=3,
+        max_quote_age_seconds=15.0,
+        resting_tp_enabled=True,
+        urgent_exit_max_retries=3,
+        enabled_desks=list(FIVE_K_PRESET_DESKS),
+    )
+
+
+def is_preset_tranche_excluded(
+    preset: ExecutionPreset,
+    event: AlertEvent,
+) -> Optional[str]:
+    """Enforce exact 1:1 tranche parity with `/5k-challenge` and `/3k-challenge` rules.
+
+    - Both `FIVE_K_CHALLENGE` and `THREE_K_CHALLENGE` exclude `VERTICAL_DESK` `V1` (09:30 Bull Call Debit; only V3/V4 at 13:30 CST trade).
+    - `THREE_K_CHALLENGE` additionally excludes `LONG_STRANGLE_ME` `PRIMARY_1030` (only `BONUS_1445` trades in 3K).
+    """
+    if preset not in ("FIVE_K_CHALLENGE", "THREE_K_CHALLENGE"):
+        return None
+    d = event.details or {}
+    tag = str(d.get("source_tag") or "").strip().upper()
+    tranche = str(d.get("tranche") or "").strip().upper()
+    combined = f"{event.title} {event.message} {d.get('contract', '')}".upper()
+
+    if tag == "VERTICAL_DESK":
+        is_v1 = (
+            tranche.startswith("V1")
+            or "V1_" in combined
+            or "V1 ·" in combined
+            or "09:30 BULL CALL DEBIT" in combined
+        )
+        if is_v1:
+            return (
+                f"VERTICAL_DESK V1 (09:30 Bull Call Debit) is excluded under {preset} "
+                "(only 13:30 CST V3/V4 tranches trade)."
+            )
+
+    if preset == "THREE_K_CHALLENGE" and tag == "LONG_STRANGLE_ME":
+        is_bonus = (
+            "BONUS" in tranche
+            or "1445" in tranche
+            or ("PRIMARY" not in tranche and "1030" not in tranche and ("BONUS" in combined or "14:45" in combined or "1445" in combined))
+        )
+        if not is_bonus:
+            return (
+                "LONG_STRANGLE_ME PRIMARY_1030 is excluded under THREE_K_CHALLENGE "
+                "(only 14:45 CST Bonus tranche trades in 3K)."
+            )
+
+    return None
 
 
 def build_available_desk_rules(cfg: ExecutionConfig) -> list[ExecutionDeskRule]:
@@ -458,6 +541,7 @@ def build_entry_intent(
     xsp_snapshot: Optional[RawMarketSnapshot],
     listed_contracts: dict[tuple[str, float], str],
     require_approval: bool,
+    now_utc: Optional[datetime] = None,
 ) -> Optional[ExecutionIntentRecord]:
     parsed = parse_entry_blueprint(event)
     if parsed is None:
@@ -510,18 +594,31 @@ def build_entry_intent(
         priced_legs, order_side, qty, net_mid, net_nat
     )
 
-    now_utc = datetime.now(timezone.utc)
-    created_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    now_ref = now_utc if now_utc is not None else datetime.now(timezone.utc)
+    if now_ref.tzinfo is None:
+        now_ref = now_ref.replace(tzinfo=timezone.utc)
+    ref_snap = target_snap if target_snap is not None else spx_snapshot
+    quote_age: Optional[float] = None
+    if ref_snap is not None and ref_snap.timestamp is not None:
+        snap_ts = (
+            ref_snap.timestamp.replace(tzinfo=timezone.utc)
+            if ref_snap.timestamp.tzinfo is None
+            else ref_snap.timestamp.astimezone(timezone.utc)
+        )
+        quote_age = round(max(0.0, (now_ref - snap_ts).total_seconds()), 2)
+
+    created_iso = now_ref.strftime("%Y-%m-%dT%H:%M:%SZ")
     exp_iso = (
-        (now_utc + timedelta(seconds=cfg.approval_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (now_ref + timedelta(seconds=cfg.approval_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
         if require_approval
         else None
     )
-    intent_id = f"{session_date}:{tag}:{tranche_key}:OPEN"
+    intent_id = f"{cfg.account_lane}:{session_date}:{tag}:{tranche_key}:OPEN"
     order_class: Literal["simple", "mleg"] = "simple" if len(priced_legs) == 1 else "mleg"
 
     return ExecutionIntentRecord(
         intent_id=intent_id,
+        account_lane=cfg.account_lane,
         session_date=session_date,
         created_at=created_iso,
         expires_at=exp_iso,
@@ -539,9 +636,42 @@ def build_entry_intent(
         initial_limit_price=net_mid,
         max_risk_usd=max_risk,
         spread_width_pts=width_pts,
+        quote_age_seconds=quote_age,
         urgent_marketable=False,
         headline=event.title,
     )
+
+
+def build_resting_tp_legs_and_price(
+    structure: ExecutionStructureRecord,
+    *,
+    tp_multiple: float = 3.0,
+) -> tuple[list[ExecutionLegSpec], float]:
+    """Build `sell_to_close` legs and Cboe-tick-rounded `+200%` (`3.0x` fill) resting TP price for a long structure."""
+    close_legs: list[ExecutionLegSpec] = []
+    for lg in structure.legs:
+        inv_side: Literal["buy", "sell"] = "sell" if lg.side == "buy" else "buy"
+        inv_intent: Literal["buy_to_close", "sell_to_close"] = (
+            "sell_to_close" if lg.side == "buy" else "buy_to_close"
+        )
+        close_legs.append(
+            lg.model_copy(
+                update={
+                    "side": inv_side,
+                    "position_intent": inv_intent,
+                }
+            )
+        )
+    is_mleg = len(close_legs) > 1
+    raw_tp = max(0.10, float(structure.entry_price) * float(tp_multiple))
+    tp_px = round_cboe_tick(
+        raw_tp,
+        structure.instrument,
+        is_mleg=is_mleg,
+        order_side="CREDIT",
+        favor_fill=False,
+    )
+    return close_legs, tp_px
 
 
 def build_close_intent_for_structure(
@@ -552,6 +682,7 @@ def build_close_intent_for_structure(
     urgent_marketable: bool,
     spx_snapshot: Optional[RawMarketSnapshot],
     xsp_snapshot: Optional[RawMarketSnapshot],
+    extra_ticks_past_natural: int = 0,
 ) -> ExecutionIntentRecord:
     """Invert an open `ExecutionStructureRecord` into an exact closing `ExecutionIntentRecord`."""
     close_legs: list[ExecutionLegSpec] = []
@@ -587,7 +718,12 @@ def build_close_intent_for_structure(
     is_mleg = len(priced_legs) > 1
     tick = cboe_tick_size(net_nat, structure.instrument, is_mleg=is_mleg)
     if urgent_marketable:
-        raw_lim = (net_nat + tick) if close_order_side == "DEBIT" else max(tick, net_nat - tick)
+        step_mult = max(1, 1 + int(extra_ticks_past_natural))
+        raw_lim = (
+            (net_nat + step_mult * tick)
+            if close_order_side == "DEBIT"
+            else max(tick, net_nat - step_mult * tick)
+        )
         init_limit = round_cboe_tick(
             raw_lim,
             structure.instrument,
@@ -602,6 +738,7 @@ def build_close_intent_for_structure(
     ts_tag = now_utc.strftime("%H%M%S")
     return ExecutionIntentRecord(
         intent_id=f"{structure.structure_id}:CLOSE:{ts_tag}",
+        account_lane=structure.account_lane,
         session_date=structure.session_date,
         created_at=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         source_tag=structure.source_tag,

@@ -134,6 +134,8 @@ export default function SimulatedLongStranglesPage() {
   const [structureMode, setStructureMode] = useState<LongStrangleStructureMode>("STRANGLE_25D");
   const [primaryExit, setPrimaryExit] = useState<LongStranglePrimaryExitMode>("TP_200_BE");
   const [primarySkipFomc, setPrimarySkipFomc] = useState(true);
+  const [primarySkipDecYearEnd, setPrimarySkipDecYearEnd] = useState(true);
+  const [primaryMaxAmExhaust, setPrimaryMaxAmExhaust] = useState(1.9);
   const [primarySkipPosGexPin, setPrimarySkipPosGexPin] = useState(true);
   const [bonusExit, setBonusExit] = useState<LongStrangleBonusExitMode>("HTC");
   const [bonusSkipQE, setBonusSkipQE] = useState(true);
@@ -189,6 +191,8 @@ export default function SimulatedLongStranglesPage() {
             structure_mode: researchMode ? structureMode : "STRANGLE_25D",
             primary_exit_mode: researchMode ? primaryExit : "TP_200_BE",
             primary_skip_fomc: researchMode ? primarySkipFomc : true,
+            primary_skip_dec_year_end: researchMode ? primarySkipDecYearEnd : true,
+            primary_max_am_exhaust_ratio: researchMode ? primaryMaxAmExhaust : 1.9,
             primary_skip_pos_gex_pin: researchMode ? primarySkipPosGexPin : true,
             primary_pos_gex_min_b: 1.0,
             bonus_exit_mode: researchMode ? bonusExit : "HTC",
@@ -220,6 +224,8 @@ export default function SimulatedLongStranglesPage() {
       structureMode,
       primaryExit,
       primarySkipFomc,
+      primarySkipDecYearEnd,
+      primaryMaxAmExhaust,
       primarySkipPosGexPin,
       bonusExit,
       bonusSkipQE,
@@ -288,7 +294,7 @@ export default function SimulatedLongStranglesPage() {
             </h1>
           </div>
           <p className="mt-1 text-xs text-slate-400">
-            1-minute 10:15–15:00 CST replay of Plan 2B Primary (10:30, +200% TP + BE Ratchet) &amp; Bonus (14:45 Non-QE · IV≤1.8× · No Neg-GEX Up-Mo) · Pure replay (zero emails)
+            1-minute 10:15–15:00 CST replay of Plan 2C Primary (10:30, Non-Dec NYE + AM Exhaust &lt;1.9× + +200% TP + BE Ratchet) &amp; Bonus (14:45 Non-QE · IV≤1.8× · No Neg-GEX Up-Mo) · Pure replay (zero emails)
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -353,7 +359,7 @@ export default function SimulatedLongStranglesPage() {
             }`}
           >
             {researchMode ? <SlidersHorizontal className="h-3.5 w-3.5" /> : <ShieldCheck className="h-3.5 w-3.5" />}
-            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (Plan 2B: GEX/Vol Guards + BE Ratchet)"}
+            {researchMode ? "Research Mode (Custom)" : "Live Parity Lock (Plan 2C: Non-Dec NYE + AM <1.9× + GEX/Vol Guards)"}
           </button>
         </div>
 
@@ -415,6 +421,23 @@ export default function SimulatedLongStranglesPage() {
               <option value={1.6}>14:45 IV/VIX ≤1.6×</option>
               <option value={0}>14:45 IV/VIX OFF</option>
             </select>
+            <select
+              value={primaryMaxAmExhaust}
+              onChange={(e) => setPrimaryMaxAmExhaust(Number(e.target.value))}
+              className="rounded border border-slate-700 bg-slate-950 px-2 py-1"
+            >
+              <option value={1.9}>10:30 AM &lt;1.9× EM</option>
+              <option value={1.75}>10:30 AM &lt;1.75× EM</option>
+              <option value={0}>10:30 AM Exhaust OFF</option>
+            </select>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
+              <input
+                type="checkbox"
+                checked={primarySkipDecYearEnd}
+                onChange={(e) => setPrimarySkipDecYearEnd(e.target.checked)}
+              />
+              10:30 Skip Dec NYE
+            </label>
             <label className="inline-flex items-center gap-1.5 text-slate-300 px-1">
               <input
                 type="checkbox"

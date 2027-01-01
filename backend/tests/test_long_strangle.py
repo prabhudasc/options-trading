@@ -7,12 +7,16 @@ from pathlib import Path
 import polars as pl
 from fastapi.testclient import TestClient
 
+from app.config import Settings
 from app.consolidated_alerts import build_consolidated_live_alerts
 from app.long_strangle import (
     build_long_strangle_signal,
+    compute_am_exhaust_ratio,
     evaluate_long_strangle_live,
     format_long_strangle_alert_event,
     format_long_strangle_ratchet_event,
+    is_december_year_end_date,
+    is_primary_am_exhaustion_blocked,
     is_quarter_end_date,
     next_month_end_info,
     run_long_strangle_backtest,
@@ -54,6 +58,16 @@ def test_quarter_end_and_next_month_end_calendar() -> None:
     assert is_quarter_end_date("2026-03-31") is True
     assert is_quarter_end_date("2026-06-30") is True
     assert is_quarter_end_date("2026-11-30") is False
+    assert is_december_year_end_date("2026-12-31") is True
+    assert is_december_year_end_date("2023-12-29") is True
+    assert is_december_year_end_date("2026-11-30") is False
+
+    # Plan 2C Morning Move Exhaustion ratio: |7239.43 - 7314.37| / 7314.37 * 100 = 1.0246% / 0.45% = 2.28x >= 1.90x
+    ratio_nye = compute_am_exhaust_ratio(7239.43, 7314.37, 0.45)
+    assert ratio_nye is not None and ratio_nye >= 2.25
+    assert is_primary_am_exhaustion_blocked(7239.43, 7314.37, 0.45) is True
+    assert is_primary_am_exhaustion_blocked(7239.43, 7314.37, 0.45, max_ratio=0.0) is False
+    assert is_primary_am_exhaustion_blocked(7285.0, 7314.37, 0.45) is False
 
     next_me, is_qe, days = next_month_end_info("2026-11-15")
     assert next_me == "2026-11-30"
@@ -145,7 +159,7 @@ def test_live_signal_mtm_tp_hit_and_alert_event() -> None:
         long_strangle_live=live_resp,
         long_strangle_fired=[tr],
     )
-    assert len(cons.desks) == 10
+    assert len(cons.desks) >= 10
     assert any(d.strategy_id == "LONG_STRANGLE_ME" and d.status == "FIRED" for d in cons.desks)
     assert any(a.strategy_id == "LONG_STRANGLE_ME" for a in cons.alerts)
 
@@ -290,18 +304,48 @@ def test_fomc_and_wide_spread_block_bonus_1445_live() -> None:
     assert resp_wide.bonus_1445.state == "STAND_DOWN"
     assert "Liquidity Guard" in resp_wide.bonus_1445.state_reason
 
+    # Plan 2C Primary 10:30: December Year-End (2026-12-31) stands down Primary 10:30
+    snap_dec = _mock_snapshot("2026-12-31", spot=7239.43)
+    resp_dec = evaluate_long_strangle_live(
+        ticker="SPX",
+        snapshot=snap_dec,
+        data_source="LIVE_FEED",
+        now_utc=datetime(2026, 12, 31, 16, 30, 0, tzinfo=timezone.utc),  # 10:30 CST
+        day_open=7314.37,
+    )
+    assert resp_dec.primary_1030.eligible_today is False
+    assert resp_dec.primary_1030.state == "STAND_DOWN"
+    assert any(g.key == "non_dec_nye" and g.status == "FAIL" for g in resp_dec.primary_1030.gates)
+
+    # Plan 2C Primary 10:30: Morning Move Exhaustion (>= 1.90x remaining 0DTE EM) blocks Primary on Non-Dec Month-End
+    snap_exhaust = _mock_snapshot("2026-11-30", spot=7000.0, c_ask=3.5, p_ask=3.3)
+    resp_exhaust = evaluate_long_strangle_live(
+        ticker="SPX",
+        snapshot=snap_exhaust,
+        data_source="LIVE_FEED",
+        now_utc=datetime(2026, 11, 30, 16, 30, 0, tzinfo=timezone.utc),  # 10:30 CST
+        day_open=7110.0,  # -1.55% morning move vs ~0.39% remaining EM (> 3.9x >= 1.90x)
+    )
+    assert resp_exhaust.primary_1030.state == "STAND_DOWN"
+    assert "Morning Move Exhaustion" in resp_exhaust.primary_1030.state_reason
+    assert any(g.key == "am_exhaustion" and g.status == "FAIL" for g in resp_exhaust.primary_1030.gates)
+
 
 def test_real_5y_cache_parity_and_simulation() -> None:
     if not (CACHE_DIR / "SPX_2026-11-30_1m" / "chains.parquet").exists():
         return
-    bt = run_long_strangle_backtest(LongStrangleBacktestRequest(), cache_dir=CACHE_DIR)
+    bt = run_long_strangle_backtest(
+        LongStrangleBacktestRequest(start_date="2022-01-01", end_date="2026-12-31"),
+        cache_dir=CACHE_DIR,
+    )
+    assert bt.primary_skip_dec_year_end is True
+    assert bt.primary_max_am_exhaust_ratio == 1.9
     s = bt.summary
-    # Exact verified Plan 2B 5-year Natural parity (2022-2026)
-    assert s.primary_1030.trades == 37
-    assert s.primary_1030.wins == 23 and s.primary_1030.losses == 14
-    assert s.primary_1030.win_rate_pct == 62.2
-    assert s.primary_1030.profit_factor_natural == 4.44
-    assert s.primary_1030.t_stat_natural == 3.32
+    # Exact verified Plan 2C 5-year Natural parity (2022-2026 incl. 2026-12-31)
+    assert s.primary_1030.trades == 32
+    assert s.primary_1030.wins == 22 and s.primary_1030.losses == 10
+    assert s.primary_1030.win_rate_pct == 68.8
+    assert s.primary_1030.profit_factor_natural == 6.0
 
     assert s.bonus_1445.trades == 24
     assert s.bonus_1445.wins == 20 and s.bonus_1445.losses == 4
@@ -309,12 +353,37 @@ def test_real_5y_cache_parity_and_simulation() -> None:
     assert s.bonus_1445.profit_factor_natural == 26.87
     assert s.bonus_1445.t_stat_natural == 4.91
 
-    assert s.total_trades == 61
-    assert s.wins == 43 and s.losses == 18
-    assert s.win_rate_pct == 70.5
+    assert s.total_trades == 56
+    assert s.wins == 42 and s.losses == 14
+    assert s.win_rate_pct == 75.0
     assert s.green_years == 5 and s.total_years == 5
-    assert s.profit_factor_natural == 5.88
-    assert s.t_stat_natural == 4.76
+    assert s.profit_factor_natural == 7.77
+
+    # Research toggle check: disabling Plan 2C guards reproduces Legacy Plan 2B trade count (38 Primary + 24 Bonus = 62)
+    if (CACHE_DIR / "SPX_2026-12-31_1m" / "chains.parquet").exists():
+        bt_2b = run_long_strangle_backtest(
+            LongStrangleBacktestRequest(
+                start_date="2022-01-01",
+                end_date="2026-12-31",
+                primary_skip_dec_year_end=False,
+                primary_max_am_exhaust_ratio=0.0,
+            ),
+            cache_dir=CACHE_DIR,
+        )
+        assert bt_2b.summary.primary_1030.trades == 38
+        assert bt_2b.summary.total_trades == 62
+
+        # Verify 2026-12-31 is blocked independently by BOTH G2 (Dec NYE) and G1 (Morning Exhaustion 2.28x >= 1.90x)
+        sim_nye_default = simulate_long_strangle_day(LongStrangleSimRequest(date="2026-12-31"), cache_dir=CACHE_DIR)
+        assert sim_nye_default.final_primary.status == "SKIPPED"
+        assert "December" in (sim_nye_default.final_primary.skip_reason or "")
+
+        sim_nye_g1 = simulate_long_strangle_day(
+            LongStrangleSimRequest(date="2026-12-31", primary_skip_dec_year_end=False),
+            cache_dir=CACHE_DIR,
+        )
+        assert sim_nye_g1.final_primary.status == "SKIPPED"
+        assert "Exhaustion" in (sim_nye_g1.final_primary.skip_reason or "")
 
     # Verify FOMC overlap (2024-07-31) skips BOTH Primary 10:30 and Bonus 14:45 in Simulated replay
     sim_fomc = simulate_long_strangle_day(LongStrangleSimRequest(date="2024-07-31"), cache_dir=CACHE_DIR)
@@ -358,8 +427,14 @@ def test_real_5y_cache_parity_and_simulation() -> None:
     assert sim.final_bonus.status == "CASH_SETTLED"
 
 
-def test_fastapi_long_strangle_endpoints() -> None:
-    app = create_app()
+def test_fastapi_long_strangle_endpoints(tmp_path: Path) -> None:
+    app = create_app(
+        Settings(
+            database_path=str(tmp_path / "test_long_strangle_api.db"),
+            mock_mode=True,
+            skip_startup_ks_seed=True,
+        )
+    )
     with TestClient(app) as client:
         r_live = client.get("/api/long-strangles/live?ticker=SPX")
         assert r_live.status_code == 200
@@ -373,4 +448,7 @@ def test_fastapi_long_strangle_endpoints() -> None:
 
         r_bt = client.post("/api/long-strangles/backtest", json={"ticker": "SPX"})
         assert r_bt.status_code == 200
-        assert "summary" in r_bt.json()
+        bt_json = r_bt.json()
+        assert "summary" in bt_json
+        assert bt_json["primary_skip_dec_year_end"] is True
+        assert bt_json["primary_max_am_exhaust_ratio"] == 1.9

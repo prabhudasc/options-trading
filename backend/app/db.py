@@ -1047,18 +1047,29 @@ class Database:
             )
             await conn.commit()
 
-    async def list_execution_intents(self, limit: int = 80) -> list[ExecutionIntentRecord]:
+    async def list_execution_intents(
+        self,
+        limit: int = 80,
+        *,
+        account_lane: Optional[str] = None,
+    ) -> list[ExecutionIntentRecord]:
         conn = self._require_conn()
+        fetch_lim = limit * 3 if account_lane else limit
         async with self._lock:
             cursor = await conn.execute(
                 "SELECT payload_json FROM execution_intents ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                (fetch_lim,),
             )
             rows = await cursor.fetchall()
         out: list[ExecutionIntentRecord] = []
         for r in rows:
             try:
-                out.append(ExecutionIntentRecord.model_validate_json(str(r["payload_json"])))
+                rec = ExecutionIntentRecord.model_validate_json(str(r["payload_json"]))
+                if account_lane and rec.account_lane != account_lane:
+                    continue
+                out.append(rec)
+                if len(out) >= limit:
+                    break
             except Exception:
                 continue
         return out
@@ -1095,18 +1106,29 @@ class Database:
             )
             await conn.commit()
 
-    async def list_execution_orders(self, limit: int = 80) -> list[ExecutionOrderRecord]:
+    async def list_execution_orders(
+        self,
+        limit: int = 80,
+        *,
+        account_lane: Optional[str] = None,
+    ) -> list[ExecutionOrderRecord]:
         conn = self._require_conn()
+        fetch_lim = limit * 3 if account_lane else limit
         async with self._lock:
             cursor = await conn.execute(
                 "SELECT payload_json FROM execution_orders ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                (fetch_lim,),
             )
             rows = await cursor.fetchall()
         out: list[ExecutionOrderRecord] = []
         for r in rows:
             try:
-                out.append(ExecutionOrderRecord.model_validate_json(str(r["payload_json"])))
+                rec = ExecutionOrderRecord.model_validate_json(str(r["payload_json"]))
+                if account_lane and rec.account_lane != account_lane:
+                    continue
+                out.append(rec)
+                if len(out) >= limit:
+                    break
             except Exception:
                 continue
         return out
@@ -1140,11 +1162,21 @@ class Database:
             )
             await conn.commit()
 
+    async def delete_execution_structure(self, structure_id: str) -> None:
+        conn = self._require_conn()
+        async with self._lock:
+            await conn.execute(
+                "DELETE FROM execution_structures WHERE structure_id = ?",
+                (structure_id,),
+            )
+            await conn.commit()
+
     async def list_execution_structures(
         self,
         *,
         session_date: Optional[str] = None,
         only_open: bool = False,
+        account_lane: Optional[str] = None,
         limit: int = 100,
     ) -> list[ExecutionStructureRecord]:
         conn = self._require_conn()
@@ -1156,7 +1188,8 @@ class Database:
             clauses.append("session_date = ?")
             params.append(session_date)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
+        fetch_lim = limit * 3 if account_lane else limit
+        params.append(fetch_lim)
         async with self._lock:
             cursor = await conn.execute(
                 f"SELECT payload_json FROM execution_structures {where_sql} ORDER BY opened_at DESC LIMIT ?",
@@ -1166,7 +1199,12 @@ class Database:
         out: list[ExecutionStructureRecord] = []
         for r in rows:
             try:
-                out.append(ExecutionStructureRecord.model_validate_json(str(r["payload_json"])))
+                rec = ExecutionStructureRecord.model_validate_json(str(r["payload_json"]))
+                if account_lane and rec.account_lane != account_lane:
+                    continue
+                out.append(rec)
+                if len(out) >= limit:
+                    break
             except Exception:
                 continue
         return out

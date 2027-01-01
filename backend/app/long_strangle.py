@@ -85,8 +85,10 @@ MARKET_CLOSE_MINS = 15 * 60 + 0          # 15:00 CST
 
 QUARTER_END_MONTHS = frozenset({3, 6, 9, 12})
 
-# Plan 2B Live Parity Lock Defaults
+# Plan 2C Live Parity Lock Defaults (adds Dec NYE stand-down + Morning Move Exhaustion < 1.90x RemEM)
 PRIMARY_DEFAULT_SKIP_FOMC = True
+PRIMARY_DEFAULT_SKIP_DEC_YEAR_END = True
+PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO = 1.90  # |AM Return (08:30->10:30)| / Remaining Implied Move < 1.90x
 PRIMARY_DEFAULT_SKIP_POS_GEX_PIN = True
 PRIMARY_DEFAULT_POS_GEX_MIN_B = 1.0          # +$1.0B 0DTE Net GEX inside [PW, CW]
 PRIMARY_BE_ARM_MULT = 1.75                   # +75% MFE arms Breakeven Ratchet
@@ -134,6 +136,47 @@ def is_quarter_end_date(trade_date_iso: str) -> bool:
         return m in QUARTER_END_MONTHS
     except (ValueError, IndexError):
         return False
+
+
+def is_december_year_end_date(trade_date_iso: str) -> bool:
+    """Return True if trade_date_iso falls in December (New Year's Eve fiscal dead-flow session)."""
+    try:
+        return int(trade_date_iso.strip()[5:7]) == 12
+    except (ValueError, IndexError):
+        return False
+
+
+def compute_am_exhaust_ratio(
+    spot: Optional[float],
+    day_open: Optional[float],
+    implied_move_pct: Optional[float],
+) -> Optional[float]:
+    """Return `|AM Return % (08:30 -> 10:30)| / Remaining 0DTE Implied Move %`."""
+    if (
+        spot is None
+        or day_open is None
+        or implied_move_pct is None
+        or spot <= 0.0
+        or day_open <= 0.0
+        or implied_move_pct <= 0.0
+    ):
+        return None
+    am_ret_pct = abs((float(spot) - float(day_open)) / float(day_open) * 100.0)
+    return round(am_ret_pct / max(0.10, float(implied_move_pct)), 2)
+
+
+def is_primary_am_exhaustion_blocked(
+    spot: Optional[float],
+    day_open: Optional[float],
+    implied_move_pct: Optional[float],
+    *,
+    max_ratio: float = PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO,
+) -> bool:
+    """Block Primary 10:30 when pre-10:30 morning dump/rip has already burned >= 1.90x remaining implied move."""
+    if max_ratio <= 0.0:
+        return False
+    ratio = compute_am_exhaust_ratio(spot, day_open, implied_move_pct)
+    return bool(ratio is not None and ratio >= max_ratio)
 
 
 def is_fomc_month_end_date(trade_date_iso: str) -> bool:
@@ -848,6 +891,8 @@ def run_long_strangle_backtest(
             if tr == "PRIMARY_1030":
                 if req.primary_skip_fomc and is_fomc_day:
                     continue
+                if req.primary_skip_dec_year_end and is_december_year_end_date(ds):
+                    continue
             if tr == "BONUS_1445":
                 if req.bonus_skip_quarter_end and is_qe:
                     continue
@@ -859,13 +904,21 @@ def run_long_strangle_backtest(
             net_gex_b = entry.get("net_gex_0dte_b")
             spot_in_w = entry.get("spot_in_walls")
             iv_to_vix = entry.get("iv_to_vix")
-            if tr == "PRIMARY_1030" and is_primary_pos_gex_pin_blocked(
-                net_gex_b,
-                spot_in_w,
-                skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
-                min_b=req.primary_pos_gex_min_b,
-            ):
-                continue
+            if tr == "PRIMARY_1030":
+                if is_primary_pos_gex_pin_blocked(
+                    net_gex_b,
+                    spot_in_w,
+                    skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
+                    min_b=req.primary_pos_gex_min_b,
+                ):
+                    continue
+                if is_primary_am_exhaustion_blocked(
+                    entry.get("spot"),
+                    d.get("day_open"),
+                    entry.get("implied_move_pct"),
+                    max_ratio=req.primary_max_am_exhaust_ratio,
+                ):
+                    continue
             if tr == "BONUS_1445":
                 if req.bonus_max_spread_pct > 0.0:
                     sp_pct = float(entry.get("spread_pct", 0.0))
@@ -1045,6 +1098,8 @@ def run_long_strangle_backtest(
         structure_mode=req.structure_mode,
         primary_exit_mode=req.primary_exit_mode,
         primary_skip_fomc=req.primary_skip_fomc,
+        primary_skip_dec_year_end=req.primary_skip_dec_year_end,
+        primary_max_am_exhaust_ratio=req.primary_max_am_exhaust_ratio,
         primary_skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
         primary_pos_gex_min_b=req.primary_pos_gex_min_b,
         bonus_exit_mode=req.bonus_exit_mode,
@@ -1135,6 +1190,9 @@ def simulate_long_strangle_day(
         if tr == "PRIMARY_1030" and req.primary_skip_fomc and is_fomc_day:
             skip_reasons[tr] = "Skipped: FOMC Decision Day overlap (elevated pre-Fed IV crush risk)"
             continue
+        if tr == "PRIMARY_1030" and req.primary_skip_dec_year_end and is_december_year_end_date(ds):
+            skip_reasons[tr] = "Skipped: December Year-End / NYE Dead-Flow Guard (books closed T-1; holiday afternoon IV crush)"
+            continue
         if tr == "BONUS_1445" and req.bonus_skip_quarter_end and is_qe:
             skip_reasons[tr] = "Skipped: Quarter-End Month-End (JPM Collar resolves earlier; 10:30 Primary only)"
             continue
@@ -1166,6 +1224,26 @@ def simulate_long_strangle_day(
                 f"& Spot {spot:.0f} trapped in [{pw_0:.0f}–{cw_0:.0f}])"
             )
             continue
+
+        if tr == "PRIMARY_1030":
+            atm_p = _pick_legs_from_rows(calls, puts, spot, "STRADDLE")
+            imp_pct_sim = (
+                round(100.0 * (float(atm_p[0]["mid"]) + float(atm_p[1]["mid"])) / spot, 3)
+                if atm_p is not None and spot > 0
+                else 0.0
+            )
+            if is_primary_am_exhaustion_blocked(
+                spot,
+                day_open,
+                imp_pct_sim,
+                max_ratio=req.primary_max_am_exhaust_ratio,
+            ):
+                am_r = compute_am_exhaust_ratio(spot, day_open, imp_pct_sim) or 0.0
+                am_chg = (spot - day_open) / day_open * 100.0 if day_open > 0 else 0.0
+                skip_reasons[tr] = (
+                    f"Skipped: Morning Move Exhaustion Guard (AM {am_chg:+.2f}% = {am_r:.2f}x Rem EM >= {req.primary_max_am_exhaust_ratio:.2f}x)"
+                )
+                continue
 
         if tr == "BONUS_1445" and is_bonus_iv_vix_blocked(iv_to_vix, max_ratio=req.bonus_max_iv_vix_ratio):
             skip_reasons[tr] = (
@@ -1431,6 +1509,8 @@ def simulate_long_strangle_day(
         structure_mode=req.structure_mode,
         primary_exit_mode=req.primary_exit_mode,
         primary_skip_fomc=req.primary_skip_fomc,
+        primary_skip_dec_year_end=req.primary_skip_dec_year_end,
+        primary_max_am_exhaust_ratio=req.primary_max_am_exhaust_ratio,
         primary_skip_pos_gex_pin=req.primary_skip_pos_gex_pin,
         primary_pos_gex_min_b=req.primary_pos_gex_min_b,
         bonus_exit_mode=req.bonus_exit_mode,
@@ -1850,6 +1930,7 @@ def evaluate_long_strangle_live(
     fired_primary: Optional[LongStrangleTriggeredAlert] = None,
     fired_bonus: Optional[LongStrangleTriggeredAlert] = None,
     mtd_ret_pct: Optional[float] = None,
+    day_open: Optional[float] = None,
     kill_switch_status: Optional[LongStrangleKillSwitchStatus] = None,
 ) -> LongStrangleLiveResponse:
     dt_cst = now_utc.astimezone(CENTRAL_TZ)
@@ -1859,6 +1940,7 @@ def evaluate_long_strangle_live(
 
     is_me = is_month_end_trading_date(session_date)
     is_qe = is_quarter_end_date(session_date)
+    is_dec_nye = is_december_year_end_date(session_date)
     is_fomc_today = is_fomc_month_end_date(session_date)
     next_me, next_me_qe, days_until = next_month_end_info(session_date)
 
@@ -1878,8 +1960,8 @@ def evaluate_long_strangle_live(
         c_rows, p_rows = _extract_0dte_rows_from_snapshot(snapshot, session_date)
         atm_iv_pct, iv_to_vix = _compute_atm_iv_and_ratio(c_rows, p_rows, spot, vix)
 
-    # --- Primary 10:30 CST Readiness (Plan 2B: Month-End, No-FOMC, No POS-GEX Wall Pin, +200% TP + BE Ratchet) ---
-    p_eligible = is_me and not is_fomc_today
+    # --- Primary 10:30 CST Readiness (Plan 2C: Month-End, Non-Dec NYE, No-FOMC, AM Exhaust < 1.90x, No POS-GEX Wall Pin) ---
+    p_eligible = is_me and not is_fomc_today and not is_dec_nye
     p_pin_blocked = (
         False
         if fired_primary is not None
@@ -1894,6 +1976,28 @@ def evaluate_long_strangle_live(
             tranche="PRIMARY_1030",
             mtd_ret_pct=mtd_ret_pct,
         )
+
+    p_imp_pct: Optional[float] = (
+        fired_primary.signal.implied_move_pct
+        if fired_primary is not None
+        else (p_preview.implied_move_pct if p_preview is not None else None)
+    )
+    if p_imp_pct is None and snapshot is not None and not snapshot.chain.is_empty() and spot > 0.0:
+        atm_p_live = _pick_legs_from_rows(c_rows, p_rows, spot, "STRADDLE")
+        if atm_p_live is not None:
+            p_imp_pct = round(100.0 * (float(atm_p_live[0]["mid"]) + float(atm_p_live[1]["mid"])) / spot, 3)
+
+    p_am_ratio = compute_am_exhaust_ratio(spot, day_open, p_imp_pct)
+    p_am_blocked = (
+        False
+        if fired_primary is not None
+        else is_primary_am_exhaustion_blocked(spot, day_open, p_imp_pct)
+    )
+    p_am_ret_pct = (
+        round((spot - float(day_open)) / float(day_open) * 100.0, 2)
+        if (day_open is not None and day_open > 0 and spot > 0)
+        else None
+    )
 
     p_gex_val = (
         f"{net_gex_0dte_b:+.2f}B"
@@ -1919,11 +2023,37 @@ def evaluate_long_strangle_live(
             detail="Month-End Rebalance active today" if is_me else f"Not Month-End ({days_until}d until {next_me})",
         ),
         Last30mGateItem(
+            key="non_dec_nye",
+            label="Non-December NYE (Skip Holiday Dead-Flow)",
+            status="PASS" if not is_dec_nye else "FAIL",
+            value="Clear" if not is_dec_nye else "DEC NYE",
+            detail="Clear — Non-December Month-End" if not is_dec_nye else "December Year-End — skipped (books close T-1; holiday dead-flow)",
+        ),
+        Last30mGateItem(
             key="no_fomc",
             label="No FOMC Decision Day Overlap",
             status="PASS" if not is_fomc_today else "FAIL",
             value="Clear" if not is_fomc_today else "FOMC",
             detail="Clear of FOMC decision day" if not is_fomc_today else "FOMC overlap — skipped (pre-Fed IV crush guard)",
+        ),
+        Last30mGateItem(
+            key="am_exhaustion",
+            label="Morning Move Exhaustion Guard (|AM Ret| / Rem EM < 1.90×)",
+            status=(
+                "PASS"
+                if (fired_primary is not None or (p_am_ratio is not None and not p_am_blocked))
+                else ("FAIL" if p_am_blocked else "WAIT")
+            ),
+            value=f"{p_am_ratio:.2f}×" if p_am_ratio is not None else "--",
+            detail=(
+                f"BLOCKED — AM {p_am_ret_pct:+.2f}% = {p_am_ratio:.2f}× Rem EM (>= {PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO:.2f}×)"
+                if (p_am_blocked and p_am_ratio is not None and p_am_ret_pct is not None)
+                else (
+                    f"Clear — AM {p_am_ret_pct:+.2f}% = {p_am_ratio:.2f}× Rem EM (< {PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO:.2f}×)"
+                    if (p_am_ratio is not None and p_am_ret_pct is not None)
+                    else "Awaiting 08:30 open & 0DTE ATM straddle quotes"
+                )
+            ),
         ),
         Last30mGateItem(
             key="pos_gex_pin",
@@ -1997,18 +2127,28 @@ def evaluate_long_strangle_live(
     elif not is_me:
         p_state = "STAND_DOWN"
         p_reason = f"Stand down — not a Month-End day (next: {next_me})"
+    elif is_dec_nye:
+        p_state = "STAND_DOWN"
+        p_reason = "December Year-End (NYE) — Primary 10:30 stands down (fiscal books close T-1; holiday dead-flow)"
     elif is_fomc_today:
         p_state = "STAND_DOWN"
         p_reason = "FOMC Decision Day overlap — Primary 10:30 stands down (pre-Fed IV guard)"
     elif cur_mins < PRIMARY_ENTRY_MINS:
-        p_state = "READY_BEFORE_WINDOW"
-        p_reason = (
-            "Pre-armed for 10:30 CST Primary 25Δ Long Strangle (Plan 2B)"
-            if cur_mins >= PRIMARY_PRE_ARM_MINS
-            else "Month-End active — waiting for 10:30 CST Primary entry"
-        )
+        if p_am_blocked and p_am_ratio is not None:
+            p_state = "STAND_DOWN"
+            p_reason = f"Morning Move Exhaustion warning ({p_am_ratio:.2f}× Rem EM >= {PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO:.2f}×)"
+        else:
+            p_state = "READY_BEFORE_WINDOW"
+            p_reason = (
+                "Pre-armed for 10:30 CST Primary 25Δ Long Strangle (Plan 2C)"
+                if cur_mins >= PRIMARY_PRE_ARM_MINS
+                else "Month-End active — waiting for 10:30 CST Primary entry"
+            )
     elif cur_mins <= PRIMARY_WINDOW_END_MINS:
-        if p_pin_blocked:
+        if p_am_blocked and p_am_ratio is not None:
+            p_state = "STAND_DOWN"
+            p_reason = f"Blocked by Morning Move Exhaustion Guard ({p_am_ratio:.2f}× Rem EM >= {PRIMARY_DEFAULT_MAX_AM_EXHAUST_RATIO:.2f}×)"
+        elif p_pin_blocked:
             p_state = "STAND_DOWN"
             p_reason = f"Blocked by Dealer Positive-Gamma Pin Guard ({p_gex_detail})"
         elif p_preview is None:
@@ -2016,14 +2156,14 @@ def evaluate_long_strangle_live(
             p_reason = "Waiting for 25Δ quotes"
         else:
             p_state = "ACTIONABLE"
-            p_reason = "Primary 10:30 entry window LIVE — Plan 2B gates clear"
+            p_reason = "Primary 10:30 entry window LIVE — Plan 2C gates clear"
     else:
         p_state = "POST_WINDOW"
         p_reason = "10:30–10:34 CST Primary entry window closed for today"
 
     primary_readiness = LongStrangleTrancheReadiness(
         tranche="PRIMARY_1030",
-        label="Primary Retail Pick (10:30 CST · Plan 2B: No-FOMC · No POS-GEX Pin)",
+        label="Primary Retail Pick (10:30 CST · Plan 2C: Non-Dec NYE · AM Exhaust <1.9× · No POS-GEX Pin)",
         entry_window_cst="10:30–10:34 CST",
         state=p_state,
         state_reason=p_reason,
@@ -2250,10 +2390,10 @@ def evaluate_long_strangle_live(
         top_reason = f"Next Month-End: {next_me} ({days_until}d away) · {qe_tag}"
 
     notes = [
-        "Plan 2B 5Y Natural Parity (Combined 2-Tranche): 61 trades (43W/18L) · 70.5% WR · +$49,130 (+107.9% ROI) · PF 5.88 · Max DD $2,660 · t = +4.76 · OOS (25-26) PF 10.55 · 5/5 Green Years.",
-        "Primary 10:30 Plan 2B guards: Skip FOMC days + Skip Dealer Positive-Gamma Wall Pin (0DTE Net GEX > +$1.0B & Spot inside [Put Wall, Call Wall]) — cuts 10 Pin losses & lifts PF 2.72 -> 4.44.",
+        "Plan 2C 5Y Natural Parity (Combined 2-Tranche): 56 trades (42W/14L) · 75.0% WR · +$51,405 · PF 7.77 · 5/5 Green Years.",
+        "Primary 10:30 Plan 2C guards: Skip December Year-End (NYE dead-flow) + Morning Exhaustion Guard (|AM Ret| / Rem EM < 1.90x) + Skip FOMC + Skip Dealer POS-GEX Wall Pin — lifts Primary WR 60.5% -> 68.8% & PF 3.91 -> 6.00 with zero +200% winners lost.",
         "Primary 10:30 exit: resting +200% TP (3.0x debit) + Breakeven Ratchet (+75% MFE arms live Gmail/Webhook alert to set protective +10% floor; auto-alerts on BE Lock or TP hit).",
-        "Bonus 14:45 Plan 2B guards: Non-Quarter-End + No FOMC + Spread <=10% + ATM IV/VIX <=1.80x + Skip Neg-GEX Up-Month (0DTE GEX < 0 & MTD > +1.5%) — 83.3% WR · +201.0% ROI · PF 26.87 · Max DD $285.",
+        "Bonus 14:45 Plan 2B/2C guards: Non-Quarter-End + No FOMC + Spread <=10% + ATM IV/VIX <=1.80x + Skip Neg-GEX Up-Month (0DTE GEX < 0 & MTD > +1.5%) — 83.3% WR · +201.0% ROI · PF 26.87 · Max DD $285.",
     ]
 
     return LongStrangleLiveResponse(

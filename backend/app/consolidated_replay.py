@@ -4,7 +4,7 @@ Aggregates all 10 live strategy desks using each desk's locked Live production r
   1. GAMMA_FLIP       (08:55-11:00 CST — 45Δ Core Scalp)
   2. LIVE_ALERTS      (09:00-11:00 CST — Long OTM Pack L-Balanced, cached per-day index)
   3. IRON_CONDOR      (09:45 & 12:45 CST — G3+ 7 Guards)
-  4. LONG_STRANGLE_ME (10:30 & 14:45 CST — Month-End Plan 2B)
+  4. LONG_STRANGLE_ME (10:30 & 14:45 CST — Month-End Plan 2C)
   5. MIDDAY_BUTTERFLY (12:00-12:15 CST — Pack M3)
   6. WALL_BREAK       (12:30-14:30 CST — Dynamic NEG_GEX Wall-Break)
   7. CROWDED_FLOW     (14:00-14:50 CST — Crowded-Flow Fade)
@@ -154,7 +154,7 @@ _LONG_OTM_MEM_CACHE: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
 
 _CONSOLIDATED_BT_CACHE_LOCK = threading.Lock()
 _CONSOLIDATED_BT_CACHE: dict[tuple[Any, ...], ConsolidatedBacktestResponse] = {}
-_CONSOLIDATED_BT_DISK_CACHE_VERSION = "v1"
+_CONSOLIDATED_BT_DISK_CACHE_VERSION = "v2"
 
 
 def _disk_bt_cache_path(
