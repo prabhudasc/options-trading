@@ -67,22 +67,27 @@ def test_bwb_live_tracker_trigger_settle_and_consolidated() -> None:
     tracker = BwbLiveAlertTracker()
     # 08:30 CDT (13:30 UTC) open bar
     t_open = datetime(2026, 6, 15, 13, 30, 0, tzinfo=timezone.utc)
-    tracker.process_snapshot(RawMarketSnapshot(timestamp=t_open, ticker="SPX", spot=5995.0, vix=17.0, vix1d=14.0, chain=_make_bwb_chain(), source="THETADATA"))
+    tracker.process_snapshot(RawMarketSnapshot(timestamp=t_open, ticker="SPX", spot=6000.0, vix=17.0, vix1d=14.0, chain=_make_bwb_chain(), source="THETADATA"))
 
-    # 09:00 CDT (14:00 UTC): Spot=6000 >= Open=5995, VIX=17.5 (dVIX=+0.5 > 0), PutSlope=+4.0v -> B1 fires!
+    # 09:00 CDT (14:00 UTC): B1 is demoted to PAPER / SHADOW ONLY -> must NOT emit live alert
     t_0900 = datetime(2026, 6, 15, 14, 0, 0, tzinfo=timezone.utc)
-    resp, events = tracker.process_snapshot(RawMarketSnapshot(timestamp=t_0900, ticker="SPX", spot=6000.0, vix=17.5, vix1d=14.2, chain=_make_bwb_chain(), source="THETADATA"))
+    _, events_b1 = tracker.process_snapshot(RawMarketSnapshot(timestamp=t_0900, ticker="SPX", spot=6001.0, vix=17.5, vix1d=14.2, chain=_make_bwb_chain(), source="THETADATA"))
+    assert len(events_b1) == 0
+
+    # 13:00 CDT (18:00 UTC): Smile Bfly=+0.5v <= +1.0v, calm RV_intra -> active B3_1300_CALL_BWB fires!
+    t_1300 = datetime(2026, 6, 15, 18, 0, 0, tzinfo=timezone.utc)
+    resp, events = tracker.process_snapshot(RawMarketSnapshot(timestamp=t_1300, ticker="SPX", spot=6000.0, vix=16.5, vix1d=13.5, chain=_make_bwb_chain(), source="THETADATA"))
     assert len(events) == 1
-    assert events[0][0] == "B1_0900_PUT_BWB"
+    assert events[0][0] == "B3_1300_CALL_BWB"
     assert events[0][1].strategy == "BROKEN_WING_BUTTERFLY"
-    assert resp.triggered_alerts[0].candidate.zero_risk_side == "UPSIDE"
+    assert resp.triggered_alerts[0].candidate.zero_risk_side == "DOWNSIDE"
 
     cons = build_consolidated_live_alerts(
         session_date="2026-06-15",
-        now_utc=t_0900,
+        now_utc=t_1300,
         spot=6000.0,
-        vix=17.5,
-        vix1d=14.2,
+        vix=16.5,
+        vix1d=13.5,
         is_live_feed=True,
         bwb_live=resp,
         bwb_fired=resp.triggered_alerts,
@@ -90,9 +95,9 @@ def test_bwb_live_tracker_trigger_settle_and_consolidated() -> None:
     assert any(d.strategy_id == "BWB_DESK" and d.status == "FIRED" for d in cons.desks)
     assert any(a.strategy_id == "BWB_DESK" for a in cons.alerts)
 
-    # 15:00 CDT (20:00 UTC) cash settle at 5990 (dead center of B1 short strike -> max profit!)
+    # 15:00 CDT (20:00 UTC) cash settle at 6010 (dead center of B3 short strike 6010C -> max profit!)
     t_1500 = datetime(2026, 6, 15, 20, 0, 0, tzinfo=timezone.utc)
-    resp_end, ev_end = tracker.process_snapshot(RawMarketSnapshot(timestamp=t_1500, ticker="SPX", spot=5990.0, vix=16.5, vix1d=13.5, chain=_make_bwb_chain(), source="THETADATA"))
+    resp_end, ev_end = tracker.process_snapshot(RawMarketSnapshot(timestamp=t_1500, ticker="SPX", spot=6010.0, vix=16.5, vix1d=13.5, chain=_make_bwb_chain(), source="THETADATA"))
     assert len(ev_end) == 0
     assert resp_end.triggered_alerts[0].settled_cob_pnl is not None
     assert resp_end.triggered_alerts[0].settled_cob_pnl > 1000.0

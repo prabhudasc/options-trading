@@ -340,3 +340,21 @@ def test_mock_mode_isolates_database_path() -> None:
     assert mock_settings.resolved_database_path.name == "zero_dte_mock.db"
     assert mock_settings.resolved_database_path.parent == prod_settings.resolved_database_path.parent
     assert custom_mock_settings.resolved_database_path.name == "custom_test.db"
+
+
+def test_core_engine_closing_window_lockout_1515_et() -> None:
+    from app.strategy import check_time_blackout_breakers
+
+    # 2026-06-10 is a normal non-macro Wednesday (EDT = UTC-4)
+    before_lockout = datetime(2026, 6, 10, 19, 14, 0, tzinfo=timezone.utc)  # 15:14 ET
+    at_lockout = datetime(2026, 6, 10, 19, 15, 0, tzinfo=timezone.utc)      # 15:15 ET
+    moc_window = datetime(2026, 6, 10, 19, 45, 0, tzinfo=timezone.utc)      # 15:45 ET
+
+    cb_ok = check_time_blackout_breakers(before_lockout, [])
+    cb_1515 = check_time_blackout_breakers(at_lockout, [])
+    cb_1545 = check_time_blackout_breakers(moc_window, [])
+
+    assert not cb_ok.active
+    assert cb_1515.active and "15:15" in (cb_1515.reason or "")
+    assert cb_1545.active and "15:15" in (cb_1545.reason or "")
+

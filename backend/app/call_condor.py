@@ -59,7 +59,8 @@ from app.non_me_strangle import (
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 3
+INDEX_VERSION = 4
+C1_MAX_COMB_SPREAD_PTS = 1.25
 CALL_CONDOR_SHADOW_TRANCHES: set[CallCondorTrancheId] = {
     "C2_1100_VOL_COMP",
     "C3_1300_FLAT_SMILE",
@@ -150,6 +151,9 @@ def _build_condor_candidate(
             return None
         debit_mid_pts += qty * m
         comb_sp_pts += abs(qty) * (a - b)
+
+    if tranche == "C1_1430_TERM_SPIKE" and comb_sp_pts > C1_MAX_COMB_SPREAD_PTS:
+        return None
 
     test_pts = [0.0, k1 - 100.0, k1, k2, k3, k4, k4 + 100.0]
     payoffs = [_condor_payoff_pts(k1, k2, k3, k4, sp) - debit_mid_pts for sp in test_pts]

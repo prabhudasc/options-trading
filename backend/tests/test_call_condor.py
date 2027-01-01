@@ -127,12 +127,16 @@ def test_3yr_call_condor_backtest_parity() -> None:
     cache_dir = Path("backend/data/thetadata_cache")
     if not cache_dir.exists():
         return
+    # Default tranche_mode is live-active C1_1430_TERM_SPIKE only (C2/C3 shadow-demoted) with 0.50x true natural & 1.25pt spread cap
     res = run_call_condor_backtest(
         CallCondorBacktestRequest(ticker="SPX", start_date="2024-01-01", end_date="2026-12-31"),
         cache_dir=cache_dir,
     )
-    assert res.summary.total_trades >= 180
-    assert res.summary.win_rate_pct >= 70.0
-    assert res.summary.total_cob_pnl > 25000.0
-    assert res.summary.total_harsh_pnl > 20000.0
-    assert res.summary.profit_factor_cob >= 2.3
+    assert res.tranche_mode == "C1_1430_TERM_SPIKE"
+    assert res.summary.c2_trades == 0
+    assert res.summary.c3_trades == 0
+    assert res.summary.total_trades >= 40
+    assert res.summary.win_rate_pct >= 80.0
+    assert res.summary.total_cob_pnl > 2500.0
+    assert res.summary.total_harsh_pnl > 1000.0
+    assert res.summary.profit_factor_cob >= 2.5

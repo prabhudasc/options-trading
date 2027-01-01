@@ -931,6 +931,8 @@ def _load_or_build_index(cache_dir: Path, ticker: str) -> dict[str, dict[str, An
                     mem = {}
             else:
                 mem = {}
+            if mem is None:
+                mem = {}
             _INDEX_MEM_CACHE[t_key] = mem
 
         all_cached = _list_cached_dates(cache_dir, t_key)

@@ -35,6 +35,8 @@ logger = logging.getLogger(__name__)
 EASTERN_TZ = ZoneInfo("America/New_York")
 OPENING_START_ET = time(9, 30, 0)
 OPENING_END_ET = time(10, 0, 0)
+CLOSING_LOCKOUT_START_ET = time(15, 15, 0)
+CLOSING_LOCKOUT_END_ET = time(16, 0, 0)
 
 
 class BlackoutConfigLoader:
@@ -89,6 +91,13 @@ def check_time_blackout_breakers(
         return CircuitBreakerState(
             active=True,
             reason="Opening volatility lockout (08:30–09:00 AM CST)",
+        )
+
+    # 1b. Closing MOC/gamma lockout: 15:15 - 16:00 ET (14:15 - 15:00 CST)
+    if CLOSING_LOCKOUT_START_ET <= et_now.time() <= CLOSING_LOCKOUT_END_ET:
+        return CircuitBreakerState(
+            active=True,
+            reason="Closing MOC/gamma lockout (14:15–15:00 CST / 15:15–16:00 ET)",
         )
 
     # 2. Configurable custom/ad-hoc macro event blackout windows (config/blackouts.json)
