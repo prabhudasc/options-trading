@@ -104,7 +104,14 @@ def round_cboe_tick(
     order_side: ExecutionOrderSide = "DEBIT",
 ) -> float:
     """Round an unsigned positive option/spread price to a valid Cboe tick increment."""
-    raw = max(0.01 if instrument == "XSP" else 0.05, abs(float(price)))
+    min_tick = 0.01 if instrument == "XSP" else 0.05
+    try:
+        px_f = float(price)
+    except (TypeError, ValueError):
+        px_f = min_tick
+    if not math.isfinite(px_f):
+        px_f = min_tick
+    raw = max(min_tick, abs(px_f))
     tick = cboe_tick_size(raw, instrument, is_mleg=is_mleg)
     steps = raw / tick
     if favor_fill:
@@ -328,18 +335,47 @@ class AlpacaTradingClient:
         self,
         settings: Settings,
         on_trade_update: Optional[TradeUpdateCallback] = None,
+        on_reconnect: Optional[Callable[[AlpacaEnv], Awaitable[None]]] = None,
         *,
         account_lane: ExecutionAccountLane = "5K",
     ) -> None:
         self._settings = settings
         self._account_lane: ExecutionAccountLane = account_lane
         self._on_trade_update = on_trade_update
+        self._on_reconnect = on_reconnect
         self._trading_clients: dict[AlpacaEnv, TradingClient] = {}
         self._streams: dict[AlpacaEnv, TradingStream] = {}
         self._ws_tasks: dict[AlpacaEnv, asyncio.Task[None]] = {}
         self._ws_connected: dict[AlpacaEnv, bool] = {"PAPER": False, "LIVE": False}
         self._contracts_cache: dict[tuple[str, str, str], dict[tuple[str, float], str]] = {}
         self._running = False
+
+    async def _call_with_429_retry(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        max_retries: int = 3,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute a synchronous `alpaca-py` SDK call in a worker thread with exponential backoff on HTTP 429."""
+        for attempt in range(max_retries):
+            try:
+                return await asyncio.to_thread(fn, *args, **kwargs)
+            except Exception as exc:
+                wrapped = _wrap_sdk_error(exc)
+                if wrapped.status_code == 429 and attempt < max_retries - 1:
+                    delay = 0.5 * (2 ** attempt)
+                    logger.warning(
+                        "Alpaca HTTP 429 rate limit (%s); retrying in %.1fs (attempt %d/%d)",
+                        self._account_lane,
+                        delay,
+                        attempt + 1,
+                        max_retries,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise wrapped from exc
+        raise AlpacaApiError(429, "Alpaca HTTP 429 rate limit retries exhausted.")
 
     @property
     def account_lane(self) -> ExecutionAccountLane:
@@ -551,11 +587,8 @@ class AlpacaTradingClient:
     ) -> dict[str, Any]:
         """Submit a typed `alpaca-py` `LimitOrderRequest` via `TradingClient.submit_order`."""
         tc = self._require_trading_client(env)
-        try:
-            order = await asyncio.to_thread(tc.submit_order, order_data=order_req)
-            return normalize_sdk_order(order)
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        order = await self._call_with_429_retry(tc.submit_order, order_data=order_req)
+        return normalize_sdk_order(order)
 
     async def submit_order(
         self,
@@ -614,55 +647,37 @@ class AlpacaTradingClient:
             limit_price=round(float(new_signed_limit_price), 2),
             client_order_id=client_order_id,
         )
-        try:
-            updated = await asyncio.to_thread(
-                tc.replace_order_by_id,
-                order_id=alpaca_order_id,
-                order_data=replace_req,
-            )
-            return normalize_sdk_order(updated)
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        updated = await self._call_with_429_retry(
+            tc.replace_order_by_id,
+            order_id=alpaca_order_id,
+            order_data=replace_req,
+        )
+        return normalize_sdk_order(updated)
 
     async def get_order(self, env: AlpacaEnv, alpaca_order_id: str) -> dict[str, Any]:
         tc = self._require_trading_client(env)
-        try:
-            order = await asyncio.to_thread(tc.get_order_by_id, order_id=alpaca_order_id)
-            return normalize_sdk_order(order)
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        order = await self._call_with_429_retry(tc.get_order_by_id, order_id=alpaca_order_id)
+        return normalize_sdk_order(order)
 
     async def list_open_orders(self, env: AlpacaEnv) -> list[dict[str, Any]]:
         tc = self._require_trading_client(env)
         req = GetOrdersRequest(status=QueryOrderStatus.OPEN, limit=100, nested=True)
-        try:
-            orders = await asyncio.to_thread(tc.get_orders, filter=req)
-            return [normalize_sdk_order(o) for o in (orders or [])]
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        orders = await self._call_with_429_retry(tc.get_orders, filter=req)
+        return [normalize_sdk_order(o) for o in (orders or [])]
 
     async def cancel_order(self, env: AlpacaEnv, alpaca_order_id: str) -> None:
         tc = self._require_trading_client(env)
-        try:
-            await asyncio.to_thread(tc.cancel_order_by_id, order_id=alpaca_order_id)
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        await self._call_with_429_retry(tc.cancel_order_by_id, order_id=alpaca_order_id)
 
     async def cancel_all_orders(self, env: AlpacaEnv) -> list[dict[str, Any]]:
         tc = self._require_trading_client(env)
-        try:
-            res = await asyncio.to_thread(tc.cancel_orders)
-            return [{"id": str(getattr(r, "id", r))} for r in (res or [])]
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        res = await self._call_with_429_retry(tc.cancel_orders)
+        return [{"id": str(getattr(r, "id", r))} for r in (res or [])]
 
     async def list_positions(self, env: AlpacaEnv) -> list[dict[str, Any]]:
         tc = self._require_trading_client(env)
-        try:
-            positions = await asyncio.to_thread(tc.get_all_positions)
-            return [normalize_sdk_position(p) for p in (positions or [])]
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        positions = await self._call_with_429_retry(tc.get_all_positions)
+        return [normalize_sdk_position(p) for p in (positions or [])]
 
     async def close_all_positions(self, env: AlpacaEnv, *, cancel_orders: bool = True) -> list[dict[str, Any]]:
         tc = self._require_trading_client(env)
@@ -695,6 +710,7 @@ class AlpacaTradingClient:
             ws_override = base_url.replace("https://", "wss://").replace("http://", "ws://") + "/stream"
 
         backoff = 2.0
+        has_connected_once = False
         while self._running:
             stream = TradingStream(
                 api_key=key_id,
@@ -723,7 +739,14 @@ class AlpacaTradingClient:
 
             stream.subscribe_trade_updates(_on_update)
             self._streams[env] = stream
+            started_mono = asyncio.get_running_loop().time()
             try:
+                if has_connected_once and self._on_reconnect is not None:
+                    try:
+                        await self._on_reconnect(env)
+                    except Exception as rec_exc:
+                        logger.warning("alpaca-py %s post-reconnect reconciliation warning: %s", env, rec_exc)
+                has_connected_once = True
                 self._ws_connected[env] = True
                 await stream._run_forever()
             except asyncio.CancelledError:
@@ -733,6 +756,9 @@ class AlpacaTradingClient:
                 self._ws_connected[env] = False
                 if not self._running:
                     break
+                # Reset backoff if previous stream was healthy for >30s
+                if (asyncio.get_running_loop().time() - started_mono) > 30.0:
+                    backoff = 2.0
                 logger.warning(
                     "alpaca-py %s TradingStream disconnected (%s); retrying in %.0fs",
                     env,
@@ -741,3 +767,9 @@ class AlpacaTradingClient:
                 )
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 1.8)
+            finally:
+                self._ws_connected[env] = False
+                try:
+                    await stream.close()
+                except Exception:
+                    pass

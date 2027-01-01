@@ -472,3 +472,370 @@ async def test_cash_settlement_preserves_1dte_and_intraday_reconcile_detects_ext
         await db.close()
 
 
+@pytest.mark.asyncio
+async def test_smart_price_walk_adaptive_stepping_reaches_natural_on_wide_spread(tmp_path: Path) -> None:
+    db = Database(tmp_path / "exec_walk.db")
+    await db.init()
+    try:
+        # Wide 2-leg SPXW debit spread: mid = 5.00, natural = 5.60 ($0.60 mid->nat gap; fixed 1-tick x4 would stop at $5.20!)
+        chain = pl.DataFrame(
+            [
+                {"expiration": "2026-06-10", "strike": 6000.0, "right": "C", "bid": 9.70, "ask": 10.30, "mid": 10.00, "delta": 0.50, "gamma": 0.02, "vega": 0.1, "theta": -0.5, "iv": 0.16, "open_interest": 1000},
+                {"expiration": "2026-06-10", "strike": 6010.0, "right": "C", "bid": 4.70, "ask": 5.30, "mid": 5.00, "delta": 0.30, "gamma": 0.02, "vega": 0.1, "theta": -0.4, "iv": 0.16, "open_interest": 1000},
+            ]
+        )
+        snap = RawMarketSnapshot(
+            timestamp=datetime(2026, 6, 10, 15, 0, tzinfo=timezone.utc),
+            ticker="SPX",
+            spot=6000.0,
+            vix=15.0,
+            vix1d=13.0,
+            chain=chain,
+        )
+        walked_limits: list[float] = []
+
+        class _WalkStubAlpaca:
+            def is_configured(self, _env: str) -> bool:
+                return True
+
+            async def get_order(self, _env: str, oid: str) -> dict:
+                return {"id": oid, "status": "ACCEPTED", "filled_qty": "0"}
+
+            async def replace_order_limit(self, _env: str, oid: str, *, new_signed_limit_price: str | float, **_kw) -> dict:
+                px = abs(float(new_signed_limit_price))
+                walked_limits.append(px)
+                return {"id": f"{oid}_r{len(walked_limits)}", "status": "ACCEPTED", "limit_price": str(px), "filled_qty": "0"}
+
+            async def cancel_order(self, _env: str, _oid: str) -> None:
+                return None
+
+        settings = Settings(mock_mode=True, database_path=str(tmp_path / "exec_walk.db"))
+        eng = AlpacaExecutionEngine(
+            settings,
+            db,
+            account_lane="5K",
+            get_latest_snapshot=lambda _t: snap,
+            alpaca_client=_WalkStubAlpaca(),  # type: ignore[arg-type]
+        )
+        # Fast 4-step walk (walk_step_seconds=1.0 -> override sleep to 0.01s via ttl/step ratio: 5 steps -> 4 replaces)
+        eng._config = eng._config.model_copy(
+            update={"mode": "PAPER", "walk_step_seconds": 0.01, "walk_ttl_seconds": 0.05, "max_slippage_pct_of_spread": 100.0}
+        )
+        # Bypass max(1.0, ...) clamp cleanly by monkeypatching asyncio.sleep for fast deterministic test
+        import asyncio
+        orig_sleep = asyncio.sleep
+
+        async def _fast_sleep(_sec: float) -> None:
+            await orig_sleep(0.001)
+
+        legs = [
+            ExecutionLegSpec(occ_symbol="SPXW260610C06000000", root_symbol="SPXW", expiration="2026-06-10", strike=6000.0, right="C", side="buy", position_intent="buy_to_open", ratio_qty=1, role="Long"),
+            ExecutionLegSpec(occ_symbol="SPXW260610C06010000", root_symbol="SPXW", expiration="2026-06-10", strike=6010.0, right="C", side="sell", position_intent="sell_to_open", ratio_qty=1, role="Short"),
+        ]
+        od = ExecutionOrderRecord(
+            client_order_id="zdte_5k_wide_walk",
+            alpaca_order_id="alp_w1",
+            account_lane="5K",
+            session_date="2026-06-10",
+            tranche_key="PRIMARY",
+            order_role="ENTRY",
+            intent_id="5K:2026-06-10:WALL_BREAK:PRIMARY:OPEN",
+            env="PAPER",
+            source_tag="WALL_BREAK",
+            action="OPEN",
+            instrument="SPXW",
+            order_class="mleg",
+            order_side="DEBIT",
+            qty=1,
+            legs=legs,
+            initial_mid=5.00,
+            natural_price=5.60,
+            current_limit_price=5.00,
+            max_risk_usd=560.0,
+            status="SUBMITTED",
+            created_at="2026-06-10T15:00:00Z",
+            updated_at="2026-06-10T15:00:00Z",
+        )
+        eng._active_orders[od.client_order_id] = od
+        eng._config = eng._config.model_copy(update={"walk_step_seconds": 4.0, "walk_ttl_seconds": 20.0})
+
+        asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+        try:
+            await eng._run_smart_price_walk("PAPER", od.client_order_id, None)
+        finally:
+            asyncio.sleep = orig_sleep  # type: ignore[assignment]
+
+        assert len(walked_limits) == 4
+        assert walked_limits[0] == pytest.approx(5.15, abs=0.05)
+        assert walked_limits[-1] == pytest.approx(5.60, abs=0.01)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_microscopic_leaks_exit_time_stop_resubmit_recovery_and_close_collar(tmp_path: Path) -> None:
+    from app.execution.intent_builder import build_close_intent_for_structure
+    from app.models import ExecutionStructureRecord
+
+    db = Database(tmp_path / "exec_micro.db")
+    await db.init()
+    try:
+        notifs: list[tuple[str, str, dict]] = []
+
+        async def _notify(title: str, msg: str, meta: dict) -> None:
+            notifs.append((title, msg, meta))
+
+        class _FailSubmitAlpaca:
+            def is_configured(self, _env: str) -> bool:
+                return True
+
+            async def get_order(self, _env: str, oid: str) -> dict:
+                return {"id": oid, "status": "CANCELED", "filled_qty": "0"}
+
+            async def cancel_order(self, _env: str, _oid: str) -> None:
+                return None
+
+            async def submit_order(self, _env: str, _req) -> dict:
+                raise RuntimeError("Transient 403 margin releasing")
+
+        settings = Settings(mock_mode=True, database_path=str(tmp_path / "exec_micro.db"))
+        eng = AlpacaExecutionEngine(
+            settings,
+            db,
+            account_lane="5K",
+            get_latest_snapshot=lambda _t: None,
+            push_notify=_notify,
+            alpaca_client=_FailSubmitAlpaca(),  # type: ignore[arg-type]
+        )
+        eng._config = eng._config.model_copy(update={"mode": "SHADOW"})
+
+        leg = ExecutionLegSpec(
+            occ_symbol="SPXW260610C06000000",
+            root_symbol="SPXW",
+            expiration="2026-06-10",
+            strike=6000.0,
+            right="C",
+            side="buy",
+            position_intent="buy_to_open",
+            ratio_qty=1,
+            role="Long C",
+        )
+        st = ExecutionStructureRecord(
+            structure_id="5K:2026-06-10:SHADOW:GAMMA_FLIP:PRIMARY",
+            account_lane="5K",
+            session_date="2026-06-10",
+            env="SHADOW",
+            source_tag="GAMMA_FLIP",
+            tranche_key="PRIMARY",
+            instrument="SPXW",
+            order_class="simple",
+            order_side="DEBIT",
+            qty=1,
+            legs=[leg],
+            entry_order_id="o_gf_1",
+            entry_price=8.00,
+            current_mark=8.00,
+            max_risk_usd=800.0,
+            unrealized_pnl_usd=0.0,
+            status="OPEN",
+            opened_at="2026-06-10T15:00:00Z",
+        )
+        eng._open_structures[st.structure_id] = st
+
+        # Leak #3: Zero-bid quote glitch on $8.00 long option MUST NOT produce $0.05 fire-sale limit!
+        glitched_chain = pl.DataFrame(
+            [{"expiration": "2026-06-10", "strike": 6000.0, "right": "C", "bid": 0.0, "ask": 0.10, "mid": 0.05, "delta": 0.5, "gamma": 0.01, "vega": 0.1, "theta": -0.2, "iv": 0.15, "open_interest": 100}]
+        )
+        glitched_snap = RawMarketSnapshot(
+            timestamp=datetime(2026, 6, 10, 15, 30, tzinfo=timezone.utc),
+            ticker="SPX",
+            spot=6000.0,
+            vix=15.0,
+            vix1d=13.0,
+            chain=glitched_chain,
+        )
+        close_intent = build_close_intent_for_structure(
+            st,
+            eng._config,
+            reason="TIME_STOP",
+            urgent_marketable=True,
+            spx_snapshot=glitched_snap,
+            xsp_snapshot=None,
+        )
+        assert close_intent.initial_limit_price >= 4.00, (
+            f"50% floor collar failed: got fire-sale limit ${close_intent.initial_limit_price:.2f}"
+        )
+
+        # Leak #1: EXIT_TIME_STOP AlertEvent validates cleanly and closes the open GAMMA_FLIP structure
+        ev_ts = AlertEvent(
+            timestamp="2026-06-10T15:30:00Z",
+            ticker="SPX",
+            event_type="EXIT_TIME_STOP",
+            strategy="LONG_CALL",
+            title="GAMMA_FLIP Time-Stop Exit",
+            message="Time stop hit",
+            details={"source_tag": "GAMMA_FLIP", "session_date": "2026-06-10", "exit_reason": "TIME_STOP"},
+        )
+        close_res = await eng.on_alert_event(ev_ts)
+        assert close_res is not None
+        assert st.structure_id not in eng._open_structures
+
+        # Leak #2: 422 cancel+resubmit submit_order failure MUST revert CLOSING -> OPEN and emit CRITICAL alert
+        st_closing = st.model_copy(update={"structure_id": "5K:2026-06-10:PAPER:GAMMA_FLIP:PRIMARY", "env": "PAPER", "status": "CLOSING"})
+        eng._open_structures[st_closing.structure_id] = st_closing
+        od_close = ExecutionOrderRecord(
+            client_order_id="zdte_5k_c_422",
+            alpaca_order_id="alp_c_422",
+            account_lane="5K",
+            session_date="2026-06-10",
+            tranche_key="PRIMARY",
+            order_role="EXIT",
+            intent_id=f"{st_closing.structure_id}:CLOSE:153000",
+            structure_id=st_closing.structure_id,
+            env="PAPER",
+            source_tag="GAMMA_FLIP",
+            action="CLOSE",
+            instrument="SPXW",
+            order_class="simple",
+            order_side="CREDIT",
+            qty=1,
+            legs=[leg.model_copy(update={"side": "sell", "position_intent": "sell_to_close"})],
+            initial_mid=8.0,
+            natural_price=7.8,
+            current_limit_price=7.8,
+            status="SUBMITTED",
+            created_at="2026-06-10T15:30:00Z",
+            updated_at="2026-06-10T15:30:00Z",
+        )
+        eng._active_orders[od_close.client_order_id] = od_close
+        res_cid = await eng._cancel_and_resubmit_walk_step(
+            env="PAPER",
+            cur_cid=od_close.client_order_id,
+            od=od_close,
+            intent=None,
+            next_rounded=7.70,
+            live_nat=7.75,
+            step_idx=1,
+        )
+        assert res_cid is None
+        assert eng._open_structures[st_closing.structure_id].status == "OPEN"
+        assert any(m.get("event") == "CRITICAL_WALK_RESUBMIT_FAILED" for _, _, m in notifs)
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_seven_area_audit_idempotency_nan_guards_429_retry_and_pruning(tmp_path: Path) -> None:
+    import asyncio
+    from app.execution.alpaca_client import AlpacaApiError, AlpacaTradingClient, round_cboe_tick
+
+    # 1. NaN / inf guard in round_cboe_tick and risk_gate
+    assert round_cboe_tick(float("nan"), "SPXW", is_mleg=True) == 0.05
+    assert round_cboe_tick(float("inf"), "XSP", is_mleg=False) == 0.01
+
+    cfg = default_config_for_lane("5K").model_copy(update={"mode": "SHADOW", "enabled_desks": ["WALL_BREAK"]})
+    snap_nan = RawMarketSnapshot(
+        timestamp=datetime(2026, 6, 10, 15, 0, tzinfo=timezone.utc),
+        ticker="SPX",
+        spot=6000.0,
+        vix=15.0,
+        vix1d=13.0,
+        chain=pl.DataFrame(
+            [{"expiration": "2026-06-10", "strike": 6000.0, "right": "C", "bid": float("nan"), "ask": float("nan"), "mid": float("nan"), "delta": 0.5, "gamma": 0.01, "vega": 0.1, "theta": -0.2, "iv": 0.15, "open_interest": 100}]
+        ),
+    )
+    ev = AlertEvent(
+        timestamp="2026-06-10T15:00:00Z",
+        ticker="SPX",
+        event_type="NEW_TICKET",
+        strategy="LONG_CALL",
+        title="Gamma Flip: Buy 6000C",
+        message="Buy 6000C",
+        details={"source_tag": "WALL_BREAK", "session_date": "2026-06-10", "primary_ticket": "6000/6010C"},
+    )
+    intent_nan = build_entry_intent(
+        ev,
+        cfg,
+        instrument="SPXW",
+        qty=1,
+        spx_snapshot=snap_nan,
+        xsp_snapshot=None,
+        listed_contracts={},
+        require_approval=False,
+    )
+    assert intent_nan is not None
+    # Force non-finite max_risk_usd -> risk_gate MUST block it (not silently pass nan > cap == False)
+    bad_intent = intent_nan.model_copy(update={"max_risk_usd": float("nan")})
+    v_nan = evaluate_pre_trade_risk(
+        bad_intent,
+        cfg,
+        desk_enabled=True,
+        existing_open_intent_ids=set(),
+        open_structures=[],
+        today_total_pnl_usd=0.0,
+        daily_halt_tripped=False,
+    )
+    assert not v_nan.passed and v_nan.code == "BLOCKED_INVALID_QUOTES"
+
+    # 2. HTTP 429 retry helper recovers cleanly after 2 transient 429s
+    cli = AlpacaTradingClient(Settings(mock_mode=True), account_lane="5K")
+    calls = {"n": 0}
+
+    def _flaky_429() -> str:
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise AlpacaApiError(429, "rate limited")
+        return "ok"
+
+    orig_sleep = asyncio.sleep
+
+    async def _fast_sleep(_s: float) -> None:
+        await orig_sleep(0.001)
+
+    asyncio.sleep = _fast_sleep  # type: ignore[assignment]
+    try:
+        res_429 = await cli._call_with_429_retry(_flaky_429, max_retries=3)
+    finally:
+        asyncio.sleep = orig_sleep  # type: ignore[assignment]
+    assert res_429 == "ok" and calls["n"] == 3
+
+    # 3. Deterministic client_order_id + concurrent _entry_lock blocks duplicate concurrent entries
+    db = Database(tmp_path / "exec_7area.db")
+    await db.init()
+    try:
+        snap_ok = RawMarketSnapshot(
+            timestamp=datetime(2026, 6, 10, 15, 0, tzinfo=timezone.utc),
+            ticker="SPX",
+            spot=6000.0,
+            vix=15.0,
+            vix1d=13.0,
+            chain=pl.DataFrame(
+                [
+                    {"expiration": "2026-06-10", "strike": 6000.0, "right": "C", "bid": 9.8, "ask": 10.2, "mid": 10.0, "delta": 0.5, "gamma": 0.01, "vega": 0.1, "theta": -0.2, "iv": 0.15, "open_interest": 1000},
+                    {"expiration": "2026-06-10", "strike": 6010.0, "right": "C", "bid": 4.8, "ask": 5.2, "mid": 5.0, "delta": 0.3, "gamma": 0.01, "vega": 0.1, "theta": -0.1, "iv": 0.15, "open_interest": 1000},
+                ]
+            ),
+        )
+        eng = AlpacaExecutionEngine(
+            Settings(mock_mode=True, database_path=str(tmp_path / "exec_7area.db")),
+            db,
+            account_lane="5K",
+            get_latest_snapshot=lambda _t: snap_ok,
+        )
+        eng._config = eng._config.model_copy(update={"mode": "SHADOW", "enabled_desks": ["WALL_BREAK"]})
+
+        cid1 = eng._make_client_order_id_for_role("2026-06-10", "WALL_BREAK", "PRIMARY", role="o", step=0)
+        cid2 = eng._make_client_order_id_for_role("2026-06-10", "WALL_BREAK", "PRIMARY", role="o", step=0)
+        assert cid1 == cid2
+
+        r1, r2 = await asyncio.gather(eng.on_alert_event(ev), eng.on_alert_event(ev))
+        verdicts = sorted([r1.verdict if r1 else "", r2.verdict if r2 else ""])
+        assert verdicts == ["BLOCKED_DUPLICATE_INTENT", "PASSED"]
+        assert len(eng._open_structures) == 1
+    finally:
+        await db.close()
+
+
+
+
+

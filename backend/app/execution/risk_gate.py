@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Optional
 
 from app.models import (
@@ -128,11 +129,11 @@ def evaluate_pre_trade_risk(
         )
 
     # 5. Per-trade max risk cap (scaled 1/10th automatically only if user set SPXW cap, or strict cap)
-    if intent.max_risk_usd <= 0.0:
+    if not math.isfinite(intent.max_risk_usd) or intent.max_risk_usd <= 0.0:
         return RiskVerdict(
             False,
             "BLOCKED_INVALID_QUOTES",
-            "Computed max_risk_usd is <= $0 (missing live OPRA quotes).",
+            "Computed max_risk_usd is non-finite or <= $0 (missing live OPRA quotes).",
         )
     if intent.max_risk_usd > cfg.max_risk_per_trade_usd:
         return RiskVerdict(
@@ -186,7 +187,12 @@ def evaluate_pre_trade_risk(
 
     # 7. OPRA Bid-Ask quote sanity check
     for lg in intent.legs:
-        if lg.ask <= 0.0 or lg.ask < lg.bid:
+        if (
+            not math.isfinite(lg.bid)
+            or not math.isfinite(lg.ask)
+            or lg.ask <= 0.0
+            or lg.ask < lg.bid
+        ):
             return RiskVerdict(
                 False,
                 "BLOCKED_BAD_OPRA_QUOTE",

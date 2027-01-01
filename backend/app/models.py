@@ -115,7 +115,14 @@ class AlertEvent(BaseModel):
     id: Optional[int] = None
     timestamp: str
     ticker: str
-    event_type: Literal["NEW_TICKET", "EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "MANUAL_CLOSE"]
+    event_type: Literal[
+        "NEW_TICKET",
+        "EXIT_TAKE_PROFIT",
+        "EXIT_STOP_LOSS",
+        "EXIT_TIME_STOP",
+        "EXIT_TRAILING_STOP",
+        "MANUAL_CLOSE",
+    ]
     strategy: StrategyType
     title: str
     message: str

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Optional
@@ -38,6 +39,7 @@ FIVE_K_PRESET_DESKS: list[str] = [
     "WALL_BREAK",
     "LAST_30_MINS",
     "MID_MORNING_GEX",
+    "GAMMA_FLIP",
 ]
 
 THREE_K_PRESET_DESKS: list[str] = [
@@ -457,6 +459,14 @@ def parse_entry_blueprint(
     return None
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
 def _lookup_chain_quote(
     chain: pl.DataFrame,
     expiration_iso: str,
@@ -479,9 +489,9 @@ def _lookup_chain_quote(
         (pl.col("strike") - float(strike)).abs().alias("_dk")
     ).sort("_dk").head(1)
     row = row_df.row(0, named=True)
-    bid = max(0.0, float(row.get("bid") or 0.0))
-    ask = max(bid, float(row.get("ask") or 0.0))
-    mid_raw = float(row.get("mid") or 0.0)
+    bid = max(0.0, _safe_float(row.get("bid"), 0.0))
+    ask = max(bid, _safe_float(row.get("ask"), 0.0))
+    mid_raw = _safe_float(row.get("mid"), 0.0)
     mid = mid_raw if mid_raw > 0 else round((bid + ask) / 2.0, 4)
     return round(bid, 4), round(ask, 4), round(mid, 4)
 
@@ -765,13 +775,31 @@ def build_close_intent_for_structure(
     )
     is_mleg = len(priced_legs) > 1
     tick = cboe_tick_size(net_nat, structure.instrument, is_mleg=is_mleg)
+
+    # Fire-sale price-collar guard on CREDIT closes (selling to close a long spread/strangle/option):
+    # If a transient ThetaData quote glitch (e.g. $0.00 bid on a leg or blown-out spread) collapses `net_nat`
+    # below 50% of `ref_mark`, anchor the floor to `0.50 * ref_mark` so we never submit a $0.05 fire-sale limit.
+    ref_mark = max(
+        float(net_mid or 0.0),
+        float(structure.current_mark or 0.0),
+        float(structure.entry_price or 0.0) * 0.5,
+    )
+    has_broken_sell_quote = any(lg.side == "sell" and lg.bid <= 0.0 for lg in priced_legs)
+    effective_nat = net_nat
+    if close_order_side == "CREDIT" and ref_mark >= 0.50:
+        collar_floor = max(tick, round(0.50 * ref_mark, 2))
+        if has_broken_sell_quote or effective_nat < collar_floor:
+            effective_nat = max(effective_nat, collar_floor)
+
     if urgent_marketable:
         step_mult = max(1, 1 + int(extra_ticks_past_natural))
         raw_lim = (
-            (net_nat + step_mult * tick)
+            (effective_nat + step_mult * tick)
             if close_order_side == "DEBIT"
-            else max(tick, net_nat - step_mult * tick)
+            else max(tick, effective_nat - step_mult * tick)
         )
+        if close_order_side == "CREDIT" and ref_mark >= 0.50:
+            raw_lim = max(raw_lim, max(tick, round(0.50 * ref_mark, 2)))
         init_limit = round_cboe_tick(
             raw_lim,
             structure.instrument,
