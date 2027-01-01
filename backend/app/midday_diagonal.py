@@ -837,8 +837,12 @@ def _index_one_session(
             float(b or 0.0), float(a or 0.0), float(m or 0.0), float(dl or 0.0), float(gm or 0.0), float(oi or 0.0)
         )
 
-    c0_ent = chain_0.get(ent_ep, {})
-    c1_ent = chain_1.get(ent_ep, {})
+    # Causal t+60s chain pairing: bars[12:00].close is known at 12:01:00 CST, so fill on 12:01 chain if available
+    fill_ep = cst_hm_map.get((12, 1))
+    if fill_ep is None or fill_ep not in chain_0 or fill_ep not in chain_1:
+        fill_ep = ent_ep
+    c0_ent = chain_0.get(fill_ep, {})
+    c1_ent = chain_1.get(fill_ep, {})
     if not c0_ent or not c1_ent:
         return {"date": date_str, "multi_exp": True, "valid_1200": False}
 

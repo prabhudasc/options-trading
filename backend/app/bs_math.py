@@ -5,7 +5,8 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 EASTERN_TZ = ZoneInfo("America/New_York")
-MIN_T_YEARS = 1.0 / (252.0 * 390.0)  # 1 trading minute floor for 0DTE expiry stability
+TRADING_MINS_PER_YEAR = 252.0 * 390.0  # 98,280 US RTH trading minutes/year
+MIN_T_YEARS = 1.0 / TRADING_MINS_PER_YEAR  # 1 trading minute floor for 0DTE expiry stability
 
 
 def norm_cdf(x: float) -> float:
@@ -114,10 +115,16 @@ def bs_theta_per_min(
     right: str = "C",
     r: float = 0.045,
 ) -> float:
-    """Compute positive Black-Scholes time decay per calendar minute ($/option/min)."""
+    """Compute positive Black-Scholes time decay per RTH trading minute ($/option/min).
+
+    Converts calendar-year `t_years` (from `time_to_expiry_years`) consistently into
+    RTH trading-time years before dividing annual theta by `TRADING_MINS_PER_YEAR` (98,280),
+    avoiding both the 5.35x calendar-minute understatement and double-scaling distortion.
+    """
     if spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
         return 0.0
-    t_eff = max(t_years, MIN_T_YEARS)
+    cal_to_rth = (365.0 * 24.0 * 60.0) / TRADING_MINS_PER_YEAR
+    t_eff = max(t_years * cal_to_rth, MIN_T_YEARS)
     vol = max(sigma, 0.02)
     sqrt_t = math.sqrt(t_eff)
     d1 = (math.log(spot / strike) + (r + 0.5 * vol * vol) * t_eff) / (vol * sqrt_t)
@@ -130,7 +137,7 @@ def bs_theta_per_min(
     else:
         theta_annual = decay_term + r * strike * disc * norm_cdf(-d2)
 
-    return abs(min(0.0, theta_annual)) / (365.0 * 24.0 * 60.0)
+    return abs(min(0.0, theta_annual)) / TRADING_MINS_PER_YEAR
 
 
 def bs_vega(

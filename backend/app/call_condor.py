@@ -761,8 +761,22 @@ def run_call_condor_backtest(
         "C1_1430_TERM_SPIKE": ("C1 · 14:30 Term-Spike Close Pin", "14:30 CST"),
     }
 
+    from app.market_calendar import get_macro_blackout_reason
+
     trades: list[CallCondorTradeRecord] = []
     for ds in dates:
+        if (
+            get_macro_blackout_reason(
+                ds,
+                et_mins=15 * 60 + 30,
+                block_fomc_full_day=True,
+                block_cpi_nfp_morning=False,
+                block_auction_midday=False,
+                block_half_day_afternoon=True,
+            )
+            is not None
+        ):
+            continue
         s = idx[ds]
         slots = s.get("slots", {})
         for tid in ("C2_1100_VOL_COMP", "C3_1300_FLAT_SMILE", "C1_1430_TERM_SPIKE"):

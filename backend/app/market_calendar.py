@@ -228,3 +228,180 @@ def has_live_0dte_expiration(chain: Optional[pl.DataFrame], session_date: str) -
         return session_date in exps
     except Exception:
         return False
+
+
+# ==============================================================================
+# Unified 2022–2027+ Macro Event Blackout Calendar (Single Source of Truth)
+# ==============================================================================
+
+FOMC_DECISION_DATES: frozenset[str] = frozenset(
+    {
+        # 2022
+        "2022-01-26", "2022-03-16", "2022-05-04", "2022-06-15",
+        "2022-07-27", "2022-09-21", "2022-11-02", "2022-12-14",
+        # 2023
+        "2023-02-01", "2023-03-22", "2023-05-03", "2023-06-14",
+        "2023-07-26", "2023-09-20", "2023-11-01", "2023-12-13",
+        # 2024
+        "2024-01-31", "2024-03-20", "2024-05-01", "2024-06-12",
+        "2024-07-31", "2024-09-18", "2024-11-07", "2024-12-18",
+        # 2025
+        "2025-01-29", "2025-03-19", "2025-05-07", "2025-06-18",
+        "2025-07-30", "2025-09-17", "2025-10-29", "2025-12-10",
+        # 2026
+        "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
+        "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
+        # 2027 (official Federal Reserve scheduled FOMC meeting conclusion dates)
+        "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09",
+        "2027-07-28", "2027-09-15", "2027-10-27", "2027-12-08",
+    }
+)
+
+CPI_RELEASE_DATES: frozenset[str] = frozenset(
+    {
+        # 2022
+        "2022-01-12", "2022-02-10", "2022-03-10", "2022-04-12", "2022-05-11", "2022-06-10",
+        "2022-07-13", "2022-08-10", "2022-09-13", "2022-10-13", "2022-11-10", "2022-12-13",
+        # 2023
+        "2023-01-12", "2023-02-14", "2023-03-14", "2023-04-12", "2023-05-10", "2023-06-13",
+        "2023-07-12", "2023-08-10", "2023-09-13", "2023-10-12", "2023-11-14", "2023-12-12",
+        # 2024
+        "2024-01-11", "2024-02-13", "2024-03-12", "2024-04-10", "2024-05-15", "2024-06-12",
+        "2024-07-11", "2024-08-14", "2024-09-11", "2024-10-10", "2024-11-13", "2024-12-11",
+        # 2025
+        "2025-01-15", "2025-02-12", "2025-03-12", "2025-04-10", "2025-05-13", "2025-06-11",
+        "2025-07-15", "2025-08-12", "2025-09-11", "2025-10-15", "2025-11-13", "2025-12-10",
+        # 2026
+        "2026-01-14", "2026-02-11", "2026-03-11", "2026-04-14", "2026-05-12", "2026-06-10",
+        "2026-07-14", "2026-08-12", "2026-09-11", "2026-10-14", "2026-11-12", "2026-12-10",
+        # 2027 (scheduled 2nd Tue/Wed BLS CPI release dates)
+        "2027-01-13", "2027-02-10", "2027-03-10", "2027-04-13", "2027-05-12", "2027-06-10",
+        "2027-07-14", "2027-08-11", "2027-09-14", "2027-10-13", "2027-11-10", "2027-12-10",
+    }
+)
+
+
+def is_fomc_date(d: date | datetime | str) -> bool:
+    """Return True if d is a scheduled FOMC rate decision day (2022–2027+)."""
+    try:
+        return _coerce_date(d).isoformat() in FOMC_DECISION_DATES
+    except ValueError:
+        return False
+
+
+def is_cpi_date(d: date | datetime | str) -> bool:
+    """Return True if d is a scheduled US CPI release day (2022–2027+)."""
+    try:
+        return _coerce_date(d).isoformat() in CPI_RELEASE_DATES
+    except ValueError:
+        return False
+
+
+def is_nfp_date(d: date | datetime | str) -> bool:
+    """Return True if d is a US Non-Farm Payrolls release day (1st Friday, or 1st Thu if Fri is NYSE holiday)."""
+    try:
+        day = _coerce_date(d)
+    except ValueError:
+        return False
+    if day.weekday() == 4 and 1 <= day.day <= 7:
+        return is_us_trading_day(day)
+    if day.weekday() == 3:
+        nxt = day + timedelta(days=1)
+        if 1 <= nxt.day <= 7 and not is_us_trading_day(nxt):
+            return True
+    return False
+
+
+def is_treasury_auction_10y_30y_date(d: date | datetime | str) -> bool:
+    """Return True if d is a monthly 10Y Note (2nd Wed) or 30Y Bond (2nd Thu) 13:00 ET Treasury auction day."""
+    try:
+        day = _coerce_date(d)
+    except ValueError:
+        return False
+    if not is_us_trading_day(day):
+        return False
+    if day.weekday() == 2 and 8 <= day.day <= 14:
+        return True
+    if day.weekday() == 3 and 9 <= day.day <= 15:
+        return True
+    return False
+
+
+def next_trading_day_iso(d: date | datetime | str) -> str:
+    """Return the ISO YYYY-MM-DD of the next official NYSE trading day strictly after d."""
+    day = _coerce_date(d) + timedelta(days=1)
+    while not is_us_trading_day(day):
+        day += timedelta(days=1)
+    return day.isoformat()
+
+
+def is_month_end_trading_day(d: date | datetime | str) -> bool:
+    """Return True iff d is the final official NYSE trading day of its calendar month (holiday-aware)."""
+    try:
+        day = _coerce_date(d)
+    except ValueError:
+        return False
+    if not is_us_trading_day(day):
+        return False
+    nxt = date.fromisoformat(next_trading_day_iso(day))
+    return nxt.month != day.month
+
+
+def is_pre_cpi_or_nfp_overnight(d: date | datetime | str) -> bool:
+    """Return True if the next NYSE trading morning (T+1 08:30 ET) has a CPI or NFP release."""
+    try:
+        nxt = next_trading_day_iso(d)
+    except ValueError:
+        return False
+    return is_cpi_date(nxt) or is_nfp_date(nxt)
+
+
+def get_macro_blackout_reason(
+    d: date | datetime | str,
+    *,
+    et_mins: Optional[int] = None,
+    block_fomc_full_day: bool = True,
+    block_cpi_nfp_morning: bool = True,
+    block_auction_midday: bool = True,
+    block_half_day_afternoon: bool = True,
+    block_overnight_pre_macro: bool = False,
+) -> Optional[str]:
+    """Evaluate unified macro blackout windows for a trading date and optional ET minute-of-day.
+
+    Windows (all ET = CST + 60m):
+    - FOMC: Full-day block when ``block_fomc_full_day=True`` (else 13:30–16:00 ET).
+    - CPI / NFP morning: 08:30–10:15 ET (510..615).
+    - 10Y / 30Y Treasury auctions: 12:45–13:30 ET (765..810).
+    - NYSE Half-Day afternoon: >= 13:00 ET (780, i.e. 12:00 CST early close).
+    - Overnight 1DTE pre-macro: T+1 morning is CPI or NFP when ``block_overnight_pre_macro=True``.
+    """
+    try:
+        day = _coerce_date(d)
+    except ValueError:
+        return None
+    ds = day.isoformat()
+
+    if is_fomc_date(ds):
+        if block_fomc_full_day or et_mins is None or et_mins >= 13 * 60 + 30:
+            return f"FOMC Rate Decision blackout ({ds})"
+
+    if block_half_day_afternoon and is_us_half_day(day):
+        if et_mins is None or et_mins >= 13 * 60:
+            return f"NYSE Half-Day early-close blackout ({ds})"
+
+    if block_cpi_nfp_morning and (is_cpi_date(ds) or is_nfp_date(ds)):
+        if et_mins is None or (8 * 60 + 30 <= et_mins <= 10 * 60 + 15):
+            ev = "CPI" if is_cpi_date(ds) else "NFP"
+            return f"US {ev} morning volatility blackout (08:30–10:15 ET, {ds})"
+
+    if block_auction_midday and is_treasury_auction_10y_30y_date(ds):
+        if et_mins is None or (12 * 60 + 45 <= et_mins <= 13 * 60 + 30):
+            ev = "10Y Note" if day.weekday() == 2 else "30Y Bond"
+            return f"US Treasury {ev} auction blackout (12:45–13:30 ET, {ds})"
+
+    if block_overnight_pre_macro and is_pre_cpi_or_nfp_overnight(ds):
+        nxt = next_trading_day_iso(ds)
+        ev = "CPI" if is_cpi_date(nxt) else "NFP"
+        return f"T-1 Overnight pre-{ev} blackout (next session {nxt})"
+
+    return None

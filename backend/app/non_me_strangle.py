@@ -70,7 +70,10 @@ from app.strategy import is_fomc_decision_date, is_month_end_trading_date
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
+NON_ME_SHADOW_TRANCHES: frozenset[str] = frozenset(
+    {"E1_0900_PW_BREAK", "E2_1430_TERM_DISC"}
+)
 E1_ENTRY_SECS = 9 * 3600
 E1_WINDOW_END_SECS = 9 * 3600 + 10 * 60
 E2_ENTRY_SECS = 14 * 3600 + 30 * 60
@@ -822,6 +825,18 @@ def evaluate_non_me_strangle_live(
             ),
         ),
     ]
+    e1_shadow = "E1_0900_PW_BREAK" in NON_ME_SHADOW_TRANCHES
+    if e1_shadow:
+        e1_gates.insert(
+            0,
+            Last30mGateItem(
+                key="shadow_only",
+                label="Live Desk Status",
+                status="FAIL",
+                value="PAPER / SHADOW ONLY",
+                detail="Demoted after failing 2022–2023 blind OOS (-$9,210 Natural on E1). Live alerts & webhooks disabled.",
+            ),
+        )
     e1_all_pass = all(g.status == "PASS" for g in e1_gates)
     e1_trig = trig_map.get("E1_0900_PW_BREAK")
     if e1_trig is not None:
@@ -831,6 +846,10 @@ def evaluate_non_me_strangle_live(
     elif e1_ks_tripped:
         e1_state = "STAND_DOWN"
         e1_hl = f"KILL SWITCH STAND-DOWN: {e1_ks.tripped_reason if e1_ks else 'Rolling 10t breach'}"
+        e1_mins = None
+    elif e1_shadow:
+        e1_state = "STAND_DOWN"
+        e1_hl = "PAPER / SHADOW ONLY · Failed 2022–2023 OOS (live alerts disabled)"
         e1_mins = None
     elif is_me:
         e1_state = "STAND_DOWN"
@@ -929,6 +948,18 @@ def evaluate_non_me_strangle_live(
             detail="Minimum volatility regime floor",
         ),
     ]
+    e2_shadow = "E2_1430_TERM_DISC" in NON_ME_SHADOW_TRANCHES
+    if e2_shadow:
+        e2_gates.insert(
+            0,
+            Last30mGateItem(
+                key="shadow_only",
+                label="Live Desk Status",
+                status="FAIL",
+                value="PAPER / SHADOW ONLY",
+                detail="Demoted after failing 2022–2023 blind OOS (-$5,400 Natural, 6.7% WR on E2). Live alerts & webhooks disabled.",
+            ),
+        )
     e2_all_pass = all(g.status == "PASS" for g in e2_gates)
     e2_trig = trig_map.get("E2_1430_TERM_DISC")
     if e2_trig is not None:
@@ -938,6 +969,10 @@ def evaluate_non_me_strangle_live(
     elif e2_ks_tripped:
         e2_state = "STAND_DOWN"
         e2_hl = f"KILL SWITCH STAND-DOWN: {e2_ks.tripped_reason if e2_ks else 'Rolling 10t breach'}"
+        e2_mins = None
+    elif e2_shadow:
+        e2_state = "STAND_DOWN"
+        e2_hl = "PAPER / SHADOW ONLY · Failed 2022–2023 OOS (live alerts disabled)"
         e2_mins = None
     elif is_me or is_fomc:
         e2_state = "STAND_DOWN"
@@ -1178,6 +1213,8 @@ class NonMeStrangleLiveAlertTracker:
         events: list[tuple[NonMeStrangleTrancheId, AlertEvent]] = []
         with self._lock:
             for tr in resp.tranches:
+                if tr.tranche in NON_ME_SHADOW_TRANCHES:
+                    continue
                 if (
                     tr.tranche not in self._triggered
                     and (session_date, tr.tranche) not in self._fired_keys_from_db
@@ -1211,7 +1248,7 @@ class NonMeStrangleLiveAlertTracker:
             # Live intraday exit monitoring for E1_0900_PW_BREAK (TP +100% / BE Ratchet +50% -> +10%)
             e1_trig = self._triggered.get("E1_0900_PW_BREAK")
             if e1_trig is not None and e1_trig.exit_reason is None and snapshot.chain is not None:
-                c0_live, _ = _extract_0dte_and_1dte_iv(snapshot.chain, session_date)
+                _exp0, c0_live, _iv1 = _extract_0dte_and_1dte_iv(snapshot.chain, spot)
                 c = e1_trig.candidate
                 qp = c0_live.get((c.put_strike, "P"))
                 qc = c0_live.get((c.call_strike, "C"))
@@ -1522,7 +1559,7 @@ def load_or_build_non_me_strangle_index(
         except Exception:
             data = {}
 
-    folders = sorted(cache_dir.glob(f"{t_up}_202[4567]-*_1m"))
+    folders = sorted(cache_dir.glob(f"{t_up}_202*-*_1m"))
     missing = [f for f in folders if len(f.name.split("_")) >= 3 and f.name.split("_")[1] not in data]
     if missing:
         hv_map, month_ends = _compute_prior_hv_map(cache_dir, t_up)

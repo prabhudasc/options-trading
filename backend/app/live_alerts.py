@@ -73,13 +73,16 @@ _TRIGGER_TO_REASON: dict[str, BacktestExitReason] = {
 
 
 def is_active_live_session(ts_utc: datetime) -> bool:
-    """Return True iff timestamp falls inside active US trading hours (08:30–15:00 CST, Mon–Fri)."""
+    """Return True iff timestamp falls inside active US NYSE/CBOE RTH (holiday & half-day aware)."""
+    from app.market_calendar import is_us_trading_day, market_close_cst_minutes
+
     aware = ts_utc.replace(tzinfo=timezone.utc) if ts_utc.tzinfo is None else ts_utc.astimezone(timezone.utc)
     local = aware.astimezone(CENTRAL_TZ)
-    if local.weekday() >= 5:
+    if not is_us_trading_day(local.date()):
         return False
-    local_t = local.time()
-    return SESSION_START_CST <= local_t < SESSION_END_CST
+    close_mins = market_close_cst_minutes(local.date())
+    cur_mins = local.hour * 60 + local.minute
+    return (8 * 60 + 30) <= cur_mins < close_mins
 
 
 def _parse_iso_epoch(ts_iso: str) -> float:

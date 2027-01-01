@@ -574,6 +574,9 @@ class ThetaDataHistoricalLoader:
             all_chains = pl.read_parquet(chains_path)
             if timeline.is_empty() or all_chains.is_empty():
                 return None
+            from app.quant_engine import synthesize_vix1d_bars_if_proxy
+
+            timeline = synthesize_vix1d_bars_if_proxy(timeline, all_chains, sim_date.isoformat())
             logger.info(
                 "Loaded ThetaData historical cache from disk (%s %s %s)",
                 ticker,
@@ -1392,6 +1395,9 @@ class ThetaDataHistoricalLoader:
             pl.col("vix").fill_nan(None).forward_fill().backward_fill().fill_null(0.0),
             pl.col("vix1d").fill_nan(None).forward_fill().backward_fill().fill_null(pl.col("vix")),
         )
+        from app.quant_engine import synthesize_vix1d_bars_if_proxy
+
+        timeline = synthesize_vix1d_bars_if_proxy(timeline, all_chains, sim_date.isoformat())
 
         dataset = self._build_dataset_from_frames(ticker, sim_date, interval, timeline, all_chains)
         if self._should_persist_to_disk(sim_date):
@@ -2464,39 +2470,59 @@ class LiveAlertReplaySession:
             )
             exit_spot_val = round(bar.spot, 2)
 
-            # Evaluate intrabar favorable high/low extreme inside sub-minute OHLC bars
+            # Evaluate intrabar extremes inside sub-minute OHLC bars (pessimistic SL-before-TP tie-breaking)
             if (
                 trigger is None
                 and self._is_sub_minute
                 and self.data_source == "HISTORICAL"
                 and not exit_chain.is_empty()
             ):
-                favorable_spot = (
-                    bar.candle.low if open_alert.strategy == "LONG_PUT" else bar.candle.high
+                leg_df = exit_chain.filter(
+                    (pl.col("expiration") == open_alert.expiration)
+                    & (pl.col("right").str.to_uppercase().str.slice(0, 1) == opt_r)
+                    & (pl.col("strike") == open_alert.strike)
                 )
-                d_s = favorable_spot - bar.spot
-                if (open_alert.strategy == "LONG_PUT" and d_s < -0.01) or (
-                    open_alert.strategy == "LONG_CALL" and d_s > 0.01
-                ):
-                    leg_df = exit_chain.filter(
-                        (pl.col("expiration") == open_alert.expiration)
-                        & (pl.col("right").str.to_uppercase().str.slice(0, 1) == opt_r)
-                        & (pl.col("strike") == open_alert.strike)
+                if not leg_df.is_empty():
+                    leg_row = leg_df.row(0, named=True)
+                    base_mid = float(real_mid if (real_mid is not None and real_mid > 0.0) else leg_row["mid"])
+                    d_val = float(leg_row["delta"])
+                    g_val = float(leg_row["gamma"])
+
+                    # 1. Pessimistic Stop-Loss check FIRST against adverse intrabar spot wick
+                    adverse_spot = (
+                        bar.candle.high if open_alert.strategy == "LONG_PUT" else bar.candle.low
                     )
-                    if not leg_df.is_empty():
-                        leg_row = leg_df.row(0, named=True)
-                        base_mid = float(real_mid if (real_mid is not None and real_mid > 0.0) else leg_row["mid"])
-                        d_val = float(leg_row["delta"])
-                        g_val = float(leg_row["gamma"])
-                        intrabar_peak = round(
-                            max(0.05, base_mid + d_val * d_s + 0.5 * g_val * d_s * d_s),
+                    d_adv = adverse_spot - bar.spot
+                    if (open_alert.strategy == "LONG_PUT" and d_adv > 0.01) or (
+                        open_alert.strategy == "LONG_CALL" and d_adv < -0.01
+                    ):
+                        intrabar_trough = round(
+                            max(0.01, base_mid + d_val * d_adv + 0.5 * g_val * d_adv * d_adv),
                             2,
                         )
-                        self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], intrabar_peak)
-                        if open_alert.take_profit > 0.0 and intrabar_peak >= open_alert.take_profit:
-                            current_mark = intrabar_peak
-                            trigger = "EXIT_TAKE_PROFIT"
-                            exit_spot_val = round(favorable_spot, 2)
+                        if open_alert.stop_loss > 0.0 and intrabar_trough <= open_alert.stop_loss:
+                            current_mark = intrabar_trough
+                            trigger = "EXIT_STOP_LOSS"
+                            exit_spot_val = round(adverse_spot, 2)
+
+                    # 2. Favorable Take-Profit check ONLY if stop-loss was not breached intrabar
+                    if trigger is None:
+                        favorable_spot = (
+                            bar.candle.low if open_alert.strategy == "LONG_PUT" else bar.candle.high
+                        )
+                        d_s = favorable_spot - bar.spot
+                        if (open_alert.strategy == "LONG_PUT" and d_s < -0.01) or (
+                            open_alert.strategy == "LONG_CALL" and d_s > 0.01
+                        ):
+                            intrabar_peak = round(
+                                max(0.05, base_mid + d_val * d_s + 0.5 * g_val * d_s * d_s),
+                                2,
+                            )
+                            self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], intrabar_peak)
+                            if open_alert.take_profit > 0.0 and intrabar_peak >= open_alert.take_profit:
+                                current_mark = intrabar_peak
+                                trigger = "EXIT_TAKE_PROFIT"
+                                exit_spot_val = round(favorable_spot, 2)
 
             self._open_meta["peak_mark"] = max(self._open_meta["peak_mark"], current_mark)
             self._open_meta["last_mark"] = current_mark

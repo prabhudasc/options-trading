@@ -1509,7 +1509,11 @@ def _build_session_record(day_dir: Path, d_str: str) -> Optional[dict[str, Any]]
     gex_stats: dict[int, tuple[float, float, float, float, float]] = {}
     for m in (575, 576, 780, 781):
         if m in ep_by_min and m in stats:
-            sub_m = ch.filter(pl.col("bar_epoch") == ep_by_min[m])
+            # Causal t+60s fill pairing for primary trigger minutes (575->576, 780->781) when bars[m].close is used
+            causal_m = (m + 1) if (m in (575, 780) and (m + 1) in ep_by_min) else m
+            sub_m = ch.filter(pl.col("bar_epoch") == ep_by_min[causal_m])
+            if sub_m.is_empty():
+                sub_m = ch.filter(pl.col("bar_epoch") == ep_by_min[m])
             if not sub_m.is_empty():
                 sp_m = stats[m][0]
                 vx_m = stats[m][2]

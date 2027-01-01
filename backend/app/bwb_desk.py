@@ -874,7 +874,21 @@ def run_bwb_backtest(req: BwbBacktestRequest, cache_dir: Path) -> BwbBacktestRes
     trades: list[BwbTradeRecord] = []
     ent_fee = 4.0 * req.fee_per_leg
 
+    from app.market_calendar import get_macro_blackout_reason
+
     for d_str in selected:
+        if (
+            get_macro_blackout_reason(
+                d_str,
+                et_mins=14 * 60,
+                block_fomc_full_day=True,
+                block_cpi_nfp_morning=False,
+                block_auction_midday=True,
+                block_half_day_afternoon=True,
+            )
+            is not None
+        ):
+            continue
         day = days_map[d_str]
         settle = float(day["settle_spot"])
         snaps = day.get("snaps") or {}

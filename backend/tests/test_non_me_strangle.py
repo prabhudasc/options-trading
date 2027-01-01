@@ -121,11 +121,11 @@ def test_live_e2_actionable_for_both_presets(tmp_path: Path) -> None:
         now_utc=dt_cst.astimezone(timezone.utc),
     )
     e2_rc = next(t for t in res_rc.tranches if t.tranche == "E2_1430_TERM_DISC")
-    assert e2_rc.readiness == "ACTIONABLE"
-    assert e2_rc.recommendation is not None
-    assert e2_rc.recommendation.structure_label == "30Δ Strangle"
+    # E1 & E2 are shadow-demoted after failing 2022–2023 blind OOS
+    assert e2_rc.readiness == "STAND_DOWN"
+    assert any(g.key == "shadow_only" and g.status == "FAIL" for g in e2_rc.gates)
 
-    # APEX -> ATM Straddle
+    # APEX -> also shadow-demoted
     res_ap = evaluate_non_me_strangle_live(
         snapshot=snap,
         cache_dir=tmp_path,
@@ -135,10 +135,8 @@ def test_live_e2_actionable_for_both_presets(tmp_path: Path) -> None:
         now_utc=dt_cst.astimezone(timezone.utc),
     )
     e2_ap = next(t for t in res_ap.tranches if t.tranche == "E2_1430_TERM_DISC")
-    assert e2_ap.readiness == "ACTIONABLE"
-    assert e2_ap.recommendation is not None
-    assert e2_ap.recommendation.structure_label == "ATM Straddle"
-    assert e2_ap.recommendation.put_strike == e2_ap.recommendation.call_strike == 6000.0
+    assert e2_ap.readiness == "STAND_DOWN"
+    assert any(g.key == "shadow_only" and g.status == "FAIL" for g in e2_ap.gates)
 
 
 def test_tracker_emits_once_per_tranche(tmp_path: Path) -> None:
@@ -160,8 +158,7 @@ def test_tracker_emits_once_per_tranche(tmp_path: Path) -> None:
 
     _, ev1 = tracker.process_snapshot(snap, tmp_path)
     _, ev2 = tracker.process_snapshot(snap, tmp_path)
-    assert len(ev1) == 1
-    assert ev1[0][0] == "E2_1430_TERM_DISC"
+    assert len(ev1) == 0
     assert len(ev2) == 0
 
 

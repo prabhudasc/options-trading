@@ -14,6 +14,13 @@ from zoneinfo import ZoneInfo
 import polars as pl
 
 from app.bs_math import bs_theta_per_min, time_to_expiry_years
+from app.market_calendar import (
+    FOMC_DECISION_DATES as _CALENDAR_FOMC_DATES,
+    get_macro_blackout_reason,
+    is_fomc_date,
+    is_month_end_trading_day,
+    is_nfp_date,
+)
 from app.models import (
     BlackoutWindow,
     CircuitBreakerState,
@@ -84,7 +91,7 @@ def check_time_blackout_breakers(
             reason="Opening volatility lockout (08:30–09:00 AM CST)",
         )
 
-    # 2. Configurable macro event blackout windows
+    # 2. Configurable custom/ad-hoc macro event blackout windows (config/blackouts.json)
     for window in blackout_windows:
         if not window.enabled:
             continue
@@ -102,6 +109,19 @@ def check_time_blackout_breakers(
                 )
         except ValueError:
             logger.warning("Invalid blackout timestamp in window: %s", window.name)
+
+    # 3. Unified 2022–2027+ deterministic macro calendar (FOMC 13:30-16:00 ET, CPI/NFP morning, 10Y/30Y auctions, half-days)
+    et_mins = et_now.hour * 60 + et_now.minute
+    cal_reason = get_macro_blackout_reason(
+        et_now.date(),
+        et_mins=et_mins,
+        block_fomc_full_day=False,
+        block_cpi_nfp_morning=True,
+        block_auction_midday=True,
+        block_half_day_afternoon=True,
+    )
+    if cal_reason is not None:
+        return CircuitBreakerState(active=True, reason=f"Macro blackout: {cal_reason}")
 
     return CircuitBreakerState(active=False, reason=None)
 
@@ -672,8 +692,10 @@ def is_panic_volatility(
     vix1d: float,
     panic_vix1d_threshold: float = 30.0,
 ) -> bool:
-    """Return True during crisis-level 0DTE vol (VIX1D >= 30) or VIX backwardation (VIX1D >= VIX)."""
-    return (vix > 0.0 and vix1d >= vix) or vix1d >= panic_vix1d_threshold
+    """Return True during crisis-level 0DTE vol (VIX1D >= 30), VIX backwardation, or missing/zero VIX/VIX1D (fail-closed)."""
+    if vix <= 0.0 or vix1d <= 0.0:
+        return True
+    return vix1d >= vix or vix1d >= panic_vix1d_threshold
 
 
 def is_calm_contango_regime(
@@ -735,7 +757,7 @@ def select_long_otm_option(
     timestamp_utc: Optional[datetime] = None,
     ticker: str = "SPX",
     min_conviction_score: int = 70,
-    max_theta_15m_pct: float = 0.08,
+    max_theta_15m_pct: float = 0.18,
     max_mom_atr: float = 2.2,
     max_twap_em_ratio: float = 0.25,
     entry_start_et: str = "10:05",
@@ -800,8 +822,8 @@ def select_long_otm_option(
     if context is not None and require_level_conquest:
         if context.bar_count < min_warmup_bars or context.atr14 <= 0.0:
             return None
-        if vix is not None and vix1d is not None and vix > 0.0:
-            if vix1d >= vix or vix1d >= max_vix1d:
+        if vix is not None and vix1d is not None:
+            if vix <= 0.0 or vix1d <= 0.0 or vix1d >= vix or vix1d >= max_vix1d:
                 return None
 
         if (
@@ -1085,8 +1107,8 @@ def select_long_otm_option(
                 score += 10
                 tags.append("GEX-Aligned")
 
-            # Pillar 4: Options Greeks efficiency
-            score += 8 if theta_15m_pct <= 0.04 else (5 if theta_15m_pct <= 0.06 else 2)
+            # Pillar 4: Options Greeks efficiency (calibrated for RTH trading-minute theta)
+            score += 8 if theta_15m_pct <= 0.09 else (5 if theta_15m_pct <= 0.14 else 2)
             score += 6 if spread_ratio <= 0.05 else (4 if spread_ratio <= 0.08 else 2)
             score += 6 if (abs(delta_val) * context.atr14 >= 0.12 * debit) else 3
 
@@ -1396,28 +1418,7 @@ def format_exit_alert_copy(
 # 2-Tranche Cash-Settled 0DTE Iron Condor Strategy (10-Wide SPX Wings)
 # ==============================================================================
 
-FOMC_DECISION_DATES: frozenset[str] = frozenset(
-    {
-        # 2025 scheduled FOMC rate decision days (13:00 CST / 14:00 ET announcements)
-        "2025-01-29",
-        "2025-03-19",
-        "2025-05-07",
-        "2025-06-18",
-        "2025-07-30",
-        "2025-09-17",
-        "2025-10-29",
-        "2025-12-10",
-        # 2026 scheduled FOMC rate decision days
-        "2026-01-28",
-        "2026-03-18",
-        "2026-04-29",
-        "2026-06-17",
-        "2026-07-29",
-        "2026-09-16",
-        "2026-10-28",
-        "2026-12-09",
-    }
-)
+FOMC_DECISION_DATES: frozenset[str] = _CALENDAR_FOMC_DATES
 
 _IC_CONTRACT_RE = re.compile(
     r"([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)P\s*[·|]\s*([0-9]+(?:\.[0-9]+)?)/([0-9]+(?:\.[0-9]+)?)C",
@@ -1426,8 +1427,8 @@ _IC_CONTRACT_RE = re.compile(
 
 
 def is_fomc_decision_date(trade_date_iso: str) -> bool:
-    """Return True if trade_date_iso (YYYY-MM-DD) is a scheduled FOMC announcement date."""
-    return trade_date_iso.strip() in FOMC_DECISION_DATES
+    """Return True if trade_date_iso (YYYY-MM-DD) is a scheduled FOMC announcement date (2022–2027+)."""
+    return is_fomc_date(trade_date_iso)
 
 
 def is_thursday_date(trade_date_iso: str) -> bool:
@@ -1439,24 +1440,13 @@ def is_thursday_date(trade_date_iso: str) -> bool:
 
 
 def is_month_end_trading_date(trade_date_iso: str) -> bool:
-    """Return True if trade_date_iso is the last weekday (Mon-Fri) of its calendar month."""
-    try:
-        dt = datetime.strptime(trade_date_iso.strip()[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return False
-    nxt = dt + timedelta(days=1)
-    while nxt.weekday() >= 5:
-        nxt += timedelta(days=1)
-    return nxt.month != dt.month
+    """Return True if trade_date_iso is the last official NYSE trading day of its calendar month (holiday-aware)."""
+    return is_month_end_trading_day(trade_date_iso)
 
 
 def is_nfp_friday_date(trade_date_iso: str) -> bool:
-    """Return True if trade_date_iso (YYYY-MM-DD) is the 1st Friday of the month (US NFP)."""
-    try:
-        dt = datetime.strptime(trade_date_iso.strip()[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return False
-    return dt.weekday() == 4 and 1 <= dt.day <= 7
+    """Return True if trade_date_iso (YYYY-MM-DD) is the US NFP release day (1st Friday, holiday-adjusted)."""
+    return is_nfp_date(trade_date_iso)
 
 
 def compute_kaufman_efficiency_ratio(

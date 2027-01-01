@@ -99,19 +99,8 @@ BONUS_DEFAULT_MAX_IV_VIX_RATIO = 1.80        # Cap ATM 0DTE IV / VIX <= 1.80x
 BONUS_DEFAULT_SKIP_NEG_GEX_UP_MONTH = True
 BONUS_DEFAULT_UP_MONTH_MTD_PCT = 1.5         # Skip 0DTE Net GEX < 0 when prior-day MTD > +1.5%
 
-# Complete 5-year US FOMC decision dates (2022-2026) — supplements strategy.is_fomc_decision_date
-_FOMC_DATES_5Y = frozenset({
-    "2022-01-26", "2022-03-16", "2022-05-04", "2022-06-15",
-    "2022-07-27", "2022-09-21", "2022-11-02", "2022-12-14",
-    "2023-02-01", "2023-03-22", "2023-05-03", "2023-06-14",
-    "2023-07-26", "2023-09-20", "2023-11-01", "2023-12-13",
-    "2024-01-31", "2024-03-20", "2024-05-01", "2024-06-12",
-    "2024-07-31", "2024-09-18", "2024-11-07", "2024-12-18",
-    "2025-01-29", "2025-03-19", "2025-05-07", "2025-06-18",
-    "2025-07-30", "2025-09-17", "2025-10-29", "2025-12-10",
-    "2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
-    "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09",
-})
+# Complete 2022–2027+ US FOMC decision dates — sourced from unified market_calendar
+from app.market_calendar import FOMC_DECISION_DATES as _FOMC_DATES_5Y
 
 LONG_STRANGLE_INDEX_DIRNAME = ".long_strangle_index_v3"
 _LS_CACHE_LOCK = threading.Lock()

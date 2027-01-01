@@ -1533,6 +1533,11 @@ def _load_cached_day_midday(
         with _FLY_CACHE_LOCK:
             _FLY_DAY_CACHE[cache_key] = None
         return None
+    if has_iv:
+        from app.quant_engine import synthesize_vix1d_bars_if_proxy
+
+        bars_df = synthesize_vix1d_bars_if_proxy(bars_df, mid_chains, date_str)
+        raw_bars = list(bars_df.iter_rows(named=True))
 
     min_exp = str(mid_chains.select(pl.col("expiration").min()).item())
     all_chain_by_ep: dict[int, list[tuple[float, str, float, float, float, float, float, float]]] = defaultdict(list)

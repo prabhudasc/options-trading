@@ -113,7 +113,7 @@ class Settings(BaseSettings):
     long_otm_delta_max: float = Field(default=0.35, gt=0.0, lt=0.50)
     long_otm_max_spread_ratio: float = Field(default=0.10, gt=0.0, le=1.0)
     long_otm_min_conviction_score: int = Field(default=70, ge=0, le=100)
-    long_otm_max_theta_15m_pct: float = Field(default=0.08, gt=0.0, le=1.0)
+    long_otm_max_theta_15m_pct: float = Field(default=0.18, gt=0.0, le=1.0)
     long_otm_max_mom_atr: float = Field(default=2.2, gt=0.0, le=10.0)
     long_otm_max_twap_em_ratio: float = Field(default=0.35, gt=0.0, le=5.0)
     long_otm_min_close_strength: float = Field(

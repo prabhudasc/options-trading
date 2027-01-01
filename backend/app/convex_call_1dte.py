@@ -1067,8 +1067,13 @@ def _track_t1_call_path(
 
 
 def _load_day_pair(day_dir: Path) -> tuple[pl.DataFrame, pl.DataFrame, list[int], list[int], list[float]]:
+    from app.quant_engine import synthesize_vix1d_bars_if_proxy
+
     bars = pl.read_parquet(day_dir / "bars.parquet").sort("bar_epoch")
     chains = pl.read_parquet(day_dir / "chains.parquet")
+    parts = day_dir.name.split("_")
+    ds = parts[1] if len(parts) >= 2 else ""
+    bars = synthesize_vix1d_bars_if_proxy(bars, chains, ds)
     eps = [int(e) for e in bars["bar_epoch"].to_list()]
     mins = [
         datetime.fromtimestamp(ep, tz=timezone.utc).astimezone(CENTRAL_TZ).hour * 60

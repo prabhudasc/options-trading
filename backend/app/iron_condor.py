@@ -351,7 +351,10 @@ def _index_single_day(cache_dir: Path, ticker: str, d_str: str) -> Optional[dict
 
     snapshots: dict[str, dict[str, Any]] = {}
     for tranche_key, (ep, cst_str, spot, vix, vix1d) in target_eps.items():
-        ch = chains_df.filter(pl.col("bar_epoch") == ep)
+        # Causal t+60s chain pairing: bars[ep].close is known at ep+60, so fill on chains[ep+60] when available
+        ch = chains_df.filter(pl.col("bar_epoch") == ep + 60)
+        if ch.is_empty():
+            ch = chains_df.filter(pl.col("bar_epoch") == ep)
         if ch.is_empty():
             continue
         _, z_chain = _extract_0dte_chain_dict(ch)
@@ -938,9 +941,6 @@ def run_iron_condor_backtest(
             snap = snaps.get(tranche_key)
             if snap is None:
                 continue
-            if req.enforce_kill_switch and ks_latched:
-                ks_skipped += 1
-                continue
             if tranche_key == "MORNING":
                 if req.skip_nfp_morning and is_nfp:
                     continue
@@ -1026,6 +1026,23 @@ def run_iron_condor_backtest(
             fees = round(n_legs * req.fee_per_leg, 2)
             pnl_lim = round((cr_lim - ex_lim) * 100.0 - fees, 2)
             pnl_nat = round((cr_nat - ex_nat) * 100.0 - fees, 2)
+
+            if req.enforce_kill_switch and ks_latched:
+                # Shadow-track hypothetical trade while halted so rolling window can auto-rearm
+                ks_skipped += 1
+                ks_records.append(
+                    {
+                        "date": d_str,
+                        "tranche": tranche_key,
+                        "natural_pnl": pnl_nat,
+                        "is_win": pnl_nat > 0.0,
+                    }
+                )
+                ks_records = ks_records[-IC_KS_WINDOW_SIZE:]
+                if _evaluate_ic_kill_switch(ks_records).status != "STAND_DOWN":
+                    ks_latched = False
+                continue
+
             cum_lim = round(cum_lim + pnl_lim, 2)
             days_with_trade.add(d_str)
 

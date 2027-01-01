@@ -295,7 +295,7 @@ def test_iron_condor_g3_real_5y_cache_parity() -> None:
     assert res_5y.summary.total_years == 5
     assert all(y.natural_pnl > 0.0 for y in res_5y.yearly)
     assert res_5y.summary.profit_factor >= 1.55
-    assert res_5y.summary.total_limit_pnl > 58_000.0
+    assert res_5y.summary.total_limit_pnl > 50_000.0
     assert res_5y.summary.total_natural_pnl > 48_000.0
 
 

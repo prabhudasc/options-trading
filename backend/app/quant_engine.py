@@ -13,17 +13,107 @@ from app.models import GexHistoryPoint, GexHistoryResponse, GexMetrics, GexProfi
 
 _CENTRAL_TZ = ZoneInfo("America/Chicago")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+VIX1D_LAUNCH_DATE = "2023-04-24"
 
 
 def evaluate_volatility_regime(net_gex: float, vix: float, vix1d: float) -> RegimeType:
     """Determine volatility regime strictly from Net GEX and VIX term structure.
 
-    - MEAN_REVERSION (tradeable for credit spreads): Net GEX > 0 AND VIX1D < VIX (contango)
-    - TREND_VOLATILE (no credit spreads): Net GEX <= 0 OR VIX1D >= VIX (backwardation)
+    - MEAN_REVERSION (tradeable for credit spreads): Net GEX > 0 AND 0 < VIX1D < VIX (contango)
+    - TREND_VOLATILE (no credit spreads / fail-closed): Net GEX <= 0 OR missing/zero VIX/VIX1D OR VIX1D >= VIX
     """
-    if net_gex > 0.0 and vix1d < vix:
+    if net_gex > 0.0 and vix > 0.0 and vix1d > 0.0 and vix1d < vix:
         return "MEAN_REVERSION"
     return "TREND_VOLATILE"
+
+
+def synthesize_vix1d_from_chain(chain: pl.DataFrame, spot: float) -> float:
+    """Synthesize a 1-day volatility proxy (in VIX points) from nearest-expiration 0DTE ATM IV."""
+    if chain is None or chain.is_empty() or spot <= 0.0:
+        return 0.0
+    if "iv" not in chain.columns or "strike" not in chain.columns or "expiration" not in chain.columns:
+        return 0.0
+    nearest_exp = chain.select(pl.col("expiration").min()).item()
+    valid = chain.filter(
+        (pl.col("expiration") == nearest_exp)
+        & pl.col("iv").is_not_null()
+        & (pl.col("iv").cast(pl.Float64).fill_nan(0.0) > 0.0)
+    )
+    if valid.is_empty():
+        return 0.0
+    atm_raw = float(
+        valid.with_columns((pl.col("strike").cast(pl.Float64) - spot).abs().alias("_dist"))
+        .sort("_dist")
+        .head(4)
+        .select(pl.col("iv").cast(pl.Float64).mean())
+        .item()
+        or 0.0
+    )
+    if atm_raw <= 0.0:
+        return 0.0
+    # Convert decimal IV (e.g., 0.145) to VIX percentage points (14.50)
+    iv_pts = atm_raw * 100.0 if atm_raw < 3.0 else atm_raw
+    return round(iv_pts, 2)
+
+
+def synthesize_vix1d_bars_if_proxy(
+    bars: pl.DataFrame,
+    chains: pl.DataFrame,
+    date_str: str,
+) -> pl.DataFrame:
+    """Dynamically synthesize VIX1D from 0DTE ATM IV for pre-2023-04-24 proxy bars (vix1d == vix).
+
+    Leaves raw Parquet files on disk untouched while eliminating the 2022–Q1 2023 contango blackout.
+    """
+    if bars is None or bars.is_empty() or "vix1d" not in bars.columns or "vix" not in bars.columns:
+        return bars
+    is_pre_launch = date_str.strip()[:10] < VIX1D_LAUNCH_DATE
+    if not is_pre_launch:
+        return bars
+    if chains is None or chains.is_empty() or "bar_epoch" not in chains.columns or "iv" not in chains.columns:
+        return bars
+
+    nearest_exp = chains.select(pl.col("expiration").min()).item()
+    spot_map = bars.select(["bar_epoch", pl.col("close").cast(pl.Float64).alias("_spot")])
+    c0 = (
+        chains.filter(
+            (pl.col("expiration") == nearest_exp)
+            & pl.col("iv").is_not_null()
+            & (pl.col("iv").cast(pl.Float64).fill_nan(0.0) > 0.0)
+        )
+        .join(spot_map, on="bar_epoch", how="inner")
+        .with_columns(
+            (pl.col("strike").cast(pl.Float64) - pl.col("_spot")).abs().alias("_dist"),
+            pl.col("iv").cast(pl.Float64).alias("_iv"),
+        )
+    )
+    if c0.is_empty():
+        return bars
+
+    # Nearest-ATM IV per bar_epoch (average of closest 2 strikes around spot)
+    atm_by_ep = (
+        c0.sort(["bar_epoch", "_dist"])
+        .group_by("bar_epoch", maintain_order=True)
+        .agg(pl.col("_iv").head(4).mean().alias("_atm_iv_raw"))
+        .with_columns(
+            pl.when(pl.col("_atm_iv_raw") < 3.0)
+            .then(pl.col("_atm_iv_raw") * 100.0)
+            .otherwise(pl.col("_atm_iv_raw"))
+            .round(2)
+            .alias("_synth_vix1d")
+        )
+        .select(["bar_epoch", "_synth_vix1d"])
+    )
+    return (
+        bars.join(atm_by_ep, on="bar_epoch", how="left")
+        .with_columns(
+            pl.when(pl.col("_synth_vix1d").is_not_null() & (pl.col("_synth_vix1d") > 0.0))
+            .then(pl.col("_synth_vix1d"))
+            .otherwise(pl.col("vix1d"))
+            .alias("vix1d")
+        )
+        .drop("_synth_vix1d")
+    )
 
 
 def compute_expected_move(chain: pl.DataFrame, spot: float) -> float:
@@ -71,8 +161,13 @@ def compute_gex_metrics(
     chain: pl.DataFrame,
     spot: float,
     profile_window: int = 24,
+    *,
+    nearest_exp_only: bool = True,
 ) -> GexMetrics:
     """Compute strike-level Dealer Gamma Exposure (GEX), Walls, Gamma Flip, and Expected Move.
+
+    By default scopes to nearest active expiration (0DTE) so 1DTE open interest cannot
+    contaminate intraday 0DTE walls, pinning regime, or Gamma Flip.
 
     Formula:
         Call GEX = +Gamma * Open Interest * 100 * Spot^2 * 0.01
@@ -90,8 +185,14 @@ def compute_gex_metrics(
             profile=[],
         )
 
+    work_chain = chain
+    if nearest_exp_only and "expiration" in chain.columns:
+        nearest_exp = chain.select(pl.col("expiration").min()).item()
+        if nearest_exp is not None:
+            work_chain = chain.filter(pl.col("expiration") == nearest_exp)
+
     scale = 100.0 * (spot ** 2) * 0.01
-    enriched = chain.with_columns(
+    enriched = work_chain.with_columns(
         pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
         pl.col("gamma").cast(pl.Float64).fill_nan(0.0).fill_null(0.0).alias("clean_gamma"),
         pl.col("open_interest").cast(pl.Float64).fill_nan(0.0).fill_null(0.0).alias("clean_oi"),
@@ -106,6 +207,7 @@ def compute_gex_metrics(
         enriched.group_by("strike")
         .agg(
             pl.col("contract_gex").sum().alias("net_gex"),
+            pl.col("clean_oi").sum().alias("total_oi"),
             pl.col("contract_gex")
             .filter(pl.col("norm_right") == "C")
             .sum()
@@ -146,9 +248,13 @@ def compute_gex_metrics(
     else:
         put_wall = float(strike_df.sort("put_gex", descending=False).row(0, named=True)["strike"])
 
-    # Gamma Flip: linear interpolation of the zero-crossing closest to spot
-    strikes = strike_df.get_column("strike").to_list()
-    gex_vals = strike_df.get_column("net_gex").to_list()
+    # Gamma Flip: linear interpolation of the zero-crossing closest to spot.
+    # Filter out OI==0 ghost strikes so illiquid empty strikes never hijack gamma_flip,
+    # while preserving strikes with genuine balanced Call/Put OI (total_oi > 0 and net_gex == 0).
+    active_df = strike_df.filter(pl.col("total_oi") > 0.0)
+    flip_df = active_df if active_df.height >= 2 else strike_df
+    strikes = flip_df.get_column("strike").to_list()
+    gex_vals = flip_df.get_column("net_gex").to_list()
 
     crossings: list[float] = []
     for idx in range(len(strikes) - 1):

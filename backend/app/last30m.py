@@ -1871,19 +1871,6 @@ def run_last30m_backtest(
         # Touch monthly/quarterly keys so zero-trade months are tracked cleanly
         _ = monthly_map[mo_key]
 
-        if req.enforce_kill_switch and ks_latched:
-            ks_skipped += 1
-            daily_lim.append(0.0)
-            equity_curve.append(
-                Last30mEquityPoint(
-                    date=dt_str,
-                    daily_limit_pnl=0.0,
-                    cumulative_limit_pnl=round(cum_lim, 2),
-                    cumulative_natural_pnl=round(cum_nat, 2),
-                )
-            )
-            continue
-
         matched: Optional[tuple[dict[str, Any], Last30mSpreadCandidate]] = None
         # Hard cutoff 14:33:00 CST (873m): entries strictly inside [entry_mins, min(entry_mins+2, 872)] -> 14:30–14:32 for 14:30
         hard_cutoff_mins = LAST30M_HARD_CUTOFF_SECS // 60
@@ -1956,6 +1943,31 @@ def run_last30m_backtest(
 
         lim_pnl = round((cand.credit_limit - payout) * 100.0 - fees, 2)
         nat_pnl = round((cand.credit_natural - payout) * 100.0 - fees, 2)
+
+        if req.enforce_kill_switch and ks_latched:
+            # Shadow-track hypothetical trade while halted so rolling window can auto-rearm
+            ks_skipped += 1
+            daily_lim.append(0.0)
+            equity_curve.append(
+                Last30mEquityPoint(
+                    date=dt_str,
+                    daily_limit_pnl=0.0,
+                    cumulative_limit_pnl=round(cum_lim, 2),
+                    cumulative_natural_pnl=round(cum_nat, 2),
+                )
+            )
+            ks_records.append(
+                {
+                    "date": dt_str,
+                    "natural_pnl": nat_pnl,
+                    "is_win": nat_pnl > 0.0,
+                }
+            )
+            ks_records = ks_records[-LAST30M_KS_WINDOW_SIZE:]
+            if _evaluate_last30m_kill_switch(ks_records).status != "STAND_DOWN":
+                ks_latched = False
+            continue
+
         is_win = lim_pnl > 0.0
         is_max_loss = payout >= (cand.wing_width - 0.01)
 

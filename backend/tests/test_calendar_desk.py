@@ -94,15 +94,14 @@ def test_live_h1_actionable_and_tracker_once() -> None:
     )
     res = evaluate_calendar_desk_live(snapshot=snap, now_utc=dt_cst.astimezone(timezone.utc))
     h1 = next(t for t in res.tranches if t.tranche == "H1_1300_ATM_CALL")
-    assert h1.readiness == "ACTIONABLE"
-    assert h1.recommendation is not None
-    assert h1.recommendation.strike == 6000.0
+    # H1/H3/H4 are shadow-demoted after failing 2022–2023 blind OOS
+    assert h1.readiness == "STAND_DOWN"
+    assert any(g.key == "shadow_only" and g.status == "FAIL" for g in h1.gates)
 
     tracker = CalendarDeskLiveAlertTracker()
     _, ev1 = tracker.process_snapshot(snap)
     _, ev2 = tracker.process_snapshot(snap)
-    assert len(ev1) == 1
-    assert ev1[0][0] == "H1_1300_ATM_CALL"
+    assert len(ev1) == 0
     assert len(ev2) == 0
 
 

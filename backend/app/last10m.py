@@ -385,7 +385,7 @@ def evaluate_last10m_live(
     spot = round(float(latest_snapshot.spot), 2) if latest_snapshot is not None else 0.0
     vix = round(float(latest_snapshot.vix), 2) if latest_snapshot is not None else 0.0
     vix1d = round(float(latest_snapshot.vix1d), 2) if latest_snapshot is not None else 0.0
-    is_contango = (vix1d < vix) if (vix > 0.0 and vix1d > 0.0) else True
+    is_contango = vix > 0.0 and vix1d > 0.0 and vix1d < vix
     is_me = is_month_end_trading_day(s_date)
 
     if triggered_post_moc is not None and triggered_post_moc.session_date == s_date:
@@ -688,7 +688,7 @@ def simulate_last10m_day(
         sp_close = round(float(r["close"]), 2)
         vix_v = round(float(r.get("vix", 0.0)), 2)
         vix1d_v = round(float(r.get("vix1d", 0.0)), 2)
-        contango = (vix1d_v < vix_v) if (vix_v > 0.0 and vix1d_v > 0.0) else True
+        contango = vix_v > 0.0 and vix1d_v > 0.0 and vix1d_v < vix_v
 
         if m == POST_MOC_BASE_MINS and spot_1449 is None:
             spot_1449 = sp_open
@@ -1130,13 +1130,10 @@ def run_last10m_backtest(
 
     for d in target:
         ds = d["date"]
-        if req.enforce_kill_switch and ks_latched:
-            ks_skipped += 1
-            continue
         is_me = bool(d["is_month_end"])
         vix_v = float(d["vix"])
         vix1d_v = float(d["vix1d"])
-        contango = (vix1d_v < vix_v) if (vix_v > 0.0 and vix1d_v > 0.0) else True
+        contango = vix_v > 0.0 and vix1d_v > 0.0 and vix1d_v < vix_v
 
         if req.skip_month_end and is_me:
             continue
@@ -1189,6 +1186,20 @@ def run_last10m_backtest(
             settle_spot=settle,
             fee_per_leg=req.fee_per_leg,
         )
+        if req.enforce_kill_switch and ks_latched:
+            # Shadow-track hypothetical trade while halted so rolling window can auto-rearm
+            ks_skipped += 1
+            ks_records.append(
+                {
+                    "date": ds,
+                    "natural_pnl": nat_p,
+                    "is_win": nat_p > 0.0,
+                }
+            )
+            ks_records = ks_records[-LAST10M_KS_WINDOW_SIZE:]
+            if _evaluate_last10m_kill_switch(ks_records).status != "STAND_DOWN":
+                ks_latched = False
+            continue
         is_win = lim_p > 0.0
         cum_lim = round(cum_lim + lim_p, 2)
         cum_nat = round(cum_nat + nat_p, 2)

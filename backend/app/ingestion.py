@@ -531,6 +531,8 @@ class ThetaDataFeed:
         self._oi_ttl = timedelta(minutes=15)
         self._expirations_cache: dict[tuple[str, date], list[date]] = {}
         self._greeks_tier: str = "all"
+        self._last_valid_vix1d: Optional[tuple[datetime, float]] = None
+        self._vix1d_cache_ttl = timedelta(seconds=60)
 
     @property
     def greeks_tier(self) -> Optional[str]:
@@ -737,6 +739,13 @@ class ThetaDataFeed:
 
         vix = self._safe_index_price(client, "VIX")
         vix1d = self._safe_index_price(client, "VIX1D")
+        if vix1d > 0.0:
+            self._last_valid_vix1d = (now_utc, vix1d)
+        elif (
+            self._last_valid_vix1d is not None
+            and (now_utc - self._last_valid_vix1d[0]) <= self._vix1d_cache_ttl
+        ):
+            vix1d = self._last_valid_vix1d[1]
 
         snapshots: list[RawMarketSnapshot] = []
         for ticker in tickers:
@@ -880,13 +889,18 @@ class ThetaDataFeed:
                     break
 
             chain_df = pl.concat(frames) if frames else pl.DataFrame(schema=CHAIN_SCHEMA)
+            eff_vix1d = vix1d
+            if eff_vix1d <= 0.0 and spot > 0.0 and not chain_df.is_empty():
+                from app.quant_engine import synthesize_vix1d_from_chain
+
+                eff_vix1d = synthesize_vix1d_from_chain(chain_df, spot)
             snapshots.append(
                 RawMarketSnapshot(
                     timestamp=now_utc,
                     ticker=t_upper,
                     spot=spot,
                     vix=vix,
-                    vix1d=vix1d,
+                    vix1d=eff_vix1d,
                     chain=chain_df,
                     source="THETADATA",
                 )

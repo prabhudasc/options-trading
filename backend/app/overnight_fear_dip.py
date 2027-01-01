@@ -301,6 +301,18 @@ def evaluate_overnight_fear_dip_live(
     g_vix = vix >= min_vix
     g_no_ov = not (last_expiration and session_date < last_expiration)
     g_cand = cand is not None
+    from app.market_calendar import get_macro_blackout_reason
+
+    macro_reason = get_macro_blackout_reason(
+        session_date,
+        et_mins=cur_mins + 60,
+        block_fomc_full_day=True,
+        block_cpi_nfp_morning=False,
+        block_auction_midday=False,
+        block_half_day_afternoon=True,
+        block_overnight_pre_macro=True,
+    )
+    g_macro = macro_reason is None
 
     gates = [
         SimpleGateItem(
@@ -345,9 +357,16 @@ def evaluate_overnight_fear_dip_live(
             value=f"${cand.credit_nat:.2f} Nat / ${cand.credit_cob:.2f} COB" if cand else "No qualifying spread",
             requirement=f">= ${0.50 if width_pts <= 5 else 1.00:.2f} Natural",
         ),
+        SimpleGateItem(
+            key="macro_clear",
+            label="Macro & Overnight Event Guard",
+            passed=g_macro,
+            value="Clear" if g_macro else (macro_reason or "Macro Blackout"),
+            requirement="No FOMC / Half-Day / T-1 Pre-CPI or Pre-NFP",
+        ),
     ]
 
-    all_signal = g_sma and g_dip and g_vix and g_no_ov and g_cand
+    all_signal = g_sma and g_dip and g_vix and g_no_ov and g_cand and g_macro
     ks_block = enforce_kill_switch and kill_switch_status.active
 
     state: DeskSimpleState
@@ -622,6 +641,21 @@ def run_overnight_fear_dip_backtest(
         if not nxt or nxt not in index:
             continue
         if last_exp and d < last_exp:
+            continue
+        from app.market_calendar import get_macro_blackout_reason
+
+        if (
+            get_macro_blackout_reason(
+                d,
+                et_mins=15 * 60 + 50,
+                block_fomc_full_day=True,
+                block_cpi_nfp_morning=False,
+                block_auction_midday=False,
+                block_half_day_afternoon=True,
+                block_overnight_pre_macro=True,
+            )
+            is not None
+        ):
             continue
 
         sp890 = float(rec.get("spot_1450") or 0.0)

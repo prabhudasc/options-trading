@@ -55,7 +55,10 @@ from app.non_me_strangle import _norm_iv_pct
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 1
+INDEX_VERSION = 2
+CALENDAR_SHADOW_TRANCHES: frozenset[str] = frozenset(
+    {"H1_1300_ATM_CALL", "H3_0900_OTM_PUT", "H4_1100_OTM_CALL"}
+)
 H3_ENTRY_SECS = 9 * 3600
 H3_END_SECS = 9 * 3600 + 10 * 60
 H4_ENTRY_SECS = 11 * 3600
@@ -311,12 +314,28 @@ def evaluate_calendar_desk_live(
                 detail="2-leg Horizontal Calendar spread liquidity check",
             )
         )
+        is_shadow = tid in CALENDAR_SHADOW_TRANCHES
+        if is_shadow:
+            gates.insert(
+                0,
+                Last30mGateItem(
+                    key="shadow_only",
+                    label="Live Desk Status",
+                    status="FAIL",
+                    value="PAPER / SHADOW ONLY",
+                    detail="Demoted after failing 2022–2023 blind OOS (-$10,965 True Natural across H1/H3/H4). Live alerts & webhooks disabled.",
+                ),
+            )
         all_ok = all(g.status == "PASS" for g in gates)
         trig = trig_map.get(tid)
         if trig is not None:
             st_r: Last30mReadinessState = "ACTIONABLE"
             hl = f"FIRED · {trig.candidate.order_ticket_text}"
             mins = 0
+        elif is_shadow:
+            st_r = "STAND_DOWN"
+            mins = None
+            hl = "PAPER / SHADOW ONLY · Failed 2022–2023 OOS (live alerts disabled)"
         elif cur_secs < start_s:
             st_r = "READY_BEFORE_WINDOW"
             mins = max(1, int(math.ceil((start_s - cur_secs) / 60.0)))
@@ -535,6 +554,8 @@ class CalendarDeskLiveAlertTracker:
         events: list[tuple[CalendarDeskTrancheId, AlertEvent]] = []
         with self._lock:
             for tr in resp.tranches:
+                if tr.tranche in CALENDAR_SHADOW_TRANCHES:
+                    continue
                 if (
                     tr.tranche not in self._triggered
                     and (session_date, tr.tranche) not in self._fired_keys_from_db
@@ -728,7 +749,7 @@ def load_or_build_calendar_desk_index(cache_dir: Path, ticker: str = "SPX") -> d
         except Exception:
             data = {}
 
-    folders = sorted(cache_dir.glob(f"{t_up}_202[4567]-*_1m"))
+    folders = sorted(cache_dir.glob(f"{t_up}_202*-*_1m"))
     missing = [f for f in folders if len(f.name.split("_")) >= 3 and f.name.split("_")[1] not in data]
     if missing:
         with ThreadPoolExecutor(max_workers=4) as ex:
