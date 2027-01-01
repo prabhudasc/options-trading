@@ -84,7 +84,7 @@ _SINGLE_OPT_RE = re.compile(r"\b(\d{3,5}(?:\.\d+)?)\s*([CP])\b", re.IGNORECASE)
 
 
 class RawLegBlueprint:
-    __slots__ = ("side", "right", "spx_strike", "ratio_qty", "role")
+    __slots__ = ("side", "right", "spx_strike", "ratio_qty", "role", "expiration")
 
     def __init__(
         self,
@@ -93,12 +93,27 @@ class RawLegBlueprint:
         spx_strike: float,
         ratio_qty: int = 1,
         role: str = "",
+        expiration: Optional[str] = None,
     ) -> None:
         self.side: Literal["buy", "sell"] = side
         self.right: Literal["C", "P"] = right
         self.spx_strike = float(spx_strike)
         self.ratio_qty = int(ratio_qty)
         self.role = role
+        self.expiration: Optional[str] = expiration
+
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _extract_iso_expiration(details: dict[str, Any], *keys: str) -> Optional[str]:
+    """Return the first valid YYYY-MM-DD expiration string found in `details` for `keys`."""
+    for k in keys:
+        val = str(details.get(k) or "").strip()
+        m = _ISO_DATE_RE.match(val)
+        if m:
+            return m.group(0)
+    return None
 
 
 def default_config_for_lane(lane: ExecutionAccountLane) -> ExecutionConfig:
@@ -245,6 +260,34 @@ def parse_entry_blueprint(
     now_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ)
     session_date = str(d.get("session_date") or d.get("trade_date") or now_cst.strftime("%Y-%m-%d")).strip()[:10]
     tranche_key = extract_alert_tranche_key(event)
+    default_exp = _extract_iso_expiration(d, "expiration", "option_expiration", "target_expiration")
+    short_exp = _extract_iso_expiration(d, "short_expiration", "near_expiration") or default_exp
+    long_exp = _extract_iso_expiration(d, "long_expiration", "far_expiration") or default_exp
+
+    def _stamp_exp(legs: list[RawLegBlueprint]) -> list[RawLegBlueprint]:
+        for lg in legs:
+            if lg.expiration is None:
+                lg.expiration = (long_exp if lg.side == "buy" else short_exp) or default_exp or session_date
+        return legs
+
+    # 0. Calendar / Diagonal multi-expiration structures (explicit short_expiration != long_expiration)
+    if tag in ("CALENDAR_DESK", "MIDDAY_DIAGONAL") or (
+        short_exp and long_exp and short_exp != long_exp
+    ):
+        ks = float(d.get("short_strike") or d.get("strike") or 0.0)
+        kl = float(d.get("long_strike") or d.get("strike") or 0.0)
+        if ks > 0 and kl > 0:
+            side_txt = f"{d.get('option_type') or ''} {event.strategy} {event.title}".upper()
+            r_ch_cd: Literal["C", "P"] = "C" if ("CALL" in side_txt or "C " in side_txt) else "P"
+            return (
+                session_date,
+                tranche_key,
+                "DEBIT",
+                [
+                    RawLegBlueprint("sell", r_ch_cd, ks, 1, "Short near leg", expiration=short_exp or session_date),
+                    RawLegBlueprint("buy", r_ch_cd, kl, 1, "Long far leg", expiration=long_exp or session_date),
+                ],
+            )
 
     # 1. VERTICAL_DESK
     if tag == "VERTICAL_DESK":
@@ -264,7 +307,7 @@ def parse_entry_blueprint(
                     RawLegBlueprint("sell", opt_r, ks, 1, "Short cap wing"),
                 ]
             )
-            return session_date, tranche_key, o_side, legs
+            return session_date, tranche_key, o_side, _stamp_exp(legs)
 
     # 2. MIDDAY_BUTTERFLY (20-wide Iron Butterfly 1:1:1:1 CREDIT or 1:2:1 Standard Fly DEBIT)
     if tag == "MIDDAY_BUTTERFLY":
@@ -335,11 +378,11 @@ def parse_entry_blueprint(
                 ],
             )
 
-    # 5. LONG_OTM & GAMMA_FLIP (Single-leg Long Call / Long Put)
-    if tag in ("LONG_OTM", "GAMMA_FLIP"):
+    # 5. LONG_OTM, GAMMA_FLIP & CONVEX_CALL_1DTE (Single-leg Long Call / Long Put, 0DTE or 1DTE)
+    if tag in ("LONG_OTM", "GAMMA_FLIP", "CONVEX_CALL_1DTE"):
         k_single = float(d.get("strike") or 0.0)
         dir_txt = f"{d.get('direction') or ''} {event.strategy} {event.title}".upper()
-        r_ch = "C" if "CALL" in dir_txt else "P"
+        r_ch = "C" if ("CALL" in dir_txt or tag == "CONVEX_CALL_1DTE") else "P"
         if k_single <= 0:
             m_s = _SINGLE_OPT_RE.search(f"{d.get('primary_ticket') or ''} {event.title}")
             if m_s:
@@ -350,7 +393,7 @@ def parse_entry_blueprint(
                 session_date,
                 tranche_key,
                 "DEBIT",
-                [RawLegBlueprint("buy", r_ch, k_single, 1, f"Long {r_ch}")],
+                _stamp_exp([RawLegBlueprint("buy", r_ch, k_single, 1, f"Long {r_ch}", expiration=default_exp)]),
             )
 
     # 6. WALL_BREAK (15-Wide Debit Vertical e.g. "7325/7340C")
@@ -408,7 +451,7 @@ def parse_entry_blueprint(
             session_date,
             tranche_key,
             "DEBIT",
-            [RawLegBlueprint("buy", r_ch, k1, 1, f"Long {r_ch}")],
+            _stamp_exp([RawLegBlueprint("buy", r_ch, k1, 1, f"Long {r_ch}", expiration=default_exp)]),
         )
 
     return None
@@ -562,9 +605,14 @@ def build_entry_intent(
     exec_legs: list[ExecutionLegSpec] = []
     for lg in raw_legs:
         mapped_k = strike_map[lg.spx_strike]
-        occ = listed_contracts.get((lg.right, round(mapped_k, 3))) or format_occ_symbol(
-            root_sym, session_date, lg.right, mapped_k
-        )
+        leg_exp = (lg.expiration or session_date).strip()[:10]
+        # Only reuse the session_date listed_contracts map when this leg's expiration matches session_date;
+        # otherwise format the OCC symbol with the leg's true expiration (e.g. 1DTE) so it is never overwritten to 0DTE.
+        occ = (
+            listed_contracts.get((lg.right, round(mapped_k, 3)))
+            if leg_exp == session_date
+            else None
+        ) or format_occ_symbol(root_sym, leg_exp, lg.right, mapped_k)
         pos_intent: Literal["buy_to_open", "sell_to_open"] = (
             "buy_to_open" if lg.side == "buy" else "sell_to_open"
         )
@@ -572,7 +620,7 @@ def build_entry_intent(
             ExecutionLegSpec(
                 occ_symbol=occ,
                 root_symbol=root_sym,
-                expiration=session_date,
+                expiration=leg_exp,
                 strike=mapped_k,
                 right=lg.right,
                 side=lg.side,

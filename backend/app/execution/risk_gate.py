@@ -89,6 +89,19 @@ def evaluate_pre_trade_risk(
             f"Desk {intent.source_tag} is not enabled in active allowlist.",
         )
 
+    # 1b. Alpaca index mleg single-expiration constraint (calendar/diagonal spreads cannot be atomic mleg)
+    if intent.order_class == "mleg":
+        unique_exps = {lg.expiration.strip()[:10] for lg in intent.legs if lg.expiration}
+        if len(unique_exps) > 1:
+            return RiskVerdict(
+                False,
+                "BLOCKED_MLEG_MIXED_EXPIRATION",
+                (
+                    f"Alpaca index mleg orders require all legs to share one expiration date "
+                    f"(got {sorted(unique_exps)}); cross-expiration calendar/diagonal spreads are unsupported."
+                ),
+            )
+
     # 2. Idempotency
     if intent.intent_id in existing_open_intent_ids:
         return RiskVerdict(

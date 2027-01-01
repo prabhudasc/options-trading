@@ -1718,7 +1718,12 @@ class AlpacaExecutionEngine:
             self._active_orders[cur.client_order_id] = updated
             await self._db.upsert_execution_order(updated)
 
-            if st_effective == "FILLED" and not was_filled:
+            is_terminal_partial = (
+                st_effective in ("CANCELED", "EXPIRED")
+                and filled_qty > 0
+                and not was_filled
+            )
+            if (st_effective == "FILLED" and not was_filled) or is_terminal_partial:
                 self._filled_order_tokens.add(updated.client_order_id)
                 if aid:
                     self._filled_order_tokens.add(aid)
@@ -1735,6 +1740,8 @@ class AlpacaExecutionEngine:
     ) -> None:
         fill_px = order.filled_avg_price if order.filled_avg_price is not None else order.current_limit_price
         now_iso = self._now_iso()
+        is_partial = 0 < order.filled_qty < order.qty
+        eff_qty = order.filled_qty if is_partial else order.qty
 
         if order.action == "OPEN":
             tranche_key = (
@@ -1754,10 +1761,15 @@ class AlpacaExecutionEngine:
             ):
                 return
 
-            max_risk = (
+            raw_max_risk = (
                 intent.max_risk_usd
                 if (intent is not None and intent.max_risk_usd > 0)
                 else (order.max_risk_usd if order.max_risk_usd > 0 else round(fill_px * 100.0 * order.qty, 2))
+            )
+            max_risk = (
+                round(raw_max_risk * (eff_qty / max(1, order.qty)), 2)
+                if is_partial
+                else raw_max_risk
             )
             struct = ExecutionStructureRecord(
                 structure_id=sid,
@@ -1769,7 +1781,7 @@ class AlpacaExecutionEngine:
                 instrument=order.instrument,
                 order_class=order.order_class,
                 order_side=order.order_side,
-                qty=order.qty,
+                qty=eff_qty,
                 legs=order.legs,
                 entry_order_id=order.client_order_id,
                 entry_price=fill_px,
@@ -1781,11 +1793,13 @@ class AlpacaExecutionEngine:
             )
             self._open_structures[sid] = struct
             await self._db.upsert_execution_structure(struct)
+            title_prefix = "PARTIAL FILL ACTIVE" if is_partial else "ORDER FILLED"
+            partial_note = f" (partial {eff_qty}/{order.qty} before {order.status})" if is_partial else ""
             await self._notify(
-                f"ORDER FILLED ({order.env}) • {order.source_tag}",
-                f"OPENED {order.qty}x {order.instrument} {order.order_side} @ ${fill_px:.2f} (Mid ${order.initial_mid:.2f})",
+                f"{title_prefix} ({order.env}) • {order.source_tag}",
+                f"OPENED {eff_qty}x {order.instrument} {order.order_side} @ ${fill_px:.2f} (Mid ${order.initial_mid:.2f}){partial_note}",
                 {
-                    "event": "ORDER_FILLED",
+                    "event": "PARTIAL_FILL_ACTIVE" if is_partial else "ORDER_FILLED",
                     "env": order.env,
                     "source_tag": order.source_tag,
                     "structure_id": sid,
@@ -1793,6 +1807,8 @@ class AlpacaExecutionEngine:
                     "alpaca_order_id": order.alpaca_order_id or "",
                     "client_order_id": order.client_order_id,
                     "fill_price": f"${fill_px:.2f}",
+                    "filled_qty": eff_qty,
+                    "ordered_qty": order.qty,
                     "walk_step": order.walk_step,
                 },
             )
@@ -1802,12 +1818,44 @@ class AlpacaExecutionEngine:
 
         # CLOSE fill (either active EXIT order or exchange-filled RESTING_TP order!)
         sid = order.structure_id or (intent.structure_id if intent else None)
-        st = self._open_structures.pop(sid, None) if sid else None
+        st = self._open_structures.get(sid) if sid else None
         if st is not None:
+            closed_qty = min(eff_qty, st.qty)
             if st.order_side == "DEBIT":
-                realized = round((fill_px - st.entry_price) * 100.0 * st.qty, 2)
+                realized = round((fill_px - st.entry_price) * 100.0 * closed_qty, 2)
             else:
-                realized = round((st.entry_price - fill_px) * 100.0 * st.qty, 2)
+                realized = round((st.entry_price - fill_px) * 100.0 * closed_qty, 2)
+
+            if closed_qty < st.qty:
+                rem_qty = st.qty - closed_qty
+                rem_risk = round(st.max_risk_usd * (rem_qty / max(1, st.qty)), 2)
+                updated_st = st.model_copy(
+                    update={
+                        "qty": rem_qty,
+                        "max_risk_usd": rem_risk,
+                        "status": "OPEN",
+                        "current_mark": fill_px,
+                    }
+                )
+                self._open_structures[st.structure_id] = updated_st
+                await self._db.upsert_execution_structure(updated_st)
+                await self._notify(
+                    f"PARTIAL CLOSE ({order.env}) • {order.source_tag}",
+                    f"Closed {closed_qty}/{st.qty}x @ ${fill_px:.2f} (Realized ${realized:+,.2f}); {rem_qty}x remain OPEN.",
+                    {
+                        "event": "PARTIAL_POSITION_CLOSED",
+                        "env": order.env,
+                        "source_tag": order.source_tag,
+                        "structure_id": st.structure_id,
+                        "closed_qty": closed_qty,
+                        "remaining_qty": rem_qty,
+                        "fill_price": f"${fill_px:.2f}",
+                        "realized_pnl": f"${realized:+,.2f}",
+                    },
+                )
+                return
+
+            self._open_structures.pop(sid, None)
             exit_rsn = (
                 "TP_+200%_RESTING"
                 if order.order_role == "RESTING_TP"

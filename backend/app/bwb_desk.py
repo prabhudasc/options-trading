@@ -689,7 +689,7 @@ class BwbLiveAlertTracker:
                         fee = 4.0 * DEFAULT_FEE_PER_LEG
                         trig.settled_spot = round(spot, 2)
                         trig.settled_cob_pnl = round(mid_pnl - min(0.10 * comb_sp, 0.15) * 100.0 - fee, 2)
-                        trig.settled_harsh_pnl = round(mid_pnl - (0.25 * comb_sp) * 100.0 - fee, 2)
+                        trig.settled_harsh_pnl = round(mid_pnl - (0.50 * comb_sp) * 100.0 - fee, 2)
 
             resp.triggered_alerts = [v.model_copy(deep=True) for v in self._triggered.values()]
 
@@ -930,7 +930,7 @@ def run_bwb_backtest(req: BwbBacktestRequest, cache_dir: Path) -> BwbBacktestRes
             mid_pnl = (pay_pts - float(cand["net_debit_mid"])) * 100.0
             comb_sp = float(sn["comb_spread_pts"])
             cob_pnl = mid_pnl - min(0.10 * comb_sp, 0.15) * 100.0 - ent_fee
-            harsh_pnl = mid_pnl - (0.25 * comb_sp) * 100.0 - ent_fee
+            harsh_pnl = mid_pnl - (0.50 * comb_sp) * 100.0 - ent_fee
             rk = float(cand["max_risk_contract"])
             roi = (cob_pnl / rk * 100.0) if rk > 0 else 0.0
 
@@ -1158,7 +1158,7 @@ def run_bwb_simulation(req: BwbSimRequest, cache_dir: Path) -> BwbSimResponse:
             rt = pos.option_type[0]
             comb_sp = spreads.get(p_tid, 0.40)
             cob_cost = min(0.10 * comb_sp, 0.15) * 100.0 + ent_fee
-            harsh_cost = (0.25 * comb_sp) * 100.0 + ent_fee
+            harsh_cost = (0.50 * comb_sp) * 100.0 + ent_fee
             if is_last:
                 pay_usd = _payoff_bwb_pts(pos.long_inner_strike, pos.short_center_strike, pos.long_outer_strike, rt, settle_spot) * 100.0
                 mid_pnl = pay_usd - pos.net_debit_usd

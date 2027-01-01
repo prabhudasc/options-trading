@@ -76,7 +76,7 @@ DIAGONAL_PT_TP_PCT = 0.30
 DIAGONAL_PT_SL_PCT = 0.30
 
 DIAGONAL_COB_SLIP_PER_SIDE = 0.05                  # $0.05/side ($10 RT) on CBOE COB
-DIAGONAL_INDEX_VERSION = 1
+DIAGONAL_INDEX_VERSION = 2
 
 _INDEX_LOCK = threading.Lock()
 _INDEX_MEM_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
@@ -218,7 +218,7 @@ def build_midday_diagonal_candidate(
 
     debit_mid = m1 - m0
     debit_cob = debit_mid + cob_slip_per_side
-    ent_slip_pts = 0.25 * ((a0 - b0) + (a1 - b1))
+    ent_slip_pts = 0.50 * ((a0 - b0) + (a1 - b1))
     debit_harsh = debit_mid + ent_slip_pts
 
     debit_contract = debit_mid * 100.0
@@ -721,7 +721,7 @@ class MiddayDiagonalLiveAlertTracker:
                         exit_reason = "EOD_CLOSE"
 
                     if exit_reason is not None:
-                        ex_slip_pts = 0.25 * (max(0.0, q0[1] - q0[0]) + max(0.0, q1[1] - q1[0]))
+                        ex_slip_pts = 0.50 * (max(0.0, q0[1] - q0[0]) + max(0.0, q1[1] - q1[0]))
                         cob_pnl = pnl_mid - (2.0 * DIAGONAL_COB_SLIP_PER_SIDE * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
                         harsh_pnl = pnl_mid - ((self._entry_slip_pts + ex_slip_pts) * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
                         self._triggered.exit_time_cst = dt_cst.strftime("%H:%M:%S CST")
@@ -875,7 +875,7 @@ def _index_one_session(
             pnl_mid = (val_mid - cand.debit_mid) * 100.0
             if abs(pnl_mid) > 3.0 * cand.risk_basis_contract:
                 continue
-            ex_slip_pts = 0.25 * (max(0.0, a0 - b0) + max(0.0, a1 - b1))
+            ex_slip_pts = 0.50 * (max(0.0, a0 - b0) + max(0.0, a1 - b1))
             path.append((ep_to_cst[ep], ep_to_spot[ep], val_mid, ex_slip_pts))
         if not path:
             return None
@@ -1363,7 +1363,7 @@ def run_midday_diagonal_simulation(
                 pnl_mid = (val_mid - active_cand.debit_mid) * 100.0
                 if abs(pnl_mid) <= 3.0 * active_cand.risk_basis_contract:
                     cob_pnl = pnl_mid - (2.0 * DIAGONAL_COB_SLIP_PER_SIDE * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
-                    ex_slip_pts = 0.25 * (max(0.0, q0[1] - q0[0]) + max(0.0, q1[1] - q1[0]))
+                    ex_slip_pts = 0.50 * (max(0.0, q0[1] - q0[0]) + max(0.0, q1[1] - q1[0]))
                     harsh_pnl = pnl_mid - ((entry_slip_pts + ex_slip_pts) * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
                     pct_r = pnl_mid / max(active_cand.risk_basis_contract, 1.0)
                     pos.current_value_mid = round(val_mid, 2)

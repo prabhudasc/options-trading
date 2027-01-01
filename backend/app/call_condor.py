@@ -59,7 +59,7 @@ from app.non_me_strangle import (
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 CALL_CONDOR_SHADOW_TRANCHES: set[CallCondorTrancheId] = {
     "C2_1100_VOL_COMP",
     "C3_1300_FLAT_SMILE",
@@ -159,7 +159,7 @@ def _build_condor_candidate(
         return None
 
     cob_slip = min(0.10 * comb_sp_pts, 0.15) * 100.0
-    harsh_slip = 0.25 * comb_sp_pts * 100.0
+    harsh_slip = 0.50 * comb_sp_pts * 100.0
     debit_mid_usd = round(debit_mid_pts * 100.0, 2)
     debit_cob_usd = round(debit_mid_usd + cob_slip, 2)
     debit_harsh_usd = round(debit_mid_usd + harsh_slip, 2)

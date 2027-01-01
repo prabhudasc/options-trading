@@ -55,7 +55,7 @@ from app.non_me_strangle import _norm_iv_pct
 
 CENTRAL_TZ = ZoneInfo("America/Chicago")
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 CALENDAR_SHADOW_TRANCHES: frozenset[str] = frozenset(
     {"H1_1300_ATM_CALL", "H3_0900_OTM_PUT", "H4_1100_OTM_CALL"}
 )
@@ -171,7 +171,7 @@ def _build_calendar_candidate(
 
     debit_mid_usd = round(debit_mid_pts * 100.0, 2)
     debit_cob_usd = round(debit_mid_usd + min(0.10 * sp_pts, 0.15) * 100.0, 2)
-    debit_harsh_usd = round(debit_mid_usd + 0.25 * sp_pts * 100.0, 2)
+    debit_harsh_usd = round(debit_mid_usd + 0.50 * sp_pts * 100.0, 2)
     exit_lbl = f"TP +{int(tp_p * 100)}% / SL {int(sl_p * 100)}% or 14:50 CST"
     ticket = (
         f"Sell 1 {exp0} {_fk(k_trgt)}{r_char} / Buy 1 {exp1} {_fk(k_trgt)}{r_char} "
@@ -689,7 +689,7 @@ def _index_one_session(folder: Path) -> Optional[tuple[str, dict[str, Any]]]:
         cob_ent_slip = cand.debit_cob_usd - cand.debit_mid_usd
         harsh_ent_slip = cand.debit_harsh_usd - cand.debit_mid_usd
         hold_cob = eod_val_usd - cand.debit_mid_usd - cob_ent_slip - min(0.10 * eod_sp, 0.15) * 100.0 - rt_fee
-        hold_harsh = eod_val_usd - cand.debit_mid_usd - harsh_ent_slip - (0.25 * eod_sp * 100.0) - rt_fee
+        hold_harsh = eod_val_usd - cand.debit_mid_usd - harsh_ent_slip - (0.50 * eod_sp * 100.0) - rt_fee
 
         ex_cob, ex_harsh, ex_reason, ex_time = hold_cob, hold_harsh, "EOD_1450", "14:50 CST"
         for idx_ep, ep_n in enumerate(sorted_epochs):
@@ -706,7 +706,7 @@ def _index_one_session(folder: Path) -> Optional[tuple[str, dict[str, Any]]]:
             if pct >= cand.tp_pct or pct <= cand.sl_pct:
                 sp_n = (q0n[1] - q0n[0]) + (q1n[1] - q1n[0])
                 ex_cob = pnl_mid - cob_ent_slip - min(0.10 * sp_n, 0.15) * 100.0 - rt_fee
-                ex_harsh = pnl_mid - harsh_ent_slip - (0.25 * sp_n * 100.0) - rt_fee
+                ex_harsh = pnl_mid - harsh_ent_slip - (0.50 * sp_n * 100.0) - rt_fee
                 ex_reason = "TAKE_PROFIT" if pct >= cand.tp_pct else "STOP_LOSS"
                 ex_time = cst_str_map[ep_n]
                 break
@@ -1040,7 +1040,7 @@ def run_calendar_desk_simulation(req: CalendarDeskSimRequest, cache_dir: Path) -
                     st["ex_t"] = t_cst
                     st["ex_r"] = "TAKE_PROFIT" if pct >= c.tp_pct else ("STOP_LOSS" if pct <= c.sl_pct else "EOD_1450")
                     st["s_cob"] = round(pnl_mid - cob_ent_slip - min(0.10 * sp_n, 0.15) * 100.0 - rt_fee, 2)
-                    st["s_harsh"] = round(pnl_mid - harsh_ent_slip - (0.25 * sp_n * 100.0) - rt_fee, 2)
+                    st["s_harsh"] = round(pnl_mid - harsh_ent_slip - (0.50 * sp_n * 100.0) - rt_fee, 2)
                     note = f"{st['ex_r']} on {c.tranche_label} @ {t_cst} (${st['s_cob']:+,.0f})"
 
             cur_pnl = st["s_cob"] if st["s_cob"] is not None else round(val_usd - c.debit_mid_usd - cob_ent_slip - rt_fee, 2)

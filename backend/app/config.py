@@ -319,7 +319,10 @@ class Settings(BaseSettings):
     @property
     def resolved_database_path(self) -> Path:
         path = Path(self.database_path)
-        return path if path.is_absolute() else (BACKEND_ROOT / path)
+        resolved = path if path.is_absolute() else (BACKEND_ROOT / path)
+        if self.mock_mode and resolved.name == "zero_dte.db":
+            return resolved.with_name("zero_dte_mock.db")
+        return resolved
 
     @property
     def resolved_blackouts_path(self) -> Path:

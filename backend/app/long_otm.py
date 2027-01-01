@@ -368,6 +368,7 @@ class LongOtmLiveTracker:
         self._ctx_by_date: dict[str, IntradayContextTracker] = {}
         self._last_ctx_by_date: dict[str, IntradaySignalSnapshot] = {}
         self._last_bar_min_by_date: dict[str, int] = {}
+        self._cur_bar_by_date: dict[str, dict[str, Any]] = {}
         self._pdh_pdl_by_date: dict[str, tuple[Optional[float], Optional[float]]] = {}
         self._tickets_by_date: dict[str, LongOtmTriggeredTicket] = {}
 
@@ -428,20 +429,64 @@ class LongOtmLiveTracker:
             ctx_tracker = self._ctx_by_date.setdefault(session_date, IntradayContextTracker())
             ctx_snap: Optional[IntradaySignalSnapshot] = self._last_ctx_by_date.get(session_date)
             if spot > 0.0 and 510 <= cur_mins <= 905:
-                if self._last_bar_min_by_date.get(session_date) != cur_mins or ctx_snap is None:
+                cur_bar = self._cur_bar_by_date.get(session_date)
+                if cur_bar is None:
+                    self._cur_bar_by_date[session_date] = {
+                        "bar_min": cur_mins,
+                        "ts_utc": dt_utc,
+                        "open": spot,
+                        "high": spot,
+                        "low": spot,
+                        "close": spot,
+                        "vix1d": vix1d,
+                    }
+                    if ctx_snap is None:
+                        ctx_snap = ctx_tracker.update(
+                            timestamp_utc=dt_utc,
+                            open_px=spot,
+                            high_px=spot,
+                            low_px=spot,
+                            close_px=spot,
+                            vix1d=vix1d,
+                            chain=chain_0dte,
+                            prev_day_high=pdh,
+                            prev_day_low=pdl,
+                        )
+                        self._last_bar_min_by_date[session_date] = cur_mins
+                        self._last_ctx_by_date[session_date] = ctx_snap
+                elif cur_bar["bar_min"] == cur_mins:
+                    # Accumulate true intrabar high/low/close within the active 1-minute candle
+                    if spot > cur_bar["high"]:
+                        cur_bar["high"] = spot
+                    if spot < cur_bar["low"]:
+                        cur_bar["low"] = spot
+                    cur_bar["close"] = spot
+                    cur_bar["ts_utc"] = dt_utc
+                    cur_bar["vix1d"] = vix1d
+                else:
+                    # Minute rolled over: commit the completed 1m OHLC candle so close_strength is accurate
                     ctx_snap = ctx_tracker.update(
-                        timestamp_utc=dt_utc,
-                        open_px=spot,
-                        high_px=spot,
-                        low_px=spot,
-                        close_px=spot,
-                        vix1d=vix1d,
+                        timestamp_utc=cur_bar["ts_utc"],
+                        open_px=float(cur_bar["open"]),
+                        high_px=float(cur_bar["high"]),
+                        low_px=float(cur_bar["low"]),
+                        close_px=float(cur_bar["close"]),
+                        vix1d=float(cur_bar["vix1d"]),
                         chain=chain_0dte,
                         prev_day_high=pdh,
                         prev_day_low=pdl,
                     )
-                    self._last_bar_min_by_date[session_date] = cur_mins
+                    self._last_bar_min_by_date[session_date] = int(cur_bar["bar_min"])
                     self._last_ctx_by_date[session_date] = ctx_snap
+                    self._cur_bar_by_date[session_date] = {
+                        "bar_min": cur_mins,
+                        "ts_utc": dt_utc,
+                        "open": spot,
+                        "high": spot,
+                        "low": spot,
+                        "close": spot,
+                        "vix1d": vix1d,
+                    }
 
             orb30_hi = ctx_snap.or30_high if ctx_snap is not None else None
             orb30_lo = ctx_snap.or30_low if ctx_snap is not None else None
