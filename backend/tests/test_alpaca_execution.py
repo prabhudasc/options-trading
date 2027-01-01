@@ -644,6 +644,20 @@ def test_execution_fastapi_endpoints(tmp_path: Path):
             database_path=str(tmp_path / "test_exec_api.db"),
             mock_mode=True,
             skip_startup_ks_seed=True,
+            gmail_smtp_user="",
+            gmail_app_password="",
+            alpaca_paper_api_key="",
+            alpaca_paper_secret_key="",
+            alpaca_5k_paper_api_key="",
+            alpaca_5k_paper_secret_key="",
+            alpaca_3k_paper_api_key="",
+            alpaca_3k_paper_secret_key="",
+            alpaca_live_api_key="",
+            alpaca_live_secret_key="",
+            alpaca_5k_live_api_key="",
+            alpaca_5k_live_secret_key="",
+            alpaca_3k_live_api_key="",
+            alpaca_3k_live_secret_key="",
         )
     )
     with TestClient(app) as client:

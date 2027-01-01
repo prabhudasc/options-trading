@@ -754,6 +754,9 @@ class AlertDispatcher:
         data: Optional[dict[str, object]] = None,
     ) -> bool:
         """Deliver both Gmail SMTP confirmation email and Expo mobile push for Alpaca execution lifecycle events."""
+        if self._settings.mock_mode:
+            logger.info("Skipping outbound execution notification in mock_mode: %s", title)
+            return False
         payload = dict(data or {})
         want_email = bool(payload.get("send_email", True))
         push_ok = await self.send_execution_push(title, body, payload)

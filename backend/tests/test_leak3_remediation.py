@@ -358,3 +358,117 @@ def test_core_engine_closing_window_lockout_1515_et() -> None:
     assert cb_1515.active and "15:15" in (cb_1515.reason or "")
     assert cb_1545.active and "15:15" in (cb_1545.reason or "")
 
+
+@pytest.mark.asyncio
+async def test_cash_settlement_preserves_1dte_and_intraday_reconcile_detects_external_close(tmp_path: Path) -> None:
+    from app.models import ExecutionStructureRecord
+
+    db = Database(tmp_path / "exec_phase1.db")
+    await db.init()
+    try:
+        settings = Settings(mock_mode=False, database_path=str(tmp_path / "exec_phase1.db"))
+        notifs: list[tuple[str, str, dict]] = []
+
+        async def _notify(title: str, msg: str, meta: dict) -> None:
+            notifs.append((title, msg, meta))
+
+        class _StubAlpaca:
+            def is_configured(self, _env: str) -> bool:
+                return True
+
+            async def list_positions(self, _env: str) -> list[dict]:
+                # Only the 1DTE contract remains open on Alpaca; the 0DTE contract was closed externally
+                return [{"symbol": "SPXW260611C06000000", "qty": "1", "side": "long"}]
+
+        eng = AlpacaExecutionEngine(
+            settings,
+            db,
+            account_lane="5K",
+            get_latest_snapshot=lambda _t: None,
+            push_notify=_notify,
+            alpaca_client=_StubAlpaca(),  # type: ignore[arg-type]
+        )
+        eng._config = eng._config.model_copy(update={"mode": "PAPER"})
+
+        leg_0dte = ExecutionLegSpec(
+            occ_symbol="SPXW260610C06000000",
+            root_symbol="SPXW",
+            expiration="2026-06-10",
+            strike=6000.0,
+            right="C",
+            side="buy",
+            position_intent="buy_to_open",
+            ratio_qty=1,
+            role="0DTE C",
+        )
+        leg_1dte = ExecutionLegSpec(
+            occ_symbol="SPXW260611C06000000",
+            root_symbol="SPXW",
+            expiration="2026-06-11",
+            strike=6000.0,
+            right="C",
+            side="buy",
+            position_intent="buy_to_open",
+            ratio_qty=1,
+            role="1DTE C",
+        )
+        st_0dte = ExecutionStructureRecord(
+            structure_id="5K:2026-06-10:PAPER:WALL_BREAK:PRIMARY",
+            account_lane="5K",
+            session_date="2026-06-10",
+            env="PAPER",
+            source_tag="WALL_BREAK",
+            tranche_key="PRIMARY",
+            instrument="SPXW",
+            order_class="simple",
+            order_side="DEBIT",
+            qty=1,
+            legs=[leg_0dte],
+            entry_order_id="o_0dte",
+            entry_price=5.0,
+            current_mark=6.0,
+            max_risk_usd=500.0,
+            unrealized_pnl_usd=100.0,
+            status="OPEN",
+            opened_at="2026-06-10T15:00:00Z",
+        )
+        st_1dte = ExecutionStructureRecord(
+            structure_id="5K:2026-06-10:PAPER:CONVEX_CALL_1DTE:C1_CORE",
+            account_lane="5K",
+            session_date="2026-06-10",
+            env="PAPER",
+            source_tag="CONVEX_CALL_1DTE",
+            tranche_key="C1_CORE",
+            instrument="SPXW",
+            order_class="simple",
+            order_side="DEBIT",
+            qty=1,
+            legs=[leg_1dte],
+            entry_order_id="o_1dte",
+            entry_price=18.0,
+            current_mark=19.0,
+            max_risk_usd=1800.0,
+            unrealized_pnl_usd=100.0,
+            status="OPEN",
+            opened_at="2026-06-10T15:00:00Z",
+        )
+        eng._open_structures[st_0dte.structure_id] = st_0dte
+        eng._open_structures[st_1dte.structure_id] = st_1dte
+
+        # 1. Cash settlement on 2026-06-10 settles ONLY the 0DTE structure, NOT the 1DTE structure!
+        settled = await eng.finalize_cash_settlement_for_date("2026-06-10", 6010.0)
+        assert settled == 1
+        assert st_0dte.structure_id not in eng._open_structures
+        assert st_1dte.structure_id in eng._open_structures
+
+        # 2. Re-add an externally closed 0DTE structure and run intraday reconciliation
+        eng._open_structures[st_0dte.structure_id] = st_0dte
+        reconciled = await eng.reconcile_intraday_broker_positions()
+        assert reconciled == 1
+        assert st_0dte.structure_id not in eng._open_structures
+        assert st_1dte.structure_id in eng._open_structures
+        assert any(m.get("event") == "EXTERNAL_BROKER_CLOSE" for _, _, m in notifs)
+    finally:
+        await db.close()
+
+

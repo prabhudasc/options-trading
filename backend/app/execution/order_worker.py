@@ -44,7 +44,7 @@ from app.execution.intent_builder import (
     resolve_desk_settings,
 )
 from app.execution.risk_gate import evaluate_pre_trade_risk
-from app.market_calendar import is_us_trading_day
+from app.market_calendar import is_us_half_day, is_us_trading_day
 from app.models import (
     AlertEvent,
     AlpacaAccountSnapshot,
@@ -124,6 +124,7 @@ class AlpacaExecutionEngine:
         self._last_readiness_at: Optional[str] = None
         self._last_readiness_ok: bool = True
         self._last_readiness_detail: str = ""
+        self._last_intraday_reconcile_mono: float = 0.0
 
         self._cached_xsp_snap: Optional[RawMarketSnapshot] = None
         self._cached_xsp_mono: float = 0.0
@@ -977,7 +978,7 @@ class AlpacaExecutionEngine:
             )  # type: ignore[assignment]
         )
 
-        if target_env is not None and self._alpaca.is_configured(target_env):
+        if not self._settings.mock_mode and target_env is not None and self._alpaca.is_configured(target_env):
             try:
                 c_res = await self._alpaca.cancel_all_orders(target_env)
                 cancelled = len(c_res)
@@ -1893,13 +1894,17 @@ class AlpacaExecutionEngine:
             )
 
     async def finalize_cash_settlement_for_date(self, session_date: str, settlement_spot: float) -> int:
-        """Settle any remaining OPEN 0DTE SPXW/XSP structures at 15:00 CST intrinsic value."""
+        """Settle any remaining OPEN SPXW/XSP structures whose legs expire on `session_date` (never settles 1DTE legs early)."""
         if settlement_spot <= 0:
             return 0
         settled_count = 0
         now_iso = self._now_iso()
         for sid, st in list(self._open_structures.items()):
-            if st.session_date != session_date or st.status != "OPEN":
+            if st.status != "OPEN":
+                continue
+            # Only cash-settle structures where ALL legs expire on `session_date` (protects 1DTE / multi-day positions!)
+            leg_exps = {(lg.expiration or st.session_date).strip()[:10] for lg in st.legs}
+            if not leg_exps or any(exp != session_date for exp in leg_exps):
                 continue
             ref_spot = (settlement_spot / 10.0) if st.instrument == "XSP" else settlement_spot
             net_intrinsic = 0.0
@@ -2008,6 +2013,58 @@ class AlpacaExecutionEngine:
             )
         return ok, detail
 
+    async def reconcile_intraday_broker_positions(self) -> int:
+        """Detect externally closed positions on Alpaca so local state never drifts or submits duplicate CLOSE orders."""
+        if self._config.mode not in ("PAPER", "LIVE") or not self._open_structures:
+            return 0
+        env: AlpacaEnv = "LIVE" if self._config.mode == "LIVE" else "PAPER"
+        if not self._alpaca.is_configured(env):
+            return 0
+        try:
+            broker_positions = await self._alpaca.list_positions(env)
+        except Exception as exc:
+            logger.debug("Intraday broker position reconciliation skipped (%s %s): %s", self._account_lane, env, exc)
+            return 0
+
+        broker_syms = {
+            str(p.get("symbol") or "").strip().upper()
+            for p in broker_positions
+            if p.get("symbol") and abs(float(p.get("qty") or 0.0)) > 0.0
+        }
+        reconciled = 0
+        now_iso = self._now_iso()
+        for sid, st in list(self._open_structures.items()):
+            if st.env != env or st.status != "OPEN":
+                continue
+            st_syms = {lg.occ_symbol.strip().upper() for lg in st.legs if lg.occ_symbol}
+            if not st_syms:
+                continue
+            # If ZERO legs of this tracked structure remain open on Alpaca, it was closed externally (e.g. dashboard/risk desk)
+            if not (st_syms & broker_syms):
+                closed_ext = st.model_copy(
+                    update={
+                        "status": "CLOSED",
+                        "resting_tp_order_id": None,
+                        "resting_tp_alpaca_id": None,
+                        "exit_reason": "EXTERNAL_BROKER_CLOSE",
+                        "exit_price": st.current_mark if st.current_mark is not None else st.entry_price,
+                        "realized_pnl_usd": st.unrealized_pnl_usd,
+                        "unrealized_pnl_usd": 0.0,
+                        "closed_at": now_iso,
+                    }
+                )
+                self._open_structures.pop(sid, None)
+                await self._db.upsert_execution_structure(closed_ext)
+                reconciled += 1
+                await self._notify(
+                    f"EXTERNAL CLOSE RECONCILED ({env}) • {st.source_tag}",
+                    f"Structure {sid} is no longer open on Alpaca; marked CLOSED (EXTERNAL_BROKER_CLOSE).",
+                    {"event": "EXTERNAL_BROKER_CLOSE", "structure_id": sid},
+                )
+        if reconciled > 0:
+            await self._compute_today_pnl(self._today_cst())
+        return reconciled
+
     async def _housekeeping_loop(self) -> None:
         while self._running:
             try:
@@ -2034,6 +2091,17 @@ class AlpacaExecutionEngine:
                         self._intents_by_id[exp.intent_id] = exp
                         await self._db.upsert_execution_intent(exp)
 
+                # 1b. Every 30s, reconcile open local structures against live Alpaca broker positions
+                now_mono = time.monotonic()
+                if (
+                    not self._settings.mock_mode
+                    and self._config.mode in ("PAPER", "LIVE")
+                    and self._open_structures
+                    and (now_mono - self._last_intraday_reconcile_mono) >= 30.0
+                ):
+                    self._last_intraday_reconcile_mono = now_mono
+                    await self.reconcile_intraday_broker_positions()
+
                 # 2. 08:25 CST failure-only pre-market readiness check on US trading days
                 if (
                     not self._settings.mock_mode
@@ -2045,10 +2113,11 @@ class AlpacaExecutionEngine:
                     self._last_readiness_date = today_str
                     await self.run_premarket_readiness_check(notify_on_failure=True)
 
-                # 3. Auto cash-settle open 0DTE index structures after 15:01 CST during live sessions
+                # 3. Auto cash-settle expiring 0DTE index structures (12:01 CST on NYSE half-days, 15:01 CST normal days)
+                settle_hour = 12 if is_us_half_day(now_cst.date()) else 15
                 if (
                     not self._settings.mock_mode
-                    and (now_cst.hour > 15 or (now_cst.hour == 15 and now_cst.minute >= 1))
+                    and (now_cst.hour > settle_hour or (now_cst.hour == settle_hour and now_cst.minute >= 1))
                     and self._open_structures
                 ):
                     spx_snap = self._get_latest_snapshot("SPX")

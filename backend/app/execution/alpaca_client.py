@@ -346,6 +346,8 @@ class AlpacaTradingClient:
         return self._account_lane
 
     def is_configured(self, env: AlpacaEnv) -> bool:
+        if self._settings.mock_mode:
+            return False
         return self._settings.alpaca_lane_configured(self._account_lane, env)
 
     def ws_connected(self, env: AlpacaEnv) -> bool:
