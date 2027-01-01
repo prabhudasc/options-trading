@@ -188,6 +188,16 @@ export const NAV_SECTIONS: NavSection[] = [
         description: "Multi-year $3,000 portfolio equity curve, drawdown, and blotter strictly for Rank 1–6 desks",
       },
       {
+        id: "alpaca-historical-three-k-challenge",
+        label: "Alpaca Historical",
+        fullLabel: "3K Challenge — Alpaca Guardrails Historical Backtest",
+        shortLabel: "3K Alpaca",
+        href: "/alpaca-historical-3k-challenge",
+        icon: Zap,
+        tone: "historical",
+        description: "Multi-year 3K backtest governed by live 3K Alpaca Guardrails, 60% Ledger Cap, Daily Loss Stop & Smart Walk slippage",
+      },
+      {
         id: "historical-three-k-milestones",
         label: "Historical Milestones",
         fullLabel: "3K Challenge — Historical Milestones ($3k → $10k)",
@@ -242,6 +252,16 @@ export const NAV_SECTIONS: NavSection[] = [
         icon: LineChart,
         tone: "historical",
         description: "Multi-year $5,000 P1 Top-6 portfolio equity curve, drawdown, and blotter (V1 OFF + Mid-Morning GEX)",
+      },
+      {
+        id: "alpaca-historical-five-k-challenge",
+        label: "Alpaca Historical",
+        fullLabel: "5K Challenge — Alpaca Guardrails Historical Backtest",
+        shortLabel: "5K Alpaca",
+        href: "/alpaca-historical-5k-challenge",
+        icon: Zap,
+        tone: "historical",
+        description: "Multi-year 5K backtest governed by live 5K Alpaca Guardrails, 60% Ledger Cap, Daily Loss Stop & Smart Walk slippage",
       },
       {
         id: "historical-five-k-milestones",
