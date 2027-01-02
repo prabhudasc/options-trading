@@ -97,10 +97,16 @@ export interface TrackedPosition {
 }
 
 export interface AlertEvent {
-  id: number;
+  id?: number | null;
   timestamp: string;
   ticker: string;
-  event_type: "NEW_TICKET" | "EXIT_TAKE_PROFIT" | "EXIT_STOP_LOSS" | "MANUAL_CLOSE";
+  event_type:
+    | "NEW_TICKET"
+    | "EXIT_TAKE_PROFIT"
+    | "EXIT_STOP_LOSS"
+    | "EXIT_TRAILING_STOP"
+    | "EXIT_TIME_STOP"
+    | "MANUAL_CLOSE";
   strategy: StrategyType;
   title: string;
   message: string;

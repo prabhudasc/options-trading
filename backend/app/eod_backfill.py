@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time as _time
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
@@ -22,6 +23,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import Settings
 from app.ingestion import is_thetadata_no_data_error
+from app.market_calendar import is_us_trading_day
 from app.simulation import SimulationDataError, ThetaDataHistoricalLoader
 
 logger = logging.getLogger(__name__)
@@ -70,9 +72,8 @@ def _fixed_us_market_holidays(year: int) -> set[date]:
 
 
 def is_likely_trading_day(d: date) -> bool:
-    if d.weekday() >= 5:
-        return False
-    return d not in _fixed_us_market_holidays(d.year)
+    """Return True if d is an official NYSE trading day (handles weekends, Good Friday, and ad-hoc closures)."""
+    return is_us_trading_day(d)
 
 
 def latest_completed_trading_day(now_cst: Optional[datetime] = None) -> date:
@@ -139,8 +140,31 @@ def invalidate_desk_memory_caches() -> None:
         from app import vertical_desk
         with vertical_desk._INDEX_LOCK:
             vertical_desk._INDEX_MEM_CACHE.clear()
-        with vertical_desk._REGIME_MAP_LOCK:
-            vertical_desk._REGIME_MAP_CACHE.clear()
+            vertical_desk._PREV_RET_CACHE.clear()
+            vertical_desk._SMA200_CACHE.clear()
+    except Exception:
+        pass
+
+    try:
+        from app import convex_call_1dte
+        with convex_call_1dte._INDEX_LOCK:
+            convex_call_1dte._INDEX_MEM_CACHE.clear()
+            convex_call_1dte._DOWN3D_MEM_CACHE.clear()
+            convex_call_1dte._SMA50_MEM_CACHE.clear()
+    except Exception:
+        pass
+
+    try:
+        from app import strategy
+        with strategy._PRIOR_DAY_HL_LOCK:
+            strategy._PRIOR_DAY_HL_CACHE.clear()
+    except Exception:
+        pass
+
+    try:
+        from app import opening_bell_scalp
+        with opening_bell_scalp._PRIOR_DAY_HL_LOCK:
+            opening_bell_scalp._PRIOR_DAY_HL_CACHE.clear()
     except Exception:
         pass
 
@@ -152,10 +176,15 @@ def invalidate_desk_memory_caches() -> None:
         "app.midday_diagonal",
     ):
         try:
-            mod = __import__(mod_name, fromlist=["_INDEX_MEM_CACHE"])
+            mod = __import__(mod_name, fromlist=["_INDEX_MEM_CACHE", "_INDEX_LOCK"])
             mem = getattr(mod, "_INDEX_MEM_CACHE", None)
+            lock = getattr(mod, "_INDEX_LOCK", None)
             if isinstance(mem, dict):
-                mem.clear()
+                if lock is not None:
+                    with lock:
+                        mem.clear()
+                else:
+                    mem.clear()
         except Exception:
             pass
 
@@ -211,32 +240,31 @@ class EodBackfillScheduler:
         self._load_state()
 
     def _load_state(self) -> None:
-        if not self._state_path.exists():
-            return
-        try:
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._known_no_data_dates = set(raw.get("known_no_data_dates", []))
-                self._last_result = raw.get("last_result")
-        except Exception as exc:
-            logger.warning("Failed to load EOD backfill state: %s", exc)
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._state_path, context="EodBackfillWorker")
+        if isinstance(raw, dict):
+            self._known_no_data_dates = set(raw.get("known_no_data_dates", []))
+            self._last_result = raw.get("last_result")
 
     def _save_state(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "known_no_data_dates": sorted(self._known_no_data_dates)[-60:],
                 "last_result": self._last_result,
             }
-            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._state_path, payload)
         except Exception as exc:
             logger.warning("Failed to persist EOD backfill state: %s", exc)
 
     def get_status(self) -> dict[str, Any]:
-        now_mono = asyncio.get_event_loop().time() if self._task is not None else 0.0
-        if self._status_cache is not None and now_mono > 0.0 and (now_mono - self._status_cache[0]) < 60.0:
+        now_mono = _time.monotonic()
+        if self._status_cache is not None and (now_mono - self._status_cache[0]) < 60.0:
             cached = dict(self._status_cache[1])
             cached["running"] = bool(self._task is not None and not self._task.done())
+            cached["backfill_in_progress"] = bool(self._run_lock.locked())
             cached["last_result"] = self._last_result
             return cached
 
@@ -251,6 +279,7 @@ class EodBackfillScheduler:
         result = {
             "enabled": bool(not self._settings.mock_mode and self._settings.thetadata_api_key.strip()),
             "running": bool(self._task is not None and not self._task.done()),
+            "backfill_in_progress": bool(self._run_lock.locked()),
             "ticker": self._ticker,
             "schedule_cst": EOD_TRIGGER_TIME_CST.strftime("%H:%M CST"),
             "latest_cached_date": latest_cached_date(self._cache_dir, self._ticker),
@@ -258,8 +287,7 @@ class EodBackfillScheduler:
             "known_no_data_dates": sorted(self._known_no_data_dates)[-10:],
             "last_result": self._last_result,
         }
-        if now_mono > 0.0:
-            self._status_cache = (now_mono, result)
+        self._status_cache = (now_mono, result)
         return result
 
     async def run_backfill_once(
@@ -294,6 +322,7 @@ class EodBackfillScheduler:
                 res.latest_cached_date = latest_cached_date(self._cache_dir, self._ticker)
                 return res
 
+            today_cst_str = now_cst.date().isoformat()
             for ds in target_dates:
                 try:
                     logger.info("[EOD-BACKFILL] Fetching %s 1m ThetaData for %s...", self._ticker, ds)
@@ -307,17 +336,33 @@ class EodBackfillScheduler:
                 except SimulationDataError as exc:
                     msg = str(exc.message or exc)
                     if exc.status_code == 404 or "no data" in msg.lower() or "empty" in msg.lower():
-                        logger.info("[EOD-BACKFILL] No market data for %s (holiday/closed): %s", ds, msg)
-                        res.no_data_holidays.append(ds)
-                        self._known_no_data_dates.add(ds)
+                        if ds >= today_cst_str:
+                            # Never permanently blacklist today on transient 15:25 CST ThetaData persist lag
+                            logger.info(
+                                "[EOD-BACKFILL] Today's %s EOD data not yet persisted (%s) — will retry until 18:00 CST.",
+                                ds,
+                                msg,
+                            )
+                            res.errors[ds] = f"Pending EOD persist: {msg}"
+                        else:
+                            logger.info("[EOD-BACKFILL] No market data for %s (holiday/closed): %s", ds, msg)
+                            res.no_data_holidays.append(ds)
+                            self._known_no_data_dates.add(ds)
                     else:
                         logger.warning("[EOD-BACKFILL] Failed %s (%s): %s", ds, exc.status_code, msg)
                         res.errors[ds] = msg
                 except Exception as exc:
                     if is_thetadata_no_data_error(exc):
-                        logger.info("[EOD-BACKFILL] No market data for %s (holiday/closed).", ds)
-                        res.no_data_holidays.append(ds)
-                        self._known_no_data_dates.add(ds)
+                        if ds >= today_cst_str:
+                            logger.info(
+                                "[EOD-BACKFILL] Today's %s EOD data returned transient no-data — will retry until 18:00 CST.",
+                                ds,
+                            )
+                            res.errors[ds] = f"Pending EOD persist: {exc}"
+                        else:
+                            logger.info("[EOD-BACKFILL] No market data for %s (holiday/closed).", ds)
+                            res.no_data_holidays.append(ds)
+                            self._known_no_data_dates.add(ds)
                     else:
                         logger.warning("[EOD-BACKFILL] Unexpected error for %s: %s", ds, exc)
                         res.errors[ds] = str(exc)
@@ -327,9 +372,21 @@ class EodBackfillScheduler:
                 # Also refresh Crowded-Flow sync if available
                 try:
                     from app.crowded_flow import sync_crowded_flow_dates
-                    await asyncio.to_thread(sync_crowded_flow_dates, self._settings, self._ticker, res.downloaded)
-                except Exception:
-                    pass
+                    from app.models import CrowdedFlowSyncRequest
+
+                    cf_req = CrowdedFlowSyncRequest(
+                        ticker=self._ticker,
+                        start_date=min(res.downloaded),
+                        end_date=max(res.downloaded),
+                    )
+                    await asyncio.to_thread(
+                        sync_crowded_flow_dates,
+                        cf_req,
+                        cache_dir=self._cache_dir,
+                        api_key=self._settings.thetadata_api_key,
+                    )
+                except Exception as cf_exc:
+                    logger.warning("[EOD-BACKFILL] Crowded-Flow sync warning: %s", cf_exc)
                 if self._on_backfill_complete is not None:
                     try:
                         cb_res = self._on_backfill_complete(list(res.downloaded))
@@ -341,6 +398,7 @@ class EodBackfillScheduler:
             res.finished_at_iso = datetime.now(timezone.utc).isoformat()
             res.latest_cached_date = latest_cached_date(self._cache_dir, self._ticker)
             self._last_result = res.to_dict()
+            self._status_cache = None
             self._save_state()
             return res
 

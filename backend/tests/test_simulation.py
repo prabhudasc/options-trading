@@ -1401,9 +1401,10 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         assert day_events[1]["day"]["date"] == "2026-11-26"
         assert day_events[1]["day"]["status"] == "skipped"
         assert day_events[2]["day"]["status"] == "ok"
-        assert day_events[2]["day"]["total_trades"] == 2
-        # Cumulative P&L carries cleanly across sessions (+1.10 per session -> +2.20 total)
-        assert day_events[2]["day"]["cumulative_pnl"] == 2.20
+        # 2026-11-27 is Black Friday (NYSE 13:00 ET half-day): 10:05 trade fires (+2.90),
+        # while 10:35 trade is accurately filtered out by half-day accelerated 0DTE theta decay.
+        assert day_events[2]["day"]["total_trades"] == 1
+        assert day_events[2]["day"]["cumulative_pnl"] == 4.00
         assert day_events[0]["trades"][0]["trade_date"] == "2026-11-25"
         assert day_events[0]["trades"][0]["regime"] == "TREND_VOLATILE"
         assert day_events[0]["trades"][0]["sub_regime"] == "NEG_GEX + CALM_CONTANGO"
@@ -1414,18 +1415,18 @@ def test_long_otm_range_backtest_streams_days_skips_holidays_and_aggregates(tmp_
         assert summary["completed_days"] == 2
         assert summary["skipped_days"] == 1
         assert summary["error_days"] == 0
-        assert summary["total_trades"] == 4
+        assert summary["total_trades"] == 3
         assert summary["wins"] == 2
-        assert summary["losses"] == 2
-        assert summary["net_pnl"] == 2.20
-        assert summary["net_pnl_contract"] == 220.0
-        assert summary["estimated_net_pnl_contract"] == 189.60
+        assert summary["losses"] == 1
+        assert summary["net_pnl"] == 4.00
+        assert summary["net_pnl_contract"] == 400.0
+        assert summary["estimated_net_pnl_contract"] == 377.20
 
         breakdown = complete_ev["regime_breakdown"]
         assert len(breakdown) == 1
         assert breakdown[0]["sub_regime"] == "NEG_GEX + CALM_CONTANGO"
-        assert breakdown[0]["trades"] == 4
-        assert breakdown[0]["net_pnl"] == 2.20
+        assert breakdown[0]["trades"] == 3
+        assert breakdown[0]["net_pnl"] == 4.00
 
 
 class _SpySubMinuteThetaClient(_FakeThetaClient):

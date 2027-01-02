@@ -12,8 +12,7 @@ import type {
   TrackedPosition,
 } from "@/types/market";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const WS_BASE = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws/market-state";
+import { API_BASE, appendWsTicket, fetchWsTicket, getWsBaseUrl, readApiError } from "@/lib/apiClient";
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting";
 
@@ -28,80 +27,107 @@ export function useMarketStream(ticker: TickerSymbol, interval: CandleInterval) 
 
   const intervalRef = useRef<CandleInterval>(interval);
   intervalRef.current = interval;
+  const prevStateRef = useRef<MarketStatePayload | null>(null);
+  const sideInFlightRef = useRef(false);
 
-  const fetchSideData = useCallback(async () => {
+  const fetchSideData = useCallback(async (signal?: AbortSignal) => {
+    if (sideInFlightRef.current) return;
+    sideInFlightRef.current = true;
     try {
       const [healthRes, posRes, alertRes] = await Promise.all([
-        fetch(`${API_BASE}/api/health`),
-        fetch(`${API_BASE}/api/positions?limit=30`),
-        fetch(`${API_BASE}/api/alerts?limit=60`),
+        fetch(`${API_BASE}/api/health`, { signal }),
+        fetch(`${API_BASE}/api/positions?limit=30`, { signal }),
+        fetch(`${API_BASE}/api/alerts?limit=60`, { signal }),
       ]);
+      if (signal?.aborted) return;
       if (healthRes.ok) setHealth(await healthRes.json());
       if (posRes.ok) setPositions(await posRes.json());
       if (alertRes.ok) setAlerts(await alertRes.json());
     } catch {
-      // Backend may be starting up; periodic refresh will recover
+      // Backend may be starting up or request aborted; periodic refresh will recover
+    } finally {
+      sideInFlightRef.current = false;
     }
   }, []);
 
-  const fetchCandles = useCallback(async (t: TickerSymbol, iv: CandleInterval) => {
-    try {
-      const res = await fetch(`${API_BASE}/api/candles/${t}?interval=${iv}`);
-      if (res.ok) {
-        const data: CandleBar[] = await res.json();
-        setCandles(data);
+  const fetchCandles = useCallback(
+    async (t: TickerSymbol, iv: CandleInterval, signal?: AbortSignal) => {
+      try {
+        const res = await fetch(`${API_BASE}/api/candles/${t}?interval=${iv}`, { signal });
+        if (res.ok && !signal?.aborted) {
+          const data: CandleBar[] = await res.json();
+          if (!signal?.aborted) setCandles(data);
+        }
+      } catch {
+        // Ignore transient or aborted fetch errors
       }
-    } catch {
-      // Ignore transient fetch errors
-    }
-  }, []);
+    },
+    []
+  );
 
-  // Hydrate candles whenever ticker or timeframe changes
+  // Hydrate candles whenever ticker or timeframe changes; clear stale ticker bars immediately
   useEffect(() => {
-    fetchCandles(ticker, interval);
+    const controller = new AbortController();
+    setCandles([]);
+    void fetchCandles(ticker, interval, controller.signal);
+    return () => controller.abort();
   }, [ticker, interval, fetchCandles]);
 
   // Hydrate & periodically sync positions, alerts, and health
   useEffect(() => {
-    fetchSideData();
-    const timer = setInterval(fetchSideData, 4000);
-    return () => clearInterval(timer);
+    const controller = new AbortController();
+    void fetchSideData(controller.signal);
+    const timer = setInterval(() => void fetchSideData(controller.signal), 4000);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
   }, [fetchSideData]);
 
-  // Native WebSocket connection with exponential backoff reconnect
+  // Native WebSocket connection with exponential backoff reconnect & ticket auth
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let disposed = false;
+    const ticketAbort = new AbortController();
 
-    const connect = () => {
+    setMarketState(null);
+    setPrevSpot(null);
+    prevStateRef.current = null;
+
+    const connect = async () => {
       if (disposed) return;
       setStatus(attempt === 0 ? "connecting" : "reconnecting");
 
+      const ticket = await fetchWsTicket(ticketAbort.signal);
+      if (disposed) return;
+
       try {
-        ws = new WebSocket(`${WS_BASE}?ticker=${ticker}`);
+        const wsUrl = appendWsTicket(`${getWsBaseUrl()}?ticker=${ticker}`, ticket);
+        ws = new WebSocket(wsUrl);
       } catch {
         scheduleReconnect();
         return;
       }
 
-      ws.onopen = () => {
+      const activeWs = ws;
+      activeWs.onopen = () => {
+        if (disposed || ws !== activeWs) return;
         attempt = 0;
         setStatus("connected");
       };
 
-      ws.onmessage = (event) => {
+      activeWs.onmessage = (event) => {
+        if (disposed || ws !== activeWs) return;
         try {
           const payload: MarketStatePayload = JSON.parse(event.data);
-          setMarketState((prev) => {
-            if (prev && prev.ticker === payload.ticker) {
-              setPrevSpot(prev.spot);
-            } else {
-              setPrevSpot(null);
-            }
-            return payload;
-          });
+          if (payload.ticker?.toUpperCase() !== ticker.toUpperCase()) return;
+
+          const prev = prevStateRef.current;
+          prevStateRef.current = payload;
+          setPrevSpot(prev && prev.ticker === payload.ticker ? prev.spot : null);
+          setMarketState(payload);
 
           // Live update the forming 1m/5m candle bar
           const bucketSec = intervalRef.current === "5m" ? 300 : 60;
@@ -151,30 +177,39 @@ export function useMarketStream(ticker: TickerSymbol, interval: CandleInterval) 
         }
       };
 
-      ws.onclose = () => {
-        if (!disposed) scheduleReconnect();
+      activeWs.onclose = () => {
+        if (!disposed && ws === activeWs) scheduleReconnect();
       };
 
-      ws.onerror = () => {
-        ws?.close();
+      activeWs.onerror = () => {
+        if (ws === activeWs) activeWs.close();
       };
     };
 
     const scheduleReconnect = () => {
       if (disposed) return;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       setStatus("reconnecting");
       const delay = Math.min(10000, 1000 * Math.pow(1.6, attempt));
       attempt += 1;
-      reconnectTimer = setTimeout(connect, delay);
+      reconnectTimer = setTimeout(() => void connect(), delay);
     };
 
-    connect();
+    void connect();
 
     return () => {
       disposed = true;
+      ticketAbort.abort();
       if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-        ws.close();
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onclose = null;
+        ws.onerror = null;
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+        ws = null;
       }
     };
   }, [ticker]);
@@ -199,16 +234,13 @@ export function useMarketStream(ticker: TickerSymbol, interval: CandleInterval) 
 
   const closePosition = useCallback(
     async (positionId: number) => {
-      try {
-        const res = await fetch(`${API_BASE}/api/positions/${positionId}/close`, {
-          method: "POST",
-        });
-        if (res.ok) {
-          await fetchSideData();
-        }
-      } catch {
-        // Ignore
+      const res = await fetch(`${API_BASE}/api/positions/${positionId}/close`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `Failed to close position #${positionId} (HTTP ${res.status})`));
       }
+      await fetchSideData();
     },
     [fetchSideData]
   );

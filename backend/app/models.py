@@ -5563,9 +5563,9 @@ class OpeningDipFadeBacktestSummary(BaseModel):
 
 
 class OpeningDipFadeBacktestRequest(BaseModel):
-    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    ticker: str = Field(default="SPX", min_length=1, max_length=10, pattern=r"^[A-Za-z0-9]{1,10}$")
     start_date: str = Field(default="2022-01-03")
-    end_date: str = Field(default="2026-12-24")
+    end_date: str = Field(default_factory=lambda: date.today().isoformat())
     dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
     width_pts: float = Field(default=10.0, ge=5.0, le=25.0)
     target_delta: float = Field(default=0.25, ge=0.10, le=0.40)
@@ -5823,9 +5823,9 @@ class MidMorningBacktestSummary(BaseModel):
 
 
 class MidMorningBacktestRequest(BaseModel):
-    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    ticker: str = Field(default="SPX", min_length=1, max_length=10, pattern=r"^[A-Za-z0-9]{1,10}$")
     start_date: str = Field(default="2022-01-03")
-    end_date: str = Field(default="2026-12-24")
+    end_date: str = Field(default_factory=lambda: date.today().isoformat())
     tranche_mode: MidMorningTrancheMode = "BOTH"
     m1_dip_threshold_pct: float = Field(default=-0.20, ge=-1.0, le=-0.05)
     m1_target_delta: float = Field(default=0.25, ge=0.12, le=0.35)
@@ -6100,9 +6100,9 @@ class ConvexCallBacktestSummary(BaseModel):
 
 
 class ConvexCallBacktestRequest(BaseModel):
-    ticker: str = Field(default="SPX", min_length=1, max_length=12)
+    ticker: str = Field(default="SPX", min_length=1, max_length=10, pattern=r"^[A-Za-z0-9]{1,10}$")
     start_date: str = Field(default="2022-01-03")
-    end_date: str = Field(default="2026-12-24")
+    end_date: str = Field(default_factory=lambda: date.today().isoformat())
     tranche_mode: ConvexCallTrancheMode = "BOTH"
     c1_variant: ConvexCallC1Variant = "CORE_25D_0930"
     c1_min_vix_ratio: float = Field(default=1.08, ge=1.0, le=2.0)
@@ -7338,6 +7338,11 @@ class ExecutionConfig(BaseModel):
     max_concurrent_positions: int = Field(default=3, ge=1, le=20)
     max_spread_pct: float = Field(default=35.0, ge=2.0, le=100.0)
     max_quote_age_seconds: float = Field(default=15.0, ge=2.0, le=120.0)
+    max_leg_quote_age_seconds: float = Field(default=60.0, ge=5.0, le=300.0)
+    zero_dte_entry_cutoff_cst: Optional[str] = Field(
+        default=None,
+        description="Optional hard HH:MM CST cutoff blocking new 0DTE broker entries (e.g. '14:25' if broker enforces 15:30 ET cutoff)",
+    )
     resting_tp_enabled: bool = True
     urgent_exit_max_retries: int = Field(default=3, ge=0, le=5)
     walk_step_seconds: float = Field(default=4.0, ge=1.0, le=30.0)
@@ -7373,6 +7378,8 @@ class ExecutionConfigUpdate(BaseModel):
     max_concurrent_positions: Optional[int] = Field(default=None, ge=1, le=20)
     max_spread_pct: Optional[float] = Field(default=None, ge=2.0, le=100.0)
     max_quote_age_seconds: Optional[float] = Field(default=None, ge=2.0, le=120.0)
+    max_leg_quote_age_seconds: Optional[float] = Field(default=None, ge=5.0, le=300.0)
+    zero_dte_entry_cutoff_cst: Optional[str] = None
     resting_tp_enabled: Optional[bool] = None
     urgent_exit_max_retries: Optional[int] = Field(default=None, ge=0, le=5)
     walk_step_seconds: Optional[float] = Field(default=None, ge=1.0, le=30.0)
@@ -7419,6 +7426,9 @@ class ExecutionIntentRecord(BaseModel):
     max_risk_usd: float = 0.0
     spread_width_pts: float = 0.0
     quote_age_seconds: Optional[float] = None
+    max_leg_quote_age_seconds: Optional[float] = None
+    failsafe_stop_price: Optional[float] = None
+    failsafe_deadline_utc: Optional[str] = None
     urgent_marketable: bool = False
     verdict: str = "PENDING"
     verdict_detail: str = ""
@@ -7473,6 +7483,8 @@ class ExecutionStructureRecord(BaseModel):
     resting_tp_order_id: Optional[str] = None
     resting_tp_alpaca_id: Optional[str] = None
     resting_tp_price: Optional[float] = None
+    failsafe_stop_price: Optional[float] = None
+    failsafe_deadline_utc: Optional[str] = None
     exit_order_id: Optional[str] = None
     entry_price: float = 0.0
     current_mark: Optional[float] = None

@@ -43,6 +43,8 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import polars as pl
 
+from app.safety_utils import resolve_live_exit_bid
+
 from app.models import (
     AlertEvent,
     DeskSimpleState,
@@ -200,19 +202,20 @@ class OpeningBellScalpConfigManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="OpeningBellScalpConfigManager")
+        if isinstance(raw, dict):
+            try:
                 self._cfg = OpeningBellScalpConfig.model_validate(raw)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(self._cfg.model_dump_json(indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._cfg.model_dump())
         except Exception:
             pass
 
@@ -244,22 +247,20 @@ class OpeningBellScalpKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="OpeningBellScalpKillSwitchManager")
+        if isinstance(raw, dict):
+            self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
+            self._updated_at = raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps({"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at}, indent=2),
-                encoding="utf-8",
+            atomic_write_json(
+                self._path,
+                {"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at},
             )
         except Exception:
             pass
@@ -331,18 +332,34 @@ def list_opening_bell_dates(cache_dir: Path, ticker: str = "SPX") -> list[str]:
     return sorted(out)
 
 
+_PRIOR_DAY_HL_LOCK = threading.Lock()
+_PRIOR_DAY_HL_CACHE: dict[tuple[str, str, str], tuple[Optional[float], Optional[float]]] = {}
+
+
 def get_prior_day_hl(cache_dir: Path, session_date: str, ticker: str = "SPX") -> tuple[Optional[float], Optional[float]]:
-    dates = [d for d in list_opening_bell_dates(cache_dir, ticker) if d < session_date]
-    if not dates:
-        return None, None
-    bp = cache_dir / f"{ticker.upper()}_{dates[-1]}_1m" / "bars.parquet"
-    try:
-        b = pl.read_parquet(bp, columns=["high", "low"])
-        if b.height > 0:
-            return round(float(b["high"].max()), 2), round(float(b["low"].min()), 2)
-    except Exception:
-        pass
-    return None, None
+    t_up = ticker.strip().upper() or "SPX"
+    cache_key = (str(cache_dir), t_up, session_date)
+    with _PRIOR_DAY_HL_LOCK:
+        hit = _PRIOR_DAY_HL_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+
+    dates = [d for d in list_opening_bell_dates(cache_dir, t_up) if d < session_date]
+    res: tuple[Optional[float], Optional[float]] = (None, None)
+    if dates:
+        bp = cache_dir / f"{t_up}_{dates[-1]}_1m" / "bars.parquet"
+        try:
+            b = pl.read_parquet(bp, columns=["high", "low"])
+            if b.height > 0:
+                res = (round(float(b["high"].max()), 2), round(float(b["low"].min()), 2))
+        except Exception:
+            res = (None, None)
+
+    with _PRIOR_DAY_HL_LOCK:
+        if len(_PRIOR_DAY_HL_CACHE) > 256:
+            _PRIOR_DAY_HL_CACHE.clear()
+        _PRIOR_DAY_HL_CACHE[cache_key] = res
+    return res
 
 
 class OpeningBellScalpLiveTracker:
@@ -354,11 +371,26 @@ class OpeningBellScalpLiveTracker:
         self._bars_by_date: dict[str, dict[int, list[float]]] = {}
         self._iv511_by_date: dict[str, float] = {}
         self._tickets_by_date: dict[str, OpeningBellScalpActiveTicket] = {}
+        self._zero_bid_streaks: dict[str, int] = {}
 
     def get_ticket(self, session_date: str) -> Optional[OpeningBellScalpActiveTicket]:
         with self._lock:
             t = self._tickets_by_date.get(session_date)
             return t.model_copy() if t is not None else None
+
+    def restore_ticket(self, ticket: OpeningBellScalpActiveTicket) -> None:
+        with self._lock:
+            self._tickets_by_date[ticket.session_date] = ticket.model_copy()
+
+    def _prune_old_dates_unlocked(self, session_date: str) -> None:
+        for d in [k for k in self._bars_by_date if k < session_date]:
+            self._bars_by_date.pop(d, None)
+        for d in [k for k in self._iv511_by_date if k < session_date]:
+            self._iv511_by_date.pop(d, None)
+        for d in [k for k in self._tickets_by_date if k < session_date]:
+            self._tickets_by_date.pop(d, None)
+        for d in [k for k in self._zero_bid_streaks if k < session_date]:
+            self._zero_bid_streaks.pop(d, None)
 
     def _ingest_bar_unlocked(self, session_date: str, m: int, spot: float) -> dict[int, list[float]]:
         day_bars = self._bars_by_date.setdefault(session_date, {})
@@ -426,6 +458,7 @@ class OpeningBellScalpLiveTracker:
         emitted: list[AlertEvent] = []
 
         with self._lock:
+            self._prune_old_dates_unlocked(session_date)
             day_bars = self._ingest_bar_unlocked(session_date, cur_mins, spot)
             sm_now = _atm_straddle_mid_from_qmap(qmap, spot)
             iv_now = _straddle_iv_pct(sm_now, spot, cur_mins)
@@ -451,11 +484,17 @@ class OpeningBellScalpLiveTracker:
             if ticket is not None and ticket.status == "OPEN":
                 rc = "C" if ticket.side == "CALL" else "P"
                 q_leg = qmap.get((rc, ticket.spx_strike))
-                cur_bid = q_leg[0] if q_leg else ticket.current_spx_bid
-                if cur_bid > 0.01:
-                    ticket.current_spx_bid = round(cur_bid, 2)
-                    if cur_bid > ticket.peak_spx_bid:
-                        ticket.peak_spx_bid = round(cur_bid, 2)
+                eff_bid, new_streak = resolve_live_exit_bid(
+                    q_leg[0] if q_leg else None,
+                    q_leg[1] if q_leg else None,
+                    self._zero_bid_streaks.get(session_date, 0),
+                )
+                self._zero_bid_streaks[session_date] = new_streak
+                quote_valid_for_price_exit = eff_bid is not None
+                if eff_bid is not None:
+                    ticket.current_spx_bid = round(eff_bid, 2)
+                    if eff_bid > ticket.peak_spx_bid:
+                        ticket.peak_spx_bid = round(eff_bid, 2)
                     if ticket.active_bracket == "OPTION_B" and ticket.peak_spx_bid >= ticket.spx_entry_ask * 1.28:
                         ticket.trail_armed = True
                         ticket.active_stop_spx = round(
@@ -466,20 +505,12 @@ class OpeningBellScalpLiveTracker:
                 deadline_m = min(HARD_FLAT_MINS, ticket.entry_min_cst + max_hold)
 
                 ex_reason: Optional[str] = None
-                ev_type: Literal["EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "MANUAL_CLOSE"] = "MANUAL_CLOSE"
-                if ticket.current_spx_bid <= ticket.active_stop_spx:
-                    if ticket.trail_armed:
-                        ex_reason = "TRAILING_STOP"
-                        ev_type = "EXIT_TAKE_PROFIT"
-                    else:
-                        ex_reason = "STOP_LOSS"
-                        ev_type = "EXIT_STOP_LOSS"
-                elif ticket.current_spx_bid >= ticket.tp_target_spx:
+                if quote_valid_for_price_exit and ticket.current_spx_bid <= ticket.active_stop_spx:
+                    ex_reason = "TRAILING_STOP" if ticket.trail_armed else "STOP_LOSS"
+                elif quote_valid_for_price_exit and ticket.current_spx_bid >= ticket.tp_target_spx:
                     ex_reason = "TAKE_PROFIT"
-                    ev_type = "EXIT_TAKE_PROFIT"
                 elif cur_mins >= deadline_m:
                     ex_reason = "TIME_0859" if deadline_m == HARD_FLAT_MINS else f"TIME_{max_hold}M"
-                    ev_type = "MANUAL_CLOSE"
 
                 if ex_reason is not None and allow_auto_fire:
                     ticket.status = "CLOSED"
@@ -800,10 +831,19 @@ def _format_entry_alert_event(
 def _format_exit_alert_event(ticket: OpeningBellScalpActiveTicket, ts_iso: str) -> AlertEvent:
     rc = "C" if ticket.side == "CALL" else "P"
     strat: Literal["LONG_CALL", "LONG_PUT"] = "LONG_CALL" if ticket.side == "CALL" else "LONG_PUT"
-    ev_type: Literal["EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "MANUAL_CLOSE"] = (
+    ex_r = (ticket.exit_reason or "").upper()
+    ev_type: Literal["EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TIME_STOP", "EXIT_TRAILING_STOP", "MANUAL_CLOSE"] = (
         "EXIT_STOP_LOSS"
-        if ticket.exit_reason == "STOP_LOSS"
-        else ("EXIT_TAKE_PROFIT" if ticket.exit_reason in ("TAKE_PROFIT", "TRAILING_STOP") else "MANUAL_CLOSE")
+        if ex_r == "STOP_LOSS"
+        else (
+            "EXIT_TRAILING_STOP"
+            if ex_r == "TRAILING_STOP"
+            else (
+                "EXIT_TAKE_PROFIT"
+                if ex_r == "TAKE_PROFIT"
+                else ("EXIT_TIME_STOP" if ex_r.startswith("TIME_") else "MANUAL_CLOSE")
+            )
+        )
     )
     pnl_s = f"${ticket.spx_net_pnl:+,.0f}" if ticket.spx_net_pnl is not None else "n/a"
     xpnl_s = f"${ticket.xsp_net_pnl:+,.0f}" if ticket.xsp_net_pnl is not None else "n/a"

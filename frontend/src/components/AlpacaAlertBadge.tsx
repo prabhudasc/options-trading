@@ -4,8 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { Zap } from "lucide-react";
 import type { ConsolidatedAlertItem } from "@/types/market";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { API_BASE } from "@/lib/apiClient";
 
 export type AlpacaAccountLane = "5K" | "3K";
 
@@ -69,10 +68,16 @@ export function useAlpacaExecSnapshot(
   useEffect(() => {
     if (typeof fetch !== "function") return;
     let alive = true;
+    const controller = new AbortController();
+    setSnap(null);
+
     const load = async () => {
       try {
         if (lane === "ALL") {
-          const res = await fetch(`${API_BASE}/api/execution/multi-status`, { cache: "no-store" });
+          const res = await fetch(`${API_BASE}/api/execution/multi-status`, {
+            cache: "no-store",
+            signal: controller.signal,
+          });
           if (!res.ok || !alive) return;
           const json = await res.json();
           const l5 = json?.lanes?.["5K"];
@@ -105,6 +110,7 @@ export function useAlpacaExecSnapshot(
 
         const res = await fetch(`${API_BASE}/api/execution/status?lane=${lane}`, {
           cache: "no-store",
+          signal: controller.signal,
         });
         if (!res.ok || !alive) return;
         const json = await res.json();
@@ -118,18 +124,39 @@ export function useAlpacaExecSnapshot(
           recent_intents: Array.isArray(json.recent_intents) ? json.recent_intents : [],
         });
       } catch {
-        // Ignore transient network errors
+        // Ignore transient or aborted network errors
       }
     };
     void load();
     const id = setInterval(load, pollMs);
     return () => {
       alive = false;
+      controller.abort();
       clearInterval(id);
     };
   }, [pollMs, lane]);
 
   return snap;
+}
+
+const MULTI_TRANCHE_TAGS = new Set(["VERTICAL_DESK", "LONG_STRANGLE_ME", "MID_MORNING_GEX", "CONVEX_CALL_1DTE"]);
+
+function matchesTranche(
+  tag: string,
+  alertTextUpper: string,
+  trancheKey?: string | null
+): boolean {
+  const tk = (trancheKey || "").trim().toUpperCase();
+  if (!MULTI_TRANCHE_TAGS.has(tag)) return true;
+  if (!tk) return false;
+  if (alertTextUpper.includes(tk)) return true;
+  // Normalize short tranche prefixes (e.g. V1, V3, V4, M1, M2, C1, C2, PRIMARY, BONUS)
+  const prefix = tk.split("_")[0];
+  if (prefix && prefix.length >= 2) {
+    const re = new RegExp(`\\b${prefix}\\b`, "i");
+    if (re.test(alertTextUpper)) return true;
+  }
+  return false;
 }
 
 function resolveAlertSourceTag(alert: ConsolidatedAlertItem): string {
@@ -149,11 +176,11 @@ export function AlpacaAlertBadge({
   if (!execSnap) return null;
   const tag = resolveAlertSourceTag(alert);
   const sDate = alert.session_date;
-  const uidUpper = (alert.uid || "").toUpperCase();
+  const alertTextUpper = `${alert.uid || ""} ${alert.headline || ""} ${alert.structure_label || ""}`.toUpperCase();
 
-  // 1. Check pending 1-click approvals
+  // 1. Check pending 1-click approvals (tranche-aware for multi-tranche desks)
   const pending = execSnap.pending_approvals.find(
-    (p) => p.source_tag === tag && p.session_date === sDate
+    (p) => p.source_tag === tag && p.session_date === sDate && matchesTranche(tag, alertTextUpper, p.tranche_key)
   );
   if (pending) {
     const ln = pending.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
@@ -170,12 +197,11 @@ export function AlpacaAlertBadge({
     );
   }
 
-  // 2. Check active open structures
+  // 2. Check active open structures (strict tranche match for multi-tranche desks)
   const openMatches = execSnap.open_structures.filter(
-    (s) => s.source_tag === tag && s.session_date === sDate
+    (s) => s.source_tag === tag && s.session_date === sDate && matchesTranche(tag, alertTextUpper, s.tranche_key)
   );
-  const openSt =
-    openMatches.find((s) => uidUpper.includes(s.tranche_key)) || openMatches[0];
+  const openSt = openMatches[0];
   if (openSt) {
     const ln = openSt.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
     const pnlSign = openSt.unrealized_pnl_usd >= 0 ? "+" : "-";
@@ -196,13 +222,14 @@ export function AlpacaAlertBadge({
     );
   }
 
-  // 3. Check recent non-resting orders for today's date
+  // 3. Check recent non-resting orders for today's date (tranche-aware)
   const ymd = sDate.replace(/-/g, "");
   const order = execSnap.recent_orders.find(
     (o) =>
       o.source_tag === tag &&
       o.order_role !== "RESTING_TP" &&
-      (o.session_date === sDate || o.client_order_id.includes(ymd))
+      (o.session_date === sDate || o.client_order_id.includes(ymd)) &&
+      matchesTranche(tag, alertTextUpper, o.tranche_key)
   );
   if (order) {
     const ln = order.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");
@@ -234,9 +261,13 @@ export function AlpacaAlertBadge({
     );
   }
 
-  // 4. Check blocked intents
+  // 4. Check blocked intents (tranche-aware)
   const intent = execSnap.recent_intents.find(
-    (it) => it.source_tag === tag && it.session_date === sDate && it.verdict.startsWith("BLOCKED")
+    (it) =>
+      it.source_tag === tag &&
+      it.session_date === sDate &&
+      it.verdict.startsWith("BLOCKED") &&
+      matchesTranche(tag, alertTextUpper, it.tranche_key)
   );
   if (intent) {
     const ln = intent.account_lane || (execSnap.lane !== "ALL" ? execSnap.lane : "5K");

@@ -294,7 +294,7 @@ export function runMilestoneSimulation(opts: MilestoneSimOptions): MilestoneSimR
   let wins = 0;
   let grossProfit = 0;
   let grossLoss = 0;
-  let peakContracts = 1;
+  let peakContracts = 0;
 
   let prevTier = activeTierForEquity(tiers, equity);
   const seenDays = new Set<string>();
@@ -440,23 +440,38 @@ export function runMilestoneSimulation(opts: MilestoneSimOptions): MilestoneSimR
     };
 
     for (const t of dayTrades) {
-      // Settle any positions exiting at or before t.entry_mins_cst
+      // Settle any positions exiting at or before t.entry_mins_cst in chronological exitMins order
+      const dueFixed: OpenFixedPos[] = [];
       const stillFixed: OpenFixedPos[] = [];
       for (const fp of openFixed) {
-        if (fp.exitMins <= t.entry_mins_cst) settleFixed(fp);
+        if (fp.exitMins <= t.entry_mins_cst) dueFixed.push(fp);
         else stillFixed.push(fp);
       }
       openFixed = stillFixed;
 
+      const dueScaled: OpenScaledPos[] = [];
       const stillScaled: OpenScaledPos[] = [];
       for (const sp of openScaled) {
-        if (sp.exitMins <= t.entry_mins_cst) settleScaled(sp);
+        if (sp.exitMins <= t.entry_mins_cst) dueScaled.push(sp);
         else stillScaled.push(sp);
       }
       openScaled = stillScaled;
 
-      const unitPnl = pnlBasis === "NATURAL" ? t.natural_pnl : t.limit_pnl;
-      const unitRisk = Math.max(1, t.max_risk_contract);
+      dueFixed.sort((a, b) => a.exitMins - b.exitMins);
+      dueScaled.sort((a, b) => a.exitMins - b.exitMins);
+      let fi = 0;
+      let si = 0;
+      while (fi < dueFixed.length || si < dueScaled.length) {
+        if (fi < dueFixed.length && (si >= dueScaled.length || dueFixed[fi].exitMins <= dueScaled[si].exitMins)) {
+          settleFixed(dueFixed[fi++]);
+        } else {
+          settleScaled(dueScaled[si++]);
+        }
+      }
+
+      const rawUnitPnl = pnlBasis === "NATURAL" ? t.natural_pnl : t.limit_pnl;
+      const unitPnl = Number.isFinite(rawUnitPnl) ? rawUnitPnl : 0;
+      const unitRisk = Number.isFinite(t.max_risk_contract) ? Math.max(1, t.max_risk_contract) : 1;
       const rank = profile.deskMeta[t.strategy_id as ConsolidatedStrategyId]?.rank ?? 6;
 
       // Fixed 1-ct baseline concurrency check
@@ -515,7 +530,7 @@ export function runMilestoneSimulation(opts: MilestoneSimOptions): MilestoneSimR
         continue;
       }
 
-      if (chosenCts < 1) {
+      if (!Number.isFinite(chosenCts) || chosenCts < 1) {
         blockedCount += 1;
         if (curPhase) curPhase.tradesBlocked += 1;
         outTrades.push({
@@ -586,9 +601,18 @@ export function runMilestoneSimulation(opts: MilestoneSimOptions): MilestoneSimR
       });
     }
 
-    // Settle all EOD positions chronologically
-    openFixed.sort((a, b) => a.exitMins - b.exitMins).forEach(settleFixed);
-    openScaled.sort((a, b) => a.exitMins - b.exitMins).forEach(settleScaled);
+    // Settle all EOD positions chronologically (interleaving fixed & scaled by exitMins)
+    openFixed.sort((a, b) => a.exitMins - b.exitMins);
+    openScaled.sort((a, b) => a.exitMins - b.exitMins);
+    let eFi = 0;
+    let eSi = 0;
+    while (eFi < openFixed.length || eSi < openScaled.length) {
+      if (eFi < openFixed.length && (eSi >= openScaled.length || openFixed[eFi].exitMins <= openScaled[eSi].exitMins)) {
+        settleFixed(openFixed[eFi++]);
+      } else {
+        settleScaled(openScaled[eSi++]);
+      }
+    }
   }
 
   const netPnl = equity - startBalance;

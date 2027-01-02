@@ -33,6 +33,8 @@ from app.last30m import (
     _fmt_gex,
     _parse_cst_mins,
 )
+from app.market_calendar import is_us_half_day
+from app.safety_utils import atomic_write_json, safe_read_json
 from app.midday_butterfly import list_butterfly_simulation_dates
 from app.models import (
     AlertEvent,
@@ -130,34 +132,33 @@ class WallBreakKillSwitchManager:
         self._reason: Optional[str] = None
         self._tripped_at: Optional[str] = None
         self._updated_at: Optional[str] = None
+        self._rearm_watermark_date: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    recs = raw.get("records")
-                    if isinstance(recs, list):
-                        self._records = recs
-                    self._latched = bool(raw.get("latched", False))
-                    self._reason = raw.get("reason")
-                    self._tripped_at = raw.get("tripped_at")
-                    self._updated_at = raw.get("updated_at")
-            except Exception:
-                pass
+        raw = safe_read_json(self._path, context="WallBreakKillSwitchManager")
+        if isinstance(raw, dict):
+            recs = raw.get("records")
+            if isinstance(recs, list):
+                self._records = recs
+            self._latched = bool(raw.get("latched", False))
+            self._reason = raw.get("reason")
+            self._tripped_at = raw.get("tripped_at")
+            self._updated_at = raw.get("updated_at")
+            wm = raw.get("rearm_watermark_date")
+            self._rearm_watermark_date = str(wm).strip()[:10] if wm else None
 
     def _save(self) -> None:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records,
                 "latched": self._latched,
                 "reason": self._reason,
                 "tripped_at": self._tripped_at,
                 "updated_at": self._updated_at,
+                "rearm_watermark_date": self._rearm_watermark_date,
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -172,8 +173,11 @@ class WallBreakKillSwitchManager:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             existing_dates = {str(r.get("date")) for r in self._records}
+            wm = self._rearm_watermark_date or ""
             added = False
             for t in reversed(res.trades):
+                if wm and t.date <= wm:
+                    continue
                 if t.date not in existing_dates:
                     self._records.append({"date": t.date, "natural_pnl": round(t.natural_pnl, 2), "is_win": bool(t.natural_pnl > 0.0)})
                     existing_dates.add(t.date)
@@ -226,8 +230,12 @@ class WallBreakKillSwitchManager:
         return self.get_state()
 
     def rearm(self) -> WallBreakKillSwitchState:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         with self._lock:
+            max_rec_date = max((str(r.get("date") or "")[:10] for r in self._records), default="")
+            self._rearm_watermark_date = max(self._rearm_watermark_date or "", max_rec_date, today_cst)
             self._latched = False
             self._reason = None
             self._tripped_at = None
@@ -300,9 +308,13 @@ class WallBreakLiveBarTracker:
         self._sessions: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _get_or_create(self, ticker: str, session_date: str) -> dict[str, Any]:
-        key = (ticker.upper(), session_date)
+        t_up = ticker.upper()
+        key = (t_up, session_date)
         st = self._sessions.get(key)
         if st is None:
+            # Prune prior-day entries on session rollover to bound RAM over multi-week runs
+            for old_k in [k for k in self._sessions if k[0] == t_up and k[1] < session_date]:
+                self._sessions.pop(old_k, None)
             st = {
                 "seeded": False,
                 "day_open": 0.0,
@@ -602,7 +614,7 @@ def pick_wall_break_debit_vertical(
             continue
         lb, la, lm, ld = lq
         sb, sa, sm, sd = sq
-        if la <= 0.0 or la < lb or sa < sb:
+        if la <= 0.0 or sa <= 0.0 or la < lb or sa < sb:
             continue
         d_mid = lm - sm
         d_nat = la - sb
@@ -758,8 +770,9 @@ def _evaluate_wall_break_gates(
     is_neg = net_gex < 0.0
     norm_gex = compute_spot_norm_gex(net_gex, spot)
     deep_neg_ok = is_neg and (norm_gex >= SNIPER_MIN_NORM_GEX)
-    is_cont = vix1d < vix
-    in_window = start_mins <= cur_mins <= end_mins
+    is_cont = vix > 0.0 and vix1d > 0.0 and vix1d < vix
+    half_day = is_us_half_day(expiration) if expiration else False
+    in_window = (not half_day) and (start_mins <= cur_mins <= end_mins)
     mins_to_win = start_mins - cur_mins
 
     # Gate 1: Afternoon Trigger Window (12:30-14:30 CST)
@@ -1464,7 +1477,7 @@ def evaluate_wall_break_live(
         vix=round(vix_val, 2),
         vix1d=round(vix1d_val, 2),
         is_neg_gex=net_gex < 0.0,
-        is_contango=vix1d_val < vix_val,
+        is_contango=(vix_val > 0.0 and vix1d_val > 0.0 and vix1d_val < vix_val),
         wall_broken_side=broken_side,
         gates=gates,
         recommendation=cand,
@@ -2760,7 +2773,7 @@ def simulate_wall_break_day(
             gex_pass = (not req.require_neg_gex) or (
                 rec["net_gex"] < 0.0 and compute_spot_norm_gex(rec["net_gex"], spot) >= SNIPER_MIN_NORM_GEX
             )
-            cont_pass = ((not req.require_contango) or (rec["vix1d"] < rec["vix"])) and (
+            cont_pass = ((not req.require_contango) or (rec["vix"] > 0.0 and rec["vix1d"] > 0.0 and rec["vix1d"] < rec["vix"])) and (
                 rec["vix1d"] >= SNIPER_MIN_VIX1D
             )
             if gex_pass and cont_pass:
@@ -2980,7 +2993,7 @@ def simulate_wall_break_day(
                 vix=rec["vix"],
                 vix1d=rec["vix1d"],
                 is_neg_gex=rec["net_gex"] < 0.0,
-                is_contango=rec["vix1d"] < rec["vix"],
+                is_contango=(rec["vix"] > 0.0 and rec["vix1d"] > 0.0 and rec["vix1d"] < rec["vix"]),
                 wall_broken_side=broken_side,
                 gates=gates,
                 recommendation=active_ticket if active_ticket is not None else shown_cand,

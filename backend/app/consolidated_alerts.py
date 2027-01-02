@@ -81,7 +81,7 @@ _FLY_RE = re.compile(
     r"(?:Buy\s+)?(\d+(?:\.\d+)?)P\s*/\s*(?:Sell\s+)?(\d+(?:\.\d+)?)P\+C\s*/\s*(?:Buy\s+)?(\d+(?:\.\d+)?)C",
     re.IGNORECASE,
 )
-_VERT_RE = re.compile(r"(\d+(?:\.\d+)?)/(\d+(?:\.\d+)?)([CP])", re.IGNORECASE)
+_VERT_RE = re.compile(r"(\d+(?:\.\d+)?)[CP]?/(\d+(?:\.\d+)?)([CP])", re.IGNORECASE)
 _SINGLE_RE = re.compile(r"\b(\d{3,5}(?:\.\d+)?)([CP])\b", re.IGNORECASE)
 
 
@@ -560,8 +560,8 @@ def normalize_long_otm_alert(tr: LongOtmTriggeredTicket) -> ConsolidatedAlertIte
         entry_price_label=f"${tr.spx_entry_ask:.2f} Ask (Mid ${tr.spx_entry_mid:.2f})",
         max_risk_label=f"${round(tr.spx_entry_ask * 100.0, 2):,.0f} (1 ct)",
         exit_rule_label="2-Stage Trail (+30%/+75%) · -48% Hard SL · 15:00 EOD",
-        realized_pnl_usd=tr.spx_nat_pnl,
-        tags=tags,
+        live_pnl=tr.spx_nat_pnl,
+        context_tags=tags,
     )
 
 
@@ -1771,7 +1771,7 @@ def normalize_db_alert_fallback(
         )
 
     if tag == "WALL_BREAK":
-        spec = str(details.get("primary_ticket") or ev.title)
+        spec = str(details.get("primary_15w") or details.get("primary_ticket") or ev.title)
         legs = []
         m = _VERT_RE.search(spec)
         is_call = "CALL" in str(details.get("direction") or ev.title).upper()
@@ -1782,6 +1782,7 @@ def normalize_db_alert_fallback(
                 ConsolidatedOrderLeg(action="BUY", option_type=ot, strike=lk, role="Long directional leg"),
                 ConsolidatedOrderLeg(action="SELL", option_type=ot, strike=sk, role="Short cap wing"),
             ]
+        wb_max_risk = details.get("max_risk") if details.get("max_risk") is not None else details.get("max_risk_contract")
         return ConsolidatedAlertItem(
             uid=f"wall_break:{s_date}",
             strategy_id="WALL_BREAK",
@@ -1797,11 +1798,11 @@ def normalize_db_alert_fallback(
             status_detail="Restored from SQLite · Hold to 15:00 CST",
             spot_at_trigger=spot,
             headline=ev.title,
-            order_ticket_text=str(details.get("primary_ticket") or ev.message),
+            order_ticket_text=str(details.get("primary_15w") or details.get("primary_ticket") or ev.message),
             order_side="DEBIT",
             robinhood_strategy_name="Bull Call Debit Spread" if is_call else "Bear Put Debit Spread",
             entry_price_label=f"${float(details['debit_limit']):.2f} Limit Debit" if "debit_limit" in details else "Limit Debit",
-            max_risk_label=f"${float(details['max_risk_contract']):,.0f} / ct" if "max_risk_contract" in details else "--",
+            max_risk_label=f"${float(wb_max_risk):,.0f} / ct" if wb_max_risk is not None else "--",
             exit_rule_label="Hold to 15:00 CST Cash Settle",
             legs=legs,
             context_tags=[t for t in [f"{ticker} {spot:.2f}" if spot else ""] if t],
@@ -2009,7 +2010,15 @@ def normalize_db_alert_fallback(
         order_side="DEBIT",
         robinhood_strategy_name="Long Call" if is_call else "Long Put",
         entry_price_label=f"${float(details['entry_ask']):.2f} Ask" if "entry_ask" in details else "Ask Debit",
-        max_risk_label=f"SL ~${float(details['stop_loss_risk_contract']):,.0f}" if "stop_loss_risk_contract" in details else "--",
+        max_risk_label=(
+            f"SL ~${float(details['stop_loss_risk']):,.0f}"
+            if details.get("stop_loss_risk") is not None
+            else (
+                f"SL ~${float(details['stop_loss_risk_contract']):,.0f}"
+                if details.get("stop_loss_risk_contract") is not None
+                else "--"
+            )
+        ),
         exit_rule_label="SL -35% · Trail +40% · TP +150% · 45m",
         exit_price_label=gf_exit_label,
         live_pnl=gf_pnl,
@@ -2264,7 +2273,7 @@ def build_consolidated_live_alerts(
         la_detail = f"{la_fired} completed alert(s) today"
     elif long_otm_live is not None:
         if long_otm_live.state == "ARMED":
-            la_state, la_text = "READY", "ARMED"
+            la_state, la_text = "ACTIONABLE", "ARMED"
         elif long_otm_live.state == "SCANNING":
             la_state, la_text = "WAIT", "SCANNING"
         elif long_otm_live.state in ("CLOSED", "SKIPPED"):

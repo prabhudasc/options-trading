@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
+import threading
 from collections import deque
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -327,6 +329,9 @@ def is_long_option_strategy(strategy: str) -> bool:
 _PRIOR_DAY_HL_CACHE: dict[tuple[str, str, str], tuple[Optional[float], Optional[float]]] = {}
 
 
+_PRIOR_DAY_HL_LOCK = threading.Lock()
+
+
 def load_prior_day_high_low(
     cache_dir: Optional[Path],
     ticker: str,
@@ -337,10 +342,16 @@ def load_prior_day_high_low(
         return None, None
     t_upper = ticker.strip().upper() or "SPX"
     cache_key = (str(cache_dir), t_upper, session_date)
-    if cache_key in _PRIOR_DAY_HL_CACHE:
-        return _PRIOR_DAY_HL_CACHE[cache_key]
+    with _PRIOR_DAY_HL_LOCK:
+        hit = _PRIOR_DAY_HL_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
 
     if not cache_dir.exists():
+        with _PRIOR_DAY_HL_LOCK:
+            if len(_PRIOR_DAY_HL_CACHE) > 256:
+                _PRIOR_DAY_HL_CACHE.clear()
+            _PRIOR_DAY_HL_CACHE[cache_key] = (None, None)
         return None, None
 
     prefix = f"{t_upper}_"
@@ -358,7 +369,10 @@ def load_prior_day_high_low(
                 prev_date = ds
 
     if prev_date is None:
-        _PRIOR_DAY_HL_CACHE[cache_key] = (None, None)
+        with _PRIOR_DAY_HL_LOCK:
+            if len(_PRIOR_DAY_HL_CACHE) > 256:
+                _PRIOR_DAY_HL_CACHE.clear()
+            _PRIOR_DAY_HL_CACHE[cache_key] = (None, None)
         return None, None
 
     try:
@@ -366,11 +380,17 @@ def load_prior_day_high_low(
         if bdf.is_empty():
             res: tuple[Optional[float], Optional[float]] = (None, None)
         else:
-            res = (round(float(bdf["high"].max()), 2), round(float(bdf["low"].min()), 2))
+            res = (
+                round(float(bdf["high"].max()), 2),
+                round(float(bdf["low"].min()), 2),
+            )
     except Exception:
         res = (None, None)
 
-    _PRIOR_DAY_HL_CACHE[cache_key] = res
+    with _PRIOR_DAY_HL_LOCK:
+        if len(_PRIOR_DAY_HL_CACHE) > 256:
+            _PRIOR_DAY_HL_CACHE.clear()
+        _PRIOR_DAY_HL_CACHE[cache_key] = res
     return res
 
 
@@ -1210,21 +1230,33 @@ def evaluate_mechanical_exit(
         leg = (
             chain.with_columns(
                 pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
-                pl.when(pl.col("mid") > 0.0)
-                .then(pl.col("mid"))
-                .otherwise((pl.col("bid") + pl.col("ask")) / 2.0)
-                .alias("calc_mid"),
+                pl.col("bid").cast(pl.Float64).alias("_bid"),
+                pl.col("ask").cast(pl.Float64).alias("_ask"),
+                pl.col("mid").cast(pl.Float64).alias("_mid"),
             )
             .filter(
                 (pl.col("expiration") == position.expiration)
                 & (pl.col("norm_right") == target_right)
                 & (pl.col("strike") == position.long_strike)
+                & pl.col("_bid").is_finite()
+                & pl.col("_ask").is_finite()
+                & (pl.col("_bid") >= 0.0)
+                & (pl.col("_ask") > 0.0)
+                & (pl.col("_ask") >= pl.col("_bid"))
             )
         )
         if leg.is_empty():
             return position.current_mark, None
 
-        current_mark = max(0.0, round(float(leg.select(pl.col("calc_mid").last()).item()), 2))
+        row = leg.tail(1).row(0, named=True)
+        b_v = float(row["_bid"])
+        a_v = float(row["_ask"])
+        m_v = float(row["_mid"]) if (row["_mid"] is not None and math.isfinite(float(row["_mid"])) and float(row["_mid"]) > 0.0) else (0.5 * (b_v + a_v))
+        # Zero-bid glitch immunity: ignore transient $0.00 bid when ask > $0.15
+        if b_v <= 0.0 and a_v > 0.15:
+            return position.current_mark, None
+
+        current_mark = max(0.0, round(m_v, 2))
         if position.take_profit > 0.0 and current_mark >= position.take_profit:
             return current_mark, "EXIT_TAKE_PROFIT"
         if current_mark <= position.stop_loss:
@@ -1265,15 +1297,25 @@ def evaluate_mechanical_exit(
     legs = (
         chain.with_columns(
             pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
-            pl.when(pl.col("mid") > 0.0)
-            .then(pl.col("mid"))
-            .otherwise((pl.col("bid") + pl.col("ask")) / 2.0)
-            .alias("calc_mid"),
+            pl.col("bid").cast(pl.Float64).alias("_bid"),
+            pl.col("ask").cast(pl.Float64).alias("_ask"),
+            pl.col("mid").cast(pl.Float64).alias("_mid"),
         )
         .filter(
             (pl.col("expiration") == position.expiration)
             & (pl.col("norm_right") == target_right)
             & (pl.col("strike").is_in([position.short_strike, position.long_strike]))
+            & pl.col("_bid").is_finite()
+            & pl.col("_ask").is_finite()
+            & (pl.col("_bid") >= 0.0)
+            & (pl.col("_ask") > 0.0)
+            & (pl.col("_ask") >= pl.col("_bid"))
+        )
+        .with_columns(
+            pl.when(pl.col("_mid").is_finite() & (pl.col("_mid") > 0.0))
+            .then(pl.col("_mid"))
+            .otherwise((pl.col("_bid") + pl.col("_ask")) / 2.0)
+            .alias("calc_mid"),
         )
     )
 
@@ -1590,7 +1632,7 @@ def select_iron_condor(
             if long_leg is None:
                 continue
             lb, la, lm, _ = long_leg
-            if la < lb or lm < 0.0:
+            if la <= 0.0 or la < lb or lm < 0.0:
                 continue
             credit_mid = round(sm - lm, 2)
             if credit_mid < min_side_credit or credit_mid >= wing_width * max_credit_ratio:

@@ -2,7 +2,12 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TZ=America/Chicago
+    TZ=America/Chicago \
+    UV_PROJECT_ENVIRONMENT=/app/.venv \
+    UV_HTTP_TIMEOUT=180 \
+    UV_CONCURRENT_DOWNLOADS=2 \
+    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH"
 
 WORKDIR /app
 
@@ -12,15 +17,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Python dependencies first so Docker caches this layer across app code edits
-COPY pyproject.toml ./
-RUN python -c "import tomllib, subprocess, sys; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--default-timeout=120', *deps])"
+# Copy uv binary for reproducible locked dependency installation
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# Install locked Python dependencies first so Docker caches this layer across app code edits
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
+
+# Create non-root runtime user and ensure mount points have safe ownership
+RUN groupadd --system appuser && useradd --system --gid appuser --home /app appuser \
+    && mkdir -p /app/data /app/config \
+    && chown -R appuser:appuser /app
 
 # Copy application source
-COPY app ./app
+COPY --chown=appuser:appuser app ./app
 
-# Ensure runtime mount points exist
-RUN mkdir -p /app/data /app/config
+USER appuser
 
 EXPOSE 8000
 

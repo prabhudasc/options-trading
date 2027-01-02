@@ -15,6 +15,7 @@ import {
   WifiOff,
 } from "lucide-react";
 import { SessionTimeBar } from "@/components/SessionTimeBar";
+import { appendWsTicket, fetchWsTicket } from "@/lib/apiClient";
 import { TradingDatePicker, getLastTradingDayBefore } from "@/components/TradingDatePicker";
 import {
   formatCstClock,
@@ -133,9 +134,10 @@ export default function SimulatedIronCondorPage() {
 
   useEffect(() => () => cleanupWs(), []);
 
-  const connectWs = (sid: string) => {
+  const connectWs = async (sid: string) => {
     cleanupWs();
-    const ws = new WebSocket(resolveSimWsUrl(sid));
+    const ticket = await fetchWsTicket();
+    const ws = new WebSocket(appendWsTicket(resolveSimWsUrl(sid), ticket));
     wsRef.current = ws;
 
     ws.onopen = () => setWsConnected(true);

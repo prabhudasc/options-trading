@@ -12,12 +12,14 @@ services:
       TZ: America/Chicago
       API_HOST: 0.0.0.0
       API_PORT: 8000
+      API_AUTH_KEY: ${API_AUTH_KEY:-}
+      REQUIRE_API_AUTH: ${REQUIRE_API_AUTH:-true}
       POLARS_MAX_THREADS: "2"
       SKIP_STARTUP_KS_SEED: "true"
       SEQUENTIAL_BT_DESKS: "true"
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
     ports:
-      - "0.0.0.0:8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - ./backend/data:/app/data
       - ./backend/config:/app/config:ro
@@ -33,12 +35,15 @@ services:
       context: ./frontend
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api/backend}
         NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws/market-state}
     container_name: zero-dte-frontend
     restart: unless-stopped
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+      API_AUTH_KEY: ${API_AUTH_KEY:-}
     depends_on:
       backend:
         condition: service_started
     ports:
-      - "0.0.0.0:3000:3000"
+      - "127.0.0.1:3000:3000"

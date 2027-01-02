@@ -184,24 +184,25 @@ class NonMeStrangleKillSwitchManager:
         }
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    self._data = raw
-            except Exception:
-                self._data = {}
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="NonMeStrangleKillSwitchManager")
+        if isinstance(raw, dict):
+            self._data = raw
+        else:
+            self._data = {}
         for p in ("RETAIL_CAP", "APEX"):
             if p not in self._data or not isinstance(self._data[p], dict):
                 self._data[p] = self._default_preset_bucket()
             for tid in ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC"):
                 if tid not in self._data[p] or not isinstance(self._data[p][tid], dict):
-                    self._data[p][tid] = {"records": [], "latched": False, "reason": None, "tripped_at": None}
+                    self._data[p][tid] = {"records": [], "latched": False, "reason": None, "tripped_at": None, "rearm_watermark_date": None}
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(self._data, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._data)
         except Exception:
             pass
 
@@ -227,9 +228,12 @@ class NonMeStrangleKillSwitchManager:
                 for tid in ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC"):
                     tb = bucket.setdefault(tid, {"records": [], "latched": False, "reason": None, "tripped_at": None})
                     existing_dates = {str(r.get("date")) for r in tb["records"]}
+                    wm = str(tb.get("rearm_watermark_date") or "")
                     hist_t = [t for t in res.trades if t.tranche == tid]
                     added = False
                     for t in hist_t:
+                        if wm and t.date <= wm:
+                            continue
                         if t.date not in existing_dates:
                             tb["records"].append({"date": t.date, "nat_pnl": round(t.nat_pnl, 2), "win": bool(t.win)})
                             existing_dates.add(t.date)
@@ -301,12 +305,16 @@ class NonMeStrangleKillSwitchManager:
         preset: NonMeStranglePreset = "RETAIL_CAP",
         tranche: str = "ALL",
     ) -> NonMeStrangleKillSwitchState:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         targets = ("E1_0900_PW_BREAK", "E2_1430_TERM_DISC") if tranche == "ALL" else (tranche,)
         with self._lock:
             bucket = self._data.setdefault(preset, self._default_preset_bucket())
             for tid in targets:
                 if tid in bucket and isinstance(bucket[tid], dict):
+                    max_rec = max((str(r.get("date") or "")[:10] for r in bucket[tid].get("records", [])), default="")
+                    bucket[tid]["rearm_watermark_date"] = max(str(bucket[tid].get("rearm_watermark_date") or ""), max_rec, today_cst)
                     bucket[tid]["latched"] = False
                     bucket[tid]["reason"] = None
                     bucket[tid]["tripped_at"] = None

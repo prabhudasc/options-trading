@@ -256,8 +256,9 @@ function computePeakRiskSimple(
   const byDay = new Map<string, Array<[number, number, number, number]>>();
   for (const t of items) {
     const arr = byDay.get(t.date) ?? [];
-    arr.push([t.entry_mins_cst, 0, t.risk, 1]);
-    arr.push([Math.max(t.entry_mins_cst, t.exit_mins_cst) + 0.1, 1, -t.risk, -1]);
+    // Order exits (type 0) before entries (type 1) at the same minute so consecutive trades don't overlap
+    arr.push([Math.max(t.entry_mins_cst, t.exit_mins_cst), 0, -t.risk, -1]);
+    arr.push([t.entry_mins_cst, 1, t.risk, 1]);
     byDay.set(t.date, arr);
   }
   let peakRisk = 0;
@@ -343,6 +344,14 @@ export function runAlpacaGuardrailReplay(
 
   let peakExecutedRisk = 0;
   let peakExecutedPos = 0;
+  let monthExecutedSeen = false;
+
+  const safeMaxRiskPerTrade = Number.isFinite(params.max_risk_per_trade_usd) ? params.max_risk_per_trade_usd : 1600;
+  const safeMaxSpreadPct = Number.isFinite(params.max_spread_pct) ? params.max_spread_pct : 35;
+  const safeMaxDailyLoss = Number.isFinite(params.max_daily_loss_usd) ? Math.abs(params.max_daily_loss_usd) : 1200;
+  const safeMaxConcurrent = Number.isFinite(params.max_concurrent_positions) ? params.max_concurrent_positions : 3;
+  const safeMaxDeployedPct = Number.isFinite(params.max_deployed_pct) ? params.max_deployed_pct : 60;
+  const safeSlipFrac = Number.isFinite(slipFrac) ? slipFrac : 0;
 
   for (const t of sorted) {
     // Day rollover: settle all remaining intraday positions from prior session
@@ -353,11 +362,12 @@ export function runAlpacaGuardrailReplay(
     }
 
     const ym = t.date.slice(0, 7);
-    const isMonthFirst = ym !== curMonth;
-    if (isMonthFirst) {
+    if (ym !== curMonth) {
       curMonth = ym;
       monthEquity = startCap;
+      monthExecutedSeen = false;
     }
+    const isMonthFirst = !monthExecutedSeen;
 
     // Settle any same-day positions that exited at or before this entry minute
     flushClosedBefore(t.entry_mins_cst, false);
@@ -365,16 +375,17 @@ export function runAlpacaGuardrailReplay(
     const srcTag = resolveSourceTag(t.strategy_id);
     const ov = params.desk_overrides[srcTag];
     const inst: AlpacaInstrument = ov?.instrument_override ?? params.default_instrument;
-    const qty = Math.max(1, Math.round(ov?.qty ?? params.default_qty ?? 1));
+    const rawQty = ov?.qty ?? params.default_qty ?? 1;
+    const qty = Number.isFinite(rawQty) ? Math.max(1, Math.round(rawQty)) : 1;
     const instScale = inst === "XSP" ? 0.1 : 1.0;
 
-    const scaledRisk = Math.round(Math.max(0, t.max_risk_contract) * instScale * qty * 100) / 100;
-    const scaledLim = Math.round(t.limit_pnl * instScale * qty * 100) / 100;
-    const scaledNat = Math.round(t.natural_pnl * instScale * qty * 100) / 100;
-    const alpacaPnl = Math.round((scaledLim + (scaledNat - scaledLim) * slipFrac) * 100) / 100;
+    const scaledRisk = Math.round(Math.max(0, Number.isFinite(t.max_risk_contract) ? t.max_risk_contract : 0) * instScale * qty * 100) / 100;
+    const scaledLim = Math.round((Number.isFinite(t.limit_pnl) ? t.limit_pnl : 0) * instScale * qty * 100) / 100;
+    const scaledNat = Math.round((Number.isFinite(t.natural_pnl) ? t.natural_pnl : 0) * instScale * qty * 100) / 100;
+    const alpacaPnl = Math.round((scaledLim + (scaledNat - scaledLim) * safeSlipFrac) * 100) / 100;
 
-    // Implied spread width as % of entry option notional (2x half-spread gap)
-    const entryNotional = Math.max(50, Math.abs(t.entry_price || 0) * 100 * instScale * qty);
+    // Implied spread width as % of entry option notional (scaled for XSP 1/10th floor)
+    const entryNotional = Math.max(50 * instScale * qty, Math.abs(t.entry_price || 0) * 100 * instScale * qty);
     const spreadGapUsd = Math.abs(scaledLim - scaledNat) * 2;
     const impliedSpreadPct = Math.round((spreadGapUsd / entryNotional) * 1000) / 10;
 
@@ -390,30 +401,30 @@ export function runAlpacaGuardrailReplay(
     });
 
     const activeEquity = ledgerMode === "MONTHLY_RESET" ? Math.max(0, monthEquity) : Math.max(0, cumEquity);
-    const deployedCap = Math.round(activeEquity * (params.max_deployed_pct / 100) * 100) / 100;
+    const deployedCap = Math.round(activeEquity * (safeMaxDeployedPct / 100) * 100) / 100;
     const currentDeployedRisk = activeOpen.reduce((acc, p) => acc + p.risk, 0);
 
     let blockCode: AlpacaBlockCode | null = null;
     let blockDetail: string | null = null;
 
-    if (enabledSet.size > 0 && !enabledSet.has(srcTag)) {
+    if (!enabledSet.has(srcTag)) {
       blockCode = "BLOCKED_DESK_DISABLED";
       blockDetail = `${srcTag} disabled in Alpaca desk routing matrix`;
-    } else if (scaledRisk > params.max_risk_per_trade_usd + 1e-6) {
+    } else if (scaledRisk > safeMaxRiskPerTrade + 1e-6) {
       blockCode = "BLOCKED_MAX_RISK_PER_TRADE";
-      blockDetail = `Risk $${Math.round(scaledRisk)} > $${Math.round(params.max_risk_per_trade_usd)} cap`;
-    } else if (params.max_spread_pct < 100 && impliedSpreadPct > params.max_spread_pct) {
+      blockDetail = `Risk $${Math.round(scaledRisk)} > $${Math.round(safeMaxRiskPerTrade)} cap`;
+    } else if (safeMaxSpreadPct < 100 && impliedSpreadPct > safeMaxSpreadPct) {
       blockCode = "BLOCKED_WIDE_SPREAD";
-      blockDetail = `Implied spread ${impliedSpreadPct.toFixed(1)}% > ${params.max_spread_pct.toFixed(0)}% cap`;
-    } else if (dayRealizedPnl <= -Math.abs(params.max_daily_loss_usd)) {
+      blockDetail = `Implied spread ${impliedSpreadPct.toFixed(1)}% > ${safeMaxSpreadPct.toFixed(0)}% cap`;
+    } else if (dayRealizedPnl <= -safeMaxDailyLoss) {
       blockCode = "BLOCKED_DAILY_LOSS_BREAKER";
-      blockDetail = `Daily P&L $${Math.round(dayRealizedPnl)} hit -$${Math.round(params.max_daily_loss_usd)} stop`;
-    } else if (activeOpen.length >= params.max_concurrent_positions) {
+      blockDetail = `Daily P&L $${Math.round(dayRealizedPnl)} hit -$${Math.round(safeMaxDailyLoss)} stop`;
+    } else if (activeOpen.length >= safeMaxConcurrent) {
       blockCode = "BLOCKED_MAX_CONCURRENT";
-      blockDetail = `${activeOpen.length} open >= ${params.max_concurrent_positions} max concurrent`;
+      blockDetail = `${activeOpen.length} open >= ${safeMaxConcurrent} max concurrent`;
     } else if (currentDeployedRisk + scaledRisk > deployedCap + 1e-6) {
       blockCode = "BLOCKED_MAX_DEPLOYED_CAPITAL";
-      blockDetail = `Deployed $${Math.round(currentDeployedRisk + scaledRisk)} > ${params.max_deployed_pct}% cap ($${Math.round(deployedCap)})`;
+      blockDetail = `Deployed $${Math.round(currentDeployedRisk + scaledRisk)} > ${safeMaxDeployedPct}% cap ($${Math.round(deployedCap)})`;
     }
 
     if (blockCode !== null) {
@@ -448,6 +459,7 @@ export function runAlpacaGuardrailReplay(
     }
 
     // Trade executes: add to active intraday open list
+    monthExecutedSeen = true;
     activeOpen.push({
       exit_mins_cst: Math.max(t.entry_mins_cst, t.exit_mins_cst),
       risk: scaledRisk,

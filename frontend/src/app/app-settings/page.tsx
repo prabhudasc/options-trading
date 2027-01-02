@@ -31,10 +31,10 @@ import {
   playThreeKChime,
 } from "@/lib/threeKChallenge";
 import { CHALLENGE_PROFILES } from "@/lib/challengeProfiles";
+import { API_BASE, readApiError } from "@/lib/apiClient";
 
 const FIVE_K_PROFILE = CHALLENGE_PROFILES["5K"];
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 const PUSH_PREF_KEY = "zero_dte_3k_challenge_push_v1";
 const MAX_CONCURRENT_KEY = "zero_dte_3k_max_concurrent_v1";
 const MAX_DEPLOYED_KEY = "zero_dte_3k_max_deployed_usd_v1";
@@ -65,13 +65,22 @@ interface KillSwitchesResponse {
   items: KillSwitchRow[];
 }
 
+interface BackfillLastResult {
+  finished_at_iso?: string | null;
+  downloaded?: string[];
+  no_data_holidays?: string[];
+  errors?: Record<string, string>;
+  latest_cached_date?: string | null;
+}
+
 interface BackfillStatus {
   enabled?: boolean;
   running?: boolean;
-  scheduled_time_cst?: string;
-  last_run_at?: string | null;
-  last_status?: string | null;
-  last_summary?: string | null;
+  backfill_in_progress?: boolean;
+  schedule_cst?: string;
+  latest_cached_date?: string | null;
+  pending_missing_dates?: string[];
+  last_result?: BackfillLastResult | null;
 }
 
 function ToggleSwitch({
@@ -201,8 +210,8 @@ export default function AppSettingsPage() {
           consolidated_alerts_mail: nextCons,
         }),
       });
-      const json = (await res.json()) as EmailConfigData & { detail?: string };
-      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      const json = (await res.json()) as EmailConfigData;
       setEmailCfg(json);
       setEmailToast({ ok: true, text: `Saved: active email scope is ${json.gmail_alert_scope}` });
       window.setTimeout(() => setEmailToast(null), 4000);
@@ -230,8 +239,8 @@ export default function AppSettingsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(patch),
       });
-      const json = (await res.json()) as ConvexCallLiveConfig & { detail?: string };
-      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      const json = (await res.json()) as ConvexCallLiveConfig;
       setCc1Cfg(json);
       const profLbl =
         json.profile === "CRO_V3"
@@ -256,8 +265,8 @@ export default function AppSettingsPage() {
     setEmailToast(null);
     try {
       const res = await fetch(`${API_BASE}/api/alerts/test-email`, { method: "POST" });
-      const json = (await res.json()) as { message?: string; detail?: string };
-      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      const json = (await res.json()) as { message?: string };
       setEmailToast({ ok: true, text: json.message || "Test email sent!" });
       window.setTimeout(() => setEmailToast(null), 5000);
     } catch (err) {
@@ -270,8 +279,18 @@ export default function AppSettingsPage() {
   const handleResetKs = async (deskId: string) => {
     setResettingDesk(deskId);
     try {
-      await fetch(`${API_BASE}/api/system/kill-switches/${deskId}/reset`, { method: "POST" });
+      const res = await fetch(`${API_BASE}/api/system/kill-switches/${encodeURIComponent(deskId)}/reset`, {
+        method: "POST",
+      });
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      }
       await loadAll();
+    } catch (err) {
+      setEmailToast({
+        ok: false,
+        text: err instanceof Error ? err.message : `Failed to reset ${deskId} kill switch`,
+      });
     } finally {
       setResettingDesk(null);
     }
@@ -348,9 +367,20 @@ export default function AppSettingsPage() {
     setBackfillMsg(null);
     try {
       const res = await fetch(`${API_BASE}/api/system/eod-backfill/run`, { method: "POST" });
-      const json = (await res.json()) as { message?: string; status?: string; detail?: string };
-      if (!res.ok) throw new Error(json.detail || `HTTP ${res.status}`);
-      setBackfillMsg(json.message || "EOD backfill triggered.");
+      if (!res.ok) throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      const json = (await res.json()) as BackfillLastResult;
+      const errCount = json.errors ? Object.keys(json.errors).length : 0;
+      const dlCount = Array.isArray(json.downloaded) ? json.downloaded.length : 0;
+      if (errCount > 0) {
+        const firstErr = Object.entries(json.errors || {})[0];
+        setBackfillMsg(
+          `Backfill finished with ${errCount} error(s) (${dlCount} downloaded): ${firstErr ? `${firstErr[0]}: ${firstErr[1]}` : ""}`
+        );
+      } else if (dlCount > 0) {
+        setBackfillMsg(`Downloaded ${dlCount} missing session(s). Latest cached: ${json.latest_cached_date || "—"}`);
+      } else {
+        setBackfillMsg(`Cache already up to date (latest: ${json.latest_cached_date || "—"}).`);
+      }
       await loadAll();
     } catch (err) {
       setBackfillMsg(err instanceof Error ? err.message : "Failed to trigger backfill");
@@ -984,9 +1014,11 @@ export default function AppSettingsPage() {
           </div>
           <div className="text-xs text-slate-400 font-mono-num">
             {backfill
-              ? `Scheduler: ${backfill.enabled ? "ACTIVE" : "DISABLED"} · Running: ${backfill.running ? "YES" : "NO"}${
-                  backfill.last_run_at ? ` · Last Run: ${backfill.last_run_at}` : ""
-                }${backfill.last_status ? ` (${backfill.last_status})` : ""}`
+              ? `Scheduler: ${backfill.enabled ? "ACTIVE" : "DISABLED"}${
+                  backfill.schedule_cst ? ` (${backfill.schedule_cst})` : ""
+                } · Latest Cached: ${backfill.latest_cached_date || "—"} · Pending: ${
+                  backfill.pending_missing_dates?.length ?? 0
+                }${backfill.last_result?.finished_at_iso ? ` · Last Run: ${backfill.last_result.finished_at_iso}` : ""}`
               : "Checking EOD backfill scheduler..."}
           </div>
           {backfillMsg && <div className="text-xs text-emerald-300">{backfillMsg}</div>}
@@ -994,7 +1026,7 @@ export default function AppSettingsPage() {
         <button
           type="button"
           onClick={() => void handleRunBackfill()}
-          disabled={runningBackfill || Boolean(backfill?.running)}
+          disabled={runningBackfill || Boolean(backfill?.backfill_in_progress)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
         >
           {runningBackfill ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Database className="h-3.5 w-3.5" />}

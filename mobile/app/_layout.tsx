@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import { Stack, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import * as Notifications from "expo-notifications";
@@ -8,9 +8,14 @@ import { THREE_K_STRATEGY_IDS } from "@/types/market";
 
 function NotificationRouterBridge() {
   const router = useRouter();
+  const lastHandledIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+    const routeResponse = (response: Notifications.NotificationResponse | null) => {
+      if (!response) return;
+      const reqId = response.notification.request.identifier;
+      if (reqId && lastHandledIdRef.current === reqId) return;
+      lastHandledIdRef.current = reqId ?? null;
       const data = response.notification.request.content.data as Record<string, unknown> | undefined;
       const sourceTag = String(data?.source_tag ?? "").toUpperCase();
       if (THREE_K_STRATEGY_IDS.has(sourceTag)) {
@@ -18,6 +23,15 @@ function NotificationRouterBridge() {
       } else {
         router.push("/(tabs)/alerts");
       }
+    };
+
+    // Handle cold-start notification tap before listener attached
+    Notifications.getLastNotificationResponseAsync()
+      .then((resp) => routeResponse(resp))
+      .catch(() => {});
+
+    const sub = Notifications.addNotificationResponseReceivedListener((response) => {
+      routeResponse(response);
     });
     return () => sub.remove();
   }, [router]);

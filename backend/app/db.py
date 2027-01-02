@@ -27,6 +27,8 @@ from app.models import (
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=5000;
 
 CREATE TABLE IF NOT EXISTS trade_tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -246,7 +248,35 @@ class Database:
         self._conn = await aiosqlite.connect(str(self._db_path))
         self._conn.row_factory = aiosqlite.Row
         await self._conn.executescript(SCHEMA_SQL)
+        await self._ensure_execution_lane_columns()
         await self._conn.commit()
+
+    async def _ensure_execution_lane_columns(self) -> None:
+        """Idempotently add and backfill indexed `account_lane` columns on execution tables."""
+        conn = self._require_conn()
+        for tbl, idx_cols in (
+            ("execution_intents", "account_lane, created_at DESC"),
+            ("execution_orders", "account_lane, created_at DESC"),
+            ("execution_structures", "account_lane, status, opened_at DESC"),
+        ):
+            cur = await conn.execute(f"PRAGMA table_info({tbl})")
+            cols = {str(r["name"]) for r in await cur.fetchall()}
+            if "account_lane" not in cols:
+                await conn.execute(
+                    f"ALTER TABLE {tbl} ADD COLUMN account_lane TEXT NOT NULL DEFAULT '5K'"
+                )
+            await conn.execute(
+                f"""
+                UPDATE {tbl}
+                SET account_lane = COALESCE(json_extract(payload_json, '$.account_lane'), '5K')
+                WHERE account_lane IS NULL
+                   OR account_lane = ''
+                   OR account_lane != COALESCE(json_extract(payload_json, '$.account_lane'), '5K')
+                """
+            )
+            await conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_{tbl}_lane ON {tbl}({idx_cols})"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -375,7 +405,7 @@ class Database:
                 UPDATE positions
                 SET current_mark = ?, unrealized_pnl = ?, pnl_pct_of_max = ?,
                     status = ?, closed_at = COALESCE(?, closed_at)
-                WHERE id = ?
+                WHERE id = ? AND status = 'OPEN'
                 """,
                 (current_mark, unrealized_pnl, pnl_pct_of_max, status, closed_at, position_id),
             )
@@ -1027,11 +1057,12 @@ class Database:
             await conn.execute(
                 """
                 INSERT INTO execution_intents (
-                    intent_id, session_date, created_at, source_tag, tranche_key, action, mode, verdict, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    intent_id, session_date, created_at, source_tag, tranche_key, action, mode, verdict, payload_json, account_lane
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(intent_id) DO UPDATE SET
                     verdict = excluded.verdict,
-                    payload_json = excluded.payload_json
+                    payload_json = excluded.payload_json,
+                    account_lane = excluded.account_lane
                 """,
                 (
                     rec.intent_id,
@@ -1043,6 +1074,7 @@ class Database:
                     rec.mode,
                     rec.verdict,
                     payload,
+                    rec.account_lane,
                 ),
             )
             await conn.commit()
@@ -1054,12 +1086,17 @@ class Database:
         account_lane: Optional[str] = None,
     ) -> list[ExecutionIntentRecord]:
         conn = self._require_conn()
-        fetch_lim = limit * 3 if account_lane else limit
         async with self._lock:
-            cursor = await conn.execute(
-                "SELECT payload_json FROM execution_intents ORDER BY created_at DESC LIMIT ?",
-                (fetch_lim,),
-            )
+            if account_lane:
+                cursor = await conn.execute(
+                    "SELECT payload_json FROM execution_intents WHERE account_lane = ? ORDER BY created_at DESC LIMIT ?",
+                    (account_lane, limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT payload_json FROM execution_intents ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                )
             rows = await cursor.fetchall()
         out: list[ExecutionIntentRecord] = []
         for r in rows:
@@ -1068,8 +1105,6 @@ class Database:
                 if account_lane and rec.account_lane != account_lane:
                     continue
                 out.append(rec)
-                if len(out) >= limit:
-                    break
             except Exception:
                 continue
         return out
@@ -1082,14 +1117,15 @@ class Database:
                 """
                 INSERT INTO execution_orders (
                     client_order_id, alpaca_order_id, intent_id, structure_id, env, source_tag,
-                    status, created_at, updated_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, updated_at, payload_json, account_lane
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(client_order_id) DO UPDATE SET
                     alpaca_order_id = excluded.alpaca_order_id,
                     structure_id = excluded.structure_id,
                     status = excluded.status,
                     updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json
+                    payload_json = excluded.payload_json,
+                    account_lane = excluded.account_lane
                 """,
                 (
                     rec.client_order_id,
@@ -1102,6 +1138,7 @@ class Database:
                     rec.created_at,
                     rec.updated_at,
                     payload,
+                    rec.account_lane,
                 ),
             )
             await conn.commit()
@@ -1113,12 +1150,17 @@ class Database:
         account_lane: Optional[str] = None,
     ) -> list[ExecutionOrderRecord]:
         conn = self._require_conn()
-        fetch_lim = limit * 3 if account_lane else limit
         async with self._lock:
-            cursor = await conn.execute(
-                "SELECT payload_json FROM execution_orders ORDER BY created_at DESC LIMIT ?",
-                (fetch_lim,),
-            )
+            if account_lane:
+                cursor = await conn.execute(
+                    "SELECT payload_json FROM execution_orders WHERE account_lane = ? ORDER BY created_at DESC LIMIT ?",
+                    (account_lane, limit),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT payload_json FROM execution_orders ORDER BY created_at DESC LIMIT ?",
+                    (limit,),
+                )
             rows = await cursor.fetchall()
         out: list[ExecutionOrderRecord] = []
         for r in rows:
@@ -1127,8 +1169,6 @@ class Database:
                 if account_lane and rec.account_lane != account_lane:
                     continue
                 out.append(rec)
-                if len(out) >= limit:
-                    break
             except Exception:
                 continue
         return out
@@ -1141,12 +1181,13 @@ class Database:
                 """
                 INSERT INTO execution_structures (
                     structure_id, session_date, env, source_tag, tranche_key, status,
-                    opened_at, closed_at, payload_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    opened_at, closed_at, payload_json, account_lane
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(structure_id) DO UPDATE SET
                     status = excluded.status,
                     closed_at = excluded.closed_at,
-                    payload_json = excluded.payload_json
+                    payload_json = excluded.payload_json,
+                    account_lane = excluded.account_lane
                 """,
                 (
                     rec.structure_id,
@@ -1158,6 +1199,7 @@ class Database:
                     rec.opened_at,
                     rec.closed_at,
                     payload,
+                    rec.account_lane,
                 ),
             )
             await conn.commit()
@@ -1177,7 +1219,7 @@ class Database:
         session_date: Optional[str] = None,
         only_open: bool = False,
         account_lane: Optional[str] = None,
-        limit: int = 100,
+        limit: Optional[int] = 100,
     ) -> list[ExecutionStructureRecord]:
         conn = self._require_conn()
         clauses: list[str] = []
@@ -1187,12 +1229,17 @@ class Database:
         if session_date:
             clauses.append("session_date = ?")
             params.append(session_date)
+        if account_lane:
+            clauses.append("account_lane = ?")
+            params.append(account_lane)
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        fetch_lim = limit * 3 if account_lane else limit
-        params.append(fetch_lim)
+        limit_sql = ""
+        if limit is not None:
+            limit_sql = " LIMIT ?"
+            params.append(limit)
         async with self._lock:
             cursor = await conn.execute(
-                f"SELECT payload_json FROM execution_structures {where_sql} ORDER BY opened_at DESC LIMIT ?",
+                f"SELECT payload_json FROM execution_structures {where_sql} ORDER BY opened_at DESC{limit_sql}",
                 tuple(params),
             )
             rows = await cursor.fetchall()
@@ -1203,8 +1250,55 @@ class Database:
                 if account_lane and rec.account_lane != account_lane:
                     continue
                 out.append(rec)
-                if len(out) >= limit:
-                    break
             except Exception:
                 continue
         return out
+
+    async def sum_execution_realized_pnl(
+        self,
+        *,
+        account_lane: Optional[str] = None,
+        env: Optional[str] = None,
+        reset_cutoff: str = "",
+    ) -> float:
+        """Compute cumulative realized P&L in pure SQL with entry_order_id dedup & partial-close inclusion."""
+        conn = self._require_conn()
+        clauses: list[str] = [
+            "json_extract(payload_json, '$.realized_pnl_usd') IS NOT NULL",
+        ]
+        params: list[object] = []
+        if account_lane:
+            clauses.append("account_lane = ?")
+            params.append(account_lane)
+        if env:
+            clauses.append("env = ?")
+            params.append(env)
+        clauses.append(
+            "("
+            "(status IN ('CLOSED', 'CASH_SETTLED') AND (? = '' OR COALESCE(NULLIF(closed_at, ''), opened_at) >= ?)) "
+            "OR "
+            "(status IN ('OPEN', 'CLOSING') AND ABS(CAST(json_extract(payload_json, '$.realized_pnl_usd') AS REAL)) > 1e-9 "
+            "AND (? = '' OR opened_at >= ?))"
+            ")"
+        )
+        params.extend([reset_cutoff, reset_cutoff, reset_cutoff, reset_cutoff])
+        where_sql = " AND ".join(clauses)
+        sql = f"""
+            WITH eligible AS (
+                SELECT
+                    CAST(json_extract(payload_json, '$.realized_pnl_usd') AS REAL) AS rpnl,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY COALESCE(NULLIF(json_extract(payload_json, '$.entry_order_id'), ''), structure_id)
+                        ORDER BY opened_at DESC, structure_id DESC
+                    ) AS rn
+                FROM execution_structures
+                WHERE {where_sql}
+            )
+            SELECT COALESCE(SUM(rpnl), 0.0) AS total_pnl
+            FROM eligible
+            WHERE rn = 1
+        """
+        async with self._lock:
+            cursor = await conn.execute(sql, tuple(params))
+            row = await cursor.fetchone()
+        return round(float(row["total_pnl"]) if row and row["total_pnl"] is not None else 0.0, 2)

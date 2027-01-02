@@ -194,9 +194,17 @@ class Settings(BaseSettings):
     )
 
     # Server & CORS
-    api_host: str = Field(default="0.0.0.0")
+    api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000)
     cors_origins: str = Field(default="http://localhost:3000,http://127.0.0.1:3000")
+    api_auth_key: str = Field(
+        default="",
+        description="Shared Bearer API key protecting mutating & sensitive endpoints (required when REQUIRE_API_AUTH=true)",
+    )
+    require_api_auth: bool = Field(
+        default=False,
+        description="Fail-closed on startup if API_AUTH_KEY is empty while bound to 0.0.0.0 in live mode",
+    )
     skip_startup_ks_seed: bool = Field(
         default=False,
         description="Skip heavy multi-year Parquet kill-switch seeding on startup (recommended in Docker)",

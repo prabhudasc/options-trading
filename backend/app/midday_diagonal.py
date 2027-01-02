@@ -1002,7 +1002,7 @@ def _evaluate_trace_exit(
 
     t_out, sp_out, val_out, ex_slip_out = chosen
     mid_pnl = (val_out - debit_mid) * 100.0
-    rt_fee = 2.0 * fee_per_leg
+    rt_fee = 4.0 * fee_per_leg
     cob_pnl = mid_pnl - (2.0 * cob_slip_per_side * 100.0 + rt_fee)
     harsh_pnl = mid_pnl - ((ent_slip_pts + ex_slip_out) * 100.0 + rt_fee)
     return t_out, reason, sp_out, mid_pnl, cob_pnl, harsh_pnl
@@ -1364,9 +1364,9 @@ def run_midday_diagonal_simulation(
                 val_mid = q1[2] - q0[2]
                 pnl_mid = (val_mid - active_cand.debit_mid) * 100.0
                 if abs(pnl_mid) <= 3.0 * active_cand.risk_basis_contract:
-                    cob_pnl = pnl_mid - (2.0 * DIAGONAL_COB_SLIP_PER_SIDE * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
+                    cob_pnl = pnl_mid - (2.0 * DIAGONAL_COB_SLIP_PER_SIDE * 100.0 + 4.0 * DEFAULT_FEE_PER_LEG)
                     ex_slip_pts = 0.50 * (max(0.0, q0[1] - q0[0]) + max(0.0, q1[1] - q1[0]))
-                    harsh_pnl = pnl_mid - ((entry_slip_pts + ex_slip_pts) * 100.0 + 2.0 * DEFAULT_FEE_PER_LEG)
+                    harsh_pnl = pnl_mid - ((entry_slip_pts + ex_slip_pts) * 100.0 + 4.0 * DEFAULT_FEE_PER_LEG)
                     pct_r = pnl_mid / max(active_cand.risk_basis_contract, 1.0)
                     pos.current_value_mid = round(val_mid, 2)
                     pos.unrealized_cob_pnl = round(cob_pnl, 2)

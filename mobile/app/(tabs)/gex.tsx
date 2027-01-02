@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { apiFetch, formatDollarGex } from "@/api/client";
 import { GexBarChart } from "@/components/GexBarChart";
@@ -8,28 +8,50 @@ import { COLORS } from "@/theme";
 import type { GexHistoryPoint, GexHistoryResponse } from "@/types/market";
 
 export default function GexVolatilityScreen() {
-  const { serverUrl, apiKey, ticker, marketState, refreshNow } = useAppContext();
+  const { hydrated, serverUrl, apiKey, ticker, marketState, refreshNow } = useAppContext();
   const [historyPoints, setHistoryPoints] = useState<GexHistoryPoint[]>([]);
   const [historyDate, setHistoryDate] = useState<string>("");
   const [refreshing, setRefreshing] = useState(false);
+  const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const loadHistory = useCallback(async () => {
+    if (!hydrated) return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
     try {
       const resp = await apiFetch<GexHistoryResponse>(
         serverUrl,
         `/api/gex/history?ticker=${ticker}`,
-        { apiKey }
+        { apiKey, signal: controller.signal }
       );
-      setHistoryPoints(resp.points ?? []);
-      setHistoryDate(resp.date ?? "");
+      if (seq === reqSeqRef.current && !controller.signal.aborted) {
+        setHistoryPoints(resp.points ?? []);
+        setHistoryDate(resp.date ?? "");
+      }
     } catch {
-      // Handled silently on transient disconnect
+      // Handled silently on transient disconnect or abort
     }
-  }, [serverUrl, apiKey, ticker]);
+  }, [hydrated, serverUrl, apiKey, ticker]);
 
   useEffect(() => {
-    loadHistory();
-  }, [loadHistory]);
+    setHistoryPoints([]);
+    setHistoryDate("");
+  }, [ticker, serverUrl]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    void loadHistory();
+    const timer = globalThis.setInterval(() => {
+      void loadHistory();
+    }, 30_000);
+    return () => {
+      globalThis.clearInterval(timer);
+      abortRef.current?.abort();
+    };
+  }, [hydrated, loadHistory]);
 
   const onRefresh = async () => {
     setRefreshing(true);

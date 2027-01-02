@@ -36,6 +36,7 @@ from app.models import (
     Last30mTriggeredAlert,
     RawMarketSnapshot,
 )
+from app.market_calendar import is_us_half_day
 from app.quant_engine import compute_gex_metrics
 from app.strategy import is_month_end_trading_date
 
@@ -118,37 +119,37 @@ class Last30mKillSwitchManager:
         self._latched_reason: Optional[str] = None
         self._latched_at: Optional[str] = None
         self._updated_at: Optional[str] = None
+        self._rearm_watermark_date: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                recs = raw.get("records")
-                if isinstance(recs, list):
-                    self._records = recs[-LAST30M_KS_WINDOW_SIZE:]
-                self._latched_tripped = bool(raw.get("latched_tripped", False))
-                self._latched_reason = raw.get("latched_reason")
-                self._latched_at = raw.get("latched_at")
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="Last30mKillSwitchManager")
+        if isinstance(raw, dict):
+            recs = raw.get("records")
+            if isinstance(recs, list):
+                self._records = recs[-LAST30M_KS_WINDOW_SIZE:]
+            self._latched_tripped = bool(raw.get("latched_tripped", False))
+            self._latched_reason = raw.get("latched_reason")
+            self._latched_at = raw.get("latched_at")
+            self._updated_at = raw.get("updated_at")
+            wm = raw.get("rearm_watermark_date")
+            self._rearm_watermark_date = str(wm).strip()[:10] if wm else None
 
     def _save_locked(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records[-LAST30M_KS_WINDOW_SIZE:],
                 "latched_tripped": self._latched_tripped,
                 "latched_reason": self._latched_reason,
                 "latched_at": self._latched_at,
                 "updated_at": self._updated_at,
+                "rearm_watermark_date": self._rearm_watermark_date,
             }
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp.replace(self._path)
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -215,13 +216,15 @@ class Last30mKillSwitchManager:
             return self.get_state()
         chrono = list(reversed(bt.trades))[-LAST30M_KS_WINDOW_SIZE:]
         with self._lock:
+            wm = self._rearm_watermark_date or ""
+            filtered = [t for t in chrono if not (wm and t.date <= wm)]
             self._records = [
                 {
                     "date": t.date,
                     "natural_pnl": round(float(t.natural_pnl), 2),
                     "is_win": bool(t.natural_pnl > 0.0),
                 }
-                for t in chrono
+                for t in filtered
             ]
             now_iso = datetime.now(timezone.utc).isoformat()
             self._updated_at = now_iso
@@ -239,11 +242,19 @@ class Last30mKillSwitchManager:
             )
 
     def rearm(self) -> Last30mKillSwitchState:
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         with self._lock:
+            max_rec = max((str(r.get("date") or "")[:10] for r in self._records), default="")
+            self._rearm_watermark_date = max(self._rearm_watermark_date or "", max_rec, today_cst)
             self._latched_tripped = False
             self._latched_reason = None
             self._latched_at = None
-            self._updated_at = datetime.now(timezone.utc).isoformat()
+            st = _evaluate_last30m_kill_switch(self._records, updated_at=now_iso)
+            if st.status == "STAND_DOWN":
+                self._records = []
+            self._updated_at = now_iso
             self._save_locked()
             return _evaluate_last30m_kill_switch(self._records, updated_at=self._updated_at)
 
@@ -390,11 +401,13 @@ def evaluate_strategy_h_gates(
     require_vix_surge_guard: bool = True,
     require_bc_midday_trend: bool = True,
     require_bc_vol_guard: bool = True,
+    strict_missing_data: bool = False,
 ) -> dict[str, Any]:
     """Single-source-of-truth Strategy H + Pack H-Clean A structural gate evaluator shared by Live, Historical, and Simulated."""
     pos_gex = net_gex > 0.0
     flat_gex = net_gex == 0.0
-    is_contango = vix1d < vix
+    is_contango = vix > 0.0 and vix1d > 0.0 and vix1d < vix
+    is_half_day = is_us_half_day(session_date) if session_date else False
     vix_ratio = round(vix1d / vix, 3) if (vix > 0.0 and vix1d > 0.0) else None
 
     if require_gex_alignment:
@@ -437,9 +450,17 @@ def evaluate_strategy_h_gates(
 
     wall_ok = active_wall_intact or (not require_wall_intact)
     contango_ok = is_contango or (not require_contango)
-    month_end_ok = (not is_month_end) or (not skip_month_end)
-    rush_ok = (rush_15m_pts is None or rush_15m_pts <= LAST30M_MAX_RUSH_15M_PTS) or (not require_rush_guard)
-    vix_surge_ok = (vix_chg_30m is None or vix_chg_30m <= LAST30M_MAX_VIX_SURGE_30M) or (not require_vix_surge_guard)
+    month_end_ok = ((not is_month_end) or (not skip_month_end)) and (not is_half_day)
+    rush_ok = (
+        (rush_15m_pts is not None and rush_15m_pts <= LAST30M_MAX_RUSH_15M_PTS)
+        if strict_missing_data
+        else (rush_15m_pts is None or rush_15m_pts <= LAST30M_MAX_RUSH_15M_PTS)
+    ) or (not require_rush_guard)
+    vix_surge_ok = (
+        (vix_chg_30m is not None and vix_chg_30m <= LAST30M_MAX_VIX_SURGE_30M)
+        if strict_missing_data
+        else (vix_chg_30m is None or vix_chg_30m <= LAST30M_MAX_VIX_SURGE_30M)
+    ) or (not require_vix_surge_guard)
     bc_midday_ok = (
         (bias_right != "C")
         or (not require_bc_midday_trend)
@@ -449,9 +470,7 @@ def evaluate_strategy_h_gates(
     bc_vol_ok = (
         (bias_right != "C")
         or (not require_bc_vol_guard)
-        or (vix <= 0.0)
-        or (vix1d <= 0.0)
-        or ((vix1d / vix) < LAST30M_MAX_BC_VIX_RATIO)
+        or (vix > 0.0 and vix1d > 0.0 and (vix1d / vix) < LAST30M_MAX_BC_VIX_RATIO)
     )
     structural_ok = (
         gex_ok
@@ -501,6 +520,7 @@ def _build_pack_g_plus_gate_items(
     require_vix_surge_guard: bool,
     require_bc_midday_trend: bool = True,
     require_bc_vol_guard: bool = True,
+    strict_missing_data: bool = False,
 ) -> tuple[Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem, Last30mGateItem]:
     """Build Pack G+ & Pack H-Clean A gate items shared by Live & Simulated."""
     is_me = bool(sg["is_month_end"])
@@ -527,14 +547,18 @@ def _build_pack_g_plus_gate_items(
         key="rush_15m",
         label="15m Pre-Entry Rush (≤ +10p)",
         status="PASS" if rush_ok else "FAIL",
-        value=f"{rush_pts:+.1f} pts" if rush_pts is not None else "Pending 14:15 bar",
+        value=f"{rush_pts:+.1f} pts" if rush_pts is not None else ("MISSING (Fail-Closed)" if strict_missing_data else "Pending 14:15 bar"),
         detail=(
             "15m rush guard disabled in research mode."
             if not require_rush_guard
             else (
                 f"FREIGHT-TRAIN RUSH: SPX moved {rush_pts:+.1f} pts toward short strike in last 15m (> +{LAST30M_MAX_RUSH_15M_PTS:.0f}p) — stands down."
                 if (rush_pts is not None and not rush_ok)
-                else "Trailing 15m move toward short strike is contained (≤ +10.0 pts) — no active blowoff into 14:30."
+                else (
+                    "Missing 14:15 CST bar — fail-closed in strict live mode."
+                    if (rush_pts is None and not rush_ok)
+                    else "Trailing 15m move toward short strike is contained (≤ +10.0 pts) — no active blowoff into 14:30."
+                )
             )
         ),
     )
@@ -545,14 +569,18 @@ def _build_pack_g_plus_gate_items(
         key="vix_surge_30m",
         label="30m VIX Surge Guard (≤ +0.30)",
         status="PASS" if vix_ok else "FAIL",
-        value=f"{vix_chg:+.2f} VIX" if vix_chg is not None else "Pending 14:00 VIX",
+        value=f"{vix_chg:+.2f} VIX" if vix_chg is not None else ("MISSING (Fail-Closed)" if strict_missing_data else "Pending 14:00 VIX"),
         detail=(
             "30m VIX surge guard disabled in research mode."
             if not require_vix_surge_guard
             else (
                 f"VIX SURGE: VIX jumped {vix_chg:+.2f} over trailing 30m (> +{LAST30M_MAX_VIX_SURGE_30M:.2f}) — elevated closing panic risk."
                 if (vix_chg is not None and not vix_ok)
-                else "Trailing 30m VIX change is calm (≤ +0.30) — safe late-day volatility regime."
+                else (
+                    "Missing 14:00 CST VIX bar — fail-closed in strict live mode."
+                    if (vix_chg is None and not vix_ok)
+                    else "Trailing 30m VIX change is calm (≤ +0.30) — safe late-day volatility regime."
+                )
             )
         ),
     )
@@ -873,7 +901,7 @@ def pick_last30m_credit_spread(
         if long_leg is None:
             continue
         lb, la, lm, _ = long_leg
-        if la < lb or lm < 0.0:
+        if la <= 0.0 or la < lb or lm < 0.0:
             continue
         credit_mid = round(sm - lm, 2)
         if credit_mid < min_credit or credit_mid >= wing_width * 0.80:
@@ -1114,6 +1142,7 @@ def evaluate_last30m_live(
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
     kill_switch_state: Optional[Last30mKillSwitchState] = None,
+    strict_missing_data: bool = False,
 ) -> Last30mLiveResponse:
     """Evaluate live 14:30 CST GEX Wall-Intact + Pack H-Clean A readiness gates and build exact credit spread ticket."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -1247,6 +1276,7 @@ def evaluate_last30m_live(
         require_vix_surge_guard=require_vix_surge_guard,
         require_bc_midday_trend=require_bc_midday_trend,
         require_bc_vol_guard=require_bc_vol_guard,
+        strict_missing_data=strict_missing_data,
     )
     pos_gex = sg["pos_gex"]
     flat_gex = sg["flat_gex"]
@@ -1416,6 +1446,7 @@ def evaluate_last30m_live(
         require_vix_surge_guard=require_vix_surge_guard,
         require_bc_midday_trend=require_bc_midday_trend,
         require_bc_vol_guard=require_bc_vol_guard,
+        strict_missing_data=strict_missing_data,
     )
 
     gates = [g_clock, g_gex, g_day, g_wall, g_me, g_rush, g_vix_surge, g_bc_midday, g_bc_vol, g_spread]
@@ -1575,8 +1606,8 @@ def _load_cached_day_last35m(
         df_ = float(delta) if (delta is not None and math.isfinite(delta)) else 0.0
         gf = float(gamma) if (gamma is not None and math.isfinite(gamma)) else 0.0
         oif = float(oi) if (oi is not None and math.isfinite(oi)) else 0.0
-        all_chain_by_ep[ep].append((kf, r, bf, af, mf, df_, gf, oif))
         if str(exp) == min_exp:
+            all_chain_by_ep[ep].append((kf, r, bf, af, mf, df_, gf, oif))
             bucket = zero_dte_by_ep.get(ep)
             if bucket is None:
                 bucket = {"P": {}, "C": {}}

@@ -127,21 +127,26 @@ def get_live_down_3d_context(
     cache_dir: Path, session_date: str, ticker: str = "SPX"
 ) -> tuple[bool, list[float], list[str]]:
     """Return strictly causal (is_down_3d, prior_3d_rets_pct, prior_3d_dates) using sessions < session_date."""
-    key = (str(cache_dir), f"{ticker.upper()}:{session_date}")
-    cached = _DOWN3D_MEM_CACHE.get(key)
+    t_up = ticker.upper()
+    key = (str(cache_dir), f"{t_up}:{session_date}")
+    with _INDEX_LOCK:
+        cached = _DOWN3D_MEM_CACHE.get(key)
     if cached is not None:
         return cached
 
-    dates = [d for d in list_convex_call_dates(ticker, cache_dir) if d < session_date]
+    dates = [d for d in list_convex_call_dates(t_up, cache_dir) if d < session_date]
     if len(dates) < 4:
         res = (False, [], [])
-        _DOWN3D_MEM_CACHE[key] = res
+        with _INDEX_LOCK:
+            for old_k in [k for k in _DOWN3D_MEM_CACHE if k[0] == str(cache_dir) and k[1].startswith(f"{t_up}:") and k[1].split(":")[1] < session_date]:
+                _DOWN3D_MEM_CACHE.pop(old_k, None)
+            _DOWN3D_MEM_CACHE[key] = res
         return res
 
     last4 = dates[-4:]
     closes: list[float] = []
     for d in last4:
-        bp = cache_dir / f"{ticker.upper()}_{d}_1m" / "bars.parquet"
+        bp = cache_dir / f"{t_up}_{d}_1m" / "bars.parquet"
         try:
             df = pl.read_parquet(bp, columns=["bar_epoch", "close"]).sort("bar_epoch")
             if df.is_empty():
@@ -157,7 +162,10 @@ def get_live_down_3d_context(
     ]
     is_down_3d = len(rets_pct) == 3 and all(r < 0.0 for r in rets_pct)
     res = (is_down_3d, rets_pct, last4[1:])
-    _DOWN3D_MEM_CACHE[key] = res
+    with _INDEX_LOCK:
+        for old_k in [k for k in _DOWN3D_MEM_CACHE if k[0] == str(cache_dir) and k[1].startswith(f"{t_up}:") and k[1].split(":")[1] < session_date]:
+            _DOWN3D_MEM_CACHE.pop(old_k, None)
+        _DOWN3D_MEM_CACHE[key] = res
     return res
 
 
@@ -170,14 +178,18 @@ def get_live_sma50_context(
     """
     t = (ticker or "SPX").strip().upper()
     key = (str(cache_dir), f"{t}:{session_date}:{lookback}")
-    cached = _SMA50_MEM_CACHE.get(key)
+    with _INDEX_LOCK:
+        cached = _SMA50_MEM_CACHE.get(key)
     if cached is not None:
         return cached
 
     dates = [d for d in list_convex_call_dates(t, cache_dir) if d < session_date]
     if len(dates) < lookback:
         res: tuple[Optional[float], int] = (None, len(dates))
-        _SMA50_MEM_CACHE[key] = res
+        with _INDEX_LOCK:
+            for old_k in [k for k in _SMA50_MEM_CACHE if k[0] == str(cache_dir) and k[1].startswith(f"{t}:") and k[1].split(":")[1] < session_date]:
+                _SMA50_MEM_CACHE.pop(old_k, None)
+            _SMA50_MEM_CACHE[key] = res
         return res
 
     window_dates = dates[-lookback:]
@@ -196,7 +208,10 @@ def get_live_sma50_context(
         return (None, len(closes))
     sma_val = round(float(np.mean(closes)), 2)
     res = (sma_val, len(closes))
-    _SMA50_MEM_CACHE[key] = res
+    with _INDEX_LOCK:
+        for old_k in [k for k in _SMA50_MEM_CACHE if k[0] == str(cache_dir) and k[1].startswith(f"{t}:") and k[1].split(":")[1] < session_date]:
+            _SMA50_MEM_CACHE.pop(old_k, None)
+        _SMA50_MEM_CACHE[key] = res
     return res
 
 
@@ -219,21 +234,19 @@ class ConvexCallConcurrencyManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for k in self._state:
-                    val = raw.get(k)
-                    self._state[k] = str(val) if val else None
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="ConvexCallConcurrencyManager")
+        if isinstance(raw, dict):
+            for k in self._state:
+                val = raw.get(k)
+                self._state[k] = str(val) if val else None
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(json.dumps(self._state, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._state)
         except Exception:
             pass
 
@@ -288,36 +301,34 @@ class ConvexCallLiveConfigManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                c1_var = raw.get("c1_variant", "CORE_25D_0930")
-                if c1_var not in ("CORE_25D_0930", "FREEROLL_35D"):
-                    c1_var = "CORE_25D_0930"
-                r_gate = bool(raw.get("c1_ratio_gate", True))
-                o_veto = bool(raw.get("c1_open_veto", True))
-                a_cap = bool(raw.get("c1_ask_cap", True))
-                s_gate = bool(raw.get("c2_sma50_gate", True))
-                n_conc = bool(raw.get("no_concurrent", True))
-                self._cfg = ConvexCallLiveConfig(
-                    profile=_compute_live_profile(r_gate, o_veto, a_cap, s_gate, n_conc),
-                    c1_variant=c1_var,
-                    c1_ratio_gate=r_gate,
-                    c1_open_veto=o_veto,
-                    c1_ask_cap=a_cap,
-                    c2_sma50_gate=s_gate,
-                    no_concurrent=n_conc,
-                    updated_at=raw.get("updated_at"),
-                )
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="ConvexCallLiveConfigManager")
+        if isinstance(raw, dict):
+            c1_var = raw.get("c1_variant", "CORE_25D_0930")
+            if c1_var not in ("CORE_25D_0930", "FREEROLL_35D"):
+                c1_var = "CORE_25D_0930"
+            r_gate = bool(raw.get("c1_ratio_gate", True))
+            o_veto = bool(raw.get("c1_open_veto", True))
+            a_cap = bool(raw.get("c1_ask_cap", True))
+            s_gate = bool(raw.get("c2_sma50_gate", True))
+            n_conc = bool(raw.get("no_concurrent", True))
+            self._cfg = ConvexCallLiveConfig(
+                profile=_compute_live_profile(r_gate, o_veto, a_cap, s_gate, n_conc),
+                c1_variant=c1_var,
+                c1_ratio_gate=r_gate,
+                c1_open_veto=o_veto,
+                c1_ask_cap=a_cap,
+                c2_sma50_gate=s_gate,
+                no_concurrent=n_conc,
+                updated_at=raw.get("updated_at"),
+            )
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(self._cfg.model_dump_json(indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._cfg.model_dump())
         except Exception:
             pass
 
@@ -420,22 +431,20 @@ class ConvexCallKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for tr in ("C1_VIX1D_INV", "C2_DOWN3D_1030"):
-                    t_raw = raw.get(tr, {})
-                    if isinstance(t_raw, dict):
-                        self._records[tr] = list(t_raw.get("records", []))[-KS_WINDOW_SIZE:]
-                        self._updated_at[tr] = t_raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="ConvexCallKillSwitchManager")
+        if isinstance(raw, dict):
+            for tr in ("C1_VIX1D_INV", "C2_DOWN3D_1030"):
+                t_raw = raw.get(tr, {})
+                if isinstance(t_raw, dict):
+                    self._records[tr] = list(t_raw.get("records", []))[-KS_WINDOW_SIZE:]
+                    self._updated_at[tr] = t_raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 tr: {
                     "records": self._records[tr][-KS_WINDOW_SIZE:],
@@ -443,7 +452,7 @@ class ConvexCallKillSwitchManager:
                 }
                 for tr in ("C1_VIX1D_INV", "C2_DOWN3D_1030")
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -540,7 +549,13 @@ def _build_call_candidate(
     if chain_1dte.is_empty():
         return None
     calls = chain_1dte.filter(
-        pl.col("right").is_in(["C", "CALL"]) & (pl.col("ask") > 0.05) & (pl.col("bid") >= 0.0)
+        pl.col("right").is_in(["C", "CALL"])
+        & pl.col("bid").cast(pl.Float64).is_finite()
+        & pl.col("ask").cast(pl.Float64).is_finite()
+        & (pl.col("ask") > 0.05)
+        & (pl.col("bid") >= 0.0)
+        & (pl.col("ask") >= pl.col("bid"))
+        & pl.col("delta").cast(pl.Float64).is_finite()
     )
     if calls.is_empty():
         return None
@@ -950,6 +965,50 @@ def format_convex_call_alert_event(
     )
 
 
+def format_convex_call_exit_alert_event(
+    *,
+    entry_session_date: str,
+    expiration: str,
+    tranche: str,
+    strike: float,
+    exit_reason: str,
+    exit_bid: float,
+    entry_ask: float,
+    net_pnl_usd: float,
+    ts_iso: str,
+    ticker: str = "SPX",
+) -> AlertEvent:
+    """Format Day T+1 exit AlertEvent for 1DTE Convex Call (MORN_0930_EXIT / TRAIL_STOP_40PCT)."""
+    ev_type: Literal["EXIT_TIME_STOP", "EXIT_TRAILING_STOP", "EXIT_TAKE_PROFIT"] = (
+        "EXIT_TIME_STOP"
+        if "0930" in exit_reason.upper()
+        else ("EXIT_TRAILING_STOP" if "TRAIL" in exit_reason.upper() else "EXIT_TAKE_PROFIT")
+    )
+    return AlertEvent(
+        timestamp=ts_iso,
+        ticker=ticker,
+        event_type=ev_type,
+        strategy="LONG_CALL",
+        title=f"1DTE Convex Call EXIT ({tranche} · {exit_reason}): Sell {_fk(strike)}C @ ${exit_bid:.2f}",
+        message=(
+            f"Close {tranche} {expiration} {_fk(strike)}C via {exit_reason} | "
+            f"Entry ${entry_ask:.2f} -> Exit ${exit_bid:.2f} | Net P&L ${net_pnl_usd:+,.0f}"
+        ),
+        details={
+            "source_tag": "CONVEX_CALL_1DTE",
+            "tranche": tranche,
+            "session_date": entry_session_date,
+            "expiration": expiration,
+            "strike": strike,
+            "right": "C",
+            "exit_reason": exit_reason,
+            "exit_bid": round(exit_bid, 2),
+            "entry_ask": round(entry_ask, 2),
+            "net_pnl_usd": round(net_pnl_usd, 2),
+        },
+    )
+
+
 # ---------------------------------------------------------------------------
 # Fast Cached 5-Year Real 1DTE -> T+1 Index & Backtest Engine
 # ---------------------------------------------------------------------------
@@ -961,7 +1020,10 @@ def _index_path(cache_dir: Path, ticker: str) -> Path:
 
 def _pick_call_row(df_1dte: pl.DataFrame, target_delta: float) -> Optional[dict[str, float]]:
     calls = df_1dte.filter(
-        pl.col("right").is_in(["C", "CALL"]) & (pl.col("ask") > 0.05) & (pl.col("bid") >= 0.0)
+        pl.col("right").is_in(["C", "CALL"])
+        & (pl.col("ask") > 0.05)
+        & (pl.col("bid") >= 0.0)
+        & pl.col("delta").cast(pl.Float64).is_finite()
     )
     if calls.is_empty():
         return None

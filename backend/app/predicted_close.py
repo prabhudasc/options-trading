@@ -479,14 +479,15 @@ def build_post_moc_signal(
             settled_spot=round(actual_close, 2) if actual_close is not None else None,
         )
 
-    if (
-        require_contango
-        and vix is not None
-        and vix1d is not None
-        and vix > 0.0
-        and vix1d > 0.0
-        and vix1d >= vix
+    if require_contango and (
+        vix is None
+        or vix1d is None
+        or vix <= 0.0
+        or vix1d <= 0.0
+        or vix1d >= vix
     ):
+        vix_s = f"{vix:.1f}" if (vix is not None and vix > 0.0) else "MISSING"
+        v1d_s = f"{vix1d:.1f}" if (vix1d is not None and vix1d > 0.0) else "MISSING"
         return PostMocSignal(
             status="NO_SHOCK",
             session_date=session_date,
@@ -496,7 +497,7 @@ def build_post_moc_signal(
             moc_shock_pts=shock,
             shock_threshold_pts=shock_threshold,
             wing_width=wing_width,
-            headline=f"STAND DOWN — VIX Backwardation (VIX1D {vix1d:.1f} ≥ VIX {vix:.1f})",
+            headline=f"STAND DOWN — VIX Contango Unavailable / Backwardation (VIX1D {v1d_s} vs VIX {vix_s})",
             detail=(
                 f"Option A+ Guard: 14:49→14:51 shock ({shock:+.2f} pts) blocked during VIX backwardation "
                 f"(5-yr 69.0% WR vs. 85.7% WR / PF 2.70 in Option A+)."

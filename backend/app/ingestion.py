@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import random
+import re
 import threading
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import median
@@ -64,7 +65,7 @@ def get_shared_theta_client(api_key: str) -> Any:
 
 
 def reset_shared_theta_client(expected_client: Optional[Any] = None) -> None:
-    """Clear the cached shared ThetaClient (best-effort close) so the next call reconnects."""
+    """Clear the cached shared ThetaClient and close the detached instance outside the lock."""
     global _SHARED_THETA_CLIENT, _SHARED_THETA_API_KEY
     old_client: Optional[Any] = None
     with _THETA_CLIENT_LOCK:
@@ -81,6 +82,15 @@ def reset_shared_theta_client(expected_client: Optional[Any] = None) -> None:
                 close_fn()
             except Exception:
                 pass
+        else:
+            stub = getattr(old_client, "stub", None)
+            chan = getattr(stub, "_channel", None) if stub is not None else getattr(old_client, "_channel", None)
+            chan_close = getattr(chan, "close", None) if chan is not None else None
+            if callable(chan_close):
+                try:
+                    chan_close()
+                except Exception:
+                    pass
 
 CHAIN_SCHEMA = {
     "expiration": pl.Utf8,
@@ -93,6 +103,11 @@ CHAIN_SCHEMA = {
     "gamma": pl.Float64,
     "iv": pl.Float64,
     "open_interest": pl.Float64,
+}
+
+LIVE_CHAIN_SCHEMA = {
+    **CHAIN_SCHEMA,
+    "quote_epoch": pl.Float64,
 }
 
 
@@ -221,11 +236,12 @@ def resolve_candidate_expirations(
 
 
 class CandleStore:
-    """Maintains rolling 1-minute OHLC bars per ticker and resamples with Polars."""
+    """Maintains rolling 1-minute OHLC bars per ticker and resamples with Polars (thread-safe)."""
 
     def __init__(self, max_bars: int = 390) -> None:
         self._max_bars = max_bars
         self._bars: dict[str, list[dict[str, float | int]]] = {}
+        self._lock = threading.Lock()
 
     def seed_synthetic_history(
         self,
@@ -263,30 +279,32 @@ class CandleStore:
                     "close": round(close_px, 2),
                 }
             )
-        self._bars[ticker] = bars
+        with self._lock:
+            self._bars[ticker] = bars
 
     def update_tick(self, ticker: str, timestamp: datetime, price: float) -> None:
         bucket = (int(timestamp.timestamp()) // 60) * 60
         px = round(float(price), 2)
-        bars = self._bars.setdefault(ticker.upper(), [])
-        if bars and int(bars[-1]["time"]) == bucket:
-            last = bars[-1]
-            last["high"] = round(max(float(last["high"]), px), 2)
-            last["low"] = round(min(float(last["low"]), px), 2)
-            last["close"] = px
-        else:
-            open_px = px
-            bars.append(
-                {
-                    "time": bucket,
-                    "open": open_px,
-                    "high": open_px,
-                    "low": open_px,
-                    "close": px,
-                }
-            )
-            if len(bars) > self._max_bars:
-                del bars[: len(bars) - self._max_bars]
+        with self._lock:
+            bars = self._bars.setdefault(ticker.upper(), [])
+            if bars and int(bars[-1]["time"]) == bucket:
+                last = bars[-1]
+                last["high"] = round(max(float(last["high"]), px), 2)
+                last["low"] = round(min(float(last["low"]), px), 2)
+                last["close"] = px
+            else:
+                open_px = px
+                bars.append(
+                    {
+                        "time": bucket,
+                        "open": open_px,
+                        "high": open_px,
+                        "low": open_px,
+                        "close": px,
+                    }
+                )
+                if len(bars) > self._max_bars:
+                    del bars[: len(bars) - self._max_bars]
 
     def seed_bar(
         self,
@@ -299,7 +317,6 @@ class CandleStore:
     ) -> None:
         """Seed or replace a complete 1m OHLC candle directly (e.g., warmup history)."""
         bucket = (int(bar_time_epoch) // 60) * 60
-        bars = self._bars.setdefault(ticker.upper(), [])
         entry: dict[str, float | int] = {
             "time": bucket,
             "open": round(float(open_px), 2),
@@ -307,15 +324,18 @@ class CandleStore:
             "low": round(float(low_px), 2),
             "close": round(float(close_px), 2),
         }
-        if bars and int(bars[-1]["time"]) == bucket:
-            bars[-1] = entry
-        else:
-            bars.append(entry)
-            if len(bars) > self._max_bars:
-                del bars[: len(bars) - self._max_bars]
+        with self._lock:
+            bars = self._bars.setdefault(ticker.upper(), [])
+            if bars and int(bars[-1]["time"]) == bucket:
+                bars[-1] = entry
+            else:
+                bars.append(entry)
+                if len(bars) > self._max_bars:
+                    del bars[: len(bars) - self._max_bars]
 
     def get_candles(self, ticker: str, interval: str = "1m") -> list[CandleBar]:
-        raw = self._bars.get(ticker.upper(), [])
+        with self._lock:
+            raw = [dict(b) for b in self._bars.get(ticker.upper(), [])]
         if not raw:
             return []
 
@@ -380,6 +400,7 @@ class MockMarketFeed:
         vix: float,
         vix1d: float,
         negative_gamma: bool,
+        quote_epoch: float = 0.0,
     ) -> pl.DataFrame:
         exp0, exp1 = get_zero_and_one_dte_expirations()
         step = 5.0 if ticker == "SPX" else 1.0
@@ -453,10 +474,11 @@ class MockMarketFeed:
                             "gamma": round(gamma, 6),
                             "iv": round(skew_iv, 4),
                             "open_interest": oi,
+                            "quote_epoch": float(quote_epoch) if quote_epoch > 0.0 else datetime.now(timezone.utc).timestamp(),
                         }
                     )
 
-        return pl.DataFrame(rows, schema=CHAIN_SCHEMA)
+        return pl.DataFrame(rows, schema=LIVE_CHAIN_SCHEMA)
 
     async def next_snapshots(self, tickers: list[str]) -> list[RawMarketSnapshot]:
         self._tick_count += 1
@@ -497,7 +519,7 @@ class MockMarketFeed:
             spot = self._spx_spot if t_upper == "SPX" else round(self._spx_spot / 10.0, 2)
             self._candle_store.update_tick(t_upper, now_utc, spot)
             chain = await asyncio.to_thread(
-                self._build_chain, t_upper, spot, self._vix, self._vix1d, negative_gamma
+                self._build_chain, t_upper, spot, self._vix, self._vix1d, negative_gamma, now_utc.timestamp()
             )
             snapshots.append(
                 RawMarketSnapshot(
@@ -530,6 +552,8 @@ class ThetaDataFeed:
         self._oi_cache: dict[tuple[str, str], tuple[datetime, pl.DataFrame]] = {}
         self._oi_ttl = timedelta(minutes=15)
         self._expirations_cache: dict[tuple[str, date], list[date]] = {}
+        self._ohlc_cache: dict[tuple[str, date], tuple[float, list[tuple[datetime, float, float, float, float]]]] = {}
+        self._ohlc_cache_lock = threading.Lock()
         self._greeks_tier: str = "all"
         self._last_valid_vix1d: Optional[tuple[datetime, float]] = None
         self._vix1d_cache_ttl = timedelta(seconds=60)
@@ -732,9 +756,74 @@ class ThetaDataFeed:
         vals = [float(v) for v in near_atm.get_column("implied_spot").to_list() if v and v > 0.0]
         return round(float(median(vals)), 2) if vals else 0.0
 
+    @staticmethod
+    def _extract_quote_epoch_df(quotes_df: pl.DataFrame, today_et: date) -> tuple[pl.DataFrame, bool]:
+        """Attach UTC `quote_epoch` (Float64 seconds) from ThetaData's OPRA timestamp column if present."""
+        ts_col: Optional[str] = None
+        for cand in ("timestamp", "quote_timestamp", "ts"):
+            if cand in quotes_df.columns:
+                ts_col = cand
+                break
+        if ts_col is not None:
+            dtype = quotes_df.schema[ts_col]
+            try:
+                if isinstance(dtype, pl.Datetime):
+                    if dtype.time_zone is not None:
+                        ep_expr = pl.col(ts_col).dt.convert_time_zone("UTC").dt.epoch("ms").cast(pl.Float64) / 1000.0
+                    else:
+                        ep_expr = (
+                            pl.col(ts_col)
+                            .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+                            .dt.convert_time_zone("UTC")
+                            .dt.epoch("ms")
+                            .cast(pl.Float64)
+                            / 1000.0
+                        )
+                    return quotes_df.with_columns(ep_expr.fill_null(0.0).alias("quote_epoch")), True
+                if dtype == pl.Utf8:
+                    sample = str(quotes_df.select(pl.col(ts_col).drop_nulls().first()).item() or "")
+                    has_tz = sample.endswith("Z") or bool(re.search(r"[+-]\d{2}:\d{2}$", sample))
+                    if has_tz:
+                        ep_expr = (
+                            pl.col(ts_col)
+                            .str.to_datetime(time_zone="UTC", strict=False)
+                            .dt.epoch("ms")
+                            .cast(pl.Float64)
+                            / 1000.0
+                        )
+                    else:
+                        ep_expr = (
+                            pl.col(ts_col)
+                            .str.to_datetime(strict=False)
+                            .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+                            .dt.convert_time_zone("UTC")
+                            .dt.epoch("ms")
+                            .cast(pl.Float64)
+                            / 1000.0
+                        )
+                    return quotes_df.with_columns(ep_expr.fill_null(0.0).alias("quote_epoch")), True
+                if dtype in (pl.Float64, pl.Float32, pl.Int64, pl.Int32):
+                    raw_col = pl.col(ts_col).cast(pl.Float64)
+                    # Normalize ms epoch (> 1e12) vs s epoch
+                    ep_expr = pl.when(raw_col > 1e12).then(raw_col / 1000.0).otherwise(raw_col)
+                    return quotes_df.with_columns(ep_expr.fill_nan(0.0).fill_null(0.0).alias("quote_epoch")), True
+            except Exception as ts_exc:
+                logger.debug("Failed parsing quote timestamp column '%s': %s", ts_col, ts_exc)
+                return quotes_df.with_columns(pl.lit(0.0).alias("quote_epoch")), True
+
+        if "ms_of_day" in quotes_df.columns:
+            midnight_et = datetime(today_et.year, today_et.month, today_et.day, 0, 0, 0, tzinfo=EASTERN_TZ)
+            base_ep = float(midnight_et.astimezone(timezone.utc).timestamp())
+            return quotes_df.with_columns(
+                (pl.lit(base_ep) + (pl.col("ms_of_day").cast(pl.Float64).fill_nan(0.0).fill_null(0.0) / 1000.0)).alias("quote_epoch")
+            ), True
+
+        return quotes_df.with_columns(pl.lit(0.0).alias("quote_epoch")), False
+
     def _fetch_sync(self, tickers: list[str]) -> list[RawMarketSnapshot]:
         client = self._ensure_client()
         now_utc = datetime.now(timezone.utc)
+        today_et = now_utc.astimezone(EASTERN_TZ).date()
         exp0, exp1 = get_zero_and_one_dte_expirations()
 
         vix = self._safe_index_price(client, "VIX")
@@ -797,6 +886,8 @@ class ThetaDataFeed:
             self._candle_store.update_tick(t_upper, now_utc, spot)
 
             frames: list[pl.DataFrame] = []
+            nearest_has_ts_col = False
+            nearest_max_quote_epoch = 0.0
             for exp_dt in candidate_expirations:
                 exp_str = exp_dt.isoformat()
                 try:
@@ -846,37 +937,90 @@ class ThetaDataFeed:
                             oi_df = pl.DataFrame()
                         else:
                             raise
-                    self._oi_cache[cache_key] = (now_utc, oi_df)
+                    if not oi_df.is_empty():
+                        if len(self._oi_cache) > 24:
+                            self._oi_cache.clear()
+                        self._oi_cache[cache_key] = (now_utc, oi_df)
                 else:
                     oi_df = cached[1]
 
                 if greeks_df.is_empty() or quotes_df.is_empty():
                     continue
 
-                norm_greeks = greeks_df.select(
-                    pl.lit(exp_str).alias("expiration"),
-                    pl.col("strike").cast(pl.Float64),
-                    pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
-                    pl.col("delta").cast(pl.Float64),
-                    pl.col("gamma").cast(pl.Float64),
+                iv_expr = (
                     pl.col("implied_vol").cast(pl.Float64).alias("iv")
                     if "implied_vol" in greeks_df.columns
-                    else pl.lit(0.15).alias("iv"),
+                    else (
+                        pl.col("iv").cast(pl.Float64).alias("iv")
+                        if "iv" in greeks_df.columns
+                        else pl.lit(0.15).alias("iv")
+                    )
                 )
-                norm_quotes = quotes_df.select(
-                    pl.col("strike").cast(pl.Float64),
-                    pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
-                    pl.col("bid").cast(pl.Float64),
-                    pl.col("ask").cast(pl.Float64),
-                ).with_columns(((pl.col("bid") + pl.col("ask")) / 2.0).alias("mid"))
+                norm_greeks = (
+                    greeks_df.select(
+                        pl.lit(exp_str).alias("expiration"),
+                        pl.col("strike").cast(pl.Float64),
+                        pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                        pl.col("delta").cast(pl.Float64),
+                        pl.col("gamma").cast(pl.Float64),
+                        iv_expr,
+                    )
+                    .filter(pl.col("strike").is_finite() & (pl.col("strike") > 0.0))
+                    .with_columns(
+                        pl.when(pl.col("delta").is_finite()).then(pl.col("delta")).otherwise(0.0).alias("delta"),
+                        pl.when(pl.col("gamma").is_finite()).then(pl.col("gamma")).otherwise(0.0).alias("gamma"),
+                        pl.when(pl.col("iv").is_finite() & (pl.col("iv") >= 0.0)).then(pl.col("iv")).otherwise(0.0).alias("iv"),
+                    )
+                    .unique(subset=["strike", "right"], keep="last")
+                )
+
+                quotes_with_ep, has_ts_col = self._extract_quote_epoch_df(quotes_df, today_et)
+                norm_quotes = (
+                    quotes_with_ep.select(
+                        pl.col("strike").cast(pl.Float64),
+                        pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                        pl.col("bid").cast(pl.Float64),
+                        pl.col("ask").cast(pl.Float64),
+                        pl.col("quote_epoch").cast(pl.Float64).fill_nan(0.0).fill_null(0.0),
+                    )
+                    .filter(
+                        pl.col("strike").is_finite()
+                        & (pl.col("strike") > 0.0)
+                        & pl.col("bid").is_finite()
+                        & pl.col("ask").is_finite()
+                        & (pl.col("bid") >= 0.0)
+                        & (pl.col("ask") >= pl.col("bid"))
+                    )
+                    .sort("quote_epoch")
+                    .unique(subset=["strike", "right"], keep="last")
+                    .with_columns(((pl.col("bid") + pl.col("ask")) / 2.0).alias("mid"))
+                )
+
+                if norm_quotes.is_empty():
+                    continue
+
+                if len(frames) == 0:
+                    nearest_has_ts_col = has_ts_col
+                    max_ep_val = norm_quotes.select(pl.col("quote_epoch").max()).item()
+                    if max_ep_val is not None and math.isfinite(float(max_ep_val)) and float(max_ep_val) > 0.0:
+                        nearest_max_quote_epoch = float(max_ep_val)
 
                 merged = norm_greeks.join(norm_quotes, on=["strike", "right"], how="inner")
 
                 if oi_df is not None and not oi_df.is_empty() and "open_interest" in oi_df.columns:
-                    norm_oi = oi_df.select(
-                        pl.col("strike").cast(pl.Float64),
-                        pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
-                        pl.col("open_interest").cast(pl.Float64),
+                    norm_oi = (
+                        oi_df.select(
+                            pl.col("strike").cast(pl.Float64),
+                            pl.col("right").cast(pl.Utf8).str.to_uppercase().str.slice(0, 1).alias("right"),
+                            pl.col("open_interest").cast(pl.Float64),
+                        )
+                        .with_columns(
+                            pl.when(pl.col("open_interest").is_finite() & (pl.col("open_interest") >= 0.0))
+                            .then(pl.col("open_interest"))
+                            .otherwise(0.0)
+                            .alias("open_interest")
+                        )
+                        .unique(subset=["strike", "right"], keep="last")
                     )
                     merged = merged.join(norm_oi, on=["strike", "right"], how="left").with_columns(
                         pl.col("open_interest").fill_null(0.0)
@@ -884,19 +1028,29 @@ class ThetaDataFeed:
                 else:
                     merged = merged.with_columns(pl.lit(0.0).alias("open_interest"))
 
-                frames.append(merged.select(list(CHAIN_SCHEMA.keys())))
+                frames.append(merged.select(list(LIVE_CHAIN_SCHEMA.keys())))
                 if len(frames) >= 2:
                     break
 
-            chain_df = pl.concat(frames) if frames else pl.DataFrame(schema=CHAIN_SCHEMA)
+            chain_df = pl.concat(frames) if frames else pl.DataFrame(schema=LIVE_CHAIN_SCHEMA)
             eff_vix1d = vix1d
             if eff_vix1d <= 0.0 and spot > 0.0 and not chain_df.is_empty():
                 from app.quant_engine import synthesize_vix1d_from_chain
 
                 eff_vix1d = synthesize_vix1d_from_chain(chain_df, spot)
+
+            # Stamp snapshot timestamp from real OPRA 0DTE exchange timestamp when available
+            # (if the feed included a timestamp column with no valid timestamps, stamp epoch 0 so freshness gate fails closed).
+            if nearest_max_quote_epoch > 0.0:
+                snap_ts = datetime.fromtimestamp(nearest_max_quote_epoch, tz=timezone.utc)
+            elif nearest_has_ts_col:
+                snap_ts = datetime(1970, 1, 1, tzinfo=timezone.utc)
+            else:
+                snap_ts = now_utc
+
             snapshots.append(
                 RawMarketSnapshot(
-                    timestamp=now_utc,
+                    timestamp=snap_ts,
                     ticker=t_upper,
                     spot=spot,
                     vix=vix,
@@ -946,34 +1100,51 @@ class ThetaDataFeed:
         try:
             if "timestamp" in raw_df.columns:
                 dtype = raw_df.schema["timestamp"]
-                if dtype == pl.Utf8:
-                    cleaned = raw_df.with_columns(
-                        pl.col("timestamp")
-                        .str.replace(r"Z$", "")
-                        .str.replace(r"[+-]\d{2}:\d{2}$", "")
-                        .str.to_datetime(strict=False)
-                        .alias("_dt")
+                if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+                    norm = raw_df.filter(pl.col("timestamp").is_not_null()).with_columns(
+                        pl.col("timestamp").dt.convert_time_zone("UTC").dt.epoch("s").cast(pl.Int64).alias("bar_epoch")
                     )
-                elif isinstance(dtype, pl.Datetime):
-                    cleaned = raw_df.with_columns(
-                        pl.col("timestamp").dt.replace_time_zone(None).alias("_dt")
-                        if dtype.time_zone is not None
-                        else pl.col("timestamp").alias("_dt")
-                    )
+                elif dtype == pl.Utf8:
+                    # Preserve explicit timezone offsets (Z or ±HH:MM) by converting directly to UTC;
+                    # only localize naive strings as America/New_York.
+                    sample_ts = str(raw_df.select(pl.col("timestamp").drop_nulls().first()).item() or "")
+                    has_tz = sample_ts.endswith("Z") or bool(re.search(r"[+-]\d{2}:\d{2}$", sample_ts))
+                    if has_tz:
+                        norm = (
+                            raw_df.with_columns(
+                                pl.col("timestamp").str.to_datetime(time_zone="UTC", strict=False).alias("_dt_utc")
+                            )
+                            .filter(pl.col("_dt_utc").is_not_null())
+                            .with_columns(pl.col("_dt_utc").dt.epoch("s").cast(pl.Int64).alias("bar_epoch"))
+                        )
+                    else:
+                        norm = (
+                            raw_df.with_columns(pl.col("timestamp").str.to_datetime(strict=False).alias("_dt"))
+                            .filter(pl.col("_dt").is_not_null())
+                            .with_columns(
+                                pl.col("_dt")
+                                .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+                                .dt.convert_time_zone("UTC")
+                                .dt.epoch("s")
+                                .cast(pl.Int64)
+                                .alias("bar_epoch")
+                            )
+                            .filter(pl.col("bar_epoch").is_not_null())
+                        )
                 else:
                     cleaned = raw_df.with_columns(pl.col("timestamp").cast(pl.Datetime).alias("_dt"))
-                norm = (
-                    cleaned.filter(pl.col("_dt").is_not_null())
-                    .with_columns(
-                        pl.col("_dt")
-                        .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
-                        .dt.convert_time_zone("UTC")
-                        .dt.epoch("s")
-                        .cast(pl.Int64)
-                        .alias("bar_epoch")
+                    norm = (
+                        cleaned.filter(pl.col("_dt").is_not_null())
+                        .with_columns(
+                            pl.col("_dt")
+                            .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+                            .dt.convert_time_zone("UTC")
+                            .dt.epoch("s")
+                            .cast(pl.Int64)
+                            .alias("bar_epoch")
+                        )
+                        .filter(pl.col("bar_epoch").is_not_null())
                     )
-                    .filter(pl.col("bar_epoch").is_not_null())
-                )
             elif "ms_of_day" in raw_df.columns:
                 midnight_et = datetime(trade_date.year, trade_date.month, trade_date.day, 0, 0, 0, tzinfo=EASTERN_TZ)
                 base_epoch = int(midnight_et.astimezone(timezone.utc).timestamp())
@@ -1015,7 +1186,21 @@ class ThetaDataFeed:
         ticker: str,
         trade_date: date,
     ) -> list[tuple[datetime, float, float, float, float]]:
-        return await asyncio.to_thread(self.fetch_intraday_ohlc_today, ticker, trade_date)
+        import time as _time
+
+        key = (ticker.strip().upper(), trade_date)
+        now_m = _time.monotonic()
+        with self._ohlc_cache_lock:
+            hit = self._ohlc_cache.get(key)
+            if hit is not None and (now_m - hit[0]) < 30.0:
+                return list(hit[1])
+        bars = await asyncio.to_thread(self.fetch_intraday_ohlc_today, ticker, trade_date)
+        if bars:
+            with self._ohlc_cache_lock:
+                if len(self._ohlc_cache) > 16:
+                    self._ohlc_cache.clear()
+                self._ohlc_cache[key] = (_time.monotonic(), list(bars))
+        return bars
 
     def fetch_prior_day_mtd_return_pct(
         self,
@@ -1056,20 +1241,27 @@ class ThetaDataFeed:
             if ts_col is None or "close" not in raw_df.columns:
                 return None
             dtype = raw_df.schema[ts_col]
-            if dtype == pl.Utf8:
+            if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
                 cleaned = raw_df.with_columns(
-                    pl.col(ts_col)
-                    .str.replace(r"Z$", "")
-                    .str.replace(r"[+-]\d{2}:\d{2}$", "")
-                    .str.to_datetime(strict=False)
-                    .alias("_dt")
+                    pl.col(ts_col).dt.convert_time_zone("America/New_York").dt.replace_time_zone(None).alias("_dt")
                 )
+            elif dtype == pl.Utf8:
+                sample_ts = str(raw_df.select(pl.col(ts_col).drop_nulls().first()).item() or "")
+                has_tz = sample_ts.endswith("Z") or bool(re.search(r"[+-]\d{2}:\d{2}$", sample_ts))
+                if has_tz:
+                    cleaned = raw_df.with_columns(
+                        pl.col(ts_col)
+                        .str.to_datetime(time_zone="UTC", strict=False)
+                        .dt.convert_time_zone("America/New_York")
+                        .dt.replace_time_zone(None)
+                        .alias("_dt")
+                    )
+                else:
+                    cleaned = raw_df.with_columns(
+                        pl.col(ts_col).str.to_datetime(strict=False).alias("_dt")
+                    )
             elif isinstance(dtype, pl.Datetime):
-                cleaned = raw_df.with_columns(
-                    pl.col(ts_col).dt.replace_time_zone(None).alias("_dt")
-                    if dtype.time_zone is not None
-                    else pl.col(ts_col).alias("_dt")
-                )
+                cleaned = raw_df.with_columns(pl.col(ts_col).alias("_dt"))
             else:
                 return None
 
@@ -1110,7 +1302,14 @@ class ThetaDataFeed:
         return await asyncio.to_thread(self.fetch_prior_day_mtd_return_pct, ticker, session_date)
 
     async def next_snapshots(self, tickers: list[str]) -> list[RawMarketSnapshot]:
-        return await asyncio.to_thread(self._fetch_sync, tickers)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._fetch_sync, tickers),
+                timeout=25.0,
+            )
+        except asyncio.TimeoutError as exc:
+            self._reset_client(self._client)
+            raise TimeoutError("ThetaData snapshot poll timed out after 25s; client reset.") from exc
 
 
 class IngestionWorker:

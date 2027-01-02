@@ -16,11 +16,7 @@ import type {
   TrackedPosition,
 } from "@/types/market";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-const WS_ORIGIN = (process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/ws/market-state").replace(
-  /\/ws\/market-state.*$/,
-  ""
-);
+import { API_BASE, appendWsTicket, fetchWsTicket, getWsOrigin, readApiError } from "@/lib/apiClient";
 
 export function useSimulation() {
   const [runId, setRunId] = useState<number | null>(null);
@@ -39,14 +35,22 @@ export function useSimulation() {
   const [savedRuns, setSavedRuns] = useState<SimRunRecord[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const activeRunIdRef = useRef<number | null>(null);
+  const reqAbortRef = useRef<AbortController | null>(null);
 
   const closeSocket = useCallback(() => {
+    if (reqAbortRef.current) {
+      reqAbortRef.current.abort();
+      reqAbortRef.current = null;
+    }
     if (wsRef.current) {
-      if (
-        wsRef.current.readyState === WebSocket.OPEN ||
-        wsRef.current.readyState === WebSocket.CONNECTING
-      ) {
-        wsRef.current.close();
+      const old = wsRef.current;
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
+      if (old.readyState === WebSocket.OPEN || old.readyState === WebSocket.CONNECTING) {
+        old.close();
       }
       wsRef.current = null;
     }
@@ -71,54 +75,78 @@ export function useSimulation() {
   const connectRunSocket = useCallback(
     (targetRunId: number) => {
       closeSocket();
-      const ws = new WebSocket(`${WS_ORIGIN}/ws/simulation/${targetRunId}`);
-      wsRef.current = ws;
+      activeRunIdRef.current = targetRunId;
+      const controller = new AbortController();
+      reqAbortRef.current = controller;
 
-      ws.onmessage = (event) => {
-        try {
-          const frame: SimFramePayload = JSON.parse(event.data);
-          setStatus(frame.status);
-          setSpeed(frame.speed);
-          setBarIndex(frame.bar_index);
-          setTotalBars(frame.total_bars);
-          setProgressPct(frame.progress_pct);
-          setMarketState(frame.market_state);
-          setPositions(frame.positions);
-          setAlerts(frame.alerts);
-          setActiveSummary(frame.summary);
+      void (async () => {
+        const ticket = await fetchWsTicket(controller.signal);
+        if (controller.signal.aborted || activeRunIdRef.current !== targetRunId) return;
 
-          setCandles((prev) => {
-            if (prev.length === 0) return [frame.candle];
-            const last = prev[prev.length - 1];
-            if (last.time === frame.candle.time) {
-              return [...prev.slice(0, -1), frame.candle];
+        const ws = new WebSocket(appendWsTicket(`${getWsOrigin()}/ws/simulation/${targetRunId}`, ticket));
+        wsRef.current = ws;
+        let sawTerminal = false;
+
+        ws.onmessage = (event) => {
+          if (wsRef.current !== ws || activeRunIdRef.current !== targetRunId) return;
+          try {
+            const frame: SimFramePayload = JSON.parse(event.data);
+            setStatus(frame.status);
+            setSpeed(frame.speed);
+            setBarIndex(frame.bar_index);
+            setTotalBars(frame.total_bars);
+            setProgressPct(frame.progress_pct);
+            setMarketState(frame.market_state);
+            setPositions(frame.positions);
+            setAlerts(frame.alerts);
+            setActiveSummary(frame.summary);
+
+            setCandles((prev) => {
+              if (prev.length === 0) return [frame.candle];
+              const last = prev[prev.length - 1];
+              if (last.time === frame.candle.time) {
+                return [...prev.slice(0, -1), frame.candle];
+              }
+              if (frame.candle.time > last.time) {
+                return [...prev, frame.candle];
+              }
+              return prev;
+            });
+
+            if (frame.status === "COMPLETED" || frame.status === "ERROR") {
+              sawTerminal = true;
+              refreshRuns();
+              fetch(`${API_BASE}/api/simulation/runs/${targetRunId}`, { signal: controller.signal })
+                .then((r) => (r.ok ? r.json() : null))
+                .then((detail: SimRunDetail | null) => {
+                  if (
+                    activeRunIdRef.current === targetRunId &&
+                    !controller.signal.aborted &&
+                    detail &&
+                    detail.candles.length > 0
+                  ) {
+                    setCandles(detail.candles);
+                  }
+                })
+                .catch(() => {});
             }
-            if (frame.candle.time > last.time) {
-              return [...prev, frame.candle];
-            }
-            return prev;
-          });
-
-          if (frame.status === "COMPLETED" || frame.status === "ERROR") {
-            refreshRuns();
-            // Hydrate full candles array in case INSTANT batched intermediate bars
-            fetch(`${API_BASE}/api/simulation/runs/${targetRunId}`)
-              .then((r) => (r.ok ? r.json() : null))
-              .then((detail: SimRunDetail | null) => {
-                if (detail && detail.candles.length > 0) {
-                  setCandles(detail.candles);
-                }
-              })
-              .catch(() => {});
+          } catch {
+            // Ignore malformed frames
           }
-        } catch {
-          // Ignore malformed frames
-        }
-      };
+        };
 
-      ws.onerror = () => {
-        // Keep latest state visible
-      };
+        ws.onerror = () => {
+          // Handled in onclose
+        };
+
+        ws.onclose = (ev) => {
+          if (wsRef.current !== ws || activeRunIdRef.current !== targetRunId) return;
+          if (!sawTerminal) {
+            setStatus("ERROR");
+            setError(ev.reason || `Simulation stream disconnected (code ${ev.code}).`);
+          }
+        };
+      })();
     },
     [closeSocket, refreshRuns]
   );
@@ -149,14 +177,7 @@ export function useSimulation() {
         });
 
         if (!res.ok) {
-          let detailMsg = `Simulation request failed (HTTP ${res.status})`;
-          try {
-            const body = await res.json();
-            if (body?.detail) detailMsg = String(body.detail);
-          } catch {
-            // keep default
-          }
-          setError(detailMsg);
+          setError(await readApiError(res, `Simulation request failed (HTTP ${res.status})`));
           setStatus("ERROR");
           return;
         }
@@ -201,8 +222,7 @@ export function useSimulation() {
           body: JSON.stringify({ action, speed: newSpeed }),
         });
         if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          setError(body?.detail || `Control action '${action}' failed`);
+          setError(await readApiError(res, `Control action '${action}' failed (HTTP ${res.status})`));
           return;
         }
         const updated: SimRunRecord = await res.json();
@@ -220,11 +240,20 @@ export function useSimulation() {
   const loadSavedRun = useCallback(
     async (targetRunId: number) => {
       closeSocket();
+      activeRunIdRef.current = targetRunId;
+      const controller = new AbortController();
+      reqAbortRef.current = controller;
       setError(null);
       try {
-        const res = await fetch(`${API_BASE}/api/simulation/runs/${targetRunId}`);
-        if (!res.ok) return;
+        const res = await fetch(`${API_BASE}/api/simulation/runs/${targetRunId}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          setError(await readApiError(res, `Failed to load simulation run #${targetRunId} (HTTP ${res.status})`));
+          return;
+        }
         const detail: SimRunDetail = await res.json();
+        if (controller.signal.aborted || activeRunIdRef.current !== targetRunId) return;
         setRunId(detail.summary.id);
         setActiveSummary(detail.summary);
         setStatus(detail.summary.status);

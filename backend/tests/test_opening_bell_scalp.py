@@ -183,7 +183,7 @@ def test_pdl_coiled_put_entry_and_hard_0859_flat(tmp_path: Path):
     assert r_ent.active_ticket is not None
     assert r_ent.active_ticket.deadline_cst == "08:59 CST"
 
-    # At 08:59 CST (before 15m elapsed, because 08:59 hard pre-ISM spread-cliff cutoff wins!), forces MANUAL_CLOSE
+    # At 08:59 CST (before 15m elapsed, because 08:59 hard pre-ISM spread-cliff cutoff wins!), forces EXIT_TIME_STOP
     r_flat, e_flat = tracker.evaluate_and_step(
         _snap(2026, 6, 11, 8, 59, 5993.0, put_bid=11.20, put_ask=11.40, put_wall_strike=5975.0),
         pdh,
@@ -194,6 +194,6 @@ def test_pdl_coiled_put_entry_and_hard_0859_flat(tmp_path: Path):
     )
     assert r_flat.state == "CLOSED"
     assert len(e_flat) == 1
-    assert e_flat[0].event_type == "MANUAL_CLOSE"
+    assert e_flat[0].event_type == "EXIT_TIME_STOP"
     assert r_flat.active_ticket is not None
     assert r_flat.active_ticket.exit_reason == "TIME_0859"

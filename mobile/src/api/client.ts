@@ -1,8 +1,36 @@
+function extractHost(urlOrHost: string): string {
+  const withoutScheme = urlOrHost.replace(/^https?:\/\//i, "");
+  const authority = withoutScheme.split("/")[0] ?? "";
+  if (authority.startsWith("[")) {
+    const end = authority.indexOf("]");
+    return (end > 0 ? authority.slice(1, end) : authority).toLowerCase();
+  }
+  return (authority.split(":")[0] ?? "").toLowerCase();
+}
+
+export function isLocalOrLanHost(urlOrHost: string): boolean {
+  const host = extractHost(urlOrHost);
+  if (!host) return false;
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host.endsWith(".local")) {
+    return true;
+  }
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m172 = host.match(/^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   if (!trimmed) return "http://localhost:8000";
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `http://${trimmed}`;
+  const isDev = typeof __DEV__ !== "undefined" ? __DEV__ : true;
+  const scheme = !isDev && !isLocalOrLanHost(trimmed) ? "https" : "http";
+  return `${scheme}://${trimmed}`;
 }
 
 export function buildWsUrl(serverUrl: string, path: string): string {
@@ -10,6 +38,29 @@ export function buildWsUrl(serverUrl: string, path: string): string {
   const wsBase = clean.replace(/^http/i, "ws");
   const normalizedPath = path.startsWith("/") ? path : `/${path}`;
   return `${wsBase}${normalizedPath}`;
+}
+
+export function appendWsTicket(wsUrl: string, ticket: string | null): string {
+  if (!ticket) return wsUrl;
+  const sep = wsUrl.includes("?") ? "&" : "?";
+  return `${wsUrl}${sep}ticket=${encodeURIComponent(ticket)}`;
+}
+
+export async function fetchWsTicket(
+  serverUrl: string,
+  apiKey?: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  try {
+    const data = await apiFetch<{ ticket?: string | null; auth_required?: boolean }>(
+      serverUrl,
+      "/api/auth/ws-ticket",
+      { method: "POST", apiKey, timeoutMs: 5000, signal }
+    );
+    return data?.ticket ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function apiFetch<T>(
@@ -20,12 +71,30 @@ export async function apiFetch<T>(
     body?: unknown;
     apiKey?: string;
     timeoutMs?: number;
+    signal?: AbortSignal;
   }
 ): Promise<T> {
   const base = normalizeServerUrl(serverUrl);
   const url = `${base}${path.startsWith("/") ? path : `/${path}`}`;
+  const trimmedKey = options?.apiKey?.trim() ?? "";
+
+  if (trimmedKey && /^http:\/\//i.test(base) && !isLocalOrLanHost(base)) {
+    throw new Error(
+      "Refusing to send API key over unencrypted HTTP to a remote host. Switch Server URL to https://."
+    );
+  }
+
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? 8000);
+  const extSignal = options?.signal;
+  const onExtAbort = () => controller.abort();
+  if (extSignal) {
+    if (extSignal.aborted) {
+      controller.abort();
+    } else {
+      extSignal.addEventListener("abort", onExtAbort, { once: true });
+    }
+  }
 
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -33,8 +102,8 @@ export async function apiFetch<T>(
   if (options?.body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
-  if (options?.apiKey?.trim()) {
-    headers["Authorization"] = `Bearer ${options.apiKey.trim()}`;
+  if (trimmedKey) {
+    headers["Authorization"] = `Bearer ${trimmedKey}`;
   }
 
   try {
@@ -48,7 +117,16 @@ export async function apiFetch<T>(
       let detail = `HTTP ${res.status}`;
       try {
         const errBody = await res.json();
-        if (errBody?.detail) detail = String(errBody.detail);
+        if (typeof errBody?.detail === "string" && errBody.detail.trim()) {
+          detail = errBody.detail;
+        } else if (Array.isArray(errBody?.detail) && errBody.detail.length > 0) {
+          detail = errBody.detail
+            .map((d: { loc?: unknown[]; msg?: string }) => {
+              const loc = Array.isArray(d?.loc) ? d.loc.join(".") : "";
+              return loc ? `${loc}: ${d?.msg ?? "invalid"}` : String(d?.msg ?? "invalid");
+            })
+            .join("; ");
+        }
       } catch {
         // Ignore JSON parse errors on error body
       }
@@ -57,6 +135,9 @@ export async function apiFetch<T>(
     return (await res.json()) as T;
   } finally {
     clearTimeout(timeout);
+    if (extSignal) {
+      extSignal.removeEventListener("abort", onExtAbort);
+    }
   }
 }
 

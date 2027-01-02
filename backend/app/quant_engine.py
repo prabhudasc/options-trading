@@ -37,7 +37,8 @@ def synthesize_vix1d_from_chain(chain: pl.DataFrame, spot: float) -> float:
     valid = chain.filter(
         (pl.col("expiration") == nearest_exp)
         & pl.col("iv").is_not_null()
-        & (pl.col("iv").cast(pl.Float64).fill_nan(0.0) > 0.0)
+        & pl.col("iv").cast(pl.Float64).is_finite()
+        & (pl.col("iv").cast(pl.Float64) > 0.0)
     )
     if valid.is_empty():
         return 0.0
@@ -79,7 +80,8 @@ def synthesize_vix1d_bars_if_proxy(
         chains.filter(
             (pl.col("expiration") == nearest_exp)
             & pl.col("iv").is_not_null()
-            & (pl.col("iv").cast(pl.Float64).fill_nan(0.0) > 0.0)
+            & pl.col("iv").cast(pl.Float64).is_finite()
+            & (pl.col("iv").cast(pl.Float64) > 0.0)
         )
         .join(spot_map, on="bar_epoch", how="inner")
         .with_columns(
@@ -126,12 +128,28 @@ def compute_expected_move(chain: pl.DataFrame, spot: float) -> float:
         return 0.0
 
     nearest_exp = chain.select(pl.col("expiration").min()).item()
-    exp_df = chain.filter(pl.col("expiration") == nearest_exp).with_columns(
-        pl.when(pl.col("mid") > 0.0)
-        .then(pl.col("mid"))
-        .otherwise((pl.col("bid") + pl.col("ask")) / 2.0)
-        .alias("calc_mid"),
-        pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
+    exp_df = (
+        chain.filter(pl.col("expiration") == nearest_exp)
+        .with_columns(
+            pl.col("bid").cast(pl.Float64).alias("_bid"),
+            pl.col("ask").cast(pl.Float64).alias("_ask"),
+            pl.col("mid").cast(pl.Float64).alias("_mid"),
+            pl.col("strike").cast(pl.Float64).alias("strike"),
+            pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
+        )
+        .filter(
+            pl.col("strike").is_finite()
+            & pl.col("_bid").is_finite()
+            & pl.col("_ask").is_finite()
+            & (pl.col("_bid") > 0.0)
+            & (pl.col("_ask") >= pl.col("_bid"))
+        )
+        .with_columns(
+            pl.when(pl.col("_mid").is_finite() & (pl.col("_mid") > 0.0))
+            .then(pl.col("_mid"))
+            .otherwise((pl.col("_bid") + pl.col("_ask")) / 2.0)
+            .alias("calc_mid"),
+        )
     )
 
     calls = (
@@ -192,15 +210,27 @@ def compute_gex_metrics(
             work_chain = chain.filter(pl.col("expiration") == nearest_exp)
 
     scale = 100.0 * (spot ** 2) * 0.01
-    enriched = work_chain.with_columns(
-        pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
-        pl.col("gamma").cast(pl.Float64).fill_nan(0.0).fill_null(0.0).alias("clean_gamma"),
-        pl.col("open_interest").cast(pl.Float64).fill_nan(0.0).fill_null(0.0).alias("clean_oi"),
-    ).with_columns(
-        pl.when(pl.col("norm_right") == "C")
-        .then(pl.col("clean_gamma") * pl.col("clean_oi") * scale)
-        .otherwise(-pl.col("clean_gamma") * pl.col("clean_oi") * scale)
-        .alias("contract_gex")
+    enriched = (
+        work_chain.with_columns(
+            pl.col("strike").cast(pl.Float64).alias("strike"),
+            pl.col("right").str.to_uppercase().str.slice(0, 1).alias("norm_right"),
+            pl.col("gamma").cast(pl.Float64).alias("_raw_gamma"),
+            pl.col("open_interest").cast(pl.Float64).alias("_raw_oi"),
+        )
+        .filter(pl.col("strike").is_finite())
+        .with_columns(
+            pl.when(pl.col("_raw_gamma").is_finite()).then(pl.col("_raw_gamma")).otherwise(0.0).alias("clean_gamma"),
+            pl.when(pl.col("_raw_oi").is_finite() & (pl.col("_raw_oi") >= 0.0))
+            .then(pl.col("_raw_oi"))
+            .otherwise(0.0)
+            .alias("clean_oi"),
+        )
+        .with_columns(
+            pl.when(pl.col("norm_right") == "C")
+            .then(pl.col("clean_gamma") * pl.col("clean_oi") * scale)
+            .otherwise(-pl.col("clean_gamma") * pl.col("clean_oi") * scale)
+            .alias("contract_gex")
+        )
     )
 
     strike_df = (
@@ -436,7 +466,9 @@ def load_intraday_gex_history(
             }
             for row in bars_df.iter_rows(named=True):
                 ep = int(row["bar_epoch"])
-                chain_slice = chains_by_ep.get(ep + 60) or chains_by_ep.get(ep)
+                chain_slice = chains_by_ep.get(ep + 60)
+                if chain_slice is None or chain_slice.is_empty():
+                    chain_slice = chains_by_ep.get(ep)
                 if chain_slice is None or chain_slice.is_empty():
                     continue
                 spot = float(row["close"])

@@ -107,25 +107,20 @@ class GapUpTrapKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="GapUpTrapKillSwitchManager")
+        if isinstance(raw, dict):
+            self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
+            self._updated_at = raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps(
-                    {"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at},
-                    indent=2,
-                ),
-                encoding="utf-8",
+            atomic_write_json(
+                self._path,
+                {"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at},
             )
         except Exception:
             pass
@@ -191,8 +186,12 @@ def _build_bear_call_candidate(
 
     sub = chain_0dte.filter(
         (pl.col("right").str.to_uppercase().str.slice(0, 1) == "C")
+        & pl.col("bid").cast(pl.Float64).is_finite()
+        & pl.col("ask").cast(pl.Float64).is_finite()
+        & pl.col("delta").cast(pl.Float64).is_finite()
         & (pl.col("ask") > 0.05)
         & (pl.col("bid") > 0.02)
+        & (pl.col("ask") >= pl.col("bid"))
     )
     if sub.is_empty():
         return None

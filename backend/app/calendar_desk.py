@@ -662,7 +662,9 @@ def _index_one_session(folder: Path) -> Optional[tuple[str, dict[str, Any]]]:
         if (hh, mm) not in cst_map:
             continue
         ent_ep, ent_i = cst_map[(hh, mm)]
-        c0_e, c1_e = chain_0.get(ent_ep), chain_1.get(ent_ep)
+        # Causal fill: closes[ent_i] is known at ent_ep + 60 -> pair with chain[ent_ep + 60] (fallback ent_ep if absent)
+        fill_ep = (ent_ep + 60) if ((ent_ep + 60) in chain_0 and (ent_ep + 60) in chain_1) else ent_ep
+        c0_e, c1_e = chain_0.get(fill_ep), chain_1.get(fill_ep)
         if not c0_e or not c1_e or len(c0_e) < 20:
             continue
         sp = closes[ent_i]

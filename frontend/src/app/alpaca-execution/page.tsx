@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { API_BASE, readApiError } from "@/lib/apiClient";
 import {
   Activity,
   AlertOctagon,
@@ -20,8 +21,6 @@ import {
   XCircle,
   Zap,
 } from "lucide-react";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 type AccountLane = "5K" | "3K";
 type ExecutionMode = "OFF" | "SHADOW" | "PAPER" | "LIVE";
@@ -270,6 +269,24 @@ export default function AlpacaExecutionPage() {
   const [walkTtlSec, setWalkTtlSec] = useState<number>(20);
   const [slippagePct, setSlippagePct] = useState<number>(100);
   const [formSyncedKey, setFormSyncedKey] = useState<string | null>(null);
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
+  const fetchSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((message: string, durationMs = 4000) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(message);
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -282,19 +299,21 @@ export default function AlpacaExecutionPage() {
   }, []);
 
   const fetchStatus = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     try {
       const res = await fetch(`${API_BASE}/api/execution/multi-status`, { cache: "no-store" });
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
       const json = (await res.json()) as ExecutionMultiStatusResponse;
+      if (seq !== fetchSeqRef.current) return;
       setMulti(json);
       setError(null);
     } catch (err) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to fetch Alpaca execution status");
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -342,13 +361,11 @@ export default function AlpacaExecutionPage() {
           body: JSON.stringify(patch),
         });
         if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.detail || `HTTP ${res.status}`);
+          throw new Error(await readApiError(res, `HTTP ${res.status}`));
         }
         await fetchStatus();
         if (msg) {
-          setToast(`[${activeLane} Lane] ${msg}`);
-          setTimeout(() => setToast(null), 4000);
+          showToast(`[${activeLane} Lane] ${msg}`, 4000);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : "Failed to update execution configuration");
@@ -356,7 +373,7 @@ export default function AlpacaExecutionPage() {
         setBusy(false);
       }
     },
-    [activeLane, fetchStatus]
+    [activeLane, fetchStatus, showToast]
   );
 
   const handleModeClick = (nextMode: ExecutionMode) => {
@@ -377,11 +394,9 @@ export default function AlpacaExecutionPage() {
         { method: "POST" }
       );
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
-      setToast(`[${ln} Lane] Approved & re-priced live off ThetaData OPRA`);
-      setTimeout(() => setToast(null), 4000);
+      showToast(`[${ln} Lane] Approved & re-priced live off ThetaData OPRA`, 4000);
       await fetchStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Approval failed");
@@ -393,12 +408,19 @@ export default function AlpacaExecutionPage() {
   const handleReject = async (intentId: string, laneOverride?: AccountLane) => {
     const ln = laneOverride || activeLane;
     setBusy(true);
+    setError(null);
     try {
-      await fetch(
+      const res = await fetch(
         `${API_BASE}/api/execution/approvals/${encodeURIComponent(intentId)}/reject?lane=${ln}`,
         { method: "POST" }
       );
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      }
+      showToast(`[${ln} Lane] Approval ticket dismissed`, 3000);
       await fetchStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reject approval ticket");
     } finally {
       setBusy(false);
     }
@@ -413,11 +435,9 @@ export default function AlpacaExecutionPage() {
         { method: "POST" }
       );
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
-      setToast(`[${activeLane} Lane] Closing order submitted (resting TP auto-cleared if present)`);
-      setTimeout(() => setToast(null), 4000);
+      showToast(`[${activeLane} Lane] Closing order submitted (resting TP auto-cleared if present)`, 4000);
       await fetchStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Close order failed");
@@ -434,12 +454,14 @@ export default function AlpacaExecutionPage() {
       const q = scope === "ALL" ? "" : `?lane=${scope}`;
       const res = await fetch(`${API_BASE}/api/execution/flatten-all${q}`, { method: "POST" });
       if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
       const out = await res.json();
-      setToast(out.detail || "Emergency Halt & Flatten executed");
-      setTimeout(() => setToast(null), 6000);
+      if (out.ok === false) {
+        setError(out.detail || "Emergency Flatten encountered broker errors");
+      } else {
+        showToast(out.detail || "Emergency Halt & Flatten executed", 6000);
+      }
       await fetchStatus();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Flatten failed");
@@ -450,11 +472,18 @@ export default function AlpacaExecutionPage() {
 
   const handleResetBreaker = async () => {
     setBusy(true);
+    setError(null);
     try {
-      await fetch(`${API_BASE}/api/execution/circuit-breaker/reset?lane=${activeLane}`, {
+      const res = await fetch(`${API_BASE}/api/execution/circuit-breaker/reset?lane=${activeLane}`, {
         method: "POST",
       });
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
+      }
+      showToast(`[${activeLane} Lane] Daily loss circuit breaker reset`, 4000);
       await fetchStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset circuit breaker");
     } finally {
       setBusy(false);
     }
@@ -462,19 +491,23 @@ export default function AlpacaExecutionPage() {
 
   const handleResetLedger = async () => {
     setBusy(true);
+    setError(null);
     try {
       const res = await fetch(`${API_BASE}/api/execution/ledger/reset?lane=${activeLane}`, {
         method: "POST",
       });
-      if (res.ok) {
-        setToast(
-          `[${activeLane} Lane] Challenge Ledger baseline reset to ${fmtUsd(
-            status?.config.starting_capital_usd || (activeLane === "5K" ? 5000 : 3000)
-          )}`
-        );
-        setTimeout(() => setToast(null), 4000);
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
+      showToast(
+        `[${activeLane} Lane] Challenge Ledger baseline reset to ${fmtUsd(
+          status?.config.starting_capital_usd || (activeLane === "5K" ? 5000 : 3000)
+        )}`,
+        4000
+      );
       await fetchStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to reset Challenge Ledger");
     } finally {
       setBusy(false);
     }
@@ -482,27 +515,29 @@ export default function AlpacaExecutionPage() {
 
   const handleReadinessCheck = async () => {
     setBusy(true);
+    setError(null);
     try {
       const res = await fetch(`${API_BASE}/api/execution/readiness/check?lane=${activeLane}`, {
         method: "POST",
       });
-      if (res.ok) {
-        const st = (await res.json()) as ExecutionStatusResponse;
-        setToast(
-          `[${activeLane} Readiness] ${st.last_readiness_ok ? "PASS" : "WARNING"}: ${
-            st.last_readiness_detail
-          }`
-        );
-        setTimeout(() => setToast(null), 6000);
+      if (!res.ok) {
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
+      const st = (await res.json()) as ExecutionStatusResponse;
+      showToast(
+        `[${activeLane} Readiness] ${st.last_readiness_ok ? "PASS" : "WARNING"}: ${st.last_readiness_detail}`,
+        6000
+      );
       await fetchStatus();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Readiness check failed");
     } finally {
       setBusy(false);
     }
   };
 
   const handleToggleDesk = (desk: ExecutionDeskRule) => {
-    if (!status) return;
+    if (!status || busy) return;
     const cur = new Set(status.config.enabled_desks);
     if (cur.has(desk.source_tag)) {
       cur.delete(desk.source_tag);
@@ -520,16 +555,34 @@ export default function AlpacaExecutionPage() {
     qty: number,
     instOverride: ExecutionInstrument | null
   ) => {
-    if (!status) return;
+    if (!status || busy || !Number.isFinite(qty)) return;
+    const clampedQty = Math.min(50, Math.max(1, Math.round(qty)));
     const nextOverrides = {
       ...status.config.desk_overrides,
       [desk.source_tag]: {
         ...desk,
-        qty: Math.max(1, qty),
+        qty: clampedQty,
         instrument_override: instOverride,
       },
     };
     void patchConfig({ desk_overrides: nextOverrides }, `Updated ${desk.source_tag} sizing/instrument`);
+  };
+
+  const commitDeskQtyDraft = (desk: ExecutionDeskRule) => {
+    const key = `${activeLane}:${desk.source_tag}`;
+    const raw = qtyDrafts[key];
+    setQtyDrafts((prev) => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (raw === undefined) return;
+    const parsed = Number(raw.trim());
+    if (!Number.isFinite(parsed) || parsed < 1) return;
+    const clamped = Math.min(50, Math.max(1, Math.round(parsed)));
+    if (clamped !== desk.qty) {
+      handleDeskOverride(desk, clamped, desk.instrument_override);
+    }
   };
 
   const cfg = status?.config;
@@ -831,8 +884,9 @@ export default function AlpacaExecutionPage() {
             </div>
           </div>
           <button
+            disabled={busy}
             onClick={() => void handleResetBreaker()}
-            className="rounded-lg border border-rose-400/50 bg-rose-900/60 hover:bg-rose-800 px-3 py-1.5 text-xs font-semibold text-rose-100"
+            className="rounded-lg border border-rose-400/50 bg-rose-900/60 hover:bg-rose-800 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-rose-100"
           >
             Reset {activeLane} Circuit Breaker
           </button>
@@ -862,7 +916,9 @@ export default function AlpacaExecutionPage() {
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
             {status.pending_approvals.map((p) => {
               const expMs = p.expires_at ? Date.parse(p.expires_at) : nowEpochMs + 60000;
-              const remSec = Math.max(0, Math.round((expMs - nowEpochMs) / 1000));
+              const remSec = Number.isFinite(expMs)
+                ? Math.max(0, Math.round((expMs - nowEpochMs) / 1000))
+                : 0;
               return (
                 <div
                   key={p.intent_id}
@@ -1350,6 +1406,7 @@ export default function AlpacaExecutionPage() {
 
                 <div className="flex items-center gap-2">
                   <select
+                    disabled={busy}
                     value={d.instrument_override || ""}
                     onChange={(e) =>
                       handleDeskOverride(
@@ -1358,7 +1415,7 @@ export default function AlpacaExecutionPage() {
                         e.target.value ? (e.target.value as ExecutionInstrument) : null
                       )
                     }
-                    className="rounded border border-slate-700 bg-[#070b11] px-2 py-1 text-[11px] text-slate-200"
+                    className="rounded border border-slate-700 bg-[#070b11] px-2 py-1 text-[11px] text-slate-200 disabled:opacity-50"
                   >
                     <option value="">Default ({cfg?.default_instrument || "SPXW"})</option>
                     <option value="SPXW">SPXW</option>
@@ -1368,11 +1425,28 @@ export default function AlpacaExecutionPage() {
                     type="number"
                     min={1}
                     max={50}
-                    value={d.qty}
+                    disabled={busy}
+                    value={qtyDrafts[`${activeLane}:${d.source_tag}`] ?? String(d.qty)}
                     onChange={(e) =>
-                      handleDeskOverride(d, Number(e.target.value), d.instrument_override)
+                      setQtyDrafts((prev) => ({
+                        ...prev,
+                        [`${activeLane}:${d.source_tag}`]: e.target.value,
+                      }))
                     }
-                    className="w-14 rounded border border-slate-700 bg-[#070b11] px-2 py-1 font-mono text-[11px] text-slate-100"
+                    onBlur={() => commitDeskQtyDraft(d)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        setQtyDrafts((prev) => {
+                          const next = { ...prev };
+                          delete next[`${activeLane}:${d.source_tag}`];
+                          return next;
+                        });
+                      }
+                    }}
+                    title="Press Enter or blur to commit contract quantity"
+                    className="w-14 rounded border border-slate-700 bg-[#070b11] px-2 py-1 font-mono text-[11px] text-slate-100 disabled:opacity-50"
                   />
                 </div>
               </div>

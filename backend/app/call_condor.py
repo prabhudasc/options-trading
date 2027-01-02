@@ -612,9 +612,10 @@ def _index_one_session(folder: Path, hv5: float, hv20: float) -> Optional[tuple[
     chain_by_ep: dict[int, dict[tuple[float, str], tuple[float, float, float, float, float, float, float]]] = {}
     cols = ["bar_epoch", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv", "open_interest"]
     for ep, k, r, b, a, m, dl, gm, iv, oi in c0_sub.select(cols).iter_rows():
+        dl_f = float(dl) if (dl is not None and math.isfinite(float(dl))) else 0.0
         chain_by_ep.setdefault(int(ep), {})[(float(k), str(r).upper()[:1])] = (
             float(b or 0.0), float(a or 0.0), float(m or 0.0),
-            float(dl or 0.0), float(gm or 0.0), float(iv or 0.0), float(oi or 0.0),
+            dl_f, float(gm or 0.0), float(iv or 0.0), float(oi or 0.0),
         )
 
     iv1_1430 = 0.0
@@ -644,7 +645,8 @@ def _index_one_session(folder: Path, hv5: float, hv20: float) -> Optional[tuple[
         if (hh, mm) not in cst_map:
             continue
         ep, i_b = cst_map[(hh, mm)]
-        c0 = chain_by_ep.get(ep)
+        # Causal fill: closes[i_b] is known at ep + 60 -> pair with chain[ep + 60] (fallback ep if absent)
+        c0 = chain_by_ep.get(ep + 60) or chain_by_ep.get(ep)
         if not c0 or len(c0) < 20:
             continue
         sp = float(closes[i_b])

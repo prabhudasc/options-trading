@@ -280,6 +280,26 @@ CPI_RELEASE_DATES: frozenset[str] = frozenset(
     }
 )
 
+# BLS Producer Price Index (PPI) scheduled release dates (typically 1 business day after CPI)
+PPI_RELEASE_DATES: frozenset[str] = frozenset(
+    {
+        # 2026
+        "2026-01-15", "2026-02-12", "2026-03-12", "2026-04-15", "2026-05-13", "2026-06-11",
+        "2026-07-15", "2026-08-13", "2026-09-14", "2026-10-15", "2026-11-13", "2026-12-11",
+        # 2027
+        "2027-01-14", "2027-02-11", "2027-03-11", "2027-04-14", "2027-05-13", "2027-06-11",
+        "2027-07-15", "2027-08-12", "2027-09-15", "2027-10-14", "2027-11-12", "2027-12-13",
+    }
+)
+
+
+def is_ppi_date(d: date | datetime | str) -> bool:
+    """Return True if d is a scheduled US PPI release day (2026–2027+)."""
+    try:
+        return _coerce_date(d).isoformat() in PPI_RELEASE_DATES
+    except ValueError:
+        return False
+
 
 def is_fomc_date(d: date | datetime | str) -> bool:
     """Return True if d is a scheduled FOMC rate decision day (2022–2027+)."""
@@ -389,9 +409,9 @@ def get_macro_blackout_reason(
         if et_mins is None or et_mins >= 13 * 60:
             return f"NYSE Half-Day early-close blackout ({ds})"
 
-    if block_cpi_nfp_morning and (is_cpi_date(ds) or is_nfp_date(ds)):
+    if block_cpi_nfp_morning and (is_cpi_date(ds) or is_nfp_date(ds) or is_ppi_date(ds)):
         if et_mins is None or (8 * 60 + 30 <= et_mins <= 10 * 60 + 15):
-            ev = "CPI" if is_cpi_date(ds) else "NFP"
+            ev = "CPI" if is_cpi_date(ds) else ("NFP" if is_nfp_date(ds) else "PPI")
             return f"US {ev} morning volatility blackout (08:30–10:15 ET, {ds})"
 
     if block_auction_midday and is_treasury_auction_10y_30y_date(ds):

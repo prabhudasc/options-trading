@@ -5,7 +5,7 @@ const AXIS_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   timeZone: DISPLAY_TIMEZONE,
   hour: "2-digit",
   minute: "2-digit",
-  hour12: false,
+  hourCycle: "h23",
 });
 
 const CLOCK_SECONDS_FORMATTER = new Intl.DateTimeFormat("en-US", {
@@ -13,7 +13,7 @@ const CLOCK_SECONDS_FORMATTER = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
-  hour12: false,
+  hourCycle: "h23",
 });
 
 const DATETIME_SECONDS_FORMATTER = new Intl.DateTimeFormat("en-US", {
@@ -23,7 +23,7 @@ const DATETIME_SECONDS_FORMATTER = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
-  hour12: false,
+  hourCycle: "h23",
 });
 
 const DATETIME_MIN_FORMATTER = new Intl.DateTimeFormat("en-US", {
@@ -32,8 +32,18 @@ const DATETIME_MIN_FORMATTER = new Intl.DateTimeFormat("en-US", {
   day: "2-digit",
   hour: "2-digit",
   minute: "2-digit",
-  hour12: false,
+  hourCycle: "h23",
 });
+
+const TZ_SHORT_FORMATTER = new Intl.DateTimeFormat("en-US", {
+  timeZone: DISPLAY_TIMEZONE,
+  timeZoneName: "short",
+});
+
+function tzLabelForDate(dt: Date): string {
+  const part = TZ_SHORT_FORMATTER.formatToParts(dt).find((p) => p.type === "timeZoneName");
+  return part?.value || DISPLAY_TZ_LABEL;
+}
 
 export function formatCstAxisTime(epochSec: number): string {
   if (!Number.isFinite(epochSec) || epochSec <= 0) return "--:--";
@@ -54,7 +64,7 @@ export function formatCstClock(
   const formatted = withSeconds
     ? CLOCK_SECONDS_FORMATTER.format(dt)
     : AXIS_TIME_FORMATTER.format(dt);
-  return `${formatted} ${DISPLAY_TZ_LABEL}`;
+  return `${formatted} ${tzLabelForDate(dt)}`;
 }
 
 export function formatCstDateTime(
@@ -69,7 +79,7 @@ export function formatCstDateTime(
   const formatted = withSeconds
     ? DATETIME_SECONDS_FORMATTER.format(dt)
     : DATETIME_MIN_FORMATTER.format(dt);
-  return `${formatted} ${DISPLAY_TZ_LABEL}`;
+  return `${formatted} ${tzLabelForDate(dt)}`;
 }
 
 export function formatTradeTimeCst(
@@ -77,9 +87,17 @@ export function formatTradeTimeCst(
   fallbackStr: string
 ): string {
   if (typeof epochSec === "number" && Number.isFinite(epochSec) && epochSec > 0) {
-    return `${formatCstAxisTime(epochSec)} ${DISPLAY_TZ_LABEL}`;
+    const dt = new Date(epochSec * 1000);
+    return `${AXIS_TIME_FORMATTER.format(dt)} ${tzLabelForDate(dt)}`;
   }
-  return fallbackStr.replace(/\s+ET$/, ` ${DISPLAY_TZ_LABEL}`);
+  const m = fallbackStr.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*ET$/i);
+  if (m) {
+    const hh = (Number(m[1]) + 23) % 24;
+    const mm = m[2];
+    const ss = m[3] ? `:${m[3]}` : "";
+    return `${String(hh).padStart(2, "0")}:${mm}${ss} ${DISPLAY_TZ_LABEL}`;
+  }
+  return fallbackStr;
 }
 
 const FULL_DATETIME_PARTS_FORMATTER = new Intl.DateTimeFormat("en-US", {

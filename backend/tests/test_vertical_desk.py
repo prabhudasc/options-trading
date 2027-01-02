@@ -238,7 +238,7 @@ def test_v1_live_intraday_tp100_exit_monitoring() -> None:
     )
     tracker = VerticalDeskLiveAlertTracker()
     tracker.seed_intraday_context("2026-04-14", open_price=5995.0, open_vix=16.5)
-    _, ev_open = tracker.process_snapshot(snap_ent, prev_day_ret_override=0.80)
+    _, ev_open = tracker.process_snapshot(snap_ent, prev_day_ret_override=0.80, sma200_override=5800.0)
     assert len(ev_open) == 1
     assert ev_open[0][1].event_type == "NEW_TICKET"
 
@@ -258,7 +258,7 @@ def test_v1_live_intraday_tp100_exit_monitoring() -> None:
         vix1d=14.2,
         chain=chain_tp,
     )
-    resp_tp, ev_exit = tracker.process_snapshot(snap_tp, prev_day_ret_override=0.80)
+    resp_tp, ev_exit = tracker.process_snapshot(snap_tp, prev_day_ret_override=0.80, sma200_override=5800.0)
     assert len(ev_exit) == 1
     assert ev_exit[0][1].event_type == "EXIT_TAKE_PROFIT"
     v1_alert = next(a for a in resp_tp.triggered_alerts if a.tranche == "V1_0930_CALL_DEBIT")

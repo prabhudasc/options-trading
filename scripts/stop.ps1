@@ -15,12 +15,60 @@ $RepoRoot = Split-Path -Parent $ScriptDir
 $PidFile = Join-Path $RepoRoot ".running-pids.json"
 $StoppedAny = $false
 
+function Get-AncestorPids {
+    param([int]$StartPid)
+    $set = [System.Collections.Generic.HashSet[int]]::new()
+    $cur = $StartPid
+    $depth = 0
+    while ($cur -gt 0 -and $depth -lt 32 -and $set.Add($cur)) {
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId = $cur" -ErrorAction SilentlyContinue
+        if ($null -eq $p -or -not $p.ParentProcessId) { break }
+        $cur = [int]$p.ParentProcessId
+        $depth++
+    }
+    return $set
+}
+
+$ExcludedPids = Get-AncestorPids -StartPid $PID
+$NormalizedRoot = $RepoRoot.ToLowerInvariant()
+
+function Test-IsProjectProcess {
+    param(
+        [int]$TargetPid,
+        [string]$ExpectedKind,
+        [Nullable[datetime]]$ExpectedStartedUtc
+    )
+    if ($TargetPid -le 0 -or $ExcludedPids.Contains($TargetPid)) { return $false }
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $TargetPid" -ErrorAction SilentlyContinue
+    if ($null -eq $cim) { return $false }
+
+    # Reject reused PIDs created well after .running-pids.json was written (>120s drift)
+    if ($ExpectedStartedUtc -and $cim.CreationDate) {
+        $createdUtc = $cim.CreationDate.ToUniversalTime()
+        if ([Math]::Abs(($createdUtc - $ExpectedStartedUtc.Value).TotalSeconds) -gt 120) {
+            return $false
+        }
+    }
+
+    $cmd = if ($cim.CommandLine) { $cim.CommandLine } else { "" }
+    $exe = if ($cim.ExecutablePath) { $cim.ExecutablePath } else { "" }
+    $inRepo = $cmd.ToLowerInvariant().Contains($NormalizedRoot) -or $exe.ToLowerInvariant().Contains($NormalizedRoot)
+    if (-not $inRepo) { return $false }
+
+    switch ($ExpectedKind) {
+        "backend"  { return ($cmd -match '(?i)uvicorn(\.exe)?["'']?\s+app\.main:app') -or ($cmd -match '(?i)python(\.exe)?["'']?.*app\.main:app') }
+        "frontend" { return ($cmd -match '(?i)next(\.js|\s+dev|\s+start|\\dist\\bin\\next)') -or ($cmd -match '(?i)npm(\.cmd)?["'']?\s+run\s+(dev|start)') }
+        "launcher" { return ($cmd -match '(?i)-File\s+.*[/\\]start\.ps1(["'']|\s|$)') }
+        default    { return $true }
+    }
+}
+
 function Stop-ProcessTree {
     param(
         [int]$TargetPid,
         [string]$Label
     )
-    if ($TargetPid -le 0 -or $TargetPid -eq $PID) { return $false }
+    if ($TargetPid -le 0 -or $ExcludedPids.Contains($TargetPid)) { return $false }
     $proc = Get-Process -Id $TargetPid -ErrorAction SilentlyContinue
     if ($null -eq $proc) { return $false }
 
@@ -39,17 +87,21 @@ Write-Host ""
 if (Test-Path $PidFile) {
     try {
         $info = Get-Content $PidFile -Raw | ConvertFrom-Json
-        if ($info.frontend_pid) {
+        [Nullable[datetime]]$startedUtc = $null
+        if ($info.started_at) {
+            try { $startedUtc = [datetime]::Parse($info.started_at).ToUniversalTime() } catch {}
+        }
+        if ($info.frontend_pid -and (Test-IsProjectProcess -TargetPid ([int]$info.frontend_pid) -ExpectedKind "frontend" -ExpectedStartedUtc $startedUtc)) {
             if (Stop-ProcessTree -TargetPid ([int]$info.frontend_pid) -Label "Frontend (port $($info.frontend_port))") {
                 $StoppedAny = $true
             }
         }
-        if ($info.backend_pid) {
+        if ($info.backend_pid -and (Test-IsProjectProcess -TargetPid ([int]$info.backend_pid) -ExpectedKind "backend" -ExpectedStartedUtc $startedUtc)) {
             if (Stop-ProcessTree -TargetPid ([int]$info.backend_pid) -Label "Backend (port $($info.backend_port))") {
                 $StoppedAny = $true
             }
         }
-        if ($info.launcher_pid) {
+        if ($info.launcher_pid -and (Test-IsProjectProcess -TargetPid ([int]$info.launcher_pid) -ExpectedKind "launcher" -ExpectedStartedUtc $startedUtc)) {
             if (Stop-ProcessTree -TargetPid ([int]$info.launcher_pid) -Label "Startup launcher") {
                 $StoppedAny = $true
             }
@@ -62,22 +114,17 @@ if (Test-Path $PidFile) {
 }
 
 # 2. Safe fallback: find any lingering backend/frontend processes scoped strictly to this repo path
-$NormalizedRoot = $RepoRoot.ToLowerInvariant()
-$SelfProc = Get-CimInstance Win32_Process -Filter "ProcessId = $PID" -ErrorAction SilentlyContinue
-$ParentPid = if ($SelfProc) { [int]$SelfProc.ParentProcessId } else { -1 }
-
 $Candidates = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    $_.ProcessId -ne $PID -and
-    $_.ProcessId -ne $ParentPid -and
+    -not $ExcludedPids.Contains([int]$_.ProcessId) -and
     $_.CommandLine -and
     (
         $_.CommandLine.ToLowerInvariant().Contains($NormalizedRoot) -or
         ($_.ExecutablePath -and $_.ExecutablePath.ToLowerInvariant().Contains($NormalizedRoot))
     ) -and
     (
-        $_.CommandLine -match "uvicorn(\.exe)?\s+app\.main:app" -or
-        $_.CommandLine -match "next(\.js|\s+dev|\s+start|\\dist\\bin\\next)" -or
-        $_.CommandLine -match "-File\s+.*start\.ps1"
+        $_.CommandLine -match '(?i)uvicorn(\.exe)?["'']?\s+app\.main:app' -or
+        $_.CommandLine -match '(?i)next(\.js|\s+dev|\s+start|\\dist\\bin\\next)' -or
+        $_.CommandLine -match '(?i)-File\s+.*[/\\]start\.ps1(["'']|\s|$)'
     )
 }
 

@@ -17,6 +17,7 @@ from app.config import Settings
 from app.db import Database
 from app.ingestion import CHAIN_SCHEMA, CandleStore, ThetaDataFeed
 from app.live_ticks import LiveTickRecorder
+from app.market_calendar import market_close_cst_minutes
 from app.models import (
     AlertEvent,
     AlertStrategyMode,
@@ -118,14 +119,18 @@ def compute_live_alerts_summary(alerts: list[LiveAlertRecord]) -> LiveAlertsSumm
 class LiveAlertWebSocketHub:
     """Non-blocking WebSocket broadcaster for `/ws/live-alerts` clients."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_connections: int = 64) -> None:
         self._connections: set[WebSocket] = set()
+        self._max_connections = max_connections
 
     @property
     def client_count(self) -> int:
         return len(self._connections)
 
     async def connect(self, websocket: WebSocket) -> None:
+        if len(self._connections) >= self._max_connections:
+            await websocket.close(code=1013, reason="Too many WebSocket connections")
+            return
         await websocket.accept()
         self._connections.add(websocket)
 
@@ -142,6 +147,10 @@ class LiveAlertWebSocketHub:
                 await asyncio.wait_for(ws.send_json(payload), timeout=2.0)
                 return None
             except Exception:
+                try:
+                    await ws.close(code=1011)
+                except Exception:
+                    pass
                 return ws
 
         results = await asyncio.gather(*(_send_one(ws) for ws in targets))
@@ -469,19 +478,25 @@ class LiveAlertEngine:
         date_key = (t_upper, trade_date_cst.isoformat())
         if date_key in self._warmup_seeded:
             return
-        self._warmup_seeded.add(date_key)
 
         tracker = self._context_trackers.get(t_upper)
         if tracker is None:
             tracker = IntradayContextTracker(momentum_lookback=self._settings.momentum_lookback_bars)
             self._context_trackers[t_upper] = tracker
 
-        if tracker._bar_count >= self._settings.long_otm_min_warmup_bars or feed is None:
+        if tracker._bar_count >= self._settings.long_otm_min_warmup_bars:
+            self._warmup_seeded.add(date_key)
+            return
+        if feed is None:
             return
 
         bars = await feed.get_intraday_ohlc_today(t_upper, trade_date_cst)
         if not bars:
             return
+        self._warmup_seeded.add(date_key)
+        if len(self._warmup_seeded) > 32:
+            for old_k in sorted(self._warmup_seeded, key=lambda x: x[1])[:-16]:
+                self._warmup_seeded.discard(old_k)
 
         empty_chain = pl.DataFrame(schema=CHAIN_SCHEMA)
         current_bar_min = int(datetime.now(timezone.utc).timestamp() // 60)
@@ -626,12 +641,13 @@ class LiveAlertEngine:
         aware = now_utc.replace(tzinfo=timezone.utc) if now_utc.tzinfo is None else now_utc.astimezone(timezone.utc)
         local_cst = aware.astimezone(CENTRAL_TZ)
         local_date_str = local_cst.date().isoformat()
-        local_t = local_cst.time()
+        local_mins = local_cst.hour * 60 + local_cst.minute
+        close_mins = market_close_cst_minutes(local_cst.date())
 
         closed_items: list[LiveAlertRecord] = []
         for alert in list(self._open_alerts.values()):
             expired = (alert.trade_date < local_date_str) or (
-                alert.trade_date == local_date_str and local_t >= SESSION_END_CST
+                alert.trade_date == local_date_str and local_mins >= close_mins
             )
             if not expired:
                 continue
@@ -710,7 +726,8 @@ class LiveAlertEngine:
                         active_contracts.append(
                             (a.expiration, float(a.strike), "C" if a.strategy == "LONG_CALL" else "P")
                         )
-                self._tick_recorder.record_snapshot(
+                await asyncio.to_thread(
+                    self._tick_recorder.record_snapshot,
                     ticker=t_upper,
                     trade_date_cst=trade_date_cst,
                     snap_utc=snap_utc,
@@ -773,8 +790,11 @@ class LiveAlertEngine:
                         fallback_candles = self._candle_store.get_candles(t_upper, interval="1m")
                         completed = next((c for c in reversed(fallback_candles) if c.time == target_bucket), None)
                     if completed is not None and self._last_bar_minute.get(t_upper) != prev_forming:
-                        pdh_live, pdl_live = load_prior_day_high_low(
-                            self._settings.resolved_cache_dir, t_upper, trade_date_cst
+                        pdh_live, pdl_live = await asyncio.to_thread(
+                            load_prior_day_high_low,
+                            self._settings.resolved_cache_dir,
+                            t_upper,
+                            trade_date_cst,
                         )
                         ctx = tracker.update(
                             timestamp_utc=snap_utc,
@@ -805,8 +825,18 @@ class LiveAlertEngine:
             else (True if mode == "LIVE_5S" else bar_closed)
         )
 
+        # Prune prior-day in-memory caches on session date rollover
+        if self._warmup_seeded and any(d < trade_date_cst for _, d in self._warmup_seeded):
+            self._warmup_seeded = {k for k in self._warmup_seeded if k[1] >= trade_date_cst}
+            self._ic_tranches_fired = {k for k in self._ic_tranches_fired if k[1] >= trade_date_cst}
+            self._ic_morning_closes = {k: v for k, v in self._ic_morning_closes.items() if k[1] >= trade_date_cst}
+            self._ic_morning_ref_range = {k: v for k, v in self._ic_morning_ref_range.items() if k[1] >= trade_date_cst}
+            self._ic_open_vix = {k: v for k, v in self._ic_open_vix.items() if k[1] >= trade_date_cst}
+            self._daily_counts = {k: v for k, v in self._daily_counts.items() if k[1] >= trade_date_cst}
+            self._consecutive_losses = {k: v for k, v in self._consecutive_losses.items() if k[1] >= trade_date_cst}
+
         warmup_bars = tracker._bar_count
-        gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
+        gex_metrics = await asyncio.to_thread(compute_gex_metrics, snapshot.chain, snapshot.spot)
         macro_regime = evaluate_volatility_regime(gex_metrics.net_gex, snapshot.vix, snapshot.vix1d)
         entry_panic = is_panic_volatility(
             snapshot.vix,
@@ -846,8 +876,10 @@ class LiveAlertEngine:
                     "opened_epoch": _parse_iso_epoch(alert.triggered_at) or snap_epoch,
                 },
             )
+            local_mins_now = local_cst.hour * 60 + local_cst.minute
+            close_mins_now = market_close_cst_minutes(local_cst.date())
             session_ended = (trade_date_cst > alert.trade_date) or (
-                trade_date_cst == alert.trade_date and local_cst.time() >= SESSION_END_CST
+                trade_date_cst == alert.trade_date and local_mins_now >= close_mins_now
             )
             if alert.strategy == "IRON_CONDOR":
                 meta["last_spot"] = snapshot.spot
@@ -1005,8 +1037,12 @@ class LiveAlertEngine:
                                 and morning_eff > self._settings.ic_max_morning_eff_ratio
                             ):
                                 continue
-                            contango_ok = (snapshot.vix1d < snapshot.vix) if self._settings.ic_require_contango else True
-                            regime_ok = contango_ok and snapshot.vix1d < 26.0
+                            contango_ok = (
+                                (snapshot.vix > 0.0 and snapshot.vix1d > 0.0 and snapshot.vix1d < snapshot.vix)
+                                if self._settings.ic_require_contango
+                                else True
+                            )
+                            regime_ok = contango_ok and (0.0 < snapshot.vix1d < 26.0)
                         else:
                             if (
                                 self._settings.ic_afternoon_skip_morning_breach
@@ -1021,8 +1057,12 @@ class LiveAlertEngine:
                                 and (snapshot.vix - open_vix) > self._settings.ic_afternoon_max_vix_chg
                             ):
                                 continue
-                            contango_ok = (snapshot.vix1d < snapshot.vix) if self._settings.ic_require_contango else True
-                            regime_ok = contango_ok and snapshot.vix1d < self._settings.long_otm_panic_vix1d_threshold
+                            contango_ok = (
+                                (snapshot.vix > 0.0 and snapshot.vix1d > 0.0 and snapshot.vix1d < snapshot.vix)
+                                if self._settings.ic_require_contango
+                                else True
+                            )
+                            regime_ok = contango_ok and (0.0 < snapshot.vix1d < self._settings.long_otm_panic_vix1d_threshold)
                         if not regime_ok:
                             continue
 
@@ -1134,7 +1174,7 @@ class LiveAlertEngine:
                 else snapshot.spot
             )
             entry_gex = (
-                compute_gex_metrics(snapshot.chain, entry_spot)
+                await asyncio.to_thread(compute_gex_metrics, snapshot.chain, entry_spot)
                 if entry_spot != snapshot.spot
                 else gex_metrics
             )
@@ -1154,8 +1194,11 @@ class LiveAlertEngine:
                     self._settings.long_otm_panic_vix1d_threshold,
                 )
             ):
-                prev_day_high, prev_day_low = load_prior_day_high_low(
-                    self._settings.resolved_cache_dir, t_upper, trade_date_cst
+                prev_day_high, prev_day_low = await asyncio.to_thread(
+                    load_prior_day_high_low,
+                    self._settings.resolved_cache_dir,
+                    t_upper,
+                    trade_date_cst,
                 )
                 ticket = select_long_otm_option(
                     chain=snapshot.chain,

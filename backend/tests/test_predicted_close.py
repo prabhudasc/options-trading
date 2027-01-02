@@ -230,6 +230,8 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
         spot_1451=7261.6,
         z_chain_1451=z_chain,
         expiration="2026-12-08",
+        vix=18.0,
+        vix1d=15.0,
     )
     assert bull.status == "SIGNAL_FIRED"
     assert bull.direction == "BULL_PUT_SPREAD"
@@ -265,6 +267,8 @@ def test_post_moc_signal_bull_put_bear_call_no_shock_and_settlement() -> None:
         spot_1451=7253.8,
         z_chain_1451=z_chain,
         expiration="2026-12-08",
+        vix=18.0,
+        vix1d=15.0,
     )
     assert bear.status == "SIGNAL_FIRED"
     assert bear.direction == "BEAR_CALL_SPREAD"

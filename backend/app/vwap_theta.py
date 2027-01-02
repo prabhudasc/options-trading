@@ -48,6 +48,9 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import polars as pl
 
+from app.market_calendar import is_us_half_day, market_close_cst_minutes
+from app.safety_utils import is_valid_live_option_quote
+
 from app.long_strangle import is_fomc_month_end_date
 from app.market_calendar import is_us_half_day
 from app.models import (
@@ -544,19 +547,20 @@ class VwapThetaConfigManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="VwapThetaConfigManager")
+        if isinstance(raw, dict):
+            try:
                 self._cfg = VwapThetaConfig.model_validate(raw)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(self._cfg.model_dump_json(indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._cfg.model_dump())
         except Exception:
             pass
 
@@ -591,22 +595,20 @@ class VwapThetaKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="VwapThetaKillSwitchManager")
+        if isinstance(raw, dict):
+            self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
+            self._updated_at = raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps({"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at}, indent=2),
-                encoding="utf-8",
+            atomic_write_json(
+                self._path,
+                {"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at},
             )
         except Exception:
             pass
@@ -780,6 +782,22 @@ class VwapThetaLiveTracker:
         with self._lock:
             self._manual_prev_session = (float(prev_close), float(prev_vix_close))
 
+    def restore_tickets(self, tickets: list[VwapThetaTriggeredTicket]) -> None:
+        with self._lock:
+            for tk in tickets:
+                self._tickets_by_date.setdefault(tk.session_date, {})[tk.tranche] = tk.model_copy()
+
+    def _prune_old_dates_unlocked(self, session_date: str) -> None:
+        for d in [k for k in self._bars_by_date if k < session_date]:
+            self._bars_by_date.pop(d, None)
+        for d in [k for k in self._vix_by_date if k < session_date]:
+            self._vix_by_date.pop(d, None)
+        for d in [k for k in self._tickets_by_date if k < session_date]:
+            self._tickets_by_date.pop(d, None)
+        prior_closes = sorted(d for d in self._close_by_date if d < session_date)
+        for d in prior_closes[:-1]:
+            self._close_by_date.pop(d, None)
+
     def get_tickets(self, session_date: str) -> list[VwapThetaTriggeredTicket]:
         with self._lock:
             dmap = self._tickets_by_date.get(session_date, {})
@@ -911,23 +929,29 @@ class VwapThetaLiveTracker:
             strad_ratio_now = (straddle_em_now / rem_vix_em) if (straddle_em_now > 0.0 and rem_vix_em > 0.0) else None
 
             dmap = self._tickets_by_date.setdefault(session_date, {})
+            self._prune_old_dates_unlocked(session_date)
+            close_mins = market_close_cst_minutes(dt_cst.date())
+            close_lbl = "12:00 CST" if close_mins == 12 * 60 else "15:00 CST"
 
-            # 1. Monitor active tickets for Early Stop (-8pt Breach OR Neg-GEX Thesis-Death Stop) before 15:00 CST
-            if allow_auto_fire and cur_mins < SETTLE_MINS and spot > 0.0:
+            # 1. Monitor active tickets for Early Stop (-8pt Breach OR Neg-GEX Thesis-Death Stop) before close
+            if allow_auto_fire and cur_mins < close_mins and spot > 0.0:
                 for tr_id, tk in dmap.items():
                     if tk.settled or tk.exit_mode == "CASH_SETTLE":
                         continue
                     w_f = float(tk.width_pts)
                     qs = qmap.get((tk.right, tk.spx_short_strike))
                     ql = qmap.get((tk.right, tk.spx_long_strike))
-                    if qs and ql and qs[1] > 0.0:
+                    quote_ok_for_debit = False
+                    if qs and ql and is_valid_live_option_quote(qs[0], qs[1]) and is_valid_live_option_quote(ql[0], ql[1]):
                         bs, as_, _ = qs
                         bl, al, _ = ql
-                        deb_nat = round(max(0.0, min(w_f, as_ - bl)), 2)
-                        deb_mid = 0.5 * (bs + as_) - 0.5 * (bl + al)
-                        sp_s = max(0.0, as_ - bs) + max(0.0, al - bl)
-                        deb_cob = round(max(0.0, min(deb_nat, deb_mid + min(0.10 * sp_s, 0.15))), 2)
-                    else:
+                        if not ((bl <= 0.0 and al > 0.15) or (bs <= 0.0 and as_ > 0.15)):
+                            quote_ok_for_debit = True
+                            deb_nat = round(max(0.0, min(w_f, as_ - bl)), 2)
+                            deb_mid = 0.5 * (bs + as_) - 0.5 * (bl + al)
+                            sp_s = max(0.0, as_ - bs) + max(0.0, al - bl)
+                            deb_cob = round(max(0.0, min(deb_nat, deb_mid + min(0.10 * sp_s, 0.15))), 2)
+                    if not quote_ok_for_debit:
                         intr_now = (
                             max(0.0, min(w_f, tk.spx_short_strike - spot))
                             if tk.right == "P"
@@ -945,7 +969,7 @@ class VwapThetaLiveTracker:
                         )
                         if breached:
                             stop_reason = "-8pt Breach Stop"
-                    elif tk.exit_mode == "THESIS_DEATH_STOP" and cur_mins < SETTLE_MINS - 2:
+                    elif tk.exit_mode == "THESIS_DEATH_STOP" and quote_ok_for_debit and cur_mins < close_mins - 2:
                         dz_lo = TD_DZ_LOW_WIDTH_FRAC * w_f
                         dz_hi = TD_DZ_HIGH_WIDTH_FRAC * w_f
                         if (not tk.entered_danger_zone) and (dz_lo <= deb_nat <= dz_hi):
@@ -976,15 +1000,16 @@ class VwapThetaLiveTracker:
                         tk.exit_reason = stop_reason
                         tk.exit_time_cst = time_cst
                         tk.exit_debit_nat = deb_nat
-                        tk.spx_nat_pnl = round((tk.spx_credit_nat - deb_nat) * 100.0 - SPX_FEE_RT, 2)
-                        tk.spx_cob_pnl = round((tk.spx_credit_cob - deb_cob) * 100.0 - SPX_FEE_RT, 2)
+                        # Early stop-out closes both legs (4 legs total = 2x entry-only cash-settlement fee)
+                        tk.spx_nat_pnl = round((tk.spx_credit_nat - deb_nat) * 100.0 - (2.0 * SPX_FEE_RT), 2)
+                        tk.spx_cob_pnl = round((tk.spx_credit_cob - deb_cob) * 100.0 - (2.0 * SPX_FEE_RT), 2)
                         xsp_deb = round(min(tk.xsp_width_pts, deb_nat / 10.0 * (tk.xsp_width_pts / (w_f / 10.0)) + 0.01), 3)
-                        tk.xsp_nat_pnl = round((tk.xsp_credit_nat - xsp_deb) * 100.0 - XSP_FEE_RT, 2)
+                        tk.xsp_nat_pnl = round((tk.xsp_credit_nat - xsp_deb) * 100.0 - (2.0 * XSP_FEE_RT), 2)
                         settled_ks.append((f"{session_date}:{tr_id}", tk.spx_nat_pnl))
                         emitted.append(format_vwap_theta_stop_alert_event(tk, dt_utc.isoformat()))
 
-            # 2. Settle open tickets at >= 15:00 CST
-            if cur_mins >= SETTLE_MINS and spot > 0.0:
+            # 2. Settle open tickets at >= session close (12:00 CST half-days, 15:00 CST normal)
+            if cur_mins >= close_mins and spot > 0.0:
                 for tr_id, tk in dmap.items():
                     if not tk.settled:
                         w_f = float(tk.width_pts)
@@ -995,8 +1020,8 @@ class VwapThetaLiveTracker:
                         )
                         tk.settled = True
                         tk.settled_spot = round(spot, 2)
-                        tk.exit_reason = "15:00 Cash Settle"
-                        tk.exit_time_cst = "15:00 CST"
+                        tk.exit_reason = f"{close_lbl[:5]} Cash Settle"
+                        tk.exit_time_cst = close_lbl
                         tk.exit_debit_nat = round(intr, 2)
                         tk.spx_nat_pnl = round((tk.spx_credit_nat - intr) * 100.0 - SPX_FEE_RT, 2)
                         tk.spx_cob_pnl = round((tk.spx_credit_cob - intr) * 100.0 - SPX_FEE_RT, 2)
@@ -1295,8 +1320,8 @@ class VwapThetaLiveTracker:
                 t2_state, t2_lbl = "SKIPPED", "Disabled in Live Config"
             elif cur_mins < T2_START_MINS:
                 t2_state, t2_lbl = "WAITING_WINDOW", "Waiting for 13:00 CST"
-            elif cur_mins > T2_END_MINS:
-                t2_state, t2_lbl = ("CLOSED" if cur_mins >= SETTLE_MINS else "SKIPPED"), "13:00 Window Passed"
+            elif cur_mins > T2_END_MINS or is_us_half_day(dt_cst.date()):
+                t2_state, t2_lbl = ("CLOSED" if cur_mins >= close_mins else "SKIPPED"), ("NYSE Half-Day (12:00 Close)" if is_us_half_day(dt_cst.date()) else "13:00 Window Passed")
             elif not t2_vwap_ok:
                 t2_state, t2_lbl = "SCANNING", "Spot < VWAP (Stand Down)"
             elif not t2_guard_ok_ui:

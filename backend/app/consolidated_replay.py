@@ -21,6 +21,7 @@ import asyncio
 import gc
 import hashlib
 import json
+import logging
 import math
 import os
 import pickle
@@ -33,6 +34,8 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import polars as pl
+
+logger = logging.getLogger(__name__)
 
 from app.market_calendar import is_us_trading_day
 from app.crowded_flow import run_crowded_flow_backtest
@@ -154,27 +157,32 @@ _LONG_OTM_MEM_CACHE: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
 
 _CONSOLIDATED_BT_CACHE_LOCK = threading.Lock()
 _CONSOLIDATED_BT_CACHE: dict[tuple[Any, ...], ConsolidatedBacktestResponse] = {}
-_CONSOLIDATED_BT_DISK_CACHE_VERSION = "v2"
+_CONSOLIDATED_BT_DISK_CACHE_VERSION = "v3_parity"
 
 _DESK_TRADES_CACHE_LOCK = threading.Lock()
 _DESK_FULL_TRADES_CACHE: dict[tuple[Any, ...], list[ConsolidatedHistoricalTrade]] = {}
-_DESK_TRADES_DISK_VERSION = "v2_plan2c"
+_DESK_TRADES_DISK_VERSION = "v3_parity"
 _CONSOLIDATED_SINGLEFLIGHT_LOCK = asyncio.Lock()
 
 
 def _evict_raw_desk_day_caches() -> None:
-    """Release multi-GB unpickled 1m option-chain dicts after building a compact ~30KB trade cache."""
-    for mod_name, attr_name in (
-        ("app.wall_break", "_WB_DAY_CACHE"),
-        ("app.midday_butterfly", "_FLY_DAY_CACHE"),
-        ("app.last30m", "_DAY_CACHE"),
-        ("app.gamma_flip", "_GF_DAY_CACHE"),
+    """Release multi-GB unpickled 1m option-chain dicts safely under each module's cache lock."""
+    for mod_name, attr_name, lock_name in (
+        ("app.wall_break", "_WB_DAY_CACHE", "_WB_CACHE_LOCK"),
+        ("app.midday_butterfly", "_FLY_DAY_CACHE", "_FLY_CACHE_LOCK"),
+        ("app.last30m", "_DAY_CACHE", "_DAY_CACHE_LOCK"),
+        ("app.gamma_flip", "_GF_DAY_CACHE", "_GF_CACHE_LOCK"),
     ):
         try:
-            mod = __import__(mod_name, fromlist=[attr_name])
+            mod = __import__(mod_name, fromlist=[attr_name, lock_name])
             d_cache = getattr(mod, attr_name, None)
+            lock = getattr(mod, lock_name, None)
             if isinstance(d_cache, dict) and d_cache:
-                d_cache.clear()
+                if lock is not None:
+                    with lock:
+                        d_cache.clear()
+                else:
+                    d_cache.clear()
         except Exception:
             pass
     gc.collect()
@@ -254,17 +262,14 @@ def _load_or_compute_full_sync_desk_trades(
         except Exception:
             pass
 
-    try:
-        computed = _run_sync_desk_backtest(
-            strategy_id,
-            ticker=ticker,
-            start_date=avail_start,
-            end_date=avail_end,
-            cache_dir=cache_dir,
-            live_ticks_dir=live_ticks_dir,
-        )
-    finally:
-        _evict_raw_desk_day_caches()
+    computed = _run_sync_desk_backtest(
+        strategy_id,
+        ticker=ticker,
+        start_date=avail_start,
+        end_date=avail_end,
+        cache_dir=cache_dir,
+        live_ticks_dir=live_ticks_dir,
+    )
     clean_trades = [tr for tr in computed if is_us_trading_day(tr.date)]
 
     try:
@@ -325,13 +330,16 @@ def _load_disk_bt_cache(path: Path) -> Optional[ConsolidatedBacktestResponse]:
 
 
 def _save_disk_bt_cache(path: Path, resp: ConsolidatedBacktestResponse) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
         tmp.write_text(resp.model_dump_json(), encoding="utf-8")
         tmp.replace(path)
     except Exception:
-        pass
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _find_prev_full_disk_bt_cache(
@@ -1681,6 +1689,7 @@ async def run_consolidated_alerts_backtest(
                 if target_dates[0] <= tr.date <= target_dates[-1]
             ]
 
+    had_desk_errors = False
     if merged is None:
         async with _CONSOLIDATED_SINGLEFLIGHT_LOCK:
             with _CONSOLIDATED_BT_CACHE_LOCK:
@@ -1744,10 +1753,15 @@ async def run_consolidated_alerts_backtest(
                         )
                     )
                 desk_results = list(await asyncio.gather(*tasks, return_exceptions=True))
+            # Safe post-gather eviction once all parallel desk threads have finished reading day caches
+            _evict_raw_desk_day_caches()
             merged = []
             for res in desk_results:
                 if isinstance(res, list):
                     merged.extend(tr for tr in res if is_us_trading_day(tr.date))
+                elif isinstance(res, BaseException):
+                    had_desk_errors = True
+                    logger.error("Consolidated desk backtest failed during gather: %s", res)
 
     # Sort chronologically by (date, entry_mins_cst, exit_mins_cst, strategy_id)
     merged.sort(key=lambda t: (t.date, t.entry_mins_cst, t.exit_mins_cst, t.strategy_id))
@@ -1924,11 +1938,12 @@ async def run_consolidated_alerts_backtest(
         equity_curve=equity_curve,
         trades=list(reversed(merged)),
     )
-    with _CONSOLIDATED_BT_CACHE_LOCK:
-        if len(_CONSOLIDATED_BT_CACHE) >= 24:
-            _CONSOLIDATED_BT_CACHE.clear()
-        _CONSOLIDATED_BT_CACHE[bt_cache_key] = resp
-    await asyncio.to_thread(_save_disk_bt_cache, disk_cache_path, resp)
+    if not had_desk_errors:
+        with _CONSOLIDATED_BT_CACHE_LOCK:
+            if len(_CONSOLIDATED_BT_CACHE) >= 24:
+                _CONSOLIDATED_BT_CACHE.clear()
+            _CONSOLIDATED_BT_CACHE[bt_cache_key] = resp
+        await asyncio.to_thread(_save_disk_bt_cache, disk_cache_path, resp)
     return resp
 
 
@@ -2272,12 +2287,31 @@ async def _load_recorded_live_sqlite_alerts(
             ent_px = _parse_first_dollar(str(d.get("credit_10w") or d.get("credit_20w") or ""), 0.0)
             max_risk = _parse_first_dollar(str(d.get("max_risk_10w") or d.get("max_risk_20w") or ""), 800.0)
 
-        payout, lim_pnl = _settle_vertical_pnl(
-            contract=contract,
-            order_side=order_side,
-            entry_price=ent_px,
-            settle_spot=settle_spot,
-        )
+        if sid_opt in (
+            "MIDDAY_BUTTERFLY",
+            "LONG_STRANGLE_ME",
+            "BWB_DESK",
+            "CALL_CONDOR_PIN",
+            "NON_ME_STRANGLE",
+            "CALENDAR_DESK",
+            "MIDDAY_DIAGONAL",
+        ):
+            rec_pnl = d.get("settled_limit_pnl")
+            if rec_pnl is None:
+                rec_pnl = d.get("exit_limit_pnl")
+            if rec_pnl is not None:
+                lim_pnl = round(float(rec_pnl), 2)
+                payout = 0.0
+            else:
+                # Non-vertical structure without recorded exit P&L: do not mis-settle via 2-leg vertical regex
+                continue
+        else:
+            payout, lim_pnl = _settle_vertical_pnl(
+                contract=contract,
+                order_side=order_side,
+                entry_price=ent_px,
+                settle_spot=settle_spot,
+            )
         out.append(
             ConsolidatedHistoricalTrade(
                 id=f"{target_date}:{sid_opt}:ev:{ev.id}",

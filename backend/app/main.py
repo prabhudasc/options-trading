@@ -3,15 +3,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import secrets
+import time as _time
 from collections import deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 import polars as pl
 from pydantic import BaseModel
 
@@ -186,6 +189,7 @@ from app.convex_call_1dte import (
     ConvexCallLiveConfigManager,
     evaluate_convex_call_1dte_live,
     format_convex_call_alert_event,
+    format_convex_call_exit_alert_event,
     get_live_down_3d_context,
     get_live_sma50_context,
     list_convex_call_dates,
@@ -248,6 +252,7 @@ from app.gamma_flip import (
     format_gamma_flip_exit_alert_event,
     list_gamma_flip_simulation_dates,
     load_gamma_flip_config,
+    mark_live_option_bid_guarded,
     run_gamma_flip_backtest,
     save_gamma_flip_config,
     simulate_gamma_flip_day,
@@ -510,8 +515,10 @@ from app.models import (
     LongOtmBacktestRequest,
     LongOtmBacktestResponse,
     LongOtmRangeBacktestRequest,
+    LongOtmTriggeredTicket,
     MarketStatePayload,
     MockScenario,
+    OpeningBellScalpActiveTicket,
     RawMarketSnapshot,
     SimControlRequest,
     SimLiveAlertControlRequest,
@@ -521,8 +528,11 @@ from app.models import (
     SimRunRecord,
     SimStartRequest,
     TrackedPosition,
+    VwapThetaTriggeredTicket,
 )
+from app.market_calendar import is_us_half_day, market_close_cst_minutes
 from app.quant_engine import compute_gex_metrics, evaluate_volatility_regime, load_intraday_gex_history
+from app.safety_utils import resolve_live_exit_bid
 from app.simulation import (
     SimulationDataError,
     SimulationManager,
@@ -552,19 +562,37 @@ logging.basicConfig(
 logger = logging.getLogger("zero-dte-engine")
 
 
+_SAFE_TICKER_RE = re.compile(r"^[A-Z0-9]{1,10}$")
+_OVERNIGHT_CC1_SETTING_KEY = "overnight_convex_call_1dte_v1"
+_OVERNIGHT_OFD_SETTING_KEY = "overnight_fear_dip_1dte_v1"
+_ACTIVE_INTRADAY_TICKETS_KEY = "active_intraday_desk_tickets_v1"
+
+
+def _validate_safe_ticker(ticker: str) -> str:
+    clean = (ticker or "").strip().upper()
+    if not _SAFE_TICKER_RE.match(clean):
+        raise HTTPException(status_code=400, detail=f"Invalid ticker '{ticker}'. Must be 1-10 alphanumeric characters.")
+    return clean
+
+
 class WebSocketHub:
     """Non-blocking WebSocket broadcaster partitioned by ticker subscription."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_connections: int = 64) -> None:
         self._connections: dict[WebSocket, str] = {}
+        self._max_connections = max_connections
 
     @property
     def client_count(self) -> int:
         return len(self._connections)
 
-    async def connect(self, websocket: WebSocket, ticker: str) -> None:
+    async def connect(self, websocket: WebSocket, ticker: str) -> bool:
+        if len(self._connections) >= self._max_connections:
+            await websocket.close(code=1013, reason="Too many WebSocket connections")
+            return False
         await websocket.accept()
         self._connections[websocket] = ticker.upper()
+        return True
 
     def disconnect(self, websocket: WebSocket) -> None:
         self._connections.pop(websocket, None)
@@ -586,6 +614,10 @@ class WebSocketHub:
                 await asyncio.wait_for(ws.send_text(message), timeout=2.0)
                 return None
             except Exception:
+                try:
+                    await ws.close(code=1011)
+                except Exception:
+                    pass
                 return ws
 
         results = await asyncio.gather(*(_send_one(ws) for ws in targets))
@@ -677,12 +709,14 @@ class EngineRuntime:
         )
         self._opening_dip_fade_open_spot_by_date: dict[str, float] = {}
         self._opening_dip_fade_fired_by_date: dict[str, OpeningDipFadeTriggeredAlert] = {}
+        self._opening_dip_fade_fired_dates_from_db: set[str] = set()
         self._opening_dip_fade_settled_dates: set[str] = set()
         self._mid_morning_gex_ks = MidMorningGexKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "mid_morning_gex_kill_switch_state.json",
         )
         self._mid_morning_gex_open_spot_by_date: dict[str, float] = {}
         self._mid_morning_gex_fired_by_date: dict[str, dict[str, MidMorningTriggeredAlert]] = {}
+        self._mid_morning_gex_fired_keys_from_db: set[tuple[str, str]] = set()
         self._mid_morning_gex_settled_keys: set[tuple[str, str]] = set()
         self._convex_call_1dte_ks = ConvexCallKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "convex_call_1dte_kill_switch_state.json",
@@ -695,12 +729,15 @@ class EngineRuntime:
         )
         self._convex_call_1dte_open_spot_by_date: dict[str, float] = {}
         self._convex_call_1dte_fired_by_date: dict[str, dict[str, ConvexCallTriggeredAlert]] = {}
+        self._convex_call_1dte_fired_keys_from_db: set[tuple[str, str]] = set()
         self._convex_call_1dte_open_overnight: list[ConvexCallTriggeredAlert] = []
+        self._convex_call_zero_bid_streaks: dict[str, int] = {}
         self._gap_up_trap_ks = GapUpTrapKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "gap_up_trap_kill_switch_state.json",
         )
         self._gap_up_trap_ib_spots_by_date: dict[str, list[float]] = {}
         self._gap_up_trap_fired_by_date: dict[str, GapUpTrapTriggeredAlert] = {}
+        self._gap_up_trap_fired_dates_from_db: set[str] = set()
         self._gap_up_trap_settled_dates: set[str] = set()
         self._overnight_fear_dip_ks = OvernightFearDipKillSwitchManager(
             state_path=self.settings.resolved_database_path.parent / "overnight_fear_dip_kill_switch_state.json",
@@ -747,6 +784,7 @@ class EngineRuntime:
         self._gamma_flip_bar_tracker = GammaFlipLiveBarTracker()
         self._gamma_flip_fired_by_date: dict[str, GammaFlipTriggeredAlert] = {}
         self._gamma_flip_fired_dates_from_db: set[str] = set()
+        self._gamma_flip_zero_bid_streaks: dict[str, int] = {}
         self._post_moc_1449_spot: dict[tuple[str, str], float] = {}
         self._post_moc_1450_spot: dict[tuple[str, str], float] = {}
         self._post_moc_ks = Last10mKillSwitchManager(
@@ -772,14 +810,20 @@ class EngineRuntime:
             state_path=self.settings.resolved_database_path.parent / "long_strangle_kill_switch.json",
         )
         self._open_positions: dict[int, TrackedPosition] = {}
+        self._positions_lock = asyncio.Lock()
+        self._last_pruned_cst_date: str = ""
         self._emitted_ticket_keys: dict[str, str] = {}
         self._context_trackers: dict[str, IntradayContextTracker] = {}
+        self._last_ctx_by_ticker: dict[str, IntradaySignalSnapshot] = {}
+        self._last_ctx_bar_minute: dict[str, int] = {}
         self._pos_meta: dict[int, dict[str, float]] = {}
         self._otm_cooldown_until: dict[str, float] = {}
         self._otm_daily_counts: dict[tuple[str, str], int] = {}
         self._otm_consecutive_losses: dict[tuple[str, str], int] = {}
         self._eval_task: Optional[asyncio.Task[None]] = None
         self._prewarm_task: Optional[asyncio.Task[None]] = None
+        self._seed_ks_task: Optional[asyncio.Task[None]] = None
+        self._ws_tickets: dict[str, float] = {}
         self.eod_backfill = EodBackfillScheduler(
             self.settings,
             loader=self.simulation._loader,
@@ -794,8 +838,63 @@ class EngineRuntime:
         for pos in await self.db.get_open_positions():
             self._open_positions[pos.id] = pos
 
-        # Rehydrate any already-fired Last 30 Mins & Midday Butterfly dates from SQLite
-        for ev in await self.db.get_recent_alerts(limit=80):
+        # Rehydrate persisted overnight 1DTE open positions (Convex Call 1DTE + Overnight Fear-Dip)
+        try:
+            raw_cc1 = await self.db.get_app_setting(_OVERNIGHT_CC1_SETTING_KEY)
+            if raw_cc1:
+                items = json.loads(raw_cc1)
+                if isinstance(items, list):
+                    self._convex_call_1dte_open_overnight = [
+                        ConvexCallTriggeredAlert.model_validate(item) for item in items
+                    ]
+        except Exception as exc:
+            logger.warning("Failed to restore overnight CONVEX_CALL_1DTE positions: %s", exc)
+        try:
+            raw_ofd = await self.db.get_app_setting(_OVERNIGHT_OFD_SETTING_KEY)
+            if raw_ofd:
+                items = json.loads(raw_ofd)
+                if isinstance(items, dict):
+                    for d_k, v_obj in items.items():
+                        tr_restored = OvernightFearDipTriggeredAlert.model_validate(v_obj)
+                        self._overnight_fear_dip_fired_by_date[str(d_k)] = tr_restored
+                        if tr_restored.expiration:
+                            self._overnight_fear_dip_last_exp = tr_restored.expiration
+        except Exception as exc:
+            logger.warning("Failed to restore overnight OVERNIGHT_FEAR_DIP positions: %s", exc)
+
+        # Rehydrate persisted active intraday tickets (prevents mid-day restarts from orphaning stops/trails!)
+        today_cst_start = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
+        try:
+            raw_intra = await self.db.get_app_setting(_ACTIVE_INTRADAY_TICKETS_KEY)
+            if raw_intra:
+                blob = json.loads(raw_intra)
+                if isinstance(blob, dict) and blob.get("session_date") == today_cst_start:
+                    for item in blob.get("gamma_flip") or []:
+                        gf_t = GammaFlipTriggeredAlert.model_validate(item)
+                        self._gamma_flip_fired_by_date[gf_t.session_date] = gf_t
+                        self._gamma_flip_fired_dates_from_db.add(gf_t.session_date)
+                    for k_str, item in (blob.get("long_strangle_me") or {}).items():
+                        ls_t = LongStrangleTriggeredAlert.model_validate(item)
+                        self._long_strangle_fired_by_key[(ls_t.date, ls_t.tranche)] = ls_t
+                        self._long_strangle_fired_keys_from_db.add((ls_t.date, ls_t.tranche))
+                    vt_items = [VwapThetaTriggeredTicket.model_validate(x) for x in (blob.get("vwap_theta") or [])]
+                    if vt_items:
+                        self._vwap_theta_tracker.restore_tickets(vt_items)
+                    if blob.get("long_otm"):
+                        self._long_otm_tracker.restore_ticket(LongOtmTriggeredTicket.model_validate(blob["long_otm"]))
+                    if blob.get("opening_bell_scalp"):
+                        self._opening_bell_scalp_tracker.restore_ticket(
+                            OpeningBellScalpActiveTicket.model_validate(blob["opening_bell_scalp"])
+                        )
+                    vd_items = [VerticalDeskTriggeredAlert.model_validate(x) for x in (blob.get("vertical_desk") or [])]
+                    if vd_items:
+                        self._vertical_desk_tracker.restore_triggered(vd_items)
+                        self._vertical_desk_fired_by_date[today_cst_start] = vd_items
+        except Exception as exc:
+            logger.warning("Failed to restore persisted active intraday desk tickets: %s", exc)
+
+        # Rehydrate any already-fired desk dates from SQLite (limit=400 covers active full-session days)
+        for ev in await self.db.get_recent_alerts(limit=400):
             tag = ev.details.get("source_tag")
             s_date = str(ev.details.get("session_date") or "").strip()
             if tag == "LAST_30_MINS" and s_date:
@@ -816,6 +915,18 @@ class EngineRuntime:
                 tr_k = str(ev.details.get("tranche") or "").strip()
                 if tr_k:
                     self._long_strangle_fired_keys_from_db.add((s_date, tr_k))
+            elif tag == "OPENING_DIP_FADE" and s_date:
+                self._opening_dip_fade_fired_dates_from_db.add(s_date)
+            elif tag == "MID_MORNING_GEX" and s_date:
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._mid_morning_gex_fired_keys_from_db.add((s_date, tr_k))
+            elif tag == "GAP_UP_TRAP" and s_date:
+                self._gap_up_trap_fired_dates_from_db.add(s_date)
+            elif tag == "CONVEX_CALL_1DTE" and s_date and ev.event_type == "NEW_TICKET":
+                tr_k = str(ev.details.get("tranche") or "").strip()
+                if tr_k:
+                    self._convex_call_1dte_fired_keys_from_db.add((s_date, tr_k))
             elif tag == "MIDDAY_DIAGONAL" and s_date:
                 self._diagonal_tracker.mark_fired_from_db(s_date)
             elif tag == "BWB_DESK" and s_date:
@@ -859,7 +970,7 @@ class EngineRuntime:
                 await asyncio.sleep(0.2)
 
         if not self.settings.skip_startup_ks_seed:
-            asyncio.create_task(_seed_kill_switches_sequentially(), name="seed-kill-switches")
+            self._seed_ks_task = asyncio.create_task(_seed_kill_switches_sequentially(), name="seed-kill-switches")
         else:
             logger.info("Skipping heavy startup Parquet kill-switch seeding (SKIP_STARTUP_KS_SEED=true)")
 
@@ -898,17 +1009,7 @@ class EngineRuntime:
             logger.warning("Background 3K/5K historical cache pre-warm skipped: %s", exc)
 
     async def stop(self) -> None:
-        if self._prewarm_task is not None:
-            self._prewarm_task.cancel()
-            try:
-                await self._prewarm_task
-            except (asyncio.CancelledError, Exception):
-                pass
-            self._prewarm_task = None
-        await self.eod_backfill.stop()
-        await self.execution.stop()
-        await self.live_alerts.stop()
-        await self.simulation.shutdown()
+        # 1. Stop inbound snapshot ingestion & evaluation loop first so no new desk alerts emit during teardown
         await self.ingestion.stop()
         if self._eval_task is not None:
             self._eval_task.cancel()
@@ -917,19 +1018,114 @@ class EngineRuntime:
             except asyncio.CancelledError:
                 pass
             self._eval_task = None
+        # 2. Stop EOD backfill & background prewarm / KS seed tasks
+        await self.eod_backfill.stop()
+        if self._prewarm_task is not None:
+            self._prewarm_task.cancel()
+            try:
+                await self._prewarm_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._prewarm_task = None
+        if self._seed_ks_task is not None:
+            self._seed_ks_task.cancel()
+            try:
+                await self._seed_ks_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._seed_ks_task = None
+        # 3. Stop downstream alert/execution/simulation workers while SQLite DB is still open
+        await self.live_alerts.stop()
+        await self.execution.stop()
+        await self.simulation.shutdown()
         await self.alerts.stop()
+        # 4. Close SQLite DB last
         await self.db.close()
         logger.info("EngineRuntime stopped")
 
+    def _prune_stale_session_dicts(self, today_cst: str) -> None:
+        """Prune prior-day in-memory anchor/session dictionaries on CST date rollover."""
+        if not today_cst or self._last_pruned_cst_date == today_cst:
+            return
+        self._last_pruned_cst_date = today_cst
+        for d_tuple in (
+            self._session_day_opens,
+            self._post_moc_1449_spot,
+            self._post_moc_1450_spot,
+            self._last5m_1454_spot,
+            self._last5m_1455_close_spot,
+            self._otm_daily_counts,
+            self._otm_consecutive_losses,
+            self._long_strangle_mtd_cache,
+        ):
+            for k in [k for k in d_tuple if k[1] < today_cst]:
+                d_tuple.pop(k, None)
+        for d_str in (
+            self._gap_up_trap_ib_spots_by_date,
+            self._opening_dip_fade_open_spot_by_date,
+            self._mid_morning_gex_open_spot_by_date,
+            self._convex_call_1dte_open_spot_by_date,
+            self._gamma_flip_zero_bid_streaks,
+        ):
+            for k in [k for k in d_str if k < today_cst]:
+                d_str.pop(k, None)
+        self._seeded_intraday_dates = {d for d in self._seeded_intraday_dates if d >= today_cst}
+
+    async def _persist_overnight_1dte_state(self) -> None:
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            cc1_json = json.dumps([p.model_dump() for p in self._convex_call_1dte_open_overnight])
+            await self.db.set_app_setting(_OVERNIGHT_CC1_SETTING_KEY, cc1_json, now_iso)
+        except Exception as exc:
+            logger.warning("Failed to persist overnight CONVEX_CALL_1DTE positions: %s", exc)
+        try:
+            active_ofd = {
+                d_k: tr.model_dump()
+                for d_k, tr in self._overnight_fear_dip_fired_by_date.items()
+                if not tr.settled
+            }
+            await self.db.set_app_setting(_OVERNIGHT_OFD_SETTING_KEY, json.dumps(active_ofd), now_iso)
+        except Exception as exc:
+            logger.warning("Failed to persist overnight OVERNIGHT_FEAR_DIP positions: %s", exc)
+
+    async def _persist_intraday_desk_tickets(self, session_date: Optional[str] = None) -> None:
+        """Persist active today's intraday desk tickets to SQLite so restarts never orphan stop/trail monitors."""
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        ds = session_date or now_utc.astimezone(CENTRAL_TZ).date().isoformat()
+        try:
+            obs_tk = self._opening_bell_scalp_tracker.get_ticket(ds)
+            lotm_tk = self._long_otm_tracker.get_ticket(ds)
+            payload = {
+                "session_date": ds,
+                "gamma_flip": [
+                    t.model_dump()
+                    for d_k, t in self._gamma_flip_fired_by_date.items()
+                    if d_k == ds
+                ],
+                "long_strangle_me": {
+                    f"{d_k}|{tr_k}": t.model_dump()
+                    for (d_k, tr_k), t in self._long_strangle_fired_by_key.items()
+                    if d_k == ds
+                },
+                "vwap_theta": [t.model_dump() for t in self._vwap_theta_tracker.get_tickets(ds)],
+                "long_otm": lotm_tk.model_dump() if lotm_tk is not None else None,
+                "opening_bell_scalp": obs_tk.model_dump() if obs_tk is not None else None,
+                "vertical_desk": [t.model_dump() for t in self._vertical_desk_tracker.get_triggered_map(ds).values()],
+            }
+            await self.db.set_app_setting(_ACTIVE_INTRADAY_TICKETS_KEY, json.dumps(payload), now_iso)
+        except Exception as exc:
+            logger.warning("Failed to persist active intraday desk tickets: %s", exc)
+
     async def _fetch_on_demand_xsp_snapshot(self) -> Optional[RawMarketSnapshot]:
         """Fetch an on-demand live 0DTE XSP OPRA snapshot from ThetaData when XSP execution is toggled on."""
-        live = self.ingestion.live_feed()
+        live = self.ingestion.live_feed
         if live is not None:
             snaps = await live.next_snapshots(["XSP"])
             if snaps:
                 self.latest_snapshots["XSP"] = snaps[0]
                 return snaps[0]
-        mock = self.ingestion.mock_feed()
+        mock = self.ingestion.mock_feed
         if mock is not None:
             snaps = await mock.next_snapshots(["XSP"])
             if snaps:
@@ -964,22 +1160,30 @@ class EngineRuntime:
             tracker = IntradayContextTracker(momentum_lookback=self.settings.momentum_lookback_bars)
             self._context_trackers[snapshot.ticker] = tracker
 
-        candles = self.candle_store.get_candles(snapshot.ticker, interval="1m")
+        candles = await asyncio.to_thread(self.candle_store.get_candles, snapshot.ticker, "1m")
         last_candle = candles[-1] if candles else None
         open_px = last_candle.open if last_candle is not None else snapshot.spot
         high_px = last_candle.high if last_candle is not None else snapshot.spot
         low_px = last_candle.low if last_candle is not None else snapshot.spot
-        ctx = tracker.update(
-            timestamp_utc=snap_utc,
-            open_px=open_px,
-            high_px=high_px,
-            low_px=low_px,
-            close_px=snapshot.spot,
-            vix1d=snapshot.vix1d,
-            chain=snapshot.chain,
-        )
+        t_key = snapshot.ticker.upper()
+        cur_bar_min = int(snap_epoch // 60)
+        prev_ctx = self._last_ctx_by_ticker.get(t_key)
+        if prev_ctx is None or self._last_ctx_bar_minute.get(t_key) != cur_bar_min:
+            ctx = tracker.update(
+                timestamp_utc=snap_utc,
+                open_px=open_px,
+                high_px=high_px,
+                low_px=low_px,
+                close_px=snapshot.spot,
+                vix1d=snapshot.vix1d,
+                chain=snapshot.chain,
+            )
+            self._last_ctx_by_ticker[t_key] = ctx
+            self._last_ctx_bar_minute[t_key] = cur_bar_min
+        else:
+            ctx = prev_ctx
 
-        gex_metrics = compute_gex_metrics(snapshot.chain, snapshot.spot)
+        gex_metrics = await asyncio.to_thread(compute_gex_metrics, snapshot.chain, snapshot.spot)
         regime = evaluate_volatility_regime(gex_metrics.net_gex, snapshot.vix, snapshot.vix1d)
 
         # 2. Hard Circuit Breakers (time/blackouts block all; TREND_VOLATILE blocks credit spreads)
@@ -1046,7 +1250,8 @@ class EngineRuntime:
                     and daily_count < self.settings.long_otm_max_daily_trades
                     and consecutive_losses < self.settings.long_otm_max_consecutive_losses
                 ):
-                    prev_day_high, prev_day_low = load_prior_day_high_low(
+                    prev_day_high, prev_day_low = await asyncio.to_thread(
+                        load_prior_day_high_low,
                         self.settings.resolved_cache_dir,
                         snapshot.ticker,
                         snap_utc.astimezone(CENTRAL_TZ).date().isoformat(),
@@ -1117,24 +1322,25 @@ class EngineRuntime:
                 )
 
                 # Auto-track open paper position if an identical open trade is not already active
-                has_same_open = any(
-                    p.status == "OPEN"
-                    and p.ticker == snapshot.ticker
-                    and p.strategy == active_ticket.strategy
-                    and p.expiration == active_ticket.expiration
-                    and p.short_strike == active_ticket.short_strike
-                    and p.long_strike == active_ticket.long_strike
-                    for p in self._open_positions.values()
-                )
-                if not has_same_open:
-                    pos = await self.db.create_position(snapshot.ticker, active_ticket, ts_iso)
-                    self._open_positions[pos.id] = pos
-                    self._pos_meta[pos.id] = {
-                        "peak_mark": float(pos.entry_credit),
-                        "opened_epoch": snap_epoch,
-                    }
-                    if is_long_option_strategy(active_ticket.strategy):
-                        self._otm_daily_counts[daily_key] = self._otm_daily_counts.get(daily_key, 0) + 1
+                async with self._positions_lock:
+                    has_same_open = any(
+                        p.status == "OPEN"
+                        and p.ticker == snapshot.ticker
+                        and p.strategy == active_ticket.strategy
+                        and p.expiration == active_ticket.expiration
+                        and p.short_strike == active_ticket.short_strike
+                        and p.long_strike == active_ticket.long_strike
+                        for p in self._open_positions.values()
+                    )
+                    if not has_same_open:
+                        pos = await self.db.create_position(snapshot.ticker, active_ticket, ts_iso)
+                        self._open_positions[pos.id] = pos
+                        self._pos_meta[pos.id] = {
+                            "peak_mark": float(pos.entry_credit),
+                            "opened_epoch": snap_epoch,
+                        }
+                        if is_long_option_strategy(active_ticket.strategy):
+                            self._otm_daily_counts[daily_key] = self._otm_daily_counts.get(daily_key, 0) + 1
 
                 alert_title, alert_msg, alert_details = format_ticket_alert_copy(active_ticket)
                 await self.alerts.emit(
@@ -1167,35 +1373,48 @@ class EngineRuntime:
 
         # 7. Real-time ThetaData Live Alerts tracker (strictly non-mock snapshots on OPEN US market sessions)
         if snapshot.source == "THETADATA" and live_market_open:
-            await self.live_alerts.process_snapshot(
-                snapshot,
-                blackout_windows=blackout_windows,
-                greeks_tier=self.ingestion.live_greeks_tier,
-                warmup_feed=self.ingestion.live_feed,
-            )
-            await self._evaluate_opening_bell_scalp_auto_alert(snapshot, snap_utc)
-            await self._evaluate_long_otm_auto_alert(snapshot, snap_utc)
-            await self._evaluate_vwap_theta_auto_alert(snapshot, snap_utc)
-            await self._evaluate_opening_dip_fade_auto_alert(snapshot, snap_utc)
-            await self._evaluate_mid_morning_gex_auto_alert(snapshot, snap_utc)
-            await self._evaluate_convex_call_1dte_auto_alert(snapshot, snap_utc)
-            await self._evaluate_gap_up_trap_auto_alert(snapshot, snap_utc)
-            await self._evaluate_overnight_fear_dip_auto_alert(snapshot, snap_utc)
-            await self._evaluate_gamma_flip_auto_alert(snapshot, snap_utc)
-            await self._evaluate_midday_butterfly_auto_alert(snapshot, snap_utc)
-            await self._evaluate_midday_diagonal_auto_alert(snapshot, snap_utc)
-            await self._seed_new_desk_trackers_if_needed(snapshot, snap_utc)
-            await self._evaluate_bwb_auto_alert(snapshot, snap_utc)
-            await self._evaluate_non_me_strangle_auto_alert(snapshot, snap_utc)
-            await self._evaluate_call_condor_auto_alert(snapshot, snap_utc)
-            await self._evaluate_calendar_desk_auto_alert(snapshot, snap_utc)
-            await self._evaluate_vertical_desk_auto_alert(snapshot, snap_utc)
-            await self._evaluate_wall_break_auto_alert(snapshot, snap_utc)
-            await self._evaluate_last30m_auto_alert(snapshot, snap_utc)
-            await self._evaluate_post_moc_auto_alert(snapshot, snap_utc)
-            await self._evaluate_crowded_flow_auto_alert(snapshot, snap_utc)
-            await self._evaluate_last5m_auto_alert(snapshot, snap_utc)
-            await self._evaluate_long_strangle_auto_alert(snapshot, snap_utc)
+            self._prune_stale_session_dicts(cst_date_str)
+            try:
+                await self._seed_new_desk_trackers_if_needed(snapshot, snap_utc)
+            except Exception as exc:
+                logger.exception("Desk tracker seeding failed for %s: %s", snapshot.ticker, exc)
+            try:
+                await self.live_alerts.process_snapshot(
+                    snapshot,
+                    blackout_windows=blackout_windows,
+                    greeks_tier=self.ingestion.live_greeks_tier,
+                    warmup_feed=self.ingestion.live_feed,
+                )
+            except Exception as exc:
+                logger.exception("LiveAlertEngine evaluator failed for %s: %s", snapshot.ticker, exc)
+            for _desk_name, _desk_fn in (
+                ("OPENING_BELL_SCALP", self._evaluate_opening_bell_scalp_auto_alert),
+                ("LONG_OTM", self._evaluate_long_otm_auto_alert),
+                ("VWAP_THETA", self._evaluate_vwap_theta_auto_alert),
+                ("OPENING_DIP_FADE", self._evaluate_opening_dip_fade_auto_alert),
+                ("MID_MORNING_GEX", self._evaluate_mid_morning_gex_auto_alert),
+                ("CONVEX_CALL_1DTE", self._evaluate_convex_call_1dte_auto_alert),
+                ("GAP_UP_TRAP", self._evaluate_gap_up_trap_auto_alert),
+                ("OVERNIGHT_FEAR_DIP", self._evaluate_overnight_fear_dip_auto_alert),
+                ("GAMMA_FLIP", self._evaluate_gamma_flip_auto_alert),
+                ("MIDDAY_BUTTERFLY", self._evaluate_midday_butterfly_auto_alert),
+                ("MIDDAY_DIAGONAL", self._evaluate_midday_diagonal_auto_alert),
+                ("BWB", self._evaluate_bwb_auto_alert),
+                ("NON_ME_STRANGLE", self._evaluate_non_me_strangle_auto_alert),
+                ("CALL_CONDOR", self._evaluate_call_condor_auto_alert),
+                ("CALENDAR_DESK", self._evaluate_calendar_desk_auto_alert),
+                ("VERTICAL_DESK", self._evaluate_vertical_desk_auto_alert),
+                ("WALL_BREAK", self._evaluate_wall_break_auto_alert),
+                ("LAST_30_MINS", self._evaluate_last30m_auto_alert),
+                ("POST_MOC", self._evaluate_post_moc_auto_alert),
+                ("CROWDED_FLOW", self._evaluate_crowded_flow_auto_alert),
+                ("LAST_5_MINS", self._evaluate_last5m_auto_alert),
+                ("LONG_STRANGLE_ME", self._evaluate_long_strangle_auto_alert),
+            ):
+                try:
+                    await _desk_fn(snapshot, snap_utc)
+                except Exception as exc:
+                    logger.exception("Desk evaluator %s failed on %s: %s", _desk_name, snapshot.ticker, exc)
 
     async def _evaluate_opening_dip_fade_auto_alert(
         self,
@@ -1211,14 +1430,15 @@ class EngineRuntime:
         # Capture authentic 08:30–08:35 CST open only (midday restarts rely on _seed_new_desk_trackers_if_needed; fail-closed if absent)
         if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._convex_call_1dte_open_spot_by_date:
             self._convex_call_1dte_open_spot_by_date[session_date] = spot
-        if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._opening_dip_fade_open_spot_by_date:
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._opening_dip_fade_open_spot_by_date:
             self._opening_dip_fade_open_spot_by_date[session_date] = spot
 
         open_spot = self._opening_dip_fade_open_spot_by_date.get(session_date, spot)
         existing = self._opening_dip_fade_fired_by_date.get(session_date)
 
-        # Cash-settle into rolling kill switch at >= 15:00 CST
-        if existing is not None and cur_mins >= 15 * 60 and session_date not in self._opening_dip_fade_settled_dates and spot > 0.0:
+        # Cash-settle into rolling kill switch at >= session close (12:00 CST half-days, 15:00 CST normal)
+        close_mins = market_close_cst_minutes(dt_cst.date())
+        if existing is not None and cur_mins >= close_mins and session_date not in self._opening_dip_fade_settled_dates and spot > 0.0:
             c = existing.candidate
             settle_db = max(0.0, c.short_strike - spot) - max(0.0, c.long_strike - spot)
             cob_pnl = round((c.credit_cob - settle_db) * 100.0 - 2.60, 2)
@@ -1230,7 +1450,7 @@ class EngineRuntime:
             self._opening_dip_fade_settled_dates.add(session_date)
             return
 
-        if existing is not None:
+        if existing is not None or session_date in self._opening_dip_fade_fired_dates_from_db:
             return
 
         resp = await asyncio.to_thread(
@@ -1256,6 +1476,7 @@ class EngineRuntime:
                 tp_frac=resp.tp_frac,
             )
             self._opening_dip_fade_fired_by_date[session_date] = triggered
+            self._opening_dip_fade_fired_dates_from_db.add(session_date)
             ev = format_opening_dip_fade_alert_event(triggered)
             persisted = await self.alerts.emit(ev)
             triggered.alert_id = persisted.id or 0
@@ -1274,14 +1495,15 @@ class EngineRuntime:
         # Capture authentic 08:30–08:35 CST open only (midday restarts rely on _seed_new_desk_trackers_if_needed; fail-closed if absent)
         if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._convex_call_1dte_open_spot_by_date:
             self._convex_call_1dte_open_spot_by_date[session_date] = spot
-        if spot > 0.0 and cur_mins >= 8 * 60 + 30 and session_date not in self._mid_morning_gex_open_spot_by_date:
+        if spot > 0.0 and (8 * 60 + 30) <= cur_mins <= (8 * 60 + 35) and session_date not in self._mid_morning_gex_open_spot_by_date:
             self._mid_morning_gex_open_spot_by_date[session_date] = spot
 
         open_spot = self._mid_morning_gex_open_spot_by_date.get(session_date, spot)
         fired_map = self._mid_morning_gex_fired_by_date.setdefault(session_date, {})
 
-        # Cash-settle any fired tranche into its independent rolling 8-trade KS at >= 15:00 CST
-        if cur_mins >= 15 * 60 and spot > 0.0 and fired_map:
+        # Cash-settle any fired tranche into its independent rolling 8-trade KS at >= session close
+        close_mins = market_close_cst_minutes(dt_cst.date())
+        if cur_mins >= close_mins and spot > 0.0 and fired_map:
             for tr_id, tr_alert in list(fired_map.items()):
                 key = (session_date, tr_id)
                 if key in self._mid_morning_gex_settled_keys:
@@ -1318,7 +1540,7 @@ class EngineRuntime:
             fired_map,
         )
         for tv in resp.tranches:
-            if tv.tranche in fired_map:
+            if tv.tranche in fired_map or (session_date, tv.tranche) in self._mid_morning_gex_fired_keys_from_db:
                 continue
             if tv.state == "ARMED" and tv.candidate is not None and not tv.kill_switch.active:
                 triggered = MidMorningTriggeredAlert(
@@ -1336,6 +1558,7 @@ class EngineRuntime:
                     candidate=tv.candidate,
                 )
                 fired_map[tv.tranche] = triggered
+                self._mid_morning_gex_fired_keys_from_db.add((session_date, tv.tranche))
                 ev = format_mid_morning_alert_event(triggered)
                 persisted = await self.alerts.emit(ev)
                 triggered.alert_id = persisted.id or 0
@@ -1355,7 +1578,8 @@ class EngineRuntime:
             self._gap_up_trap_ib_spots_by_date.setdefault(session_date, []).append(spot)
 
         fired = self._gap_up_trap_fired_by_date.get(session_date)
-        if cur_mins >= 15 * 60 and spot > 0.0 and fired is not None and session_date not in self._gap_up_trap_settled_dates:
+        close_mins = market_close_cst_minutes(dt_cst.date())
+        if cur_mins >= close_mins and spot > 0.0 and fired is not None and session_date not in self._gap_up_trap_settled_dates:
             c = fired.candidate
             intr = max(0.0, min(c.width_pts, spot - c.short_strike))
             fired.settled = True
@@ -1366,7 +1590,7 @@ class EngineRuntime:
             self._gap_up_trap_settled_dates.add(session_date)
             return
 
-        if fired is not None or not (9 * 60 + 30 <= cur_mins <= 9 * 60 + 31):
+        if fired is not None or session_date in self._gap_up_trap_fired_dates_from_db or not (9 * 60 + 30 <= cur_mins <= 9 * 60 + 31):
             return
 
         prior_close = await asyncio.to_thread(get_prior_session_close, self.settings.resolved_cache_dir, session_date, "SPX")
@@ -1397,6 +1621,7 @@ class EngineRuntime:
                 candidate=resp.candidate,
             )
             self._gap_up_trap_fired_by_date[session_date] = triggered
+            self._gap_up_trap_fired_dates_from_db.add(session_date)
             await self.alerts.emit(format_gap_up_trap_alert_event(triggered))
 
     async def _evaluate_overnight_fear_dip_auto_alert(
@@ -1411,8 +1636,10 @@ class EngineRuntime:
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         spot = float(snapshot.spot or 0.0)
 
-        # Settle any prior-session overnight position expiring today at >= 15:00 CST
-        if cur_mins >= 15 * 60 and spot > 0.0:
+        # Settle any prior-session overnight position expiring today at >= session close (12:00 CST half-days, 15:00 CST normal)
+        close_mins = market_close_cst_minutes(dt_cst.date())
+        if cur_mins >= close_mins and spot > 0.0:
+            settled_any = False
             for d_ent, tr in list(self._overnight_fear_dip_fired_by_date.items()):
                 if tr.expiration == session_date and d_ent not in self._overnight_fear_dip_settled_dates:
                     c = tr.candidate
@@ -1423,9 +1650,12 @@ class EngineRuntime:
                     tr.settled_cob_pnl = round((c.credit_cob - intr) * 100.0 - 2.60, 2)
                     self._overnight_fear_dip_ks.record_trade(d_ent, tr.settled_nat_pnl)
                     self._overnight_fear_dip_settled_dates.add(d_ent)
+                    settled_any = True
+            if settled_any:
+                await self._persist_overnight_1dte_state()
 
         fired_today = self._overnight_fear_dip_fired_by_date.get(session_date)
-        if fired_today is not None or not (14 * 60 + 50 <= cur_mins <= 14 * 60 + 51):
+        if fired_today is not None or is_us_half_day(dt_cst.date()) or not (14 * 60 + 50 <= cur_mins <= 14 * 60 + 51):
             return
 
         prior_close, sma200 = await asyncio.to_thread(
@@ -1455,6 +1685,7 @@ class EngineRuntime:
             )
             self._overnight_fear_dip_fired_by_date[session_date] = triggered
             self._overnight_fear_dip_last_exp = triggered.expiration
+            await self._persist_overnight_1dte_state()
             await self.alerts.emit(format_overnight_fear_dip_alert_event(triggered))
 
     async def _evaluate_opening_bell_scalp_auto_alert(
@@ -1481,6 +1712,8 @@ class EngineRuntime:
         )
         for ev in events:
             await self.alerts.emit(ev)
+        if events:
+            await self._persist_intraday_desk_tickets(session_date)
         if (
             resp.active_ticket is not None
             and resp.active_ticket.status == "CLOSED"
@@ -1513,6 +1746,8 @@ class EngineRuntime:
         )
         for ev in events:
             await self.alerts.emit(ev)
+        if events or settled_ks:
+            await self._persist_intraday_desk_tickets(session_date)
         for tk_key, pnl_val in settled_ks:
             if tk_key not in self._vwap_theta_ks_recorded:
                 self._vwap_theta_ks.record_trade(tk_key, pnl_val)
@@ -1526,9 +1761,11 @@ class EngineRuntime:
         if snapshot.ticker.upper() != "SPX":
             return
         dt_cst = snap_utc.astimezone(CENTRAL_TZ)
+        session_date = dt_cst.date().isoformat()
         cur_mins = dt_cst.hour * 60 + dt_cst.minute
         if not (8 * 60 + 30 <= cur_mins <= 15 * 60 + 5):
             return
+        prev_tk = self._long_otm_tracker.get_ticket(session_date)
         _, events, settled_ks = await asyncio.to_thread(
             self._long_otm_tracker.evaluate_and_step,
             snapshot,
@@ -1538,6 +1775,18 @@ class EngineRuntime:
         )
         for ev in events:
             await self.alerts.emit(ev)
+        cur_tk = self._long_otm_tracker.get_ticket(session_date)
+        state_changed = bool(events or settled_ks) or (
+            cur_tk is not None
+            and prev_tk is not None
+            and (
+                cur_tk.stage1_armed != prev_tk.stage1_armed
+                or cur_tk.stage2_armed != prev_tk.stage2_armed
+                or abs(cur_tk.peak_mid_px - prev_tk.peak_mid_px) >= 0.25
+            )
+        )
+        if state_changed:
+            await self._persist_intraday_desk_tickets(session_date)
         for tk_key, pnl_val in settled_ks:
             if tk_key not in self._long_otm_ks_recorded:
                 self._long_otm_ks.record_trade(tk_key, pnl_val)
@@ -1559,17 +1808,22 @@ class EngineRuntime:
             self._convex_call_1dte_open_spot_by_date[session_date] = spot
 
         # 1. Manage any open 1DTE position whose expiration == today (Day T+1)
+        close_mins = market_close_cst_minutes(dt_cst.date())
         remaining_open: list[ConvexCallTriggeredAlert] = []
+        state_dirty = False
         for pos in self._convex_call_1dte_open_overnight:
             if pos.status != "OPEN":
                 continue
             if pos.expiration != session_date:
                 if pos.expiration > session_date:
                     remaining_open.append(pos)
+                else:
+                    state_dirty = True
                 continue
 
-            # Look up live 0DTE bid for the held call strike
-            live_bid: Optional[float] = None
+            # Look up live 0DTE bid/ask for the held call strike with zero-bid glitch immunity
+            raw_bid: Optional[float] = None
+            raw_ask: Optional[float] = None
             if not snapshot.chain.is_empty():
                 sub = snapshot.chain.filter(
                     (pl.col("expiration").cast(pl.Utf8) == session_date)
@@ -1577,7 +1831,14 @@ class EngineRuntime:
                     & pl.col("right").is_in(["C", "CALL"])
                 )
                 if not sub.is_empty():
-                    live_bid = float(sub["bid"][0] or 0.0)
+                    raw_bid = float(sub["bid"][0] or 0.0)
+                    raw_ask = float(sub["ask"][0] or 0.0)
+
+            streak_key = f"{pos.session_date}:{pos.tranche}"
+            live_bid, new_streak = resolve_live_exit_bid(
+                raw_bid, raw_ask, self._convex_call_zero_bid_streaks.get(streak_key, 0)
+            )
+            self._convex_call_zero_bid_streaks[streak_key] = new_streak
 
             exited = False
             exit_val = 0.0
@@ -1594,22 +1855,28 @@ class EngineRuntime:
                     exit_val = max(0.0, spot - pos.candidate.strike)
                     exit_reason = "MORN_0930_EXIT"
             elif pos.tranche == "C2_DOWN3D_1030" and live_bid is not None:
+                prev_peak = pos.peak_bid
+                prev_armed = pos.trail_armed
                 if live_bid > pos.peak_bid:
                     pos.peak_bid = live_bid
                 if pos.peak_bid >= 2.0 * pos.candidate.ask:
                     pos.trail_armed = True
+                if pos.peak_bid != prev_peak or pos.trail_armed != prev_armed:
+                    state_dirty = True
                 if pos.trail_armed and live_bid <= 0.60 * pos.peak_bid:
                     exited = True
                     exit_val = live_bid
                     exit_reason = "TRAIL_STOP_40PCT"
 
-            if (not exited) and cur_mins >= 15 * 60 and spot > 0.0:
+            if (not exited) and cur_mins >= close_mins and spot > 0.0:
                 exited = True
                 exit_val = max(0.0, spot - pos.candidate.strike)
                 exit_reason = "CASH_SETTLE"
                 tot_fee = 1.30
 
             if exited:
+                state_dirty = True
+                self._convex_call_zero_bid_streaks.pop(streak_key, None)
                 nat_pnl = round((exit_val - pos.candidate.ask) * 100.0 - tot_fee, 2)
                 mid_pnl = round((exit_val - pos.candidate.mid) * 100.0 - tot_fee, 2)
                 pos.status = "SETTLED" if exit_reason == "CASH_SETTLE" else "EXITED"
@@ -1618,9 +1885,27 @@ class EngineRuntime:
                 pos.settled_nat_pnl = nat_pnl
                 pos.settled_mid_pnl = mid_pnl
                 self._convex_call_1dte_ks.record_trade(pos.tranche, pos.session_date, nat_pnl)
+                if exit_reason in ("MORN_0930_EXIT", "TRAIL_STOP_40PCT"):
+                    exit_ev = format_convex_call_exit_alert_event(
+                        entry_session_date=pos.session_date,
+                        expiration=pos.expiration,
+                        tranche=pos.tranche,
+                        strike=pos.candidate.strike,
+                        exit_reason=exit_reason,
+                        exit_bid=exit_val,
+                        entry_ask=pos.candidate.ask,
+                        net_pnl_usd=nat_pnl,
+                        ts_iso=snap_utc.isoformat(),
+                        ticker=pos.ticker,
+                    )
+                    await self.alerts.emit(exit_ev)
             else:
                 remaining_open.append(pos)
-        self._convex_call_1dte_open_overnight = remaining_open
+        if state_dirty or len(remaining_open) != len(self._convex_call_1dte_open_overnight):
+            self._convex_call_1dte_open_overnight = remaining_open
+            await self._persist_overnight_1dte_state()
+        else:
+            self._convex_call_1dte_open_overnight = remaining_open
 
         # 2. Evaluate new Day T entries (C2 @ 10:30, C1 @ 14:45)
         fired_map = self._convex_call_1dte_fired_by_date.setdefault(session_date, {})
@@ -1657,7 +1942,9 @@ class EngineRuntime:
             **eval_kw,
         )
         for tv in resp.tranches:
-            if tv.tranche in fired_map:
+            if tv.tranche in fired_map or (session_date, tv.tranche) in self._convex_call_1dte_fired_keys_from_db:
+                continue
+            if tv.tranche == "C1_VIX1D_INV" and is_us_half_day(dt_cst.date()):
                 continue
             if tv.state == "ARMED" and tv.candidate is not None:
                 triggered = ConvexCallTriggeredAlert(
@@ -1674,8 +1961,10 @@ class EngineRuntime:
                     candidate=tv.candidate,
                 )
                 fired_map[tv.tranche] = triggered
+                self._convex_call_1dte_fired_keys_from_db.add((session_date, tv.tranche))
                 self._convex_call_1dte_open_overnight.append(triggered)
                 self._convex_call_1dte_conc.record_entry(tv.tranche, session_date, tv.candidate.expiration)
+                await self._persist_overnight_1dte_state()
                 ev = format_convex_call_alert_event(triggered, config_profile=cfg_obj.profile)
                 persisted = await self.alerts.emit(ev)
                 triggered.alert_id = persisted.id or 0
@@ -1714,7 +2003,6 @@ class EngineRuntime:
         session_date = dt_cst.strftime("%Y-%m-%d")
         if session_date in self._seeded_intraday_dates:
             return
-        self._seeded_intraday_dates.add(session_date)
 
         live_feed = self.ingestion.live_feed
         if live_feed is None:
@@ -1723,6 +2011,7 @@ class EngineRuntime:
             bars = await live_feed.get_intraday_ohlc_today("SPX", dt_cst.date())
             if not bars:
                 return
+            self._seeded_intraday_dates.add(session_date)
             open_px = 0.0
             minute_closes: list[float] = []
             hi_1400 = 0.0
@@ -1751,12 +2040,40 @@ class EngineRuntime:
 
             if open_px > 0.0:
                 self._convex_call_1dte_open_spot_by_date.setdefault(session_date, open_px)
+                self._opening_dip_fade_open_spot_by_date.setdefault(session_date, open_px)
+                self._mid_morning_gex_open_spot_by_date.setdefault(session_date, open_px)
                 self._diagonal_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._bwb_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._non_me_strangle_tracker.seed_intraday_context(session_date, open_px, hi_1400, lo_1400)
                 self._call_condor_tracker.seed_intraday_context(session_date, hi_1400, lo_1400)
                 self._calendar_desk_tracker.seed_intraday_context(session_date, open_px, open_vix, minute_closes)
                 self._vertical_desk_tracker.seed_intraday_context(session_date, open_px, open_vix)
+            # Seed prior session SPX close & VIX close into VWAP Theta tracker for live G1 Gap-Shock parity
+            try:
+                def _load_prev_spx_vix(cache_d: Path, ds: str) -> tuple[float, float]:
+                    if not cache_d.exists():
+                        return 0.0, 0.0
+                    prior_dirs = sorted(
+                        (
+                            p
+                            for p in cache_d.glob("SPX_*_1m")
+                            if len(p.name.split("_")) >= 2 and p.name.split("_")[1] < ds and (p / "bars.parquet").exists()
+                        ),
+                        key=lambda p: p.name,
+                    )
+                    if not prior_dirs:
+                        return 0.0, 0.0
+                    bdf = pl.read_parquet(prior_dirs[-1] / "bars.parquet").sort("bar_epoch")
+                    if bdf.is_empty():
+                        return 0.0, 0.0
+                    last_r = bdf.tail(1).row(0, named=True)
+                    return float(last_r.get("close") or 0.0), float(last_r.get("vix") or 0.0)
+
+                pc, pv = await asyncio.to_thread(_load_prev_spx_vix, self.settings.resolved_cache_dir, session_date)
+                if pc > 0.0 and pv > 0.0:
+                    self._vwap_theta_tracker.seed_prev_session(pc, pv)
+            except Exception:
+                pass
         except Exception as exc:
             logger.info("Intraday context seed skipped for %s: %s", session_date, exc)
 
@@ -1878,6 +2195,8 @@ class EngineRuntime:
         fired_map = self._vertical_desk_tracker.get_triggered_map(resp.session_date)
         if fired_map:
             self._vertical_desk_fired_by_date[resp.session_date] = list(fired_map.values())
+        if events:
+            await self._persist_intraday_desk_tickets(resp.session_date)
 
     async def _resolve_session_morning_range(
         self,
@@ -1966,7 +2285,7 @@ class EngineRuntime:
             return rec_open
 
         # 3. Fallback: First 1m candle in memory for today's CST date
-        candles = self.candle_store.get_candles(t_upper, interval="1m")
+        candles = await asyncio.to_thread(self.candle_store.get_candles, t_upper, "1m")
         for c in candles:
             c_dt = datetime.fromtimestamp(c.time, tz=timezone.utc).astimezone(CENTRAL_TZ)
             if c_dt.date() == cst_date and c.open > 0.0:
@@ -2045,7 +2364,7 @@ class EngineRuntime:
                     logger.info("Intraday 30m VIX lookback fallback for %s: %s", t_upper, exc)
 
         if (mom_15 is None or (past_midday and spot_1130 is None)) and not self.settings.mock_mode:
-            candles = self.candle_store.get_candles(t_upper, interval="1m")
+            candles = await asyncio.to_thread(self.candle_store.get_candles, t_upper, "1m")
             ref_spot = None
             ref_1130: Optional[float] = None
             for c in candles:
@@ -2157,6 +2476,7 @@ class EngineRuntime:
             spot_1130_override=spot_1130,
             include_alt_width=False,
             kill_switch_state=self._last30m_ks.get_state(),
+            strict_missing_data=not self.settings.mock_mode,
         )
         rec = live_res.recommendation
         min_cr_req = _compute_min_limit_credit(LAST30M_STRICT_WING_WIDTH, rec.right if rec is not None else "C")
@@ -2489,7 +2809,7 @@ class EngineRuntime:
             self._last5m_1455_close_spot[base_key] = spot_1455_close
 
         day_open = await self._resolve_session_day_open(t_upper, snap_utc, float(snapshot.spot))
-        gex_now = compute_gex_metrics(snapshot.chain, float(snapshot.spot))
+        gex_now = await asyncio.to_thread(compute_gex_metrics, snapshot.chain, float(snapshot.spot))
         exp_s, z_ch = _extract_0dte_chain_dict(snapshot.chain)
         triggered_cst = dt_cst.strftime("%H:%M:%S CST")
         sig = build_last5m_signal(
@@ -2507,9 +2827,6 @@ class EngineRuntime:
             vix1d=float(snapshot.vix1d),
         )
         if sig.status != "SIGNAL_FIRED":
-            return
-        # Bull Put demoted to Paper/Shadow Only — only Bear Call (89.7% WR, PF 4.37, t=+4.83) fires live
-        if sig.direction == "BULL_PUT_SPREAD":
             return
 
         event = format_last5m_alert_event(
@@ -2596,11 +2913,16 @@ class EngineRuntime:
             if ex_tr is not None and ex_tr.signal.status == "OPEN":
                 prev_status = ex_tr.signal.status
                 prev_be_armed = ex_tr.signal.be_armed
-                ex_tr.signal = update_long_strangle_live_mtm(
-                    ex_tr.signal, snapshot, now_cst_lbl, cur_mins
+                ex_tr.signal = await asyncio.to_thread(
+                    update_long_strangle_live_mtm,
+                    ex_tr.signal,
+                    snapshot,
+                    now_cst_lbl,
+                    cur_mins,
                 )
                 # Alert on Breakeven Ratchet ARM (+75% MFE reached)
                 if not prev_be_armed and ex_tr.signal.be_armed and ex_tr.signal.status == "OPEN":
+                    await self._persist_intraday_desk_tickets(cst_date_str)
                     arm_ev = format_long_strangle_ratchet_event(
                         ex_tr, "BE_ARMED", snap_utc.isoformat(), now_cst_lbl, ticker=t_upper
                     )
@@ -2617,11 +2939,13 @@ class EngineRuntime:
                         }
                     )
                 if ex_tr.signal.status != prev_status:
+                    await self._persist_intraday_desk_tickets(cst_date_str)
                     if ex_tr.signal.settled_pnl_nat is not None:
                         s_ent = float(ex_tr.signal.spot_at_entry or 0.0)
                         real_mv = abs((float(snapshot.spot) - s_ent) / s_ent * 100.0) if s_ent > 0.0 else None
                         imp_mv = (float(ex_tr.signal.debit_natural) / s_ent * 100.0) if s_ent > 0.0 else None
-                        self._long_strangle_ks.record_live_trade(
+                        await asyncio.to_thread(
+                            self._long_strangle_ks.record_live_trade,
                             cst_date_str,
                             tr_name,  # type: ignore[arg-type]
                             float(ex_tr.signal.settled_pnl_nat),
@@ -2668,14 +2992,14 @@ class EngineRuntime:
         tranches_to_check: list[tuple[str, int, int]] = []
         if not is_dec_nye:
             tranches_to_check.append(("PRIMARY_1030", PRIMARY_ENTRY_MINS, PRIMARY_WINDOW_END_MINS))
-        if not is_qe:
+        if not is_qe and not is_us_half_day(dt_cst.date()):
             tranches_to_check.append(("BONUS_1445", BONUS_ENTRY_MINS, BONUS_WINDOW_END_MINS))
 
         for tr_name, win_start, win_end in tranches_to_check:
             key = (cst_date_str, tr_name)
             if key in self._long_strangle_fired_by_key or key in self._long_strangle_fired_keys_from_db:
                 continue
-            if self._long_strangle_ks.is_tranche_blocked(tr_name):  # type: ignore[arg-type]
+            if await asyncio.to_thread(self._long_strangle_ks.is_tranche_blocked, tr_name):  # type: ignore[arg-type]
                 continue
             if not (win_start <= cur_mins <= win_end):
                 continue
@@ -2683,7 +3007,8 @@ class EngineRuntime:
             if wall_mins > win_end + 1:
                 continue
 
-            sig = build_long_strangle_signal(
+            sig = await asyncio.to_thread(
+                build_long_strangle_signal,
                 snapshot=snapshot,
                 session_date=cst_date_str,
                 entry_time_cst=now_cst_lbl,
@@ -2746,6 +3071,7 @@ class EngineRuntime:
             await self.alerts.emit(event)
             self._long_strangle_fired_by_key[key] = triggered
             self._long_strangle_fired_keys_from_db.add(key)
+            await self._persist_intraday_desk_tickets(cst_date_str)
             await self.live_alerts.ws_hub.broadcast_json(
                 {
                     "type": "desk_alert_fired",
@@ -2780,7 +3106,7 @@ class EngineRuntime:
         cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
         # Poll incremental OPRA SPXW trade_quote prints every 15s during 11:00–14:20 CST
-        spx_1m = self.candle_store.get_candles(t_upper, interval="1m")
+        spx_1m = await asyncio.to_thread(self.candle_store.get_candles, t_upper, "1m")
         minute_closes = {int(c.time) // 60 * 60: float(c.close) for c in spx_1m if c.close > 0.0}
         await asyncio.to_thread(
             self._crowded_flow_tracker.poll_if_due,
@@ -2828,7 +3154,8 @@ class EngineRuntime:
         if wall_cst.date() != dt_cst.date() or wall_secs >= CROWDED_FLOW_CUTOFF_SECS:
             return
 
-        live_res = evaluate_crowded_flow_live(
+        live_res = await asyncio.to_thread(
+            evaluate_crowded_flow_live,
             ticker=t_upper,
             latest_snapshot=snapshot,
             tracker=self._crowded_flow_tracker,
@@ -2902,14 +3229,19 @@ class EngineRuntime:
         cur_secs = dt_cst.hour * 3600 + dt_cst.minute * 60 + dt_cst.second
 
         existing = self._butterfly_fired_by_date.get(cst_date_str)
+        settle_secs = market_close_cst_minutes(dt_cst.date()) * 60
         if existing is not None:
-            if cur_secs >= BUTTERFLY_SETTLE_SECS and existing.settled_spot is None:
+            if cur_secs >= settle_secs and existing.settled_spot is None:
                 settle_px = round(float(snapshot.spot), 2)
                 existing.settled_spot = settle_px
                 existing.settled_limit_pnl = compute_butterfly_settled_pnl(existing.primary_20w, settle_px)
+                self._midday_butterfly_ks.record_settled_trade(
+                    cst_date_str,
+                    float(existing.settled_limit_pnl or 0.0),
+                )
             return
 
-        if cst_date_str in self._butterfly_fired_dates_from_db:
+        if cst_date_str in self._butterfly_fired_dates_from_db or is_us_half_day(dt_cst.date()):
             return
 
         # Strict second-level window matching Historical & Simulated 1:1: 12:00:00–12:14:59 CST (hard cutoff 12:15:00 CST)
@@ -2952,6 +3284,7 @@ class EngineRuntime:
             skip_steep_wing_smile=True,
             skip_low_vix_hod_creep=True,
             skip_overbought_low_vix=True,
+            strict_missing_data=not self.settings.mock_mode,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -3030,8 +3363,9 @@ class EngineRuntime:
             )
 
         existing = self._wall_break_fired_by_date.get(cst_date_str)
+        close_mins_wb = market_close_cst_minutes(dt_cst.date())
         if existing is not None:
-            if cur_mins >= 900 and existing.settled_spot is None:
+            if cur_mins >= close_mins_wb and existing.settled_spot is None:
                 settle_px = round(float(snapshot.spot), 2)
                 existing.settled_spot = settle_px
                 pay = settle_wall_break_payout(existing.primary_15w, settle_px)
@@ -3043,7 +3377,7 @@ class EngineRuntime:
                 self._wall_break_ks.record_settled_trade(cst_date_str, wb_nat_pnl, wb_nat_pnl > 0.0)
             return
 
-        if cst_date_str in self._wall_break_fired_dates_from_db:
+        if cst_date_str in self._wall_break_fired_dates_from_db or is_us_half_day(dt_cst.date()):
             return
 
         # Prime 12:30-14:30 CST Dynamic Wall-Break trigger window
@@ -3134,7 +3468,18 @@ class EngineRuntime:
                     _extract_0dte_chain_full, snapshot.chain, existing.primary.expiration
                 )
                 spot_now = round(float(snapshot.spot), 2)
-                cur_bid = _mark_option_bid(existing.primary, z_chain, spot_now)
+                eff_bid, next_streak = mark_live_option_bid_guarded(
+                    existing.primary,
+                    z_chain,
+                    self._gamma_flip_zero_bid_streaks.get(cst_date_str, 0),
+                )
+                self._gamma_flip_zero_bid_streaks[cst_date_str] = next_streak
+                quote_valid_for_price_exit = eff_bid is not None
+                cur_bid = (
+                    eff_bid
+                    if eff_bid is not None
+                    else float(existing.current_bid if existing.current_bid is not None else existing.primary.ask)
+                )
                 try:
                     entry_dt = datetime.fromisoformat(existing.triggered_at.replace("Z", "+00:00"))
                     mins_held = max(0, int((snap_utc - entry_dt).total_seconds() // 60))
@@ -3142,13 +3487,17 @@ class EngineRuntime:
                     mins_held = existing.minutes_held
 
                 prev_peak = float(existing.peak_bid if existing.peak_bid is not None else existing.primary.ask)
+                prev_armed = bool(existing.trail_armed)
+                gf_eod_mins = market_close_cst_minutes(dt_cst.date()) - 15
                 new_peak, new_armed, new_stop, exit_reason = evaluate_scalp_exit_step(
                     entry_ask=existing.primary.ask,
                     current_bid=cur_bid,
                     prev_peak_bid=prev_peak,
-                    prev_trail_armed=existing.trail_armed,
+                    prev_trail_armed=prev_armed,
                     minutes_held=mins_held,
                     cur_mins_cst=cur_mins,
+                    eod_flatten_mins=gf_eod_mins,
+                    quote_valid_for_price_exit=quote_valid_for_price_exit,
                 )
                 rt_fee = 2.60
                 nat_pnl = round((cur_bid - existing.primary.ask) * 100.0 - rt_fee, 2)
@@ -3165,6 +3514,7 @@ class EngineRuntime:
                 existing.minutes_remaining = max(0, SCALP_TIME_STOP_MINUTES - mins_held)
 
                 if exit_reason is not None:
+                    self._gamma_flip_zero_bid_streaks.pop(cst_date_str, None)
                     existing.status = "CLOSED"
                     existing.minutes_remaining = 0
                     existing.exit_time_cst = dt_cst.strftime("%H:%M:%S CST")
@@ -3175,6 +3525,7 @@ class EngineRuntime:
                     existing.exit_limit_pnl = lim_pnl
                     existing.exit_roi_pct = roi_pct
                     self._gamma_flip_ks.record_settled_trade(cst_date_str, nat_pnl, nat_pnl > 0.0)
+                    await self._persist_intraday_desk_tickets(cst_date_str)
 
                     exit_event = format_gamma_flip_exit_alert_event(
                         existing,
@@ -3189,6 +3540,8 @@ class EngineRuntime:
                         exit_reason,
                         exit_event.title,
                     )
+                elif new_armed != prev_armed or abs(new_peak - prev_peak) >= 0.25:
+                    await self._persist_intraday_desk_tickets(cst_date_str)
             return
 
         if cst_date_str in self._gamma_flip_fired_dates_from_db:
@@ -3275,6 +3628,7 @@ class EngineRuntime:
         )
         self._gamma_flip_fired_by_date[cst_date_str] = triggered
         self._gamma_flip_fired_dates_from_db.add(cst_date_str)
+        await self._persist_intraday_desk_tickets(cst_date_str)
         logger.info("Fired Dealer Gamma-Flip Cross alert for %s: %s", cst_date_str, event.title)
 
     async def _evaluate_open_positions(
@@ -3283,114 +3637,120 @@ class EngineRuntime:
         ts_iso: str,
         snap_epoch: float,
     ) -> None:
-        ticker_positions = [
-            pos
-            for pos in list(self._open_positions.values())
-            if pos.status == "OPEN" and pos.ticker == snapshot.ticker
-        ]
-        for pos in ticker_positions:
-            meta = self._pos_meta.setdefault(
-                pos.id,
-                {"peak_mark": float(pos.current_mark), "opened_epoch": snap_epoch},
-            )
-            held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
-            current_mark, trigger = evaluate_mechanical_exit(
-                pos,
-                snapshot.chain,
-                peak_mark=meta["peak_mark"],
-                held_minutes=held_minutes,
-                trailing_arm_multiplier=self.settings.long_otm_trailing_arm_multiplier,
-                trailing_pullback_pct=self.settings.long_otm_trailing_pullback_pct,
-                trailing_floor_multiplier=self.settings.long_otm_trailing_floor_multiplier,
-                trailing_stage2_arm_multiplier=self.settings.long_otm_trailing_stage2_arm_multiplier,
-                trailing_stage2_pullback_pct=self.settings.long_otm_trailing_stage2_pullback_pct,
-                time_stop_minutes=self.settings.long_otm_time_stop_minutes,
-            )
-            meta["peak_mark"] = max(meta["peak_mark"], current_mark)
-            unrealized_pnl, pnl_pct = compute_position_pnl(pos, current_mark)
+        alerts_to_emit: list[AlertEvent] = []
+        async with self._positions_lock:
+            ticker_positions = [
+                pos
+                for pos in list(self._open_positions.values())
+                if pos.status == "OPEN" and pos.ticker == snapshot.ticker
+            ]
+            for pos in ticker_positions:
+                meta = self._pos_meta.setdefault(
+                    pos.id,
+                    {"peak_mark": float(pos.current_mark), "opened_epoch": snap_epoch},
+                )
+                held_minutes = max(0.0, (snap_epoch - meta["opened_epoch"]) / 60.0)
+                current_mark, trigger = evaluate_mechanical_exit(
+                    pos,
+                    snapshot.chain,
+                    peak_mark=meta["peak_mark"],
+                    held_minutes=held_minutes,
+                    trailing_arm_multiplier=self.settings.long_otm_trailing_arm_multiplier,
+                    trailing_pullback_pct=self.settings.long_otm_trailing_pullback_pct,
+                    trailing_floor_multiplier=self.settings.long_otm_trailing_floor_multiplier,
+                    trailing_stage2_arm_multiplier=self.settings.long_otm_trailing_stage2_arm_multiplier,
+                    trailing_stage2_pullback_pct=self.settings.long_otm_trailing_stage2_pullback_pct,
+                    time_stop_minutes=self.settings.long_otm_time_stop_minutes,
+                )
+                meta["peak_mark"] = max(meta["peak_mark"], current_mark)
+                unrealized_pnl, pnl_pct = compute_position_pnl(pos, current_mark)
 
-            if trigger in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TRAILING_STOP", "EXIT_TIME_STOP"):
-                fill_mark = (
-                    min(current_mark, pos.take_profit)
-                    if is_long_option_strategy(pos.strategy)
-                    and trigger == "EXIT_TAKE_PROFIT"
-                    and pos.take_profit > 0.0
-                    else current_mark
-                )
-                exit_pnl, exit_pct = compute_position_pnl(pos, fill_mark)
-                is_win_exit = trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") and exit_pnl >= 0
-                new_status = "CLOSED_TP" if is_win_exit else "CLOSED_SL"
-                alert_event_type = "EXIT_TAKE_PROFIT" if trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") else "EXIT_STOP_LOSS"
-                await self.db.update_position_mark(
-                    pos.id, fill_mark, exit_pnl, exit_pct, status=new_status, closed_at=ts_iso
-                )
-                self._open_positions.pop(pos.id, None)
-                self._pos_meta.pop(pos.id, None)
-                if is_long_option_strategy(pos.strategy):
-                    cd_mins = (
-                        self.settings.long_otm_cooldown_tp_minutes
-                        if exit_pnl >= 0
-                        else self.settings.long_otm_cooldown_sl_minutes
+                if trigger in ("EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "EXIT_TRAILING_STOP", "EXIT_TIME_STOP"):
+                    fill_mark = (
+                        min(current_mark, pos.take_profit)
+                        if is_long_option_strategy(pos.strategy)
+                        and trigger == "EXIT_TAKE_PROFIT"
+                        and pos.take_profit > 0.0
+                        else current_mark
                     )
-                    self._otm_cooldown_until[pos.ticker] = snap_epoch + cd_mins * 60.0
-                    et_date_str = (
-                        datetime.fromtimestamp(snap_epoch, tz=timezone.utc)
-                        .astimezone(ZoneInfo("America/New_York"))
-                        .date()
-                        .isoformat()
+                    exit_pnl, exit_pct = compute_position_pnl(pos, fill_mark)
+                    is_win_exit = trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") and exit_pnl >= 0
+                    new_status = "CLOSED_TP" if is_win_exit else "CLOSED_SL"
+                    alert_event_type = "EXIT_TAKE_PROFIT" if trigger in ("EXIT_TAKE_PROFIT", "EXIT_TRAILING_STOP") else "EXIT_STOP_LOSS"
+                    await self.db.update_position_mark(
+                        pos.id, fill_mark, exit_pnl, exit_pct, status=new_status, closed_at=ts_iso
                     )
-                    loss_key = (pos.ticker, et_date_str)
-                    if exit_pnl < 0:
-                        self._otm_consecutive_losses[loss_key] = (
-                            self._otm_consecutive_losses.get(loss_key, 0) + 1
+                    self._open_positions.pop(pos.id, None)
+                    self._pos_meta.pop(pos.id, None)
+                    if is_long_option_strategy(pos.strategy):
+                        cd_mins = (
+                            self.settings.long_otm_cooldown_tp_minutes
+                            if exit_pnl >= 0
+                            else self.settings.long_otm_cooldown_sl_minutes
                         )
-                    else:
-                        self._otm_consecutive_losses[loss_key] = 0
+                        self._otm_cooldown_until[pos.ticker] = snap_epoch + cd_mins * 60.0
+                        et_date_str = (
+                            datetime.fromtimestamp(snap_epoch, tz=timezone.utc)
+                            .astimezone(ZoneInfo("America/New_York"))
+                            .date()
+                            .isoformat()
+                        )
+                        loss_key = (pos.ticker, et_date_str)
+                        if exit_pnl < 0:
+                            self._otm_consecutive_losses[loss_key] = (
+                                self._otm_consecutive_losses.get(loss_key, 0) + 1
+                            )
+                        else:
+                            self._otm_consecutive_losses[loss_key] = 0
 
-                exit_title, exit_msg, exit_details = format_exit_alert_copy(
-                    pos, trigger, fill_mark, exit_pnl, exit_pct
-                )
-                exit_details["position_id"] = pos.id
-                await self.alerts.emit(
-                    AlertEvent(
-                        timestamp=ts_iso,
-                        ticker=pos.ticker,
-                        event_type=alert_event_type,
-                        strategy=pos.strategy,
-                        title=exit_title,
-                        message=exit_msg,
-                        details=exit_details,
+                    exit_title, exit_msg, exit_details = format_exit_alert_copy(
+                        pos, trigger, fill_mark, exit_pnl, exit_pct
                     )
-                )
-            else:
-                updated = pos.model_copy(
-                    update={
-                        "current_mark": current_mark,
-                        "unrealized_pnl": unrealized_pnl,
-                        "pnl_pct_of_max": pnl_pct,
-                    }
-                )
-                self._open_positions[pos.id] = updated
-                await self.db.update_position_mark(pos.id, current_mark, unrealized_pnl, pnl_pct)
+                    exit_details["position_id"] = pos.id
+                    alerts_to_emit.append(
+                        AlertEvent(
+                            timestamp=ts_iso,
+                            ticker=pos.ticker,
+                            event_type=alert_event_type,
+                            strategy=pos.strategy,
+                            title=exit_title,
+                            message=exit_msg,
+                            details=exit_details,
+                        )
+                    )
+                else:
+                    updated = pos.model_copy(
+                        update={
+                            "current_mark": current_mark,
+                            "unrealized_pnl": unrealized_pnl,
+                            "pnl_pct_of_max": pnl_pct,
+                        }
+                    )
+                    self._open_positions[pos.id] = updated
+                    await self.db.update_position_mark(pos.id, current_mark, unrealized_pnl, pnl_pct)
+        for ev_out in alerts_to_emit:
+            await self.alerts.emit(ev_out)
 
     async def manual_close_position(self, position_id: int) -> TrackedPosition:
-        pos = self._open_positions.get(position_id) or await self.db.get_position_by_id(position_id)
-        if pos is None:
-            raise HTTPException(status_code=404, detail="Position not found")
-        if pos.status != "OPEN":
-            return pos
+        async with self._positions_lock:
+            pos = self._open_positions.get(position_id) or await self.db.get_position_by_id(position_id)
+            if pos is None:
+                raise HTTPException(status_code=404, detail="Position not found")
+            if pos.status != "OPEN":
+                return pos
 
-        ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        await self.db.update_position_mark(
-            pos.id,
-            pos.current_mark,
-            pos.unrealized_pnl,
-            pos.pnl_pct_of_max,
-            status="CLOSED_MANUAL",
-            closed_at=ts_iso,
-        )
-        self._open_positions.pop(pos.id, None)
-        closed = pos.model_copy(update={"status": "CLOSED_MANUAL", "closed_at": ts_iso})
+            ts_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            await self.db.update_position_mark(
+                pos.id,
+                pos.current_mark,
+                pos.unrealized_pnl,
+                pos.pnl_pct_of_max,
+                status="CLOSED_MANUAL",
+                closed_at=ts_iso,
+            )
+            self._open_positions.pop(pos.id, None)
+            self._pos_meta.pop(pos.id, None)
+            closed = pos.model_copy(update={"status": "CLOSED_MANUAL", "closed_at": ts_iso})
         await self.alerts.emit(
             AlertEvent(
                 timestamp=ts_iso,
@@ -3425,6 +3785,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        is_loopback = (cfg.api_host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
+        if (cfg.require_api_auth or (not cfg.mock_mode and not is_loopback)) and not cfg.api_auth_key.strip():
+            raise RuntimeError(
+                "REQUIRE_API_AUTH=true or non-loopback live mode requires API_AUTH_KEY to be set in environment / backend/.env."
+            )
         app.state.runtime = runtime
         await runtime.start()
         try:
@@ -3437,6 +3802,39 @@ def create_app(
         version="1.0.0",
         lifespan=lifespan,
     )
+
+    _allowed_origins = {o.rstrip("/") for o in cfg.cors_origin_list}
+    _api_auth_secret = cfg.api_auth_key.strip()
+
+    # Register auth/CSRF middleware BEFORE CORSMiddleware so CORSMiddleware wraps outermost
+    # (ensures 401/403 error responses still include Access-Control-Allow-Origin headers).
+    @app.middleware("http")
+    async def auth_and_csrf_middleware(request: Request, call_next):
+        method = request.method.upper()
+        path = request.url.path
+        if method == "OPTIONS" or path == "/api/health":
+            return await call_next(request)
+
+        # Block cross-origin simple-POST CSRF on all mutating HTTP verbs
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            origin = (request.headers.get("origin") or "").strip().rstrip("/")
+            if origin and origin not in _allowed_origins:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": f"Cross-origin {method} request from '{origin}' is blocked."},
+                )
+
+        if _api_auth_secret and path.startswith("/api/"):
+            auth_hdr = (request.headers.get("authorization") or "").strip()
+            token = auth_hdr[7:].strip() if auth_hdr.startswith("Bearer ") else ""
+            if not token or not secrets.compare_digest(token, _api_auth_secret):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid Authorization Bearer API key."},
+                )
+
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list,
@@ -3444,6 +3842,39 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    def _verify_ws_auth(websocket: WebSocket, rt: EngineRuntime) -> bool:
+        origin = (websocket.headers.get("origin") or "").strip().rstrip("/")
+        if origin and origin not in _allowed_origins:
+            return False
+        if not _api_auth_secret:
+            return True
+        auth_hdr = (websocket.headers.get("authorization") or "").strip()
+        if auth_hdr.startswith("Bearer "):
+            tok = auth_hdr[7:].strip()
+            if tok and secrets.compare_digest(tok, _api_auth_secret):
+                return True
+        ticket = (websocket.query_params.get("ticket") or "").strip()
+        if ticket:
+            now_m = _time.monotonic()
+            exp = rt._ws_tickets.pop(ticket, None)
+            if exp is not None and exp >= now_m:
+                return True
+        return False
+
+    @app.post("/api/auth/ws-ticket")
+    async def mint_ws_ticket() -> dict:
+        rt: EngineRuntime = app.state.runtime
+        if not _api_auth_secret:
+            return {"ticket": "", "expires_in": 0}
+        now_m = _time.monotonic()
+        # Prune expired tickets
+        for k, exp in list(rt._ws_tickets.items()):
+            if exp < now_m:
+                rt._ws_tickets.pop(k, None)
+        ticket = secrets.token_urlsafe(24)
+        rt._ws_tickets[ticket] = now_m + 60.0
+        return {"ticket": ticket, "expires_in": 60}
 
     @app.get("/api/health")
     async def health() -> dict:
@@ -3455,13 +3886,13 @@ def create_app(
             "tickers": rt.settings.ticker_list,
             "ws_clients": rt.ws_hub.client_count,
             "webhooks_configured": rt.alerts.webhooks_configured,
-            "eod_backfill": rt.eod_backfill.get_status(),
+            "eod_backfill": await asyncio.to_thread(rt.eod_backfill.get_status),
         }
 
     @app.get("/api/system/eod-backfill/status")
     async def get_eod_backfill_status() -> dict:
         rt: EngineRuntime = app.state.runtime
-        return rt.eod_backfill.get_status()
+        return await asyncio.to_thread(rt.eod_backfill.get_status)
 
     @app.post("/api/system/eod-backfill/run")
     async def run_eod_backfill_now() -> dict:
@@ -3483,7 +3914,7 @@ def create_app(
         interval: str = Query(default="1m", pattern="^(1m|5m)$"),
     ) -> list[CandleBar]:
         rt: EngineRuntime = app.state.runtime
-        return rt.candle_store.get_candles(ticker.upper(), interval=interval)
+        return await asyncio.to_thread(rt.candle_store.get_candles, ticker.upper(), interval)
 
     @app.get("/api/gex/history", response_model=GexHistoryResponse)
     async def get_gex_history(
@@ -3673,6 +4104,7 @@ def create_app(
             skip_steep_wing_smile=True,
             skip_low_vix_hod_creep=True,
             skip_overbought_low_vix=True,
+            strict_missing_data=not rt.settings.mock_mode,
             morning_range_pct=morn_rng_pct,
             pos_in_morning_range=pos_in_rng,
             include_alt_width=False,
@@ -4033,7 +4465,7 @@ def create_app(
     @app.post("/api/opening-dip-fade/kill-switch/reset", response_model=OpeningDipFadeKillSwitchState)
     async def post_opening_dip_fade_ks_reset() -> OpeningDipFadeKillSwitchState:
         rt: EngineRuntime = app.state.runtime
-        return rt._opening_dip_fade_ks.reset()
+        return await asyncio.to_thread(rt._opening_dip_fade_ks.reset)
 
     @app.post("/api/opening-dip-fade/backtest", response_model=OpeningDipFadeBacktestResponse)
     async def post_opening_dip_fade_backtest(
@@ -4104,7 +4536,7 @@ def create_app(
         target: str = Query(default="ALL", min_length=1, max_length=32),
     ) -> MidMorningKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._mid_morning_gex_ks.reset(target)
+        return await asyncio.to_thread(rt._mid_morning_gex_ks.reset, target)
 
     @app.post("/api/mid-morning-gex/backtest", response_model=MidMorningBacktestResponse)
     async def post_mid_morning_gex_backtest(
@@ -4169,12 +4601,17 @@ def create_app(
     @app.post("/api/gap-up-trap/kill-switch/reset", response_model=SimpleKillSwitchStatus)
     async def post_gap_up_trap_ks_reset() -> SimpleKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._gap_up_trap_ks.reset()
+        return await asyncio.to_thread(rt._gap_up_trap_ks.reset)
 
     @app.post("/api/gap-up-trap/backtest", response_model=GapUpTrapBacktestResponse)
     async def post_gap_up_trap_backtest(req: GapUpTrapBacktestRequest) -> GapUpTrapBacktestResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(run_gap_up_trap_backtest, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(run_gap_up_trap_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/gap-up-trap/simulate/dates")
     async def get_gap_up_trap_sim_dates(
@@ -4189,7 +4626,12 @@ def create_app(
     @app.post("/api/gap-up-trap/simulate", response_model=GapUpTrapSimResponse)
     async def post_gap_up_trap_simulate(req: GapUpTrapSimRequest) -> GapUpTrapSimResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(simulate_gap_up_trap_day, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(simulate_gap_up_trap_day, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- Overnight Fear-Dip 1DTE (14:50 CST) Endpoints ---
     @app.get("/api/overnight-fear-dip/live", response_model=OvernightFearDipLiveResponse)
@@ -4223,14 +4665,19 @@ def create_app(
     @app.post("/api/overnight-fear-dip/kill-switch/reset", response_model=SimpleKillSwitchStatus)
     async def post_overnight_fear_dip_ks_reset() -> SimpleKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._overnight_fear_dip_ks.reset()
+        return await asyncio.to_thread(rt._overnight_fear_dip_ks.reset)
 
     @app.post("/api/overnight-fear-dip/backtest", response_model=OvernightFearDipBacktestResponse)
     async def post_overnight_fear_dip_backtest(
         req: OvernightFearDipBacktestRequest,
     ) -> OvernightFearDipBacktestResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(run_overnight_fear_dip_backtest, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(run_overnight_fear_dip_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/overnight-fear-dip/simulate/dates")
     async def get_overnight_fear_dip_sim_dates(
@@ -4245,7 +4692,12 @@ def create_app(
     @app.post("/api/overnight-fear-dip/simulate", response_model=OvernightFearDipSimResponse)
     async def post_overnight_fear_dip_simulate(req: OvernightFearDipSimRequest) -> OvernightFearDipSimResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(simulate_overnight_fear_dip_day, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(simulate_overnight_fear_dip_day, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- 08:30 Opening Scalp (08:32–08:59 CST) Endpoints ---
     @app.get("/api/opening-bell-scalp/config", response_model=OpeningBellScalpConfig)
@@ -4256,7 +4708,7 @@ def create_app(
     @app.post("/api/opening-bell-scalp/config", response_model=OpeningBellScalpConfig)
     async def post_opening_bell_scalp_config(upd: OpeningBellScalpConfigUpdate) -> OpeningBellScalpConfig:
         rt: EngineRuntime = app.state.runtime
-        return rt._opening_bell_scalp_cfg.update_config(upd)
+        return await asyncio.to_thread(rt._opening_bell_scalp_cfg.update_config, upd)
 
     @app.get("/api/opening-bell-scalp/live", response_model=OpeningBellScalpLiveResponse)
     async def get_opening_bell_scalp_live(
@@ -4291,14 +4743,19 @@ def create_app(
     @app.post("/api/opening-bell-scalp/kill-switch/reset", response_model=SimpleKillSwitchStatus)
     async def post_opening_bell_scalp_ks_reset() -> SimpleKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._opening_bell_scalp_ks.reset()
+        return await asyncio.to_thread(rt._opening_bell_scalp_ks.reset)
 
     @app.post("/api/opening-bell-scalp/backtest", response_model=OpeningBellScalpBacktestResponse)
     async def post_opening_bell_scalp_backtest(
         req: OpeningBellScalpBacktestRequest,
     ) -> OpeningBellScalpBacktestResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(run_opening_bell_scalp_backtest, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(run_opening_bell_scalp_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/opening-bell-scalp/simulate/dates")
     async def get_opening_bell_scalp_sim_dates() -> dict:
@@ -4312,7 +4769,12 @@ def create_app(
         req: OpeningBellScalpSimRequest,
     ) -> OpeningBellScalpSimResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(simulate_opening_bell_scalp_day, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(simulate_opening_bell_scalp_day, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- VWAP Theta Desk (09:35 Post-IB VWAP + 13:00 Afternoon Bull Put) Endpoints ---
     @app.get("/api/vwap-theta/config", response_model=VwapThetaConfig)
@@ -4323,7 +4785,7 @@ def create_app(
     @app.post("/api/vwap-theta/config", response_model=VwapThetaConfig)
     async def post_vwap_theta_config(upd: VwapThetaConfigUpdate) -> VwapThetaConfig:
         rt: EngineRuntime = app.state.runtime
-        return rt._vwap_theta_cfg.update_config(upd)
+        return await asyncio.to_thread(rt._vwap_theta_cfg.update_config, upd)
 
     @app.get("/api/vwap-theta/live", response_model=VwapThetaLiveResponse)
     async def get_vwap_theta_live(
@@ -4368,12 +4830,17 @@ def create_app(
     @app.post("/api/vwap-theta/kill-switch/reset", response_model=SimpleKillSwitchStatus)
     async def post_vwap_theta_ks_reset() -> SimpleKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._vwap_theta_ks.reset()
+        return await asyncio.to_thread(rt._vwap_theta_ks.reset)
 
     @app.post("/api/vwap-theta/backtest", response_model=VwapThetaBacktestResponse)
     async def post_vwap_theta_backtest(req: VwapThetaBacktestRequest) -> VwapThetaBacktestResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(run_vwap_theta_backtest, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(run_vwap_theta_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/vwap-theta/simulate/dates")
     async def get_vwap_theta_sim_dates() -> dict:
@@ -4385,7 +4852,12 @@ def create_app(
     @app.post("/api/vwap-theta/simulate", response_model=VwapThetaSimResponse)
     async def post_vwap_theta_simulate(req: VwapThetaSimRequest) -> VwapThetaSimResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(simulate_vwap_theta_day, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(simulate_vwap_theta_day, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- Standalone Long OTM Desk (09:00–11:00 CST Pack L-Balanced Level-Conquest) Endpoints ---
     @app.get("/api/long-otm/config", response_model=LongOtmConfig)
@@ -4396,7 +4868,7 @@ def create_app(
     @app.post("/api/long-otm/config", response_model=LongOtmConfig)
     async def post_long_otm_config(upd: LongOtmConfigUpdate) -> LongOtmConfig:
         rt: EngineRuntime = app.state.runtime
-        return rt._long_otm_cfg.update_config(upd)
+        return await asyncio.to_thread(rt._long_otm_cfg.update_config, upd)
 
     @app.get("/api/long-otm/live", response_model=LongOtmLiveResponse)
     async def get_long_otm_live(
@@ -4424,12 +4896,17 @@ def create_app(
     @app.post("/api/long-otm/kill-switch/reset", response_model=SimpleKillSwitchStatus)
     async def post_long_otm_ks_reset() -> SimpleKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._long_otm_ks.reset()
+        return await asyncio.to_thread(rt._long_otm_ks.reset)
 
     @app.post("/api/long-otm/backtest", response_model=LongOtmDeskBacktestResponse)
     async def post_long_otm_backtest(req: LongOtmDeskBacktestRequest) -> LongOtmDeskBacktestResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(run_long_otm_desk_backtest, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(run_long_otm_desk_backtest, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/long-otm/simulate/dates")
     async def get_long_otm_sim_dates() -> dict:
@@ -4441,7 +4918,12 @@ def create_app(
     @app.post("/api/long-otm/simulate", response_model=LongOtmSimResponse)
     async def post_long_otm_simulate(req: LongOtmSimRequest) -> LongOtmSimResponse:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(simulate_long_otm_day, req, rt.settings.resolved_cache_dir)
+        try:
+            return await asyncio.to_thread(simulate_long_otm_day, req, rt.settings.resolved_cache_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     # --- Decoupled Alpaca Dual-Lane (5K + 3K) Execution Engine Endpoints ($0/mo Basic Tier + ThetaData OPRA) ---
     @app.get("/api/execution/multi-status", response_model=ExecutionMultiStatusResponse)
@@ -4546,7 +5028,7 @@ def create_app(
         payload: ConvexCallLiveConfigUpdate,
     ) -> ConvexCallLiveConfig:
         rt: EngineRuntime = app.state.runtime
-        return rt._convex_call_1dte_cfg.update_config(payload)
+        return await asyncio.to_thread(rt._convex_call_1dte_cfg.update_config, payload)
 
     @app.get("/api/convex-call-1dte/live", response_model=ConvexCallLiveResponse)
     async def get_convex_call_1dte_live(
@@ -4592,7 +5074,7 @@ def create_app(
         target: str = Query(default="ALL", min_length=1, max_length=32),
     ) -> ConvexCallKillSwitchStatus:
         rt: EngineRuntime = app.state.runtime
-        return rt._convex_call_1dte_ks.reset(target)
+        return await asyncio.to_thread(rt._convex_call_1dte_ks.reset, target)
 
     @app.post("/api/convex-call-1dte/backtest", response_model=ConvexCallBacktestResponse)
     async def post_convex_call_1dte_backtest(
@@ -4691,6 +5173,7 @@ def create_app(
             snap.timestamp.replace(tzinfo=timezone.utc) if snap.timestamp.tzinfo is None else snap.timestamp
         ).astimezone(CENTRAL_TZ)
         today_cst = dt_cst.strftime("%Y-%m-%d")
+        v_ks = await asyncio.to_thread(rt._vertical_desk_ks.evaluate)
         return await asyncio.to_thread(
             evaluate_vertical_desk_live,
             snap,
@@ -4698,7 +5181,7 @@ def create_app(
             open_vix=open_vix,
             cache_dir=rt.settings.resolved_cache_dir,
             triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
-            kill_switch_status=rt._vertical_desk_ks.evaluate(),
+            kill_switch_status=v_ks,
             webhooks_configured=rt.alerts.webhooks_configured,
         )
 
@@ -5087,12 +5570,30 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.delete("/api/mobile/push-token")
-    async def unregister_mobile_push_token(payload: dict) -> dict:
+    async def unregister_mobile_push_token(
+        request: Request,
+        token: Optional[str] = Query(default=None),
+    ) -> dict:
         rt: EngineRuntime = app.state.runtime
-        token = str(payload.get("token") or "").strip()
-        if not token:
+        tok = (token or "").strip()
+        if not tok:
+            try:
+                body = await request.json()
+                if isinstance(body, dict):
+                    tok = str(body.get("token") or "").strip()
+            except Exception:
+                tok = ""
+        if not tok:
             raise HTTPException(status_code=400, detail="token is required")
-        return await rt.alerts.unregister_push_token(token)
+        return await rt.alerts.unregister_push_token(tok)
+
+    @app.post("/api/mobile/push-token/unregister")
+    async def unregister_mobile_push_token_post(payload: dict) -> dict:
+        rt: EngineRuntime = app.state.runtime
+        tok = str(payload.get("token") or "").strip()
+        if not tok:
+            raise HTTPException(status_code=400, detail="token is required")
+        return await rt.alerts.unregister_push_token(tok)
 
     @app.post("/api/mobile/test-push")
     async def send_test_mobile_push() -> dict:
@@ -5145,14 +5646,31 @@ def create_app(
             except Exception:
                 pass
 
+            def _single_ks_fields(obj: object, fallback_ok: str) -> tuple[bool, str]:
+                status_val = str(getattr(obj, "status", "") or "").upper()
+                is_tripped = bool(
+                    status_val == "STAND_DOWN"
+                    or getattr(obj, "active", False)
+                    or getattr(obj, "tripped", False)
+                )
+                reason = getattr(obj, "tripped_reason", None) or getattr(obj, "reason", None)
+                if reason:
+                    return is_tripped, str(reason)
+                n_tr = int(getattr(obj, "trades_in_window", getattr(obj, "rolling_trades", 0)) or 0)
+                wr = float(getattr(obj, "rolling_win_rate_pct", getattr(obj, "rolling_wr_pct", 0.0)) or 0.0)
+                if n_tr > 0:
+                    return is_tripped, f"Rolling {n_tr}t · WR {wr:.0f}%"
+                return is_tripped, fallback_ok
+
             try:
                 mb = rt._midday_butterfly_ks.get_state()
+                mb_active, mb_detail = _single_ks_fields(mb, "Rolling window OK")
                 _add(
                     "MIDDAY_BUTTERFLY",
                     "Midday Butterfly",
                     "/midday-butterfly",
-                    bool(getattr(mb, "active", False) or getattr(mb, "tripped", False)),
-                    getattr(mb, "reason", None) or f"Rolling {getattr(mb, 'rolling_trades', 0)}t · WR {getattr(mb, 'rolling_wr_pct', 0.0):.0f}%",
+                    mb_active,
+                    mb_detail,
                     rank_3k=2,
                     rank_5k=1,
                 )
@@ -5161,12 +5679,13 @@ def create_app(
 
             try:
                 wb = rt._wall_break_ks.get_state()
+                wb_active, wb_detail = _single_ks_fields(wb, "Rolling window OK")
                 _add(
                     "WALL_BREAK",
                     "Wall-Break Debit",
                     "/wall-break",
-                    bool(getattr(wb, "active", False) or getattr(wb, "tripped", False)),
-                    getattr(wb, "reason", None) or f"Rolling {getattr(wb, 'rolling_trades', 0)}t · WR {getattr(wb, 'rolling_wr_pct', 0.0):.0f}%",
+                    wb_active,
+                    wb_detail,
                     rank_3k=3,
                     rank_5k=4,
                 )
@@ -5189,12 +5708,13 @@ def create_app(
 
             try:
                 gf = rt._gamma_flip_ks.get_state()
+                gf_active, gf_detail = _single_ks_fields(gf, "Rolling window OK")
                 _add(
                     "GAMMA_FLIP",
                     "Gamma-Flip Cross",
                     "/gamma-flip",
-                    bool(getattr(gf, "active", False) or getattr(gf, "tripped", False)),
-                    getattr(gf, "reason", None) or f"Rolling {getattr(gf, 'rolling_trades', 0)}t · WR {getattr(gf, 'rolling_wr_pct', 0.0):.0f}%",
+                    gf_active,
+                    gf_detail,
                     rank_3k=5,
                 )
             except Exception:
@@ -5294,25 +5814,42 @@ def create_app(
                 pass
 
             try:
+                lotm_ks = rt._long_otm_ks.get_status()
+                _add(
+                    "LONG_OTM",
+                    "Long OTM (Pack L-Balanced)",
+                    "/long-otm",
+                    bool(lotm_ks.active),
+                    lotm_ks.reason or f"{lotm_ks.rolling_trades}/{lotm_ks.window_size}t ${lotm_ks.rolling_natural_pnl:+,.0f} ({lotm_ks.rolling_wr_pct:.1f}% WR)",
+                )
+            except Exception:
+                pass
+
+            try:
                 nms = rt._non_me_strangle_ks.get_state("RETAIL_CAP")
+                nms_status = str(getattr(nms, "overall_status", "ARMED") or "ARMED").upper()
+                nms_active = nms_status in ("STAND_DOWN", "PARTIAL_STAND_DOWN") or bool(
+                    getattr(nms, "any_tripped", False) or getattr(nms, "active", False)
+                )
                 _add(
                     "NON_ME_STRANGLE",
                     "Long Strangles (Non-ME)",
-                    "/non-me-strangle",
-                    bool(getattr(nms, "any_tripped", False) or getattr(nms, "active", False)),
-                    getattr(nms, "reason", None) or "Rolling 10-trade window OK",
+                    "/non-me-strangles",
+                    nms_active,
+                    getattr(nms, "summary", None) or (f"Status: {nms_status}" if nms_active else "Rolling window OK"),
                 )
             except Exception:
                 pass
 
             try:
                 l30 = rt._last30m_ks.get_state()
+                l30_active, l30_detail = _single_ks_fields(l30, "Kill switch armed & OK")
                 _add(
                     "LAST_30_MINS",
                     "Last 30 Mins",
                     "/last-30-mins",
-                    bool(getattr(l30, "active", False) or getattr(l30, "tripped", False)),
-                    getattr(l30, "reason", None) or "Kill switch armed & OK",
+                    l30_active,
+                    l30_detail,
                     rank_3k=4,
                     rank_5k=5,
                 )
@@ -5321,36 +5858,39 @@ def create_app(
 
             try:
                 pm = rt._post_moc_ks.get_state()
+                pm_active, pm_detail = _single_ks_fields(pm, "Rolling window OK")
                 _add(
                     "POST_MOC",
                     "Last 10 Mins (Post-MOC)",
                     "/last-10-mins",
-                    bool(getattr(pm, "active", False) or getattr(pm, "tripped", False)),
-                    getattr(pm, "reason", None) or "Rolling 10-trade window OK",
+                    pm_active,
+                    pm_detail,
                 )
             except Exception:
                 pass
 
             try:
                 l5 = rt._last5m_ks.get_state()
+                l5_active, l5_detail = _single_ks_fields(l5, "Rolling window OK")
                 _add(
                     "LAST_5_MINS",
                     "Last 5 Mins (d-Quote)",
                     "/last-5-mins",
-                    bool(getattr(l5, "active", False) or getattr(l5, "tripped", False)),
-                    getattr(l5, "reason", None) or "Rolling 10-trade window OK",
+                    l5_active,
+                    l5_detail,
                 )
             except Exception:
                 pass
 
             try:
                 ic = rt._iron_condor_ks.get_state()
+                ic_active, ic_detail = _single_ks_fields(ic, "Rolling window OK")
                 _add(
                     "IRON_CONDOR",
                     "Iron Condor",
                     "/iron-condor",
-                    bool(getattr(ic, "active", False) or getattr(ic, "tripped", False)),
-                    getattr(ic, "reason", None) or "Rolling 10-trade window OK",
+                    ic_active,
+                    ic_detail,
                 )
             except Exception:
                 pass
@@ -5380,19 +5920,21 @@ def create_app(
         elif did == "GAMMA_FLIP":
             await asyncio.to_thread(rt._gamma_flip_ks.rearm)
         elif did == "OPENING_DIP_FADE":
-            rt._opening_dip_fade_ks.reset()
+            await asyncio.to_thread(rt._opening_dip_fade_ks.reset)
         elif did == "MID_MORNING_GEX":
-            rt._mid_morning_gex_ks.reset("ALL")
+            await asyncio.to_thread(rt._mid_morning_gex_ks.reset, "ALL")
         elif did == "CONVEX_CALL_1DTE":
-            rt._convex_call_1dte_ks.reset("ALL")
+            await asyncio.to_thread(rt._convex_call_1dte_ks.reset, "ALL")
         elif did == "GAP_UP_TRAP":
-            rt._gap_up_trap_ks.reset()
+            await asyncio.to_thread(rt._gap_up_trap_ks.reset)
         elif did == "OVERNIGHT_FEAR_DIP":
-            rt._overnight_fear_dip_ks.reset()
+            await asyncio.to_thread(rt._overnight_fear_dip_ks.reset)
         elif did == "OPENING_BELL_SCALP":
-            rt._opening_bell_scalp_ks.reset()
+            await asyncio.to_thread(rt._opening_bell_scalp_ks.reset)
         elif did == "VWAP_THETA":
-            rt._vwap_theta_ks.reset()
+            await asyncio.to_thread(rt._vwap_theta_ks.reset)
+        elif did == "LONG_OTM":
+            await asyncio.to_thread(rt._long_otm_ks.reset)
         elif did == "NON_ME_STRANGLE":
             await asyncio.to_thread(rt._non_me_strangle_ks.rearm, "RETAIL_CAP", "ALL")
         elif did == "LAST_30_MINS":
@@ -5402,7 +5944,7 @@ def create_app(
         elif did == "LAST_5_MINS":
             await asyncio.to_thread(rt._last5m_ks.rearm)
         elif did == "IRON_CONDOR":
-            await asyncio.to_thread(rt._iron_condor_ks.rearm)
+            await asyncio.to_thread(rt._iron_condor_ks.reset)
         else:
             raise HTTPException(status_code=404, detail=f"Unknown kill-switch desk_id '{desk_id}'")
         return {"ok": True, "desk_id": did}
@@ -5425,18 +5967,23 @@ def create_app(
         t_upper = ticker.strip().upper() or "SPX"
         snap = rt.latest_snapshots.get(t_upper)
         target_d = (date_str or "").strip() or datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
-        return await asyncio.to_thread(
-            evaluate_predicted_close_day,
-            ticker=t_upper,
-            date_str=date_str,
-            latest_snapshot=snap,
-            live_ticks_dir=rt.settings.resolved_live_ticks_dir,
-            cache_dir=rt.settings.resolved_cache_dir,
-            triggered_post_moc=rt._post_moc_fired_by_date.get(target_d),
-            spot_1449_override=rt._post_moc_1449_spot.get((t_upper, target_d)),
-            spot_1450_override=rt._post_moc_1450_spot.get((t_upper, target_d)),
-            day_open_override=rt._session_day_opens.get((t_upper, target_d)),
-        )
+        try:
+            return await asyncio.to_thread(
+                evaluate_predicted_close_day,
+                ticker=t_upper,
+                date_str=date_str,
+                latest_snapshot=snap,
+                live_ticks_dir=rt.settings.resolved_live_ticks_dir,
+                cache_dir=rt.settings.resolved_cache_dir,
+                triggered_post_moc=rt._post_moc_fired_by_date.get(target_d),
+                spot_1449_override=rt._post_moc_1449_spot.get((t_upper, target_d)),
+                spot_1450_override=rt._post_moc_1450_spot.get((t_upper, target_d)),
+                day_open_override=rt._session_day_opens.get((t_upper, target_d)),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (FileNotFoundError, LookupError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/predicted-close/history", response_model=PredictedCloseHistoryResponse)
     async def get_predicted_close_history(
@@ -5879,7 +6426,7 @@ def create_app(
     @app.post("/api/iron-condor/kill-switch/rearm", response_model=IronCondorKillSwitchState)
     async def post_iron_condor_kill_switch_rearm() -> IronCondorKillSwitchState:
         rt: EngineRuntime = app.state.runtime
-        return await asyncio.to_thread(rt._iron_condor_ks.set_manual_override, False, None)
+        return await asyncio.to_thread(rt._iron_condor_ks.rearm)
 
     @app.post("/api/iron-condor/kill-switch/stand-down", response_model=IronCondorKillSwitchState)
     async def post_iron_condor_kill_switch_stand_down() -> IronCondorKillSwitchState:
@@ -5969,6 +6516,7 @@ def create_app(
                 else snap.timestamp.astimezone(timezone.utc)
             )
             ls_open_cons = await rt._resolve_session_day_open("SPX", s_utc_c, snap.spot)
+        ls_ks_status = await asyncio.to_thread(rt._long_strangle_ks.evaluate)
         ls_live = evaluate_long_strangle_live(
             ticker="SPX",
             snapshot=snap,
@@ -5978,6 +6526,7 @@ def create_app(
             fired_bonus=rt._long_strangle_fired_by_key.get((today_cst, "BONUS_1445")),
             mtd_ret_pct=ls_mtd_ret_pct,
             day_open=ls_open_cons,
+            kill_switch_status=ls_ks_status,
         )
         if snap is not None:
             snap_utc = (
@@ -6095,7 +6644,8 @@ def create_app(
                 day_open=day_open_override,
                 triggered_post_moc=rt._post_moc_fired_by_date.get(today_cst),
             )
-            cf_live = evaluate_crowded_flow_live(
+            cf_live = await asyncio.to_thread(
+                evaluate_crowded_flow_live,
                 ticker="SPX",
                 latest_snapshot=snap,
                 tracker=rt._crowded_flow_tracker,
@@ -6218,6 +6768,7 @@ def create_app(
         if snap is not None:
             v_open, v_ovix = rt._vertical_desk_tracker.get_context()
             try:
+                vert_ks = await asyncio.to_thread(rt._vertical_desk_ks.evaluate)
                 vert_live = await asyncio.to_thread(
                     evaluate_vertical_desk_live,
                     snap,
@@ -6225,7 +6776,7 @@ def create_app(
                     open_vix=v_ovix,
                     cache_dir=rt.settings.resolved_cache_dir,
                     triggered_by_tranche=rt._vertical_desk_tracker.get_triggered_map(today_cst),
-                    kill_switch_status=rt._vertical_desk_ks.evaluate(),
+                    kill_switch_status=vert_ks,
                     webhooks_configured=rt.alerts.webhooks_configured,
                 )
             except Exception:
@@ -6466,14 +7017,17 @@ def create_app(
         so all 10 desks simulate 1:1 with Historical; if ThetaData is unavailable yet, falls back to SQLite alerts.
         """
         rt: EngineRuntime = app.state.runtime
-        t_upper = req.ticker.strip().upper() or "SPX"
+        t_upper = _validate_safe_ticker(req.ticker or "SPX")
         target_date = req.date.strip()
         try:
             date.fromisoformat(target_date)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid date: {target_date}") from exc
 
-        day_dir = rt.settings.resolved_cache_dir / f"{t_upper}_{target_date}_1m"
+        cache_root = rt.settings.resolved_cache_dir.resolve()
+        day_dir = (cache_root / f"{t_upper}_{target_date}_1m").resolve()
+        if not day_dir.is_relative_to(cache_root):
+            raise HTTPException(status_code=400, detail="Invalid ticker/date path")
         has_parquet = (day_dir / "bars.parquet").exists() and (day_dir / "chains.parquet").exists()
         if not has_parquet and req.fetch_if_missing:
             try:
@@ -6624,6 +7178,9 @@ def create_app(
     @app.websocket("/ws/live-alerts")
     async def live_alerts_ws(websocket: WebSocket) -> None:
         rt: EngineRuntime = app.state.runtime
+        if not _verify_ws_auth(websocket, rt):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
         await rt.live_alerts.ws_hub.connect(websocket)
         try:
             today_cst = datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date().isoformat()
@@ -6689,6 +7246,9 @@ def create_app(
     @app.websocket("/ws/simulated-live-alerts/{session_id}")
     async def simulated_live_alerts_ws(websocket: WebSocket, session_id: str) -> None:
         rt: EngineRuntime = app.state.runtime
+        if not _verify_ws_auth(websocket, rt):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
         session = rt.simulation.get_live_alert_session(session_id)
         await websocket.accept()
         if session is None:
@@ -6843,6 +7403,9 @@ def create_app(
     @app.websocket("/ws/simulation/{run_id}")
     async def simulation_ws(websocket: WebSocket, run_id: int) -> None:
         rt: EngineRuntime = app.state.runtime
+        if not _verify_ws_auth(websocket, rt):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
         session = rt.simulation.get_session(run_id)
         await websocket.accept()
         if session is None:
@@ -6876,8 +7439,13 @@ def create_app(
         ticker: str = Query(default="SPX"),
     ) -> None:
         rt: EngineRuntime = app.state.runtime
+        if not _verify_ws_auth(websocket, rt):
+            await websocket.close(code=1008, reason="Unauthorized")
+            return
         sub_ticker = ticker.upper()
-        await rt.ws_hub.connect(websocket, sub_ticker)
+        connected = await rt.ws_hub.connect(websocket, sub_ticker)
+        if not connected:
+            return
         try:
             # Hydrate immediately with latest snapshot if already available
             latest = rt.latest_states.get(sub_ticker)

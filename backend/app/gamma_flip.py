@@ -231,34 +231,37 @@ class GammaFlipKillSwitchManager:
         self._reason: Optional[str] = None
         self._tripped_at: Optional[str] = None
         self._updated_at: Optional[str] = None
+        self._rearm_watermark_date: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    recs = raw.get("records")
-                    if isinstance(recs, list):
-                        self._records = recs
-                    self._latched = bool(raw.get("latched", False))
-                    self._reason = raw.get("reason")
-                    self._tripped_at = raw.get("tripped_at")
-                    self._updated_at = raw.get("updated_at")
-            except Exception:
-                pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="GammaFlipKillSwitchManager")
+        if isinstance(raw, dict):
+            recs = raw.get("records")
+            if isinstance(recs, list):
+                self._records = recs
+            self._latched = bool(raw.get("latched", False))
+            self._reason = raw.get("reason")
+            self._tripped_at = raw.get("tripped_at")
+            self._updated_at = raw.get("updated_at")
+            wm = raw.get("rearm_watermark_date")
+            self._rearm_watermark_date = str(wm).strip()[:10] if wm else None
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records,
                 "latched": self._latched,
                 "reason": self._reason,
                 "tripped_at": self._tripped_at,
                 "updated_at": self._updated_at,
+                "rearm_watermark_date": self._rearm_watermark_date,
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -277,8 +280,11 @@ class GammaFlipKillSwitchManager:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             existing_dates = {str(r.get("date")) for r in self._records}
+            wm = self._rearm_watermark_date or ""
             added = False
             for t in reversed(res.trades):
+                if wm and t.date <= wm:
+                    continue
                 if t.date not in existing_dates:
                     self._records.append({"date": t.date, "natural_pnl": round(t.natural_pnl, 2), "is_win": bool(t.is_win)})
                     existing_dates.add(t.date)
@@ -331,8 +337,12 @@ class GammaFlipKillSwitchManager:
         return self.get_state()
 
     def rearm(self) -> GammaFlipKillSwitchState:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         with self._lock:
+            max_rec_date = max((str(r.get("date") or "")[:10] for r in self._records), default="")
+            self._rearm_watermark_date = max(self._rearm_watermark_date or "", max_rec_date, today_cst)
             self._latched = False
             self._reason = None
             self._tripped_at = None
@@ -547,6 +557,23 @@ def _mark_option_bid(
     return settle_gamma_flip_payout(cand, spot)
 
 
+def mark_live_option_bid_guarded(
+    cand: GammaFlipCandidate,
+    z_chain: dict[str, dict[float, tuple[float, float, float, float, float, float]]],
+    zero_bid_streak: int,
+) -> tuple[Optional[float], int]:
+    """Glitch-immune live NBBO bid lookup for Gamma-Flip exits (holds last valid mark on $0.00 glitches;
+    accepts $0.00 only when 0 < ask <= $0.15 for 2 consecutive polls)."""
+    from app.safety_utils import resolve_live_exit_bid
+
+    side = z_chain.get(cand.right)
+    q = side.get(cand.strike) if side else None
+    if q is None:
+        return None, 0
+    eff, nxt = resolve_live_exit_bid(q[0], q[1], zero_bid_streak)
+    return (round(eff, 2) if eff is not None else None), nxt
+
+
 def evaluate_scalp_exit_step(
     *,
     entry_ask: float,
@@ -555,12 +582,14 @@ def evaluate_scalp_exit_step(
     prev_trail_armed: bool,
     minutes_held: int,
     cur_mins_cst: int,
+    eod_flatten_mins: int = SCALP_EOD_FLATTEN_MINS,
+    quote_valid_for_price_exit: bool = True,
 ) -> tuple[float, bool, float, Optional[GammaFlipExitReason]]:
     """
     Shared deterministic Core Scalp exit evaluator (100% parity across Live, Simulated & Historical).
     Returns: (new_peak_bid, new_trail_armed, active_stop_price, exit_reason_or_None).
     """
-    peak_bid = max(prev_peak_bid, current_bid)
+    peak_bid = max(prev_peak_bid, current_bid) if quote_valid_for_price_exit else prev_peak_bid
     trail_armed = prev_trail_armed or (peak_bid >= entry_ask * (1.0 + SCALP_TRAIL_ARM_PCT))
 
     stop_floor = entry_ask * (1.0 - SCALP_STOP_LOSS_PCT)
@@ -573,13 +602,13 @@ def evaluate_scalp_exit_step(
     active_stop = round(stop_floor, 2)
 
     exit_reason: Optional[GammaFlipExitReason] = None
-    if current_bid <= stop_floor:
+    if quote_valid_for_price_exit and current_bid <= stop_floor:
         exit_reason = "TRAILING_STOP" if trail_armed else "STOP_LOSS"
-    elif current_bid >= entry_ask * (1.0 + SCALP_TAKE_PROFIT_PCT):
+    elif quote_valid_for_price_exit and current_bid >= entry_ask * (1.0 + SCALP_TAKE_PROFIT_PCT):
         exit_reason = "TAKE_PROFIT"
     elif minutes_held >= SCALP_TIME_STOP_MINUTES:
         exit_reason = "TIME_STOP"
-    elif cur_mins_cst >= SCALP_EOD_FLATTEN_MINS:
+    elif cur_mins_cst >= eod_flatten_mins:
         exit_reason = "EOD_FLATTEN"
 
     return round(peak_bid, 2), trail_armed, active_stop, exit_reason

@@ -20,6 +20,8 @@ from app.last30m import (
     _fmt_gex,
     _parse_cst_mins,
 )
+from app.market_calendar import is_us_half_day
+from app.safety_utils import atomic_write_json, safe_read_json
 from app.models import (
     AlertEvent,
     Last30mDataSource,
@@ -124,34 +126,33 @@ class MiddayButterflyKillSwitchManager:
         self._reason: Optional[str] = None
         self._tripped_at: Optional[str] = None
         self._updated_at: Optional[str] = None
+        self._rearm_watermark_date: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
-        if self._path.exists():
-            try:
-                raw = json.loads(self._path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    recs = raw.get("records")
-                    if isinstance(recs, list):
-                        self._records = recs
-                    self._latched = bool(raw.get("latched", False))
-                    self._reason = raw.get("reason")
-                    self._tripped_at = raw.get("tripped_at")
-                    self._updated_at = raw.get("updated_at")
-            except Exception:
-                pass
+        raw = safe_read_json(self._path, context="MiddayButterflyKillSwitchManager")
+        if isinstance(raw, dict):
+            recs = raw.get("records")
+            if isinstance(recs, list):
+                self._records = recs
+            self._latched = bool(raw.get("latched", False))
+            self._reason = raw.get("reason")
+            self._tripped_at = raw.get("tripped_at")
+            self._updated_at = raw.get("updated_at")
+            wm = raw.get("rearm_watermark_date")
+            self._rearm_watermark_date = str(wm).strip()[:10] if wm else None
 
     def _save(self) -> None:
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records,
                 "latched": self._latched,
                 "reason": self._reason,
                 "tripped_at": self._tripped_at,
                 "updated_at": self._updated_at,
+                "rearm_watermark_date": self._rearm_watermark_date,
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -166,8 +167,11 @@ class MiddayButterflyKillSwitchManager:
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             existing_dates = {str(r.get("date")) for r in self._records}
+            wm = self._rearm_watermark_date or ""
             added = False
             for t in res.trades:
+                if wm and t.date <= wm:
+                    continue
                 if t.date not in existing_dates:
                     self._records.append({"date": t.date, "limit_pnl": round(t.limit_pnl, 2), "is_win": bool(t.is_win)})
                     existing_dates.add(t.date)
@@ -220,8 +224,12 @@ class MiddayButterflyKillSwitchManager:
         return self.get_state()
 
     def rearm(self) -> MiddayButterflyKillSwitchState:
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         with self._lock:
+            max_rec_date = max((str(r.get("date") or "")[:10] for r in self._records), default="")
+            self._rearm_watermark_date = max(self._rearm_watermark_date or "", max_rec_date, today_cst)
             self._latched = False
             self._reason = None
             self._tripped_at = None
@@ -498,13 +506,15 @@ def evaluate_midday_butterfly_gates(
     skip_steep_wing_smile: bool = True,
     skip_low_vix_hod_creep: bool = True,
     skip_overbought_low_vix: bool = True,
+    strict_missing_data: bool = False,
 ) -> dict[str, bool]:
     """Single-source-of-truth Midday Butterfly Pack M3 structural gate evaluator shared by Live, Historical, and Simulated."""
     is_pos_gex = net_gex >= BUTTERFLY_MIN_POS_GEX
-    is_contango = vix1d < vix
+    is_contango = vix > 0.0 and vix1d > 0.0 and vix1d < vix
     is_wed = is_wednesday_date(session_date) if session_date else False
     is_thu = is_thursday_date(session_date) if session_date else False
     is_me = is_month_end_trading_date(session_date) if session_date else False
+    is_hd = is_us_half_day(session_date) if session_date else False
 
     has_0dte_walls = (
         spot is not None
@@ -518,11 +528,17 @@ def evaluate_midday_butterfly_gates(
     is_inside_0dte_walls = (
         (put_wall_0dte <= spot_r <= call_wall_0dte)  # type: ignore[operator]
         if has_0dte_walls
-        else True
+        else (False if (strict_missing_data or (spot is not None and spot > 0.0)) else True)
     )
     is_steep_wing_smile = (
         wing_smile_iv_pts is not None
         and wing_smile_iv_pts > BUTTERFLY_MAX_WING_SMILE_IV_PTS
+    )
+    missing_wing_smile = strict_missing_data and skip_steep_wing_smile and (wing_smile_iv_pts is None)
+    missing_morn_rng = (
+        strict_missing_data
+        and (skip_extended_hod_rally or skip_low_vix_hod_creep)
+        and (morning_range_pct is None or pos_in_morning_range is None)
     )
     is_ext_hod = (
         morning_range_pct is not None
@@ -548,12 +564,13 @@ def evaluate_midday_butterfly_gates(
     wed_ok = (not is_wed) or (not skip_wednesday)
     thu_ok = (not is_thu) or (not skip_thursday)
     me_ok = (not is_me) or (not skip_month_end)
+    hd_ok = not is_hd
     walls_0dte_ok = is_inside_0dte_walls or (not require_inside_0dte_walls)
-    wing_smile_ok = (not is_steep_wing_smile) or (not skip_steep_wing_smile)
-    ext_hod_ok = (not is_ext_hod) or (not skip_extended_hod_rally)
-    low_vix_hod_ok = (not is_low_vix_hod) or (not skip_low_vix_hod_creep)
+    wing_smile_ok = ((not is_steep_wing_smile) and (not missing_wing_smile)) or (not skip_steep_wing_smile)
+    ext_hod_ok = ((not is_ext_hod) and (not missing_morn_rng)) or (not skip_extended_hod_rally)
+    low_vix_hod_ok = ((not is_low_vix_hod) and (not missing_morn_rng)) or (not skip_low_vix_hod_creep)
     overbought_low_vix_ok = (not is_overbought_low_vix) or (not skip_overbought_low_vix)
-    calendar_ok = wed_ok and thu_ok and me_ok
+    calendar_ok = wed_ok and thu_ok and me_ok and hd_ok
     hod_ok = ext_hod_ok and low_vix_hod_ok
     return {
         "is_pos_gex": is_pos_gex,
@@ -561,6 +578,7 @@ def evaluate_midday_butterfly_gates(
         "is_wednesday": is_wed,
         "is_thursday": is_thu,
         "is_month_end": is_me,
+        "is_half_day": is_hd,
         "is_inside_0dte_walls": is_inside_0dte_walls,
         "is_steep_wing_smile": is_steep_wing_smile,
         "is_extended_hod_rally": is_ext_hod,
@@ -571,6 +589,7 @@ def evaluate_midday_butterfly_gates(
         "wed_ok": wed_ok,
         "thu_ok": thu_ok,
         "me_ok": me_ok,
+        "hd_ok": hd_ok,
         "calendar_ok": calendar_ok,
         "walls_0dte_ok": walls_0dte_ok,
         "wing_smile_ok": wing_smile_ok,
@@ -686,6 +705,8 @@ def _build_pack_m3_gate_items(
         blocked_tags.append("Thursday")
     if is_me and skip_month_end:
         blocked_tags.append("Month-End")
+    if gates_eval.get("is_half_day"):
+        blocked_tags.append("NYSE Half-Day (12:00 CST Close)")
 
     g_cal = Last30mGateItem(
         key="calendar",
@@ -811,6 +832,8 @@ def pick_midday_iron_butterfly(
         or sp_b < 0.05
         or sc_a < sc_b
         or sp_a < sp_b
+        or lc_a <= 0.0
+        or lp_a <= 0.0
         or lc_a < lc_b
         or lp_a < lp_b
     ):
@@ -899,8 +922,8 @@ def format_midday_butterfly_alert_event(live_res: MiddayButterflyLiveResponse) -
         raise ValueError(f"Midday Butterfly alerts require strictly 20-Wide spreads (got {rec.wing_width}).")
     if live_res.net_gex < BUTTERFLY_MIN_POS_GEX or not live_res.is_contango:
         raise ValueError("Midday Butterfly alerts strictly require POS_GEX (>= +$1.0B) and Contango (VIX1D < VIX).")
-    if live_res.is_wednesday or live_res.is_thursday or live_res.is_month_end:
-        raise ValueError("Midday Butterfly alerts strictly skip Wednesdays, Thursdays, and Month-End trading days.")
+    if live_res.is_wednesday or live_res.is_thursday or live_res.is_month_end or is_us_half_day(live_res.session_date):
+        raise ValueError("Midday Butterfly alerts strictly skip Wednesdays, Thursdays, Month-End, and NYSE Half-Days.")
     if not live_res.is_inside_0dte_walls:
         raise ValueError("Midday Butterfly alerts strictly require SPX inside today's 0DTE [Put Wall, Call Wall] corridor.")
     if live_res.is_steep_wing_smile:
@@ -1121,6 +1144,7 @@ def evaluate_midday_butterfly_live(
     include_alt_width: bool = False,
     fee_per_leg: float = DEFAULT_FEE_PER_LEG,
     kill_switch_state: Optional[MiddayButterflyKillSwitchState] = None,
+    strict_missing_data: bool = False,
 ) -> MiddayButterflyLiveResponse:
     """Evaluate live 12:00 CST POS_GEX Iron Butterfly readiness (Pack M3) and build 4-leg recommendation."""
     t_upper = ticker.strip().upper() or "SPX"
@@ -1276,6 +1300,7 @@ def evaluate_midday_butterfly_live(
         skip_steep_wing_smile=skip_steep_wing_smile,
         skip_low_vix_hod_creep=skip_low_vix_hod_creep,
         skip_overbought_low_vix=skip_overbought_low_vix,
+        strict_missing_data=strict_missing_data,
     )
     is_pos_gex = gates_eval["is_pos_gex"]
     is_contango = gates_eval["is_contango"]

@@ -4,6 +4,8 @@ import math
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
+from app.market_calendar import is_us_half_day
+
 EASTERN_TZ = ZoneInfo("America/New_York")
 TRADING_MINS_PER_YEAR = 252.0 * 390.0  # 98,280 US RTH trading minutes/year
 MIN_T_YEARS = 1.0 / TRADING_MINS_PER_YEAR  # 1 trading minute floor for 0DTE expiry stability
@@ -18,8 +20,9 @@ def norm_pdf(x: float) -> float:
 
 
 def time_to_expiry_years(bar_epoch_utc: int, expiration: date) -> float:
-    """Compute remaining time in years from UTC epoch to 16:00:00 ET on expiration date."""
-    close_et = datetime(expiration.year, expiration.month, expiration.day, 16, 0, 0, tzinfo=EASTERN_TZ)
+    """Compute remaining time in years from UTC epoch to market close ET (13:00 half-day, 16:00 normal)."""
+    close_hour = 13 if is_us_half_day(expiration) else 16
+    close_et = datetime(expiration.year, expiration.month, expiration.day, close_hour, 0, 0, tzinfo=EASTERN_TZ)
     close_epoch = int(close_et.timestamp())
     remaining_sec = max(60.0, float(close_epoch - bar_epoch_utc))
     return max(MIN_T_YEARS, remaining_sec / (365.0 * 86400.0))
@@ -34,7 +37,13 @@ def bs_price_delta_gamma(
     r: float = 0.045,
 ) -> tuple[float, float, float]:
     """Deterministic analytic Black-Scholes price, delta, and gamma."""
-    if spot <= 0.0 or strike <= 0.0:
+    if not (
+        math.isfinite(spot)
+        and math.isfinite(strike)
+        and math.isfinite(t_years)
+        and math.isfinite(sigma)
+        and math.isfinite(r)
+    ) or spot <= 0.0 or strike <= 0.0:
         return 0.01, 0.0, 0.0
     t_eff = max(t_years, MIN_T_YEARS)
     vol = max(sigma, 0.02)
@@ -62,7 +71,13 @@ def bs_gamma_from_iv(
     r: float = 0.045,
 ) -> float:
     """Compute exact Black-Scholes gamma from spot, strike, time-to-expiry, and implied vol."""
-    if spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
+    if not (
+        math.isfinite(spot)
+        and math.isfinite(strike)
+        and math.isfinite(t_years)
+        and math.isfinite(sigma)
+        and math.isfinite(r)
+    ) or spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
         return 0.0
     t_eff = max(t_years, MIN_T_YEARS)
     vol = max(sigma, 0.02)
@@ -80,7 +95,13 @@ def bs_implied_vol_and_greeks(
     r: float = 0.045,
 ) -> tuple[float, float, float]:
     """Invert implied volatility via deterministic bisection and return (iv, delta, gamma)."""
-    if spot <= 0.0 or strike <= 0.0 or mid_price <= 0.0:
+    if not (
+        math.isfinite(mid_price)
+        and math.isfinite(spot)
+        and math.isfinite(strike)
+        and math.isfinite(t_years)
+        and math.isfinite(r)
+    ) or spot <= 0.0 or strike <= 0.0 or mid_price <= 0.0:
         return 0.15, 0.0, 0.0
 
     t_eff = max(t_years, MIN_T_YEARS)
@@ -117,14 +138,24 @@ def bs_theta_per_min(
 ) -> float:
     """Compute positive Black-Scholes time decay per RTH trading minute ($/option/min).
 
-    Converts calendar-year `t_years` (from `time_to_expiry_years`) consistently into
-    RTH trading-time years before dividing annual theta by `TRADING_MINS_PER_YEAR` (98,280),
-    avoiding both the 5.35x calendar-minute understatement and double-scaling distortion.
+    Converts intraday calendar-year `t_years` into RTH trading-time years without inflating
+    multi-day overnight/weekend periods beyond actual trading-day fractions.
     """
-    if spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
+    if not (
+        math.isfinite(spot)
+        and math.isfinite(strike)
+        and math.isfinite(t_years)
+        and math.isfinite(sigma)
+        and math.isfinite(r)
+    ) or spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
         return 0.0
+    intraday_cal_cap = 390.0 / (365.0 * 24.0 * 60.0)
     cal_to_rth = (365.0 * 24.0 * 60.0) / TRADING_MINS_PER_YEAR
-    t_eff = max(t_years * cal_to_rth, MIN_T_YEARS)
+    if t_years <= intraday_cal_cap:
+        t_eff = max(t_years * cal_to_rth, MIN_T_YEARS)
+    else:
+        # Beyond one RTH session, calendar years already approximate trading years (~252/365)
+        t_eff = max(t_years, MIN_T_YEARS)
     vol = max(sigma, 0.02)
     sqrt_t = math.sqrt(t_eff)
     d1 = (math.log(spot / strike) + (r + 0.5 * vol * vol) * t_eff) / (vol * sqrt_t)
@@ -148,7 +179,13 @@ def bs_vega(
     r: float = 0.045,
 ) -> float:
     """Compute Black-Scholes vega ($ price change per +1.0% implied volatility)."""
-    if spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
+    if not (
+        math.isfinite(spot)
+        and math.isfinite(strike)
+        and math.isfinite(t_years)
+        and math.isfinite(sigma)
+        and math.isfinite(r)
+    ) or spot <= 0.0 or strike <= 0.0 or sigma <= 0.0:
         return 0.0
     t_eff = max(t_years, MIN_T_YEARS)
     vol = max(sigma, 0.02)

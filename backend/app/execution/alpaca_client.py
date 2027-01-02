@@ -168,10 +168,24 @@ def snap_xsp_strikes(
             return {uniq[0]: k0, uniq[1]: k1_cand}
         k1 = _nearest_listed(uniq[1] / 10.0)
         if abs(k1 - k0) < 0.5:
-            k1 = _nearest_listed(k0 + 1.0)
+            higher = [x for x in avail_set if x > k0 + 1e-6]
+            k1 = higher[0] if higher else round(k0 + max(1.0, target_w), 2)
         return {uniq[0]: k0, uniq[1]: k1}
 
-    return {k: _nearest_listed(k / 10.0) for k in uniq}
+    mapped = {k: _nearest_listed(k / 10.0) for k in uniq}
+    if len(set(mapped.values())) < len(uniq):
+        # Prevent collapsing distinct SPX strikes onto identical XSP strikes
+        used: set[float] = set()
+        resolved: dict[float, float] = {}
+        for k in uniq:
+            cand = mapped[k]
+            if cand in used:
+                higher = [x for x in avail_set if x > max(used) + 1e-6] if avail_set else []
+                cand = higher[0] if higher else round(max(used) + 1.0, 2)
+            used.add(cand)
+            resolved[k] = cand
+        return resolved
+    return mapped
 
 
 def build_alpaca_order_request(
@@ -355,12 +369,21 @@ class AlpacaTradingClient:
         fn: Callable[..., Any],
         *args: Any,
         max_retries: int = 3,
+        timeout_seconds: float = 25.0,
         **kwargs: Any,
     ) -> Any:
-        """Execute a synchronous `alpaca-py` SDK call in a worker thread with exponential backoff on HTTP 429."""
+        """Execute a synchronous `alpaca-py` SDK call in a worker thread with timeout and exponential backoff on HTTP 429."""
         for attempt in range(max_retries):
             try:
-                return await asyncio.to_thread(fn, *args, **kwargs)
+                return await asyncio.wait_for(
+                    asyncio.to_thread(fn, *args, **kwargs),
+                    timeout=timeout_seconds,
+                )
+            except asyncio.TimeoutError as exc:
+                raise AlpacaApiError(
+                    504,
+                    f"Alpaca REST call timed out after {timeout_seconds:.0f}s ({self._account_lane}).",
+                ) from exc
             except Exception as exc:
                 wrapped = _wrap_sdk_error(exc)
                 if wrapped.status_code == 429 and attempt < max_retries - 1:
@@ -387,25 +410,75 @@ class AlpacaTradingClient:
         return self._settings.alpaca_lane_configured(self._account_lane, env)
 
     def ws_connected(self, env: AlpacaEnv) -> bool:
+        if not self._ws_connected.get(env, False):
+            return False
         stream = self._streams.get(env)
-        if stream is not None and getattr(stream, "_ws", None) is not None:
-            return True
-        return self._ws_connected.get(env, False)
+        if stream is None:
+            return False
+        ws = getattr(stream, "_ws", None)
+        if ws is None:
+            return False
+        if getattr(ws, "closed", False):
+            return False
+        state = getattr(ws, "state", None)
+        if state is not None and "OPEN" not in str(state).upper():
+            return False
+        return True
 
     def _creds(self, env: AlpacaEnv) -> tuple[str, str, str, bool]:
         base_url, key_id, secret = self._settings.alpaca_credentials_for(self._account_lane, env)
         return (base_url, key_id, secret, env == "PAPER")
 
+    @staticmethod
+    def _validate_env_credentials(env: AlpacaEnv, base_url: str, key_id: str) -> None:
+        """Fail closed if PAPER/LIVE URL and API key prefixes disagree (prevents accidental live fills)."""
+        url_l = (base_url or "").strip().lower()
+        key_u = (key_id or "").strip().upper()
+        if env == "PAPER":
+            if url_l and "paper-api.alpaca.markets" not in url_l:
+                raise AlpacaApiError(
+                    400,
+                    f"Refusing Alpaca PAPER client: base URL '{base_url}' is not a paper endpoint.",
+                )
+            if key_u.startswith("AK"):
+                raise AlpacaApiError(
+                    400,
+                    "Refusing Alpaca PAPER client: API key has LIVE ('AK') prefix.",
+                )
+        else:
+            if "paper-api.alpaca.markets" in url_l:
+                raise AlpacaApiError(
+                    400,
+                    f"Refusing Alpaca LIVE client: base URL '{base_url}' points to paper-api.",
+                )
+            if key_u.startswith("PK"):
+                raise AlpacaApiError(
+                    400,
+                    "Refusing Alpaca LIVE client: API key has PAPER ('PK') prefix.",
+                )
+
     def _build_trading_client(self, env: AlpacaEnv) -> TradingClient:
         base_url, key_id, secret, is_paper = self._creds(env)
+        self._validate_env_credentials(env, base_url, key_id)
         default_url = _DEFAULT_PAPER_URL if is_paper else _DEFAULT_LIVE_URL
         url_override = base_url if (base_url and base_url != default_url) else None
-        return TradingClient(
+        tc = TradingClient(
             api_key=key_id,
             secret_key=secret,
             paper=is_paper,
             url_override=url_override,
         )
+        # Enforce bounded HTTP socket timeouts (alpaca-py 0.45.0 RESTClient omits requests timeout)
+        sess = getattr(tc, "_session", None)
+        if sess is not None and hasattr(sess, "request"):
+            orig_request = sess.request
+
+            def _timed_request(method: str, url: str, **kwargs: Any) -> Any:
+                kwargs.setdefault("timeout", (5.0, 15.0))
+                return orig_request(method, url, **kwargs)
+
+            sess.request = _timed_request  # type: ignore[method-assign]
+        return tc
 
     def _require_trading_client(self, env: AlpacaEnv) -> TradingClient:
         tc = self._trading_clients.get(env)
@@ -452,6 +525,13 @@ class AlpacaTradingClient:
                 pass
             except Exception:
                 pass
+        for tc in list(self._trading_clients.values()):
+            sess = getattr(tc, "_session", None)
+            if sess is not None and callable(getattr(sess, "close", None)):
+                try:
+                    sess.close()
+                except Exception:
+                    pass
         self._streams.clear()
         self._ws_tasks.clear()
         self._trading_clients.clear()
@@ -480,11 +560,15 @@ class AlpacaTradingClient:
             )
         try:
             tc = self._require_trading_client(env)
-            acct = await asyncio.to_thread(tc.get_account)
+            acct = await self._call_with_429_retry(tc.get_account)
             positions = await self.list_positions(env)
             broker_syms = [str(p.get("symbol") or "").upper() for p in positions if p.get("symbol")]
             known = {s.upper() for s in (known_open_occ_symbols or set())}
-            orphans = [s for s in broker_syms if len(s) >= 15 and known and s not in known]
+            orphans = (
+                [s for s in broker_syms if len(s) >= 15 and s not in known]
+                if known_open_occ_symbols is not None
+                else []
+            )
 
             opt_bp = getattr(acct, "options_buying_power", None)
             bp = getattr(acct, "buying_power", None)
@@ -552,7 +636,7 @@ class AlpacaTradingClient:
                     limit=1000,
                     page_token=page_token,
                 )
-                res = await asyncio.to_thread(tc.get_option_contracts, req)
+                res = await self._call_with_429_retry(tc.get_option_contracts, req)
                 items = getattr(res, "option_contracts", None) or []
                 for item in items:
                     sym = str(getattr(item, "symbol", "") or "").strip().upper()
@@ -681,22 +765,23 @@ class AlpacaTradingClient:
 
     async def close_all_positions(self, env: AlpacaEnv, *, cancel_orders: bool = True) -> list[dict[str, Any]]:
         tc = self._require_trading_client(env)
-        try:
-            res = await asyncio.to_thread(tc.close_all_positions, cancel_orders=cancel_orders)
-            return [{"symbol": str(getattr(r, "symbol", r))} for r in (res or [])]
-        except Exception as exc:
-            raise _wrap_sdk_error(exc) from exc
+        res = await self._call_with_429_retry(
+            tc.close_all_positions,
+            cancel_orders=cancel_orders,
+            max_retries=2,
+        )
+        return [{"symbol": str(getattr(r, "symbol", r))} for r in (res or [])]
 
     async def _run_trading_stream(self, env: AlpacaEnv) -> None:
         """Run official `alpaca-py` `TradingStream._run_forever()` inside FastAPI's event loop."""
         try:
             tc = self._require_trading_client(env)
-            await asyncio.to_thread(tc.get_account)
+            await self._call_with_429_retry(tc.get_account, max_retries=2)
         except Exception as auth_exc:
             wrapped = _wrap_sdk_error(auth_exc)
-            if wrapped.status_code in (401, 403):
+            if wrapped.status_code in (400, 401, 403):
                 logger.info(
-                    "alpaca-py %s TradingStream not started (credentials unauthorized/inactive: HTTP %s)",
+                    "alpaca-py %s TradingStream not started (credentials invalid/unauthorized: HTTP %s)",
                     env,
                     wrapped.status_code,
                 )
@@ -704,6 +789,7 @@ class AlpacaTradingClient:
                 return
 
         base_url, key_id, secret, is_paper = self._creds(env)
+        self._validate_env_credentials(env, base_url, key_id)
         default_url = _DEFAULT_PAPER_URL if is_paper else _DEFAULT_LIVE_URL
         ws_override: Optional[str] = None
         if base_url and base_url != default_url:
@@ -737,6 +823,15 @@ class AlpacaTradingClient:
                 except Exception as cb_exc:
                     logger.warning("alpaca-py TradingStream callback error: %s", cb_exc)
 
+            # Mark WS connected only after handshake + auth actually succeed
+            orig_auth = getattr(stream, "_auth", None)
+            if callable(orig_auth):
+                async def _tracked_auth(_orig=orig_auth) -> None:
+                    await _orig()
+                    self._ws_connected[env] = True
+
+                stream._auth = _tracked_auth  # type: ignore[method-assign]
+
             stream.subscribe_trade_updates(_on_update)
             self._streams[env] = stream
             started_mono = asyncio.get_running_loop().time()
@@ -747,7 +842,6 @@ class AlpacaTradingClient:
                     except Exception as rec_exc:
                         logger.warning("alpaca-py %s post-reconnect reconciliation warning: %s", env, rec_exc)
                 has_connected_once = True
-                self._ws_connected[env] = True
                 await stream._run_forever()
             except asyncio.CancelledError:
                 self._ws_connected[env] = False
@@ -769,6 +863,7 @@ class AlpacaTradingClient:
                 backoff = min(30.0, backoff * 1.8)
             finally:
                 self._ws_connected[env] = False
+                self._streams.pop(env, None)
                 try:
                     await stream.close()
                 except Exception:

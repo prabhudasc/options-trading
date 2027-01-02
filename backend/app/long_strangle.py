@@ -175,9 +175,11 @@ def is_fomc_month_end_date(trade_date_iso: str) -> bool:
 
 
 def _last_weekday_of_month(year: int, month: int) -> date:
+    from app.market_calendar import is_us_trading_day
+
     last_dom = calendar.monthrange(year, month)[1]
     d = date(year, month, last_dom)
-    while d.weekday() >= 5 or d.isoformat() in _MONTH_END_HOLIDAYS:
+    while not is_us_trading_day(d):
         d -= timedelta(days=1)
     return d
 
@@ -572,7 +574,8 @@ def _index_single_month_end_day(
         return None
 
     entry_epochs = [v[1] for v in target_entries.values()]
-    snap_df = chains_0dte.filter(pl.col("bar_epoch").is_in(entry_epochs))
+    query_epochs = sorted({ep for ep in entry_epochs} | {ep + 60 for ep in entry_epochs})
+    snap_df = chains_0dte.filter(pl.col("bar_epoch").is_in(query_epochs))
     snaps_by_ep: dict[int, list[dict[str, Any]]] = {}
     for row in snap_df.to_dicts():
         snaps_by_ep.setdefault(int(row["bar_epoch"]), []).append(row)
@@ -581,7 +584,8 @@ def _index_single_month_end_day(
     tranche_picks: dict[tuple[LongStrangleTranche, LongStrangleStructureMode], dict[str, Any]] = {}
 
     for tr, (entry_m, entry_ep, entry_lbl, brow) in target_entries.items():
-        snap = snaps_by_ep.get(entry_ep, [])
+        # Causal fill: bar[ep].close is known at ep + 60 -> pair with chains[ep + 60] (fallback ep only if absent)
+        snap = snaps_by_ep.get(entry_ep + 60) or snaps_by_ep.get(entry_ep, [])
         if not snap:
             continue
         spot = round(float(brow["close"]), 2)
@@ -1522,14 +1526,21 @@ def simulate_long_strangle_day(
 # ---------------------------------------------------------------------------
 
 
+from app.market_calendar import (
+    is_us_half_day,
+    market_close_cst_minutes,
+)
+from app.safety_utils import is_valid_live_option_quote, resolve_live_exit_bid
+
+_LS_ZERO_BID_STREAK: dict[tuple[str, str], tuple[int, int]] = {}
+
+
 def _extract_0dte_chain_df(snapshot: RawMarketSnapshot, session_date: str) -> pl.DataFrame:
     df = snapshot.chain
     if df is None or df.is_empty():
         return pl.DataFrame()
     if "expiration" in df.columns:
-        df_0 = df.filter(pl.col("expiration") == session_date)
-        if not df_0.is_empty():
-            return df_0
+        return df.filter(pl.col("expiration").cast(pl.Utf8) == session_date)
     return df
 
 
@@ -1540,18 +1551,27 @@ def _extract_0dte_rows_from_snapshot(snapshot: RawMarketSnapshot, session_date: 
     calls: list[dict[str, Any]] = []
     puts: list[dict[str, Any]] = []
     for row in df.to_dicts():
-        rt = str(row.get("right", "")).upper()
-        bid = float(row.get("bid", 0.0) or 0.0)
-        ask = float(row.get("ask", 0.0) or 0.0)
-        mid = float(row.get("mid", (bid + ask) / 2.0) or ((bid + ask) / 2.0))
+        rt = str(row.get("right", "")).upper()[:1]
+        try:
+            k_val = float(row.get("strike", 0.0) or 0.0)
+            bid = float(row.get("bid", 0.0) or 0.0)
+            ask = float(row.get("ask", 0.0) or 0.0)
+            raw_mid = row.get("mid")
+            mid = float(raw_mid) if (raw_mid is not None and math.isfinite(float(raw_mid)) and float(raw_mid) > 0.0) else ((bid + ask) / 2.0)
+            dl = float(row.get("delta", 0.0) or 0.0)
+            iv = float(row.get("iv", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not (k_val > 0.0 and is_valid_live_option_quote(bid, ask) and math.isfinite(dl)):
+            continue
         rec = {
-            "strike": float(row.get("strike", 0.0) or 0.0),
+            "strike": k_val,
             "right": rt,
             "bid": bid,
             "ask": ask,
             "mid": mid,
-            "delta": float(row.get("delta", 0.0) or 0.0),
-            "iv": float(row.get("iv", 0.0) or 0.0),
+            "delta": dl,
+            "iv": iv if math.isfinite(iv) else 0.0,
         }
         if rt == "C":
             calls.append(rec)
@@ -1674,8 +1694,11 @@ def update_long_strangle_live_mtm(
     open_fee = fee_per_leg * 2.0
     rt_fee = fee_per_leg * 4.0
 
-    # Settle at market close (15:00 CST)
-    if cur_mins >= MARKET_CLOSE_MINS:
+    # Settle at session close (12:00 CST on NYSE half-days, 15:00 CST normal days)
+    close_mins = market_close_cst_minutes(signal.expiration) if signal.expiration else MARKET_CLOSE_MINS
+    close_lbl = "12:00 CST" if close_mins == 12 * 60 else "15:00 CST"
+    if cur_mins >= close_mins:
+        _LS_ZERO_BID_STREAK.pop((signal.expiration, signal.tranche), None)
         settle = round(float(snapshot.spot), 2)
         intr = round(max(0.0, settle - signal.call_strike) + max(0.0, signal.put_strike - settle), 2)
         pnl_nat = round((intr - signal.debit_natural) * 100.0 - open_fee, 2)
@@ -1689,7 +1712,7 @@ def update_long_strangle_live_mtm(
                 "live_pnl_nat": pnl_nat,
                 "live_pnl_mid": pnl_mid,
                 "live_roi_nat_pct": roi,
-                "exit_time_cst": "15:00 CST",
+                "exit_time_cst": close_lbl,
                 "exit_reason": "CASH_SETTLED",
                 "settle_spot": settle,
                 "settled_pnl_nat": pnl_nat,
@@ -1703,7 +1726,15 @@ def update_long_strangle_live_mtm(
     if c_match is None or p_match is None:
         return signal
 
-    val_nat = round(c_match["bid"] + p_match["bid"], 2)
+    sk_key = (signal.expiration, signal.tranche)
+    prev_c_st, prev_p_st = _LS_ZERO_BID_STREAK.get(sk_key, (0, 0))
+    eff_c_bid, next_c_st = resolve_live_exit_bid(c_match["bid"], c_match["ask"], prev_c_st)
+    eff_p_bid, next_p_st = resolve_live_exit_bid(p_match["bid"], p_match["ask"], prev_p_st)
+    _LS_ZERO_BID_STREAK[sk_key] = (next_c_st, next_p_st)
+    if eff_c_bid is None or eff_p_bid is None:
+        return signal
+
+    val_nat = round(eff_c_bid + eff_p_bid, 2)
     val_mid = round(c_match["mid"] + p_match["mid"], 2)
     pnl_nat = round((val_nat - signal.debit_natural) * 100.0 - open_fee, 2)
     pnl_mid = round((val_mid - signal.debit_mid) * 100.0 - open_fee, 2)
@@ -2456,28 +2487,28 @@ class LongStrangleKillSwitchManager:
         self._load_state()
 
     def _load_state(self) -> None:
-        if not self._state_path or not self._state_path.exists():
+        from app.safety_utils import safe_read_json
+
+        if not self._state_path:
             return
-        try:
-            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._live_trades = list(raw.get("live_trades", []))
-                self._rearm_watermark_iso = raw.get("rearm_watermark_iso")
-                self._rearmed_tranches = dict(raw.get("rearmed_tranches", {}))
-        except Exception:
-            pass
+        raw = safe_read_json(self._state_path, context="LongStrangleKillSwitchManager")
+        if isinstance(raw, dict):
+            self._live_trades = list(raw.get("live_trades", []))
+            self._rearm_watermark_iso = raw.get("rearm_watermark_iso")
+            self._rearmed_tranches = dict(raw.get("rearmed_tranches", {}))
 
     def _save_state_locked(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         if not self._state_path:
             return
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "live_trades": self._live_trades[-200:],
                 "rearm_watermark_iso": self._rearm_watermark_iso,
                 "rearmed_tranches": self._rearmed_tranches,
             }
-            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._state_path, payload)
         except Exception:
             pass
 
@@ -2492,7 +2523,7 @@ class LongStrangleKillSwitchManager:
                 LongStrangleBacktestRequest(
                     ticker=self._ticker,
                     start_date="2022-01-01",
-                    end_date="2026-12-31",
+                    end_date=date.today().isoformat(),
                 ),
                 cache_dir=self._cache_dir,
             )

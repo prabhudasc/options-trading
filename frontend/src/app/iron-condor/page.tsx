@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { SessionTimeBar } from "@/components/SessionTimeBar";
+import { appendWsTicket, fetchWsTicket } from "@/lib/apiClient";
 import {
   formatCstClock,
   formatCstFullDateTime,
@@ -237,9 +238,11 @@ export default function LiveIronCondorPage() {
 
   useEffect(() => {
     let disposed = false;
-    const connect = () => {
+    const connect = async () => {
       if (disposed) return;
-      const ws = new WebSocket(resolveLiveAlertsWsUrl());
+      const ticket = await fetchWsTicket();
+      if (disposed) return;
+      const ws = new WebSocket(appendWsTicket(resolveLiveAlertsWsUrl(), ticket));
       wsRef.current = ws;
 
       ws.onopen = () => {

@@ -33,6 +33,7 @@ import {
 import { SessionTimeBar } from "@/components/SessionTimeBar";
 import { GmailRoutingToggle } from "@/components/GmailRoutingToggle";
 import { AlpacaAlertBadge, useAlpacaExecSnapshot } from "@/components/AlpacaAlertBadge";
+import { appendWsTicket, fetchWsTicket } from "@/lib/apiClient";
 import type {
   ConsolidatedAlertItem,
   ConsolidatedDeskState,
@@ -493,10 +494,12 @@ export default function ConsolidatedLiveAlertsPage() {
     let closed = false;
     let reconnectTimer: number | null = null;
 
-    const connect = () => {
+    const connect = async () => {
       if (closed) return;
       try {
-        ws = new WebSocket(resolveLiveAlertsWsUrl());
+        const ticket = await fetchWsTicket();
+        if (closed) return;
+        ws = new WebSocket(appendWsTicket(resolveLiveAlertsWsUrl(), ticket));
         ws.onopen = () => {
           if (!closed) setWsConnected(true);
         };

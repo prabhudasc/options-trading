@@ -39,6 +39,33 @@ const CURRENCY_HEADERS = new Set([
 const CURRENCY_WHOLE_HEADERS = new Set(["Avg Risk ($)", "Max Risk ($)"]);
 const PNL_COLOR_HEADERS = new Set(["Limit P&L ($)", "Natural P&L ($)", "Result"]);
 
+/** Guard against CSV/Excel formula injection (CWE-1236) on untrusted or user-supplied text cells. */
+function sanitizeCellText(value: unknown): string {
+  const s = String(value ?? "");
+  if (!s) return "";
+  const trimmed = s.replace(/^[\t\r\n]+/, "");
+  if (/^[=+\-@\t\r]/.test(s) || /^[=+\-@]/.test(trimmed)) {
+    return `'${s}`;
+  }
+  return s;
+}
+
+function safeNum(v: unknown, decimals = 2): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Number(n.toFixed(decimals));
+}
+
+function sanitizeRows<T extends Record<string, string | number>>(rows: T[]): T[] {
+  return rows.map((row) => {
+    const clean: Record<string, string | number> = {};
+    for (const [k, v] of Object.entries(row)) {
+      clean[k] = typeof v === "string" ? sanitizeCellText(v) : Number.isFinite(v) ? v : 0;
+    }
+    return clean as T;
+  });
+}
+
 function styleHeaderRow(ws: XLSX.WorkSheet, headers: string[]): void {
   for (let c = 0; c < headers.length; c++) {
     const ref = XLSX.utils.encode_cell({ r: 0, c });
@@ -106,7 +133,7 @@ export function exportTradesToExcel(opts: ExportTradesExcelOptions): void {
   if (!trades || trades.length === 0) return;
 
   // 1. Trades sheet
-  const tradeRows = trades.map((t) => {
+  const tradeRows = sanitizeRows(trades.map((t) => {
     const base: Record<string, string | number> = {
       Date: t.date,
       Strategy: t.strategy_label || t.strategy_id,
@@ -115,25 +142,25 @@ export function exportTradesToExcel(opts: ExportTradesExcelOptions): void {
       "Entry (CST)": t.entry_time_cst,
       "Exit (CST)": t.exit_time_cst,
       Contract: t.contract,
-      "Spot Entry": Number(t.spot_entry.toFixed(2)),
-      "Spot Exit": Number(t.spot_exit.toFixed(2)),
-      "Entry Price": Number(t.entry_price.toFixed(2)),
-      "Exit Value": Number(t.exit_value.toFixed(2)),
-      "Max Risk ($)": Number(t.max_risk_contract.toFixed(2)),
-      "Limit P&L ($)": Number(t.limit_pnl.toFixed(2)),
-      "Natural P&L ($)": Number(t.natural_pnl.toFixed(2)),
+      "Spot Entry": safeNum(t.spot_entry, 2),
+      "Spot Exit": safeNum(t.spot_exit, 2),
+      "Entry Price": safeNum(t.entry_price, 2),
+      "Exit Value": safeNum(t.exit_value, 2),
+      "Max Risk ($)": safeNum(t.max_risk_contract, 2),
+      "Limit P&L ($)": safeNum(t.limit_pnl, 2),
+      "Natural P&L ($)": safeNum(t.natural_pnl, 2),
       "Exit Reason": t.exit_reason,
       Result: t.natural_pnl > 0 ? "WIN" : "LOSS",
     };
     if (includeBalanceColumns) {
       base["Monthly Balance ($)"] =
-        t.monthly_balance_nat !== undefined ? Number(t.monthly_balance_nat.toFixed(2)) : "";
+        t.monthly_balance_nat !== undefined ? safeNum(t.monthly_balance_nat, 2) : "";
       base["Cumulative Balance ($)"] =
-        t.cumulative_balance_nat !== undefined ? Number(t.cumulative_balance_nat.toFixed(2)) : "";
+        t.cumulative_balance_nat !== undefined ? safeNum(t.cumulative_balance_nat, 2) : "";
     }
     base["Notes"] = t.detail_note || "";
     return base;
-  });
+  }));
 
   // 2. Strategy Summary sheet
   const stratMap = new Map<
@@ -166,19 +193,19 @@ export function exportTradesToExcel(opts: ExportTradesExcelOptions): void {
     if (t.max_risk_contract > cur.maxRisk) cur.maxRisk = t.max_risk_contract;
     stratMap.set(key, cur);
   }
-  const stratRows = Array.from(stratMap.values())
+  const stratRows = sanitizeRows(Array.from(stratMap.values())
     .sort((a, b) => b.nat - a.nat)
     .map((s) => ({
       Strategy: s.label,
       Trades: s.n,
       Wins: s.wins,
-      "Win Rate (%)": Number(((s.wins / s.n) * 100).toFixed(1)),
-      "Natural P&L ($)": Number(s.nat.toFixed(2)),
-      "Limit P&L ($)": Number(s.lim.toFixed(2)),
-      "Profit Factor": s.gl > 0 ? Number((s.gp / s.gl).toFixed(2)) : s.gp > 0 ? 99.9 : 0,
-      "Avg Risk ($)": Number((s.sumRisk / s.n).toFixed(0)),
-      "Max Risk ($)": Number(s.maxRisk.toFixed(0)),
-    }));
+      "Win Rate (%)": safeNum((s.wins / s.n) * 100, 1),
+      "Natural P&L ($)": safeNum(s.nat, 2),
+      "Limit P&L ($)": safeNum(s.lim, 2),
+      "Profit Factor": s.gl > 0 ? safeNum(s.gp / s.gl, 2) : s.gp > 0 ? 99.9 : 0,
+      "Avg Risk ($)": safeNum(s.sumRisk / s.n, 0),
+      "Max Risk ($)": safeNum(s.maxRisk, 0),
+    })));
 
   // 3. Monthly Summary sheet
   const monthMap = new Map<string, { n: number; wins: number; nat: number; lim: number }>();
@@ -324,7 +351,7 @@ export function exportMilestoneTradesToExcel(opts: {
   const { filenamePrefix, startDate, endDate, rows, unlocks, phaseBreakdown } = opts;
   if (!rows || rows.length === 0) return;
 
-  const tradeRows = rows.map((r) => ({
+  const tradeRows = sanitizeRows(rows.map((r) => ({
     "#": r.seq,
     Date: r.trade.date,
     "Milestone Tier": r.tierBadge,
@@ -340,14 +367,14 @@ export function exportMilestoneTradesToExcel(opts: {
     Contract: r.trade.contract,
     Status: r.status,
     Contracts: r.contracts,
-    "Scaled Risk ($)": Number(r.scaledRisk.toFixed(2)),
-    "Scaled P&L ($)": Number(r.scaledPnl.toFixed(2)),
-    "Running Balance ($)": Number(r.balanceAfter.toFixed(2)),
-    "Fixed 1ct Balance ($)": Number(r.fixedBalanceAfter.toFixed(2)),
-  }));
+    "Scaled Risk ($)": safeNum(r.scaledRisk, 2),
+    "Scaled P&L ($)": safeNum(r.scaledPnl, 2),
+    "Running Balance ($)": safeNum(r.balanceAfter, 2),
+    "Fixed 1ct Balance ($)": safeNum(r.fixedBalanceAfter, 2),
+  })));
 
   const phaseById = new Map((phaseBreakdown ?? []).map((p) => [p.tierId, p]));
-  const milestoneRows = unlocks.map((u) => {
+  const milestoneRows = sanitizeRows(unlocks.map((u) => {
     const p = phaseById.get(u.tier.id);
     return {
       Milestone: u.tier.label,
@@ -357,14 +384,14 @@ export function exportMilestoneTradesToExcel(opts: {
       "Days to Unlock": u.tradingDaysToUnlock ?? "—",
       "Trades Taken": p ? p.tradesTaken : 0,
       "Blocked": p ? p.tradesBlocked : 0,
-      "Win Rate (%)": p ? `${p.winRatePct.toFixed(1)}%` : "0.0%",
+      "Win Rate (%)": p ? `${safeNum(p.winRatePct, 1).toFixed(1)}%` : "0.0%",
       "Avg Contracts": p ? p.avgContracts : 0,
-      "Tier P&L ($)": p ? Number(p.netPnl.toFixed(2)) : 0,
+      "Tier P&L ($)": p ? safeNum(p.netPnl, 2) : 0,
       "Days Spent": p ? p.tradingDaysSpent : 0,
       "Step-Downs": p ? p.stepDownCount : 0,
       Rule: u.tier.ruleSummary,
     };
-  });
+  }));
 
   const wb = XLSX.utils.book_new();
   const tradeHeaders = Object.keys(tradeRows[0]);
@@ -442,25 +469,27 @@ export function exportMilestoneTradesToExcel(opts: {
   ];
   XLSX.utils.book_append_sheet(wb, wsTrades, "Milestone Trades");
 
-  const msHeaders = Object.keys(milestoneRows[0]);
-  const wsMs = XLSX.utils.json_to_sheet(milestoneRows);
-  styleSimpleTable(wsMs, msHeaders, milestoneRows.length);
-  wsMs["!cols"] = [
-    { wch: 16 },
-    { wch: 18 },
-    { wch: 12 },
-    { wch: 18 },
-    { wch: 14 },
-    { wch: 13 },
-    { wch: 10 },
-    { wch: 13 },
-    { wch: 14 },
-    { wch: 15 },
-    { wch: 12 },
-    { wch: 12 },
-    { wch: 52 },
-  ];
-  XLSX.utils.book_append_sheet(wb, wsMs, "Milestones Summary");
+  if (milestoneRows.length > 0) {
+    const msHeaders = Object.keys(milestoneRows[0]);
+    const wsMs = XLSX.utils.json_to_sheet(milestoneRows);
+    styleSimpleTable(wsMs, msHeaders, milestoneRows.length);
+    wsMs["!cols"] = [
+      { wch: 16 },
+      { wch: 18 },
+      { wch: 12 },
+      { wch: 18 },
+      { wch: 14 },
+      { wch: 13 },
+      { wch: 10 },
+      { wch: 13 },
+      { wch: 14 },
+      { wch: 15 },
+      { wch: 12 },
+      { wch: 12 },
+      { wch: 52 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsMs, "Milestones Summary");
+  }
 
   const rangeSuffix =
     startDate && endDate ? `${startDate}_to_${endDate}` : new Date().toISOString().slice(0, 10);
@@ -496,7 +525,7 @@ export function exportOpeningBellScalpToExcel(opts: {
 
   const sorted = [...trades].sort((a, b) => a.date.localeCompare(b.date));
 
-  const tradeRows = sorted.map((t) => ({
+  const tradeRows = sanitizeRows(sorted.map((t) => ({
     Date: t.date,
     Instrument: t.instrument,
     Side: `LONG ${t.side}`,
@@ -504,18 +533,18 @@ export function exportOpeningBellScalpToExcel(opts: {
     "Entry (CST)": t.entry_time_cst,
     "Exit (CST)": t.exit_time_cst,
     "Hold (m)": t.hold_mins,
-    "Spot Entry": Number(t.spot_entry.toFixed(2)),
-    VIX: Number(t.vix.toFixed(2)),
-    KER: Number(t.ker.toFixed(2)),
-    "Entry Ask ($)": Number(t.entry_ask.toFixed(2)),
-    "Outlay ($)": Number(t.entry_outlay_usd.toFixed(2)),
-    "Exit Bid ($)": Number(t.exit_bid.toFixed(2)),
-    "Option A P&L ($)": Number(t.option_a_pnl.toFixed(2)),
+    "Spot Entry": safeNum(t.spot_entry, 2),
+    VIX: safeNum(t.vix, 2),
+    KER: safeNum(t.ker, 2),
+    "Entry Ask ($)": safeNum(t.entry_ask, 2),
+    "Outlay ($)": safeNum(t.entry_outlay_usd, 2),
+    "Exit Bid ($)": safeNum(t.exit_bid, 2),
+    "Option A P&L ($)": safeNum(t.option_a_pnl, 2),
     "Option A Exit": t.option_a_exit_reason,
-    "Option B P&L ($)": Number(t.option_b_pnl.toFixed(2)),
+    "Option B P&L ($)": safeNum(t.option_b_pnl, 2),
     "Option B Exit": t.option_b_exit_reason,
-    "+1m Delay P&L ($)": Number(t.delay1m_pnl.toFixed(2)),
-  }));
+    "+1m Delay P&L ($)": safeNum(t.delay1m_pnl, 2),
+  })));
 
   const yearMap = new Map<
     string,
@@ -712,7 +741,7 @@ export function exportVwapThetaToExcel(opts: {
     a.date === b.date ? a.entry_time_cst.localeCompare(b.entry_time_cst) : a.date.localeCompare(b.date)
   );
 
-  const tradeRows = sorted.map((t) => ({
+  const tradeRows = sanitizeRows(sorted.map((t) => ({
     Date: t.date,
     Tranche: t.tranche_label,
     Side: t.side === "BULL_PUT" ? "BULL PUT" : "BEAR CALL",
@@ -721,20 +750,20 @@ export function exportVwapThetaToExcel(opts: {
     "Exit (CST)": t.exit_time_cst,
     "Exit Rule": t.exit_reason ?? "15:00 Cash Settle",
     Contract: t.contract,
-    "Spot Entry": Number(t.spot_entry.toFixed(2)),
-    "VWAP Entry": Number(t.vwap_entry.toFixed(2)),
-    "Exit / Settle Spot": Number(t.spot_settle.toFixed(2)),
-    "15m VWAP Slope": Number((t.vwap_slope_15m ?? 0).toFixed(2)),
-    "ΔVIX vs Open": Number((t.dvix_open ?? 0).toFixed(2)),
-    VIX: Number(t.vix.toFixed(2)),
-    "Nat Credit ($)": Number(t.credit_nat.toFixed(2)),
-    "COB Credit ($)": Number(t.credit_cob.toFixed(2)),
-    "Max Risk ($)": Number(t.max_risk_usd.toFixed(2)),
-    "Strict Nat P&L ($)": Number(t.natural_pnl.toFixed(2)),
-    "COB Limit P&L ($)": Number(t.limit_pnl.toFixed(2)),
-    "+1m Delay P&L ($)": Number(t.delay1m_pnl.toFixed(2)),
+    "Spot Entry": safeNum(t.spot_entry, 2),
+    "VWAP Entry": safeNum(t.vwap_entry, 2),
+    "Exit / Settle Spot": safeNum(t.spot_settle, 2),
+    "15m VWAP Slope": safeNum(t.vwap_slope_15m ?? 0, 2),
+    "ΔVIX vs Open": safeNum(t.dvix_open ?? 0, 2),
+    VIX: safeNum(t.vix, 2),
+    "Nat Credit ($)": safeNum(t.credit_nat, 2),
+    "COB Credit ($)": safeNum(t.credit_cob, 2),
+    "Max Risk ($)": safeNum(t.max_risk_usd, 2),
+    "Strict Nat P&L ($)": safeNum(t.natural_pnl, 2),
+    "COB Limit P&L ($)": safeNum(t.limit_pnl, 2),
+    "+1m Delay P&L ($)": safeNum(t.delay1m_pnl, 2),
     Result: t.won ? "WIN" : "LOSS",
-  }));
+  })));
 
   const yearMap = new Map<string, { n: number; wins: number; nat: number; cob: number }>();
   for (const t of sorted) {
@@ -926,7 +955,7 @@ export function exportLongOtmToExcel(opts: {
   const sorted = [...trades].sort((a, b) => a.date.localeCompare(b.date));
   let cumNat = 0;
   let cumCob = 0;
-  const rows = sorted.map((t, idx) => {
+  const rows = sanitizeRows(sorted.map((t, idx) => {
     cumNat += t.natural_pnl;
     cumCob += t.limit_pnl;
     return {
@@ -938,19 +967,19 @@ export function exportLongOtmToExcel(opts: {
       "Entry CST": t.entry_time_cst,
       "Exit CST": t.exit_time_cst,
       "Exit Reason": t.exit_reason,
-      "Spot Entry": t.spot_entry,
-      "Spot Exit": t.spot_exit,
-      "Entry Px ($)": t.entry_price,
-      "Exit Px ($)": t.exit_value,
-      "Max Risk ($)": t.max_risk_usd,
+      "Spot Entry": safeNum(t.spot_entry, 2),
+      "Spot Exit": safeNum(t.spot_exit, 2),
+      "Entry Px ($)": safeNum(t.entry_price, 2),
+      "Exit Px ($)": safeNum(t.exit_value, 2),
+      "Max Risk ($)": safeNum(t.max_risk_usd, 2),
       "Conviction": t.conviction_score,
-      "Strict Nat P&L ($)": t.natural_pnl,
-      "Limit P&L ($)": t.limit_pnl,
+      "Strict Nat P&L ($)": safeNum(t.natural_pnl, 2),
+      "Limit P&L ($)": safeNum(t.limit_pnl, 2),
       "Cum Nat P&L ($)": Math.round(cumNat * 100) / 100,
       "Cum Limit P&L ($)": Math.round(cumCob * 100) / 100,
       Result: t.won ? "WIN" : "LOSS",
     };
-  });
+  }));
   const wb = XLSX.utils.book_new();
   const ws = XLSX.utils.json_to_sheet(rows);
   XLSX.utils.book_append_sheet(wb, ws, "Long OTM Trades");

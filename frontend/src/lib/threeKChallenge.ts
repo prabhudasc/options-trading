@@ -136,18 +136,20 @@ export function isThreeKStrategyId(id: ConsolidatedStrategyId): id is ThreeKStra
   return THREE_K_STRATEGY_SET.has(id);
 }
 
+import { CHALLENGE_PROFILES, isProfileHistoricalTrade, isProfileLiveAlert } from "@/lib/challengeProfiles";
+
 /**
- * Strict Rank 1–5 Live Alert filter (Vertical Desk, Midday Butterfly, Wall-Break, Last 30 Mins, Gamma-Flip).
+ * Strict Rank 1–6 Live Alert filter (delegates to CHALLENGE_PROFILES["3K"]: excludes V1, includes ME 14:45 Bonus).
  */
 export function isThreeKLiveAlert(item: ConsolidatedAlertItem): boolean {
-  return isThreeKStrategyId(item.strategy_id);
+  return isProfileLiveAlert(CHALLENGE_PROFILES["3K"], item);
 }
 
 /**
- * Strict Rank 1–5 Simulated/Historical Trade filter.
+ * Strict Rank 1–6 Simulated/Historical Trade filter (delegates to CHALLENGE_PROFILES["3K"]).
  */
 export function isThreeKHistoricalTrade(tr: ConsolidatedHistoricalTrade): boolean {
-  return isThreeKStrategyId(tr.strategy_id);
+  return isProfileHistoricalTrade(CHALLENGE_PROFILES["3K"], tr);
 }
 
 /** Parse dollar risk per contract from a consolidated alert's max_risk_label (e.g. "$520 / ct" -> 520). */

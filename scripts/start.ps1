@@ -11,6 +11,8 @@
 param(
     [int]$BackendPort = 8000,
     [int]$FrontendPort = 3000,
+    [string]$BackendHost = "",
+    [switch]$LanAccess,
     [switch]$Prod,
     [switch]$NoBrowser
 )
@@ -96,9 +98,21 @@ if (-not (Test-Path $NodeModules)) {
 }
 
 # 5. Wire dynamic CORS & frontend API/WS endpoints for the chosen ports
+$EffectiveBackendHost = if ($BackendHost.Trim()) { $BackendHost.Trim() } elseif ($LanAccess) { "0.0.0.0" } else { "127.0.0.1" }
+$env:API_HOST = $EffectiveBackendHost
 $env:CORS_ORIGINS = "http://localhost:$FrontendPort,http://127.0.0.1:$FrontendPort"
-$env:NEXT_PUBLIC_API_URL = "http://127.0.0.1:$BackendPort"
+$env:BACKEND_INTERNAL_URL = "http://127.0.0.1:$BackendPort"
+$env:NEXT_PUBLIC_API_URL = "/api/backend"
 $env:NEXT_PUBLIC_WS_URL = "ws://127.0.0.1:$BackendPort/ws/market-state"
+
+# Forward API_AUTH_KEY from backend/.env into the Next.js server-side proxy process (never exposed to browser)
+if (-not $env:API_AUTH_KEY -and (Test-Path $EnvFile)) {
+    $authLine = Get-Content $EnvFile | Where-Object { $_ -match '^\s*API_AUTH_KEY\s*=' } | Select-Object -First 1
+    if ($authLine) {
+        $val = ($authLine -split '=', 2)[1].Trim().Trim('"').Trim("'")
+        if ($val) { $env:API_AUTH_KEY = $val }
+    }
+}
 
 # 6. Clean rebuild when running in -Prod mode so NEXT_PUBLIC_* URLs are baked in cleanly
 if ($Prod) {
@@ -128,16 +142,16 @@ function Save-RuntimePids {
 }
 
 try {
-    Write-Host "[BACKEND]  Starting FastAPI on http://127.0.0.1:$BackendPort ..." -ForegroundColor Green
+    Write-Host "[BACKEND]  Starting FastAPI on http://${EffectiveBackendHost}:$BackendPort ..." -ForegroundColor Green
     $VenvUvicorn = Join-Path $BackendDir ".venv\Scripts\uvicorn.exe"
     if (Test-Path $VenvUvicorn) {
         $BackendProc = Start-Process -FilePath $VenvUvicorn `
             -WorkingDirectory $BackendDir `
-            -ArgumentList "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort" `
+            -ArgumentList "app.main:app", "--host", $EffectiveBackendHost, "--port", "$BackendPort" `
             -PassThru -NoNewWindow
     } else {
         $BackendProc = Start-Process -FilePath "uv" `
-            -ArgumentList "run", "--directory", $BackendDir, "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$BackendPort" `
+            -ArgumentList "run", "--directory", $BackendDir, "uvicorn", "app.main:app", "--host", $EffectiveBackendHost, "--port", "$BackendPort" `
             -PassThru -NoNewWindow
     }
     Save-RuntimePids

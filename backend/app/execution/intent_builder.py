@@ -65,7 +65,8 @@ DESK_CATALOG: list[tuple[str, str]] = [
     ("OPENING_BELL_SCALP", "08:30 Opening Bell Scalp"),
     ("OPENING_DIP_FADE", "Opening Dip Fade Credit Spread"),
     ("GAP_UP_TRAP", "Gap-Up Trap Bear Call"),
-    ("OVERNIGHT_FEAR_DIP", "Overnight Fear Dip Bull Put"),
+    ("OVERNIGHT_FEAR_DIP", "Overnight Fear Dip Bull Put (1DTE)"),
+    ("CONVEX_CALL_1DTE", "1DTE Convex Call (VIX1D Inv / 3d Down)"),
     ("CROWDED_FLOW", "Crowded Flow Fade"),
     ("LAST_5_MINS", "Last 5 Mins Pin Credit Spread"),
 ]
@@ -430,19 +431,23 @@ def parse_entry_blueprint(
                 session_date,
                 tranche_key,
                 "DEBIT",
-                [
-                    RawLegBlueprint("buy", r_ch, k1, 1, "Long leg"),
-                    RawLegBlueprint("sell" if act2 != "buy" else "buy", r_ch, k2, 1, "Wing leg"),
-                ],
+                _stamp_exp(
+                    [
+                        RawLegBlueprint("buy", r_ch, k1, 1, "Long leg"),
+                        RawLegBlueprint("sell" if act2 != "buy" else "buy", r_ch, k2, 1, "Wing leg"),
+                    ]
+                ),
             )
         return (
             session_date,
             tranche_key,
             "CREDIT",
-            [
-                RawLegBlueprint("sell", r_ch, k1, 1, "Short credit leg"),
-                RawLegBlueprint("buy", r_ch, k2, 1, "Protective wing"),
-            ],
+            _stamp_exp(
+                [
+                    RawLegBlueprint("sell", r_ch, k1, 1, "Short credit leg"),
+                    RawLegBlueprint("buy", r_ch, k2, 1, "Protective wing"),
+                ]
+            ),
         )
 
     m_so = _SINGLE_OPT_RE.search(spec_all)
@@ -485,10 +490,9 @@ def _lookup_chain_quote(
     if sub.is_empty():
         return 0.0, 0.0, 0.0
     exact = sub.filter((pl.col("strike") - float(strike)).abs() < 0.01)
-    row_df = exact if not exact.is_empty() else sub.with_columns(
-        (pl.col("strike") - float(strike)).abs().alias("_dk")
-    ).sort("_dk").head(1)
-    row = row_df.row(0, named=True)
+    if exact.is_empty():
+        return 0.0, 0.0, 0.0
+    row = exact.row(0, named=True)
     bid = max(0.0, _safe_float(row.get("bid"), 0.0))
     ask = max(bid, _safe_float(row.get("ask"), 0.0))
     mid_raw = _safe_float(row.get("mid"), 0.0)
@@ -515,6 +519,7 @@ def price_legs_from_snapshot(
     signed_mid = 0.0
     signed_nat_debit = 0.0  # cost if paying natural
     signed_nat_credit = 0.0  # proceeds if taking natural
+    any_missing_quote = False
 
     for lg in legs:
         bid, ask, mid = (0.0, 0.0, 0.0)
@@ -530,6 +535,8 @@ def price_legs_from_snapshot(
             bid, ask, mid = round(sb / 10.0, 2), round(sa / 10.0, 2), round(sm / 10.0, 2)
         if ask <= 0.0 and lg.ask > 0.0:
             bid, ask, mid = lg.bid, lg.ask, lg.mid
+        if ask <= 0.0:
+            any_missing_quote = True
 
         nl = lg.model_copy(update={"bid": bid, "ask": ask, "mid": mid})
         updated.append(nl)
@@ -543,12 +550,19 @@ def price_legs_from_snapshot(
             signed_nat_debit -= bid * r
             signed_nat_credit += bid * r
 
-    tick = cboe_tick_size(abs(signed_mid) or 0.5, instrument, is_mleg=is_mleg)
+    if any_missing_quote:
+        return updated, 0.0, 0.0
+
+    raw_mid = signed_mid if order_side == "DEBIT" else -signed_mid
+    if raw_mid <= 0.0:
+        return updated, 0.0, 0.0
+
+    tick = cboe_tick_size(raw_mid, instrument, is_mleg=is_mleg)
     if order_side == "DEBIT":
-        net_mid = max(tick, abs(signed_mid))
+        net_mid = max(tick, raw_mid)
         net_nat = max(net_mid, signed_nat_debit)
     else:
-        net_mid = max(tick, abs(signed_mid))
+        net_mid = max(tick, raw_mid)
         net_nat = max(tick, min(net_mid, signed_nat_credit))
 
     return (
@@ -582,6 +596,33 @@ def compute_structure_max_risk_usd(
     conservative_credit = min(net_mid, net_natural)
     per_ct_risk = max(0.0, (max_wing - conservative_credit) * 100.0)
     return round(max_wing, 2), round(per_ct_risk * max(1, qty), 2)
+
+
+def compute_max_leg_quote_age_seconds(
+    legs: list[ExecutionLegSpec],
+    instrument: ExecutionInstrument,
+    target_snap: Optional[RawMarketSnapshot],
+    spx_snapshot: Optional[RawMarketSnapshot],
+    now_ref: datetime,
+) -> Optional[float]:
+    """Return oldest per-leg OPRA quote age in seconds when `quote_epoch` column is present."""
+    ref_snap = target_snap if target_snap is not None else spx_snapshot
+    if ref_snap is None or ref_snap.chain.is_empty() or "quote_epoch" not in ref_snap.chain.columns:
+        return None
+    leg_ages: list[float] = []
+    now_ep = now_ref.timestamp()
+    for lg in legs:
+        q_k = lg.strike * 10.0 if (instrument == "XSP" and ref_snap is spx_snapshot) else lg.strike
+        sub_q = ref_snap.chain.filter(
+            (pl.col("right").str.to_uppercase().str.slice(0, 1) == lg.right)
+            & ((pl.col("strike") - float(q_k)).abs() < 0.01)
+            & (pl.col("expiration") == lg.expiration)
+        )
+        if not sub_q.is_empty():
+            q_ep = _safe_float(sub_q.select(pl.col("quote_epoch").max()).item(), 0.0)
+            if q_ep > 0.0:
+                leg_ages.append(max(0.0, now_ep - q_ep))
+    return round(max(leg_ages), 2) if leg_ages else None
 
 
 def build_entry_intent(
@@ -674,6 +715,57 @@ def build_entry_intent(
     intent_id = f"{cfg.account_lane}:{session_date}:{tag}:{tranche_key}:OPEN"
     order_class: Literal["simple", "mleg"] = "simple" if len(priced_legs) == 1 else "mleg"
 
+    # Compute per-leg max OPRA quote age when ThetaData quote_epoch is available
+    max_leg_age = compute_max_leg_quote_age_seconds(
+        priced_legs, instrument, target_snap, spx_snapshot, now_ref
+    )
+
+    # Persist broker-independent failsafe stop/deadline ONLY for actively managed stop/time-stop desks
+    # (never attach premature stops to defined-risk hold-to-15:00-CST cash-settled spreads).
+    failsafe_stop_px: Optional[float] = None
+    failsafe_deadline_iso: Optional[str] = None
+    d_ev = event.details or {}
+    if tag in ("GAMMA_FLIP", "LONG_OTM", "OPENING_BELL_SCALP", "VWAP_THETA", "LONG_STRANGLE_ME", "CONVEX_CALL_1DTE"):
+        for sk in ("stop_loss_price", "stop_loss_px", "sl_price"):
+            raw_sl = _safe_float(d_ev.get(sk), 0.0)
+            if raw_sl > 0.0:
+                scaled_sl = (raw_sl / 10.0) if instrument == "XSP" else raw_sl
+                failsafe_stop_px = round_cboe_tick(
+                    scaled_sl,
+                    instrument,
+                    is_mleg=(order_class == "mleg"),
+                    order_side="CREDIT" if order_side == "DEBIT" else "DEBIT",
+                )
+                break
+        if tag == "GAMMA_FLIP":
+            # 14:45 CST EOD flatten deadline (or min of entry + time_stop_minutes)
+            try:
+                y, m, d_i = (int(x) for x in session_date.split("-"))
+                eod_dt = datetime(y, m, d_i, 14, 45, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+                ts_mins = int(_safe_float(d_ev.get("time_stop_minutes"), 45.0))
+                ts_dt = now_ref + timedelta(minutes=max(10, ts_mins))
+                failsafe_deadline_iso = min(eod_dt, ts_dt).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                pass
+        elif tag == "OPENING_BELL_SCALP":
+            dl_txt = str(d_ev.get("deadline_cst") or "08:59").strip()
+            m_dl = re.search(r"(\d{1,2}):(\d{2})", dl_txt)
+            if m_dl:
+                try:
+                    y, m, d_i = (int(x) for x in session_date.split("-"))
+                    dl_dt = datetime(y, m, d_i, int(m_dl.group(1)), int(m_dl.group(2)), 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+                    failsafe_deadline_iso = dl_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+                except Exception:
+                    pass
+        elif tag == "CONVEX_CALL_1DTE" and "C1" in tranche_key.upper():
+            leg_exp0 = priced_legs[0].expiration if priced_legs else session_date
+            try:
+                y, m, d_i = (int(x) for x in leg_exp0.split("-"))
+                c1_dt = datetime(y, m, d_i, 9, 30, 0, tzinfo=CENTRAL_TZ).astimezone(timezone.utc)
+                failsafe_deadline_iso = c1_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            except Exception:
+                pass
+
     return ExecutionIntentRecord(
         intent_id=intent_id,
         account_lane=cfg.account_lane,
@@ -695,6 +787,9 @@ def build_entry_intent(
         max_risk_usd=max_risk,
         spread_width_pts=width_pts,
         quote_age_seconds=quote_age,
+        max_leg_quote_age_seconds=max_leg_age,
+        failsafe_stop_price=failsafe_stop_px,
+        failsafe_deadline_utc=failsafe_deadline_iso,
         urgent_marketable=False,
         headline=event.title,
     )
@@ -766,13 +861,52 @@ def build_close_intent_for_structure(
         close_order_side = "DEBIT" if structure.order_side == "CREDIT" else "CREDIT"
 
     target_snap = xsp_snapshot if structure.instrument == "XSP" else spx_snapshot
-    priced_legs, net_mid, net_nat = price_legs_from_snapshot(
-        close_legs,
-        close_order_side,
-        structure.instrument,
-        target_snap,
-        fallback_spx_snapshot=spx_snapshot,
-    )
+    is_live_broker = cfg.mode in ("PAPER", "LIVE") or structure.env in ("PAPER", "LIVE")
+    if target_snap is None and spx_snapshot is None:
+        if is_live_broker:
+            raise ValueError(
+                f"Missing live OPRA snapshot for closing {structure.structure_id}; aborting to prevent mispriced exit."
+            )
+        priced_legs = close_legs
+        fallback_px = max(
+            0.05,
+            float(structure.current_mark or 0.0),
+            float(structure.entry_price or 0.0),
+        )
+        net_mid = round_cboe_tick(
+            fallback_px,
+            structure.instrument,
+            is_mleg=len(priced_legs) > 1,
+            order_side=close_order_side,
+        )
+        net_nat = net_mid
+    else:
+        # Force fresh lookup from live snapshot (do not reuse stale entry quotes if current chain lacks the strike)
+        fresh_legs = [lg.model_copy(update={"bid": 0.0, "ask": 0.0, "mid": 0.0}) for lg in close_legs]
+        priced_legs, net_mid, net_nat = price_legs_from_snapshot(
+            fresh_legs,
+            close_order_side,
+            structure.instrument,
+            target_snap,
+            fallback_spx_snapshot=spx_snapshot,
+        )
+        if any(lg.ask <= 0.0 for lg in priced_legs) or net_mid <= 0.0:
+            if is_live_broker:
+                raise ValueError(
+                    f"Missing live OPRA leg quotes for closing {structure.structure_id}; aborting to prevent mispriced exit."
+                )
+            fallback_px = max(
+                0.05,
+                float(structure.current_mark or 0.0),
+                float(structure.entry_price or 0.0),
+            )
+            net_mid = round_cboe_tick(
+                fallback_px,
+                structure.instrument,
+                is_mleg=len(priced_legs) > 1,
+                order_side=close_order_side,
+            )
+            net_nat = net_mid
     is_mleg = len(priced_legs) > 1
     tick = cboe_tick_size(net_nat, structure.instrument, is_mleg=is_mleg)
 

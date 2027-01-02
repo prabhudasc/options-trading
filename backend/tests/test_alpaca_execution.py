@@ -433,6 +433,7 @@ class _FakeAlpacaClient:
         *,
         new_signed_limit_price: str,
         qty: Optional[int] = None,
+        client_order_id: Optional[str] = None,
     ) -> dict[str, Any]:
         if self.reject_replace_422:
             raise AlpacaApiError(422, "MLEG order cannot be replaced in current state")
@@ -644,6 +645,8 @@ def test_execution_fastapi_endpoints(tmp_path: Path):
             database_path=str(tmp_path / "test_exec_api.db"),
             mock_mode=True,
             skip_startup_ks_seed=True,
+            api_auth_key="",
+            require_api_auth=False,
             gmail_smtp_user="",
             gmail_app_password="",
             alpaca_paper_api_key="",
@@ -802,6 +805,7 @@ class _RaceFillAlpacaClient(_FakeAlpacaClient):
         *,
         new_signed_limit_price: str,
         qty: Optional[int] = None,
+        client_order_id: Optional[str] = None,
     ) -> dict[str, Any]:
         if self.never_fill_close:
             rec = self._orders[alpaca_order_id]
@@ -813,6 +817,7 @@ class _RaceFillAlpacaClient(_FakeAlpacaClient):
             alpaca_order_id,
             new_signed_limit_price=new_signed_limit_price,
             qty=qty,
+            client_order_id=client_order_id,
         )
 
 
@@ -1132,5 +1137,511 @@ async def test_stale_opra_gate_3_round_exit_retry_and_midnight_breaker_reset(tmp
         assert st_today.daily_halt_reason is None
 
         await live_engine.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase0_cross_tranche_exit_isolation(tmp_path: Path):
+    """V1 exit must never close V4; PRIMARY_1030 exit must never close BONUS_1445; unknown explicit tranche must not close another."""
+    from app.execution.order_worker import AlpacaMultiAccountManager
+
+    db = Database(tmp_path / "exec_tranche_iso.db")
+    await db.init()
+    try:
+        spx_snap = _sample_spx_snapshot("2026-11-30", 7330.0)
+        mgr = AlpacaMultiAccountManager(
+            settings=Settings(mock_mode=True),
+            db=db,
+            get_latest_snapshot=lambda sym: spx_snap if sym == "SPX" else None,
+            alpaca_clients={
+                "5K": _FakeAlpacaClient(),  # type: ignore[dict-item]
+                "3K": _FakeAlpacaClient(),  # type: ignore[dict-item]
+            },
+        )
+        await mgr.start()
+        await mgr.update_config(ExecutionConfigUpdate(mode="SHADOW"), "5K")
+        await mgr.update_config(ExecutionConfigUpdate(mode="SHADOW"), "3K")
+
+        # Open V4 on 5K
+        v4_open = AlertEvent(
+            timestamp="2026-11-30T19:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="BULL_PUT_SPREAD",
+            title="VERTICAL DESK · V4 Put Credit (Sell 7320P / Buy 7310P)",
+            message="Sell 7320P / Buy 7310P",
+            details={
+                "source_tag": "VERTICAL_DESK",
+                "session_date": "2026-11-30",
+                "tranche": "V4_1330_PUT_CREDIT",
+                "option_type": "PUT",
+                "order_side": "CREDIT",
+                "short_strike": 7320.0,
+                "long_strike": 7310.0,
+            },
+        )
+        await mgr.on_alert_event(v4_open)
+        assert len((await mgr.get_status("5K")).open_structures) == 1
+
+        # Open BONUS_1445 on 3K
+        bonus_open = AlertEvent(
+            timestamp="2026-11-30T20:45:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (MONTH-END · BONUS 14:45) • BUY 7350C + 7310P",
+            message="BUY 7350C + 7310P",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "session_date": "2026-11-30",
+                "tranche": "BONUS_1445",
+                "call_strike": 7350.0,
+                "put_strike": 7310.0,
+            },
+        )
+        await mgr.on_alert_event(bonus_open)
+        assert len([s for s in (await mgr.get_status("3K")).open_structures if s.source_tag == "LONG_STRANGLE_ME"]) == 1
+
+        # 1. Excluded V1 exit -> MUST NOT close V4!
+        v1_exit = AlertEvent(
+            timestamp="2026-11-30T19:45:00Z",
+            ticker="SPX",
+            event_type="EXIT_STOP_LOSS",
+            strategy="BULL_CALL_DEBIT",
+            title="VERTICAL DESK · V1 STOP",
+            message="Close V1",
+            details={
+                "source_tag": "VERTICAL_DESK",
+                "session_date": "2026-11-30",
+                "tranche": "V1_0930_CALL_DEBIT",
+            },
+        )
+        res_v1 = await mgr.on_alert_event(v1_exit)
+        assert res_v1["5K"] is None
+        assert len([s for s in (await mgr.get_status("5K")).open_structures if s.source_tag == "VERTICAL_DESK"]) == 1
+
+        # 2. Non-open V3 explicit exit -> MUST NOT close V4!
+        v3_exit = v1_exit.model_copy(
+            update={"details": {**v1_exit.details, "tranche": "V3_1330_CALL_CREDIT"}}
+        )
+        res_v3 = await mgr.on_alert_event(v3_exit)
+        assert res_v3["5K"] is None
+        assert len([s for s in (await mgr.get_status("5K")).open_structures if s.source_tag == "VERTICAL_DESK"]) == 1
+
+        # 3. Excluded PRIMARY_1030 exit -> MUST NOT close 3K's BONUS_1445!
+        prim_exit = AlertEvent(
+            timestamp="2026-11-30T20:50:00Z",
+            ticker="SPX",
+            event_type="EXIT_STOP_LOSS",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE (PRIMARY 10:30) • STOP",
+            message="Close PRIMARY_1030",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "session_date": "2026-11-30",
+                "tranche": "PRIMARY_1030",
+            },
+        )
+        res_p = await mgr.on_alert_event(prim_exit)
+        assert res_p["3K"] is None
+        assert len([s for s in (await mgr.get_status("3K")).open_structures if s.source_tag == "LONG_STRANGLE_ME"]) == 1
+
+        await mgr.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase0_smart_walk_fire_sale_collar_unconfirmed_cancel_halt_and_422_failclosed(tmp_path: Path):
+    """Proves 50% fire-sale collar in walk loop, lane halt on unconfirmed TTL cancel, and fail-closed 422 poll."""
+    import asyncio
+    from dataclasses import replace
+
+    class _StuckCancelAlpaca(_RaceFillAlpacaClient):
+        def __init__(self) -> None:
+            super().__init__(fill_on_entry=True, never_fill_close=True)
+            self.fail_get_order_on_422 = False
+
+        async def cancel_order(self, env: AlpacaEnv, alpaca_order_id: str) -> None:
+            self.cancelled.append(alpaca_order_id)
+            # Simulate broker leaving order in PENDING_CANCEL (never confirmed CANCELED)
+            if alpaca_order_id in self._orders:
+                self._orders[alpaca_order_id]["status"] = "PENDING_CANCEL"
+
+        async def get_order(self, env: AlpacaEnv, alpaca_order_id: str) -> dict[str, Any]:
+            if self.fail_get_order_on_422:
+                raise AlpacaApiError(504, "Simulated timeout")
+            return await super().get_order(env, alpaca_order_id)
+
+    db = Database(tmp_path / "exec_collar_halt.db")
+    await db.init()
+    try:
+        base_snap = _sample_spx_snapshot("2026-12-30", 7330.0)
+        # Build a broken snapshot where sell leg (7350C) has $0.00 bid while ask is $4.00
+        glitched_rows = []
+        for r in base_snap.chain.to_dicts():
+            row = dict(r)
+            if row["strike"] == 7350.0 and row["right"] == "C":
+                row["bid"] = 0.0
+                row["ask"] = 4.0
+                row["mid"] = 2.0
+            glitched_rows.append(row)
+        glitched_snap = replace(base_snap, chain=pl.DataFrame(glitched_rows))
+
+        cur_snap = {"snap": base_snap}
+        stuck_client = _StuckCancelAlpaca()
+        pushes: list[tuple[str, dict[str, Any]]] = []
+
+        async def _cap(title: str, body: str, data: dict[str, Any]) -> None:
+            pushes.append((title, data))
+
+        engine = AlpacaExecutionEngine(
+            settings=Settings(mock_mode=True),
+            db=db,
+            account_lane="5K",
+            get_latest_snapshot=lambda sym: cur_snap["snap"] if sym == "SPX" else None,
+            push_notify=_cap,
+            alpaca_client=stuck_client,  # type: ignore[arg-type]
+        )
+        stuck_client.engine_ref = engine
+        await engine.start()
+        await engine.update_config(
+            ExecutionConfigUpdate(
+                mode="PAPER",
+                require_approval=False,
+                resting_tp_enabled=False,
+                walk_step_seconds=1.0,
+                walk_ttl_seconds=4.0,
+                urgent_exit_max_retries=2,
+            )
+        )
+
+        # Open LONG_STRANGLE_ME (DEBIT -> closing it is a CREDIT order subject to fire-sale collar!)
+        ls_open = AlertEvent(
+            timestamp="2026-12-30T16:30:05Z",
+            ticker="SPX",
+            event_type="NEW_TICKET",
+            strategy="LONG_STRANGLE",
+            title="LONG STRANGLE • BUY 7350C + 7310P",
+            message="BUY 7350C + 7310P",
+            details={
+                "source_tag": "LONG_STRANGLE_ME",
+                "session_date": "2026-12-30",
+                "tranche": "PRIMARY_1030",
+                "call_strike": 7350.0,
+                "put_strike": 7310.0,
+            },
+        )
+        await engine.on_alert_event(ls_open)
+        st = (await engine.get_status()).open_structures[0]
+        entry_px = st.entry_price
+        # Switch snapshot to glitched zero-bid right before urgent close
+        cur_snap["snap"] = glitched_snap
+
+        await engine.close_structure(st.structure_id, reason="STOP_TEST", urgent_marketable=True)
+        # Wait past TTL (4s) + 8*0.5s cancel confirmation polling (3.5s) -> ~8.2s
+        await asyncio.sleep(8.2)
+
+        # 1. Fire-sale collar: every submitted/replaced CREDIT close limit must stay >= 50% of ref_mark
+        for _, lim_str in stuck_client.replaced:
+            assert abs(float(lim_str)) >= round(0.50 * entry_px * 0.5, 2)
+        # 2. Unconfirmed cancel tripped lane halt & refused to dispatch retry round `_r1c`!
+        assert engine._daily_halt_tripped is True
+        assert any(d.get("event") == "CRITICAL_CANCEL_UNCONFIRMED" for _, d in pushes)
+        cids = [x["client_order_id"] for x in stuck_client.submitted]
+        assert not any("_r1c" in c for c in cids), f"Must not double-submit retry on unconfirmed cancel: {cids}"
+
+        # 3. Verify 422 fallback does NOT assume canceled when get_order throws
+        stuck_client.fail_get_order_on_422 = True
+        sub_before = len(stuck_client.submitted)
+        od_sample = next(iter(engine._active_orders.values()))
+        res_cid = await engine._cancel_and_resubmit_walk_step(
+            env="PAPER",
+            cur_cid=od_sample.client_order_id,
+            od=od_sample,
+            intent=None,
+            next_rounded=1.50,
+            live_nat=1.50,
+            step_idx=2,
+        )
+        assert res_cid == od_sample.client_order_id
+        assert len(stuck_client.submitted) == sub_before
+        await engine.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase0_reconcile_grace_closing_skip_and_legged_out_halt(tmp_path: Path):
+    """Proves 45s grace window, CLOSING skip, and partial-leg drift lane halt."""
+    from datetime import timedelta
+    from app.models import ExecutionStructureRecord
+
+    db = Database(tmp_path / "exec_reconcile.db")
+    await db.init()
+    try:
+        fake = _FakeAlpacaClient()
+        pushes: list[dict[str, Any]] = []
+
+        async def _cap(t: str, b: str, d: dict[str, Any]) -> None:
+            pushes.append(d)
+
+        eng = AlpacaExecutionEngine(
+            settings=Settings(mock_mode=False),
+            db=db,
+            account_lane="5K",
+            get_latest_snapshot=lambda _: None,
+            push_notify=_cap,
+            alpaca_client=fake,  # type: ignore[arg-type]
+        )
+        await eng.start()
+        await eng.update_config(ExecutionConfigUpdate(mode="PAPER"))
+
+        now_utc = datetime.now(timezone.utc)
+        leg1 = ExecutionLegSpec(
+            occ_symbol="SPXW261230P07320000", root_symbol="SPXW", expiration="2026-12-30",
+            strike=7320.0, right="P", side="sell", position_intent="sell_to_open", ratio_qty=1,
+        )
+        leg2 = ExecutionLegSpec(
+            occ_symbol="SPXW261230P07310000", root_symbol="SPXW", expiration="2026-12-30",
+            strike=7310.0, right="P", side="buy", position_intent="buy_to_open", ratio_qty=1,
+        )
+
+        # 1. Opened 5s ago with no broker positions yet -> 45s grace window preserves it
+        st_recent = ExecutionStructureRecord(
+            structure_id="5K:2026-12-30:PAPER:VWAP_THETA:T1",
+            account_lane="5K", session_date="2026-12-30", env="PAPER",
+            source_tag="VWAP_THETA", tranche_key="T1", instrument="SPXW",
+            order_class="mleg", order_side="CREDIT", qty=1, legs=[leg1, leg2],
+            entry_order_id="cid1", entry_price=2.0, current_mark=2.0, max_risk_usd=800.0,
+            status="OPEN", opened_at=(now_utc - timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        # 2. CLOSING structure older than 45s -> skipped during reconcile
+        st_closing = st_recent.model_copy(
+            update={
+                "structure_id": "5K:2026-12-30:PAPER:VWAP_THETA:T2",
+                "tranche_key": "T2",
+                "status": "CLOSING",
+                "opened_at": (now_utc - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        eng._open_structures[st_recent.structure_id] = st_recent
+        eng._open_structures[st_closing.structure_id] = st_closing
+        fake._positions = []
+        rec0 = await eng.reconcile_intraday_broker_positions()
+        assert rec0 == 0
+        assert st_recent.structure_id in eng._open_structures
+        assert st_closing.structure_id in eng._open_structures
+
+        # 3. Legged-out partial drift (only 1 of 2 legs on broker after 120s) -> trips lane halt!
+        st_legged = st_recent.model_copy(
+            update={
+                "structure_id": "5K:2026-12-30:PAPER:VWAP_THETA:T3",
+                "tranche_key": "T3",
+                "opened_at": (now_utc - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        eng._open_structures = {st_legged.structure_id: st_legged}
+        fake._positions = [{"symbol": "SPXW261230P07320000", "qty": "-1"}]
+
+        async def _list_pos(_env: AlpacaEnv) -> list[dict[str, Any]]:
+            return list(fake._positions)
+
+        fake.list_positions = _list_pos  # type: ignore[method-assign]
+        rec1 = await eng.reconcile_intraday_broker_positions()
+        assert rec1 == 0
+        assert eng._daily_halt_tripped is True
+        assert any(d.get("event") == "CRITICAL_PARTIAL_LEG_DRIFT" for d in pushes)
+        await eng.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase0_partial_close_realized_pnl_and_failsafe_active_vs_hold(tmp_path: Path):
+    """Proves partial-close realized P&L accumulation and execution failsafe firing on active desks only."""
+    from datetime import timedelta
+    from dataclasses import replace
+    from app.models import ExecutionOrderRecord, ExecutionStructureRecord
+
+    db = Database(tmp_path / "exec_partial_failsafe.db")
+    await db.init()
+    try:
+        today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        spx_snap = _sample_spx_snapshot(today_iso, 7330.0)
+        cur_snap = {"snap": spx_snap}
+        eng = AlpacaExecutionEngine(
+            settings=Settings(mock_mode=True),
+            db=db,
+            account_lane="5K",
+            get_latest_snapshot=lambda sym: cur_snap["snap"] if sym == "SPX" else None,
+            alpaca_client=_FakeAlpacaClient(),  # type: ignore[arg-type]
+        )
+        await eng.start()
+        await eng.update_config(
+            ExecutionConfigUpdate(
+                mode="SHADOW",
+                enabled_desks=["GAMMA_FLIP", "MIDDAY_BUTTERFLY"],
+                max_risk_per_trade_usd=2500.0,
+            )
+        )
+
+        # 1. Partial-close P&L accumulation on qty=2 DEBIT structure
+        st2 = ExecutionStructureRecord(
+            structure_id=f"5K:{today_iso}:SHADOW:GAMMA_FLIP:PRIMARY",
+            account_lane="5K", session_date=today_iso, env="SHADOW",
+            source_tag="GAMMA_FLIP", tranche_key="PRIMARY", instrument="SPXW",
+            order_class="simple", order_side="DEBIT", qty=2,
+            legs=[ExecutionLegSpec(
+                occ_symbol=format_occ_symbol("SPXW", today_iso, "C", 7330.0),
+                root_symbol="SPXW", expiration=today_iso, strike=7330.0,
+                right="C", side="buy", position_intent="buy_to_open", ratio_qty=1,
+            )],
+            entry_order_id="ord_open_2", entry_price=5.0, current_mark=6.0,
+            max_risk_usd=1000.0, status="OPEN", opened_at="2026-12-30T15:00:00Z",
+        )
+        eng._open_structures[st2.structure_id] = st2
+        await db.upsert_execution_structure(st2)
+
+        part_close_ord = ExecutionOrderRecord(
+            client_order_id="ord_close_p1", account_lane="5K", session_date=today_iso,
+            tranche_key="PRIMARY", order_role="EXIT", intent_id="i1", structure_id=st2.structure_id,
+            env="SHADOW", source_tag="GAMMA_FLIP", action="CLOSE", instrument="SPXW",
+            order_class="simple", order_side="CREDIT", qty=2, filled_qty=1,
+            filled_avg_price=7.0, legs=st2.legs, initial_mid=7.0, natural_price=7.0,
+            current_limit_price=7.0, status="CANCELED", created_at="2026-12-30T15:10:00Z",
+            updated_at="2026-12-30T15:10:00Z",
+        )
+        await eng._on_order_filled(part_close_ord)
+        assert eng._open_structures[st2.structure_id].qty == 1
+        assert eng._open_structures[st2.structure_id].realized_pnl_usd == 200.0
+        cum_pnl, _, _, _, _ = await eng._compute_challenge_ledger_metrics()
+        assert cum_pnl == 200.0
+
+        final_close_ord = part_close_ord.model_copy(
+            update={"client_order_id": "ord_close_p2", "qty": 1, "filled_qty": 1, "filled_avg_price": 6.5, "status": "FILLED"}
+        )
+        await eng._on_order_filled(final_close_ord)
+        assert st2.structure_id not in eng._open_structures
+        cum_pnl2, _, _, _, _ = await eng._compute_challenge_ledger_metrics()
+        assert cum_pnl2 == 350.0  # +$200 partial + +$150 final!
+
+        # 2. Execution failsafe: attached to GAMMA_FLIP (active desk), NOT MIDDAY_BUTTERFLY (hold-to-expiry)
+        fly_ev = AlertEvent(
+            timestamp=f"{today_iso}T18:00:05Z", ticker="SPX", event_type="NEW_TICKET",
+            strategy="IRON_BUTTERFLY", title="Midday Butterfly: Buy 7310P / Sell 7330P+C / Buy 7350C",
+            message="Short Iron Butterfly",
+            details={"source_tag": "MIDDAY_BUTTERFLY", "session_date": today_iso, "primary_20w": "Buy 7310P / Sell 7330P+C / Buy 7350C"},
+        )
+        await eng.on_alert_event(fly_ev)
+        gf_ev = AlertEvent(
+            timestamp=f"{today_iso}T16:00:05Z", ticker="SPX", event_type="NEW_TICKET",
+            strategy="LONG_CALL", title="GAMMA FLIP: Buy 7340C",
+            message="Buy 7340C",
+            details={
+                "source_tag": "GAMMA_FLIP", "session_date": today_iso, "tranche": "GF1",
+                "right": "C", "strike": 7340.0, "stop_loss_price": 3.0,
+            },
+        )
+        await eng.on_alert_event(gf_ev)
+        by_tag = {s.source_tag: s for s in eng._open_structures.values()}
+        assert by_tag["MIDDAY_BUTTERFLY"].failsafe_stop_price is None
+        assert by_tag["MIDDAY_BUTTERFLY"].failsafe_deadline_utc is None
+        assert by_tag["GAMMA_FLIP"].failsafe_stop_price == 3.0
+        assert by_tag["GAMMA_FLIP"].failsafe_deadline_utc is not None
+
+        # Drop 7340C mark below $3.00 -> failsafe closes GAMMA_FLIP, leaves MIDDAY_BUTTERFLY open!
+        low_rows = []
+        for r in spx_snap.chain.to_dicts():
+            row = dict(r)
+            if row["strike"] == 7340.0 and row["right"] == "C":
+                row["bid"] = 2.40
+                row["ask"] = 2.60
+                row["mid"] = 2.50
+            low_rows.append(row)
+        cur_snap["snap"] = replace(spx_snap, chain=pl.DataFrame(low_rows))
+        fired = await eng._evaluate_execution_failsafes(datetime.now(timezone.utc) - timedelta(hours=1))
+        assert fired == 1
+        rem_tags = [s.source_tag for s in eng._open_structures.values()]
+        assert "GAMMA_FLIP" not in rem_tags
+        assert "MIDDAY_BUTTERFLY" in rem_tags
+
+        await eng.stop()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_phase0_overnight_1dte_expiration_xsp_2pt_snap_and_env_key_guards(tmp_path: Path):
+    """Proves 1DTE expiration retention on OVERNIGHT_FEAR_DIP, distinct XSP 2-pt strike snapping, and PAPER/LIVE & dual-lane key guards."""
+    from app.execution.alpaca_client import AlpacaTradingClient
+    from app.execution.order_worker import AlpacaMultiAccountManager
+
+    # 1. OVERNIGHT_FEAR_DIP Branch #7 vertical retains T+1 expiration
+    spx_snap = _sample_spx_snapshot("2026-12-31", 7330.0)
+    ev_1dte = AlertEvent(
+        timestamp="2026-12-30T20:50:00Z",
+        ticker="SPX",
+        event_type="NEW_TICKET",
+        strategy="BULL_PUT_SPREAD",
+        title="Overnight Fear Dip: Sell 7320/7310P (1DTE)",
+        message="Sell 7320/7310P",
+        details={
+            "source_tag": "OVERNIGHT_FEAR_DIP",
+            "session_date": "2026-12-30",
+            "expiration": "2026-12-31",
+            "order_side": "CREDIT",
+        },
+    )
+    intent = build_entry_intent(
+        ev_1dte,
+        ExecutionConfig(account_lane="5K", mode="PAPER"),
+        instrument="SPXW",
+        qty=1,
+        spx_snapshot=spx_snap,
+        xsp_snapshot=None,
+        listed_contracts={},
+        require_approval=False,
+    )
+    assert intent is not None and len(intent.legs) == 2
+    assert all(lg.expiration == "2026-12-31" for lg in intent.legs)
+    assert all("261231" in lg.occ_symbol for lg in intent.legs)
+
+    # 2. XSP 2-pt OTM spacing never collapses both legs onto the same strike
+    mapped = snap_xsp_strikes([7002.0, 7012.0], [700.0, 702.0, 704.0])
+    assert mapped[7002.0] == 700.0
+    assert mapped[7012.0] == 702.0
+    assert mapped[7002.0] != mapped[7012.0]
+
+    # 3. PAPER vs LIVE URL & key-prefix mismatch rejection
+    with pytest.raises(AlpacaApiError, match="paper endpoint"):
+        AlpacaTradingClient._validate_env_credentials("PAPER", "https://api.alpaca.markets", "PKTEST123")
+    with pytest.raises(AlpacaApiError, match="AK"):
+        AlpacaTradingClient._validate_env_credentials("PAPER", "https://paper-api.alpaca.markets", "AKLIVE123")
+    with pytest.raises(AlpacaApiError, match="LIVE"):
+        AlpacaTradingClient._validate_env_credentials("LIVE", "https://paper-api.alpaca.markets", "AKLIVE123")
+    with pytest.raises(AlpacaApiError, match="PK"):
+        AlpacaTradingClient._validate_env_credentials("LIVE", "https://api.alpaca.markets", "PKPAPER123")
+
+    # 4. Dual-lane 5K/3K duplicate key rejection on start()
+    db = Database(tmp_path / "exec_dup_key.db")
+    await db.init()
+    try:
+        dup_settings = Settings(
+            mock_mode=False,
+            alpaca_5k_paper_api_key="PK_SAME_KEY",
+            alpaca_5k_paper_secret_key="SEC_5K",
+            alpaca_3k_paper_api_key="PK_SAME_KEY",
+            alpaca_3k_paper_secret_key="SEC_3K",
+        )
+        mgr = AlpacaMultiAccountManager(
+            settings=dup_settings,
+            db=db,
+            get_latest_snapshot=lambda _: None,
+            alpaca_clients={"5K": _FakeAlpacaClient(), "3K": _FakeAlpacaClient()},  # type: ignore[dict-item]
+        )
+        with pytest.raises(ValueError, match="share the same API key"):
+            await mgr.start()
     finally:
         await db.close()

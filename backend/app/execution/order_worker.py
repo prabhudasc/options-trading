@@ -36,7 +36,8 @@ from app.execution.intent_builder import (
     build_close_intent_for_structure,
     build_entry_intent,
     build_resting_tp_legs_and_price,
-     compute_structure_max_risk_usd,
+    compute_max_leg_quote_age_seconds,
+    compute_structure_max_risk_usd,
     default_config_for_lane,
     extract_alert_tranche_key,
     is_preset_tranche_excluded,
@@ -121,6 +122,9 @@ class AlpacaExecutionEngine:
         self._filled_order_tokens: set[str] = set()
         self._order_state_lock = asyncio.Lock()
         self._entry_lock = asyncio.Lock()
+        self._close_locks: dict[str, asyncio.Lock] = {}
+        self._close_attempts: dict[str, int] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._last_pruned_date: str = ""
 
         self._last_readiness_date: str = ""
@@ -135,6 +139,7 @@ class AlpacaExecutionEngine:
         self._walked_order_ids: set[str] = set()
         self._bg_task: Optional[asyncio.Task[None]] = None
         self._running = False
+        self._stopped = False
 
     @property
     def account_lane(self) -> ExecutionAccountLane:
@@ -159,6 +164,7 @@ class AlpacaExecutionEngine:
 
     async def start(self) -> None:
         self._running = True
+        self._stopped = False
         await self._load_persisted_state()
         await self._alpaca.start()
         await self.reconcile_on_startup()
@@ -169,6 +175,7 @@ class AlpacaExecutionEngine:
 
     async def stop(self) -> None:
         self._running = False
+        self._stopped = True
         if self._bg_task is not None:
             self._bg_task.cancel()
             try:
@@ -183,6 +190,14 @@ class AlpacaExecutionEngine:
                 await t
             except (asyncio.CancelledError, Exception):
                 pass
+        for t in list(self._bg_tasks):
+            t.cancel()
+        for t in list(self._bg_tasks):
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._bg_tasks.clear()
         self._walk_tasks.clear()
         self._walked_order_ids.clear()
         await self._alpaca.stop()
@@ -196,6 +211,24 @@ class AlpacaExecutionEngine:
             }
         )
         await self._db.set_app_setting(_halt_setting_key(self._account_lane), payload, self._now_iso())
+
+    async def _trip_lane_halt(
+        self,
+        reason: str,
+        *,
+        title: str,
+        event_code: str,
+        extra: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Fail closed by tripping & persisting this lane's halt flag and dispatching a CRITICAL alert."""
+        self._daily_halt_tripped = True
+        self._daily_halt_date = self._today_cst()
+        self._daily_halt_reason = reason
+        await self._persist_halt_state()
+        payload: dict[str, Any] = {"event": event_code, "reason": reason}
+        if extra:
+            payload.update(extra)
+        await self._notify(title, reason, payload)
 
     def _clear_expired_daily_halt_if_needed(self, today_cst: str) -> bool:
         """Auto-clear circuit breaker whenever the CST session date rolls over."""
@@ -336,6 +369,17 @@ class AlpacaExecutionEngine:
             )
 
         self._config = merged
+        if self._config.mode == "OFF" and self._pending_approvals:
+            for iid, pend in list(self._pending_approvals.items()):
+                self._pending_approvals.pop(iid, None)
+                cancelled_pend = pend.model_copy(
+                    update={
+                        "verdict": "EXPIRED_APPROVAL",
+                        "verdict_detail": "Cleared automatically when execution mode switched to OFF.",
+                    }
+                )
+                self._intents_by_id[iid] = cancelled_pend
+                await self._db.upsert_execution_intent(cancelled_pend)
         await self._db.set_app_setting(_config_setting_key(self._account_lane), self._config.model_dump_json(), now_iso)
         return self._config
 
@@ -344,7 +388,9 @@ class AlpacaExecutionEngine:
         self._daily_halt_reason = None
         self._daily_halt_date = ""
         if self._running:
-            asyncio.create_task(self._persist_halt_state())
+            task = asyncio.create_task(self._persist_halt_state())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
     async def reset_challenge_ledger(self) -> ExecutionConfig:
         """Reset cumulative Challenge Ledger baseline to `starting_capital_usd` from right now forward."""
@@ -523,27 +569,12 @@ class AlpacaExecutionEngine:
     async def _compute_challenge_ledger_metrics(self) -> tuple[float, float, float, float, float]:
         """Return `(cumulative_realized_pnl, challenge_equity, max_deployed_cap, current_deployed_risk, remaining_cap)`."""
         active_env = self._config.mode if self._config.mode in ("SHADOW", "PAPER", "LIVE") else None
-        hist_structs = await self._db.list_execution_structures(
-            account_lane=self._account_lane,
-            limit=2000,
-        )
         reset_cutoff = self._config.ledger_reset_at or ""
-        seen_entry_oids: set[str] = set()
-        cum_pnl = 0.0
-        for s in hist_structs:
-            if active_env and s.env != active_env:
-                continue
-            if s.status not in ("CLOSED", "CASH_SETTLED") or s.realized_pnl_usd is None:
-                continue
-            if reset_cutoff and (s.closed_at or s.opened_at) < reset_cutoff:
-                continue
-            if s.entry_order_id:
-                if s.entry_order_id in seen_entry_oids:
-                    continue
-                seen_entry_oids.add(s.entry_order_id)
-            cum_pnl += s.realized_pnl_usd
-
-        cum_pnl = round(cum_pnl, 2)
+        cum_pnl = await self._db.sum_execution_realized_pnl(
+            account_lane=self._account_lane,
+            env=active_env,
+            reset_cutoff=reset_cutoff,
+        )
         equity = round(max(0.0, self._config.starting_capital_usd + cum_pnl), 2)
         max_cap = round(equity * (self._config.max_deployed_pct / 100.0), 2)
 
@@ -598,6 +629,8 @@ class AlpacaExecutionEngine:
             if s.status in ("CLOSED", "CASH_SETTLED") and s.realized_pnl_usd is not None:
                 realized += s.realized_pnl_usd
             elif s.status in ("OPEN", "CLOSING"):
+                if s.realized_pnl_usd is not None:
+                    realized += s.realized_pnl_usd
                 unrealized += s.unrealized_pnl_usd
         total = round(realized + unrealized, 2)
         if (
@@ -633,13 +666,16 @@ class AlpacaExecutionEngine:
             target_snap = xsp_snap if st.instrument == "XSP" else spx_snap
             if target_snap is None and spx_snap is None:
                 continue
-            _, net_mid, _ = price_legs_from_snapshot(
-                st.legs,
+            fresh_legs = [lg.model_copy(update={"bid": 0.0, "ask": 0.0, "mid": 0.0}) for lg in st.legs]
+            upd_legs, net_mid, _ = price_legs_from_snapshot(
+                fresh_legs,
                 st.order_side,
                 st.instrument,
                 target_snap,
                 fallback_spx_snapshot=spx_snap,
             )
+            if net_mid <= 0.0 or any(lg.ask <= 0.0 or lg.ask < lg.bid for lg in upd_legs):
+                continue
             if st.order_side == "DEBIT":
                 unrl = (net_mid - st.entry_price) * 100.0 * st.qty
             else:
@@ -654,7 +690,7 @@ class AlpacaExecutionEngine:
 
     async def on_alert_event(self, event: AlertEvent) -> Optional[ExecutionIntentRecord]:
         """Entry point invoked non-blockingly by `AlertDispatcher.emit(event)`."""
-        if self._config.mode == "OFF":
+        if self._stopped or self._config.mode == "OFF":
             return None
 
         d = event.details or {}
@@ -802,100 +838,160 @@ class AlpacaExecutionEngine:
         event: AlertEvent,
         source_tag: str,
     ) -> Optional[ExecutionIntentRecord]:
+        if is_preset_tranche_excluded(self._config.preset, event) is not None:
+            return None
+        d = event.details or {}
+        has_explicit_tranche = any(
+            str(d.get(k) or "").strip()
+            for k in ("tranche", "setup_type", "sub_strategy", "slot")
+        )
         tranche_key = extract_alert_tranche_key(event)
-        session_date = str((event.details or {}).get("session_date") or self._today_cst()).strip()[:10]
+        session_date = str(d.get("session_date") or d.get("trade_date") or self._today_cst()).strip()[:10]
         candidates = [
             s
             for s in self._open_structures.values()
             if s.status == "OPEN" and s.session_date == session_date and s.source_tag == source_tag
         ]
+        # Cross-day 1DTE support: if exit alert didn't specify the entry session_date (e.g. Day T+1 exit),
+        # match open structures for this source_tag across prior session dates as well.
+        if not candidates and not (d.get("session_date") or d.get("trade_date")):
+            candidates = [
+                s
+                for s in self._open_structures.values()
+                if s.status == "OPEN" and s.source_tag == source_tag
+            ]
         if not candidates:
             return None
         exact = [s for s in candidates if s.tranche_key == tranche_key]
-        target = exact[0] if exact else candidates[0]
+        if exact:
+            target = exact[0]
+        elif not has_explicit_tranche and len(candidates) == 1:
+            target = candidates[0]
+        else:
+            logger.info(
+                "Exit alert skipped (%s %s): no open structure matches tranche=%s (open=%s)",
+                self._account_lane,
+                source_tag,
+                tranche_key,
+                [s.tranche_key for s in candidates],
+            )
+            return None
 
-        alert_kind = str((event.details or {}).get("alert_kind") or "").strip().upper()
+        alert_kind = str(d.get("alert_kind") or "").strip().upper()
         # Urgent marketable execution applies to Stop-Losses, Time-Stops, Trailing Stops, Breakeven Ratchet Locks (`BE_LOCK`), and TPs
         urgent = (
             event.event_type in ("EXIT_STOP_LOSS", "EXIT_TIME_STOP", "EXIT_TRAILING_STOP", "EXIT_TAKE_PROFIT")
             or alert_kind == "BE_LOCK"
         )
-        reason = str((event.details or {}).get("exit_reason") or alert_kind or event.event_type)
+        reason = str(d.get("exit_reason") or alert_kind or event.event_type)
         return await self.close_structure(target.structure_id, reason=reason, urgent_marketable=urgent)
 
     async def approve_intent(self, intent_id: str) -> ExecutionIntentRecord:
-        pending = self._pending_approvals.pop(intent_id, None)
-        if pending is None:
-            raise ValueError(f"Approval ticket {intent_id} not found or already handled.")
-        if pending.expires_at and pending.expires_at < self._now_iso():
-            expired = pending.model_copy(
-                update={"verdict": "EXPIRED_APPROVAL", "verdict_detail": "60s approval window expired."}
-            )
-            self._intents_by_id[expired.intent_id] = expired
-            await self._db.upsert_execution_intent(expired)
-            raise ValueError("Approval window expired (60s TTL); stale signal discarded for safety.")
+        async with self._entry_lock:
+            if self._config.mode == "OFF":
+                raise ValueError("Execution mode is OFF; cannot approve orders while disarmed.")
+            pending = self._pending_approvals.pop(intent_id, None)
+            if pending is None:
+                raise ValueError(f"Approval ticket {intent_id} not found or already handled.")
+            if pending.expires_at and pending.expires_at < self._now_iso():
+                expired = pending.model_copy(
+                    update={"verdict": "EXPIRED_APPROVAL", "verdict_detail": "60s approval window expired."}
+                )
+                self._intents_by_id[expired.intent_id] = expired
+                await self._db.upsert_execution_intent(expired)
+                raise ValueError("Approval window expired (60s TTL); stale signal discarded for safety.")
 
-        spx_snap = self._get_latest_snapshot("SPX")
-        xsp_snap = (await self._get_xsp_snapshot_cached()) if pending.instrument == "XSP" else None
-        target_snap = xsp_snap if pending.instrument == "XSP" else spx_snap
-        priced_legs, net_mid, net_nat = price_legs_from_snapshot(
-            pending.legs,
-            pending.order_side,
-            pending.instrument,
-            target_snap,
-            fallback_spx_snapshot=spx_snap,
-        )
-        _, fresh_risk = compute_structure_max_risk_usd(
-            priced_legs, pending.order_side, pending.qty, net_mid, net_nat
-        )
-        _, _, max_deployed_cap, current_deployed_risk, _ = await self._compute_challenge_ledger_metrics()
-        if fresh_risk > self._config.max_risk_per_trade_usd:
-            blocked = pending.model_copy(
+            spx_snap = self._get_latest_snapshot("SPX")
+            xsp_snap = (await self._get_xsp_snapshot_cached()) if pending.instrument == "XSP" else None
+            target_snap = xsp_snap if pending.instrument == "XSP" else spx_snap
+            fresh_legs = [lg.model_copy(update={"bid": 0.0, "ask": 0.0, "mid": 0.0}) for lg in pending.legs]
+            priced_legs, net_mid, net_nat = price_legs_from_snapshot(
+                fresh_legs,
+                pending.order_side,
+                pending.instrument,
+                target_snap,
+                fallback_spx_snapshot=spx_snap,
+            )
+            _, fresh_risk = compute_structure_max_risk_usd(
+                priced_legs, pending.order_side, pending.qty, net_mid, net_nat
+            )
+            now_ref = datetime.now(timezone.utc)
+            ref_snap = target_snap if target_snap is not None else spx_snap
+            quote_age: Optional[float] = None
+            if ref_snap is not None and ref_snap.timestamp is not None:
+                snap_ts = (
+                    ref_snap.timestamp.replace(tzinfo=timezone.utc)
+                    if ref_snap.timestamp.tzinfo is None
+                    else ref_snap.timestamp.astimezone(timezone.utc)
+                )
+                quote_age = round(max(0.0, (now_ref - snap_ts).total_seconds()), 2)
+
+            max_leg_age = compute_max_leg_quote_age_seconds(
+                priced_legs, pending.instrument, target_snap, spx_snap, now_ref
+            )
+
+            candidate = pending.model_copy(
                 update={
+                    "mode": self._config.mode,
                     "legs": priced_legs,
                     "net_mid": net_mid,
                     "net_natural": net_nat,
+                    "initial_limit_price": net_mid,
                     "max_risk_usd": fresh_risk,
-                    "verdict": "BLOCKED_REPRICE_RISK",
-                    "verdict_detail": f"Live re-priced risk ${fresh_risk:,.0f} exceeds ${self._config.max_risk_per_trade_usd:,.0f} cap.",
+                    "quote_age_seconds": quote_age,
+                    "max_leg_quote_age_seconds": max_leg_age,
                 }
             )
-            self._intents_by_id[blocked.intent_id] = blocked
-            await self._db.upsert_execution_intent(blocked)
-            raise ValueError(blocked.verdict_detail)
-        if max_deployed_cap > 0 and (current_deployed_risk + fresh_risk) > max_deployed_cap + 1e-6:
-            blocked_cap = pending.model_copy(
-                update={
-                    "legs": priced_legs,
-                    "net_mid": net_mid,
-                    "net_natural": net_nat,
-                    "max_risk_usd": fresh_risk,
-                    "verdict": "BLOCKED_MAX_DEPLOYED_CAPITAL",
-                    "verdict_detail": (
-                        f"Live re-priced deployed risk (${current_deployed_risk + fresh_risk:,.0f}) exceeds "
-                        f"60% Challenge cap (${max_deployed_cap:,.0f})."
-                    ),
-                }
-            )
-            self._intents_by_id[blocked_cap.intent_id] = blocked_cap
-            await self._db.upsert_execution_intent(blocked_cap)
-            raise ValueError(blocked_cap.verdict_detail)
 
-        refreshed = pending.model_copy(
-            update={
-                "legs": priced_legs,
-                "net_mid": net_mid,
-                "net_natural": net_nat,
-                "initial_limit_price": net_mid,
-                "max_risk_usd": fresh_risk,
-                "verdict": "APPROVED",
-                "verdict_detail": f"Approved & re-priced live @ ${net_mid:.2f} Mid.",
-            }
-        )
-        self._intents_by_id[refreshed.intent_id] = refreshed
-        await self._db.upsert_execution_intent(refreshed)
-        await self._dispatch_intent(refreshed, order_role="ENTRY", retry_round=0)
-        return refreshed
+            enabled, _, _, _ = resolve_desk_settings(self._config, candidate.source_tag)
+            _, _, today_total = await self._compute_today_pnl(candidate.session_date)
+            _, _, max_deployed_cap, current_deployed_risk, _ = await self._compute_challenge_ledger_metrics()
+
+            active_env: Optional[AlpacaEnv] = (
+                self._config.mode if self._config.mode in ("PAPER", "LIVE") else None  # type: ignore[assignment]
+            )
+            acct: Optional[AlpacaAccountSnapshot] = None
+            broker_positions: list[dict[str, Any]] = []
+            if active_env is not None:
+                acct = await self._alpaca.get_account_snapshot(active_env)
+                if acct.connected:
+                    try:
+                        broker_positions = await self._alpaca.list_positions(active_env)
+                    except Exception:
+                        broker_positions = []
+
+            verdict = evaluate_pre_trade_risk(
+                candidate,
+                self._config,
+                desk_enabled=enabled,
+                existing_open_intent_ids=self._processed_open_intents - {candidate.intent_id},
+                open_structures=list(self._open_structures.values()),
+                today_total_pnl_usd=today_total,
+                daily_halt_tripped=self._daily_halt_tripped,
+                account=acct,
+                broker_positions=broker_positions,
+                enforce_quote_freshness=(not self._settings.mock_mode),
+                max_deployed_cap_usd=max_deployed_cap,
+                current_deployed_risk_usd=current_deployed_risk,
+            )
+            if not verdict.passed:
+                blocked = candidate.model_copy(
+                    update={"verdict": verdict.code, "verdict_detail": verdict.detail}
+                )
+                self._intents_by_id[blocked.intent_id] = blocked
+                await self._db.upsert_execution_intent(blocked)
+                raise ValueError(blocked.verdict_detail)
+
+            refreshed = candidate.model_copy(
+                update={
+                    "verdict": "APPROVED",
+                    "verdict_detail": f"Approved & re-priced live @ ${net_mid:.2f} Mid.",
+                }
+            )
+            self._intents_by_id[refreshed.intent_id] = refreshed
+            await self._db.upsert_execution_intent(refreshed)
+            await self._dispatch_intent(refreshed, order_role="ENTRY", retry_round=0)
+            return refreshed
 
     async def reject_intent(self, intent_id: str) -> ExecutionIntentRecord:
         pending = self._pending_approvals.pop(intent_id, None)
@@ -945,8 +1041,9 @@ class AlpacaExecutionEngine:
             except Exception as c_exc:
                 logger.info("Cancel resting TP order %s warning: %s", tp_aid, c_exc)
 
-            # Await terminal CANCELED confirmation (up to 3.0s) so Alpaca unlocks the option legs
-            for _ in range(6):
+            # Await terminal CANCELED confirmation (up to 4.0s) so Alpaca unlocks the option legs
+            confirmed_cancel = False
+            for _ in range(8):
                 await asyncio.sleep(0.5)
                 try:
                     chk = await self._alpaca.get_order(env, tp_aid)
@@ -957,9 +1054,28 @@ class AlpacaExecutionEngine:
                     if st_up == "FILLED" or (tp_od and tp_od.status == "FILLED"):
                         return True
                     if st_up in ("CANCELED", "EXPIRED", "REJECTED"):
+                        confirmed_cancel = True
                         break
-                except Exception:
-                    break
+                except Exception as poll_exc:
+                    logger.warning(
+                        "Resting TP cancel-confirm poll error (lane=%s aid=%s): %s",
+                        self._account_lane,
+                        tp_aid,
+                        poll_exc,
+                    )
+
+            if not confirmed_cancel:
+                msg = (
+                    f"Resting +200% TP order {tp_aid} could not be confirmed CANCELED within 4s; "
+                    f"aborting close on {st.structure_id} to prevent conflicting sell legs."
+                )
+                logger.error(msg)
+                await self._notify(
+                    f"CRITICAL: RESTING TP CANCEL UNCONFIRMED ({env}) • {st.source_tag}",
+                    msg,
+                    {"event": "CRITICAL_TP_CANCEL_UNCONFIRMED", "structure_id": st.structure_id, "alpaca_order_id": tp_aid},
+                )
+                raise ValueError(msg)
 
         if tp_od is not None and tp_od.status not in _TERMINAL_ORDER_STATUSES:
             cancelled_tp = tp_od.model_copy(
@@ -989,46 +1105,66 @@ class AlpacaExecutionEngine:
         extra_ticks_past_natural: int = 0,
         retry_round: int = 0,
     ) -> Optional[ExecutionIntentRecord]:
-        st = self._open_structures.get(structure_id)
-        if st is None or st.status not in ("OPEN", "CLOSING"):
-            if retry_round > 0:
+        lock = self._close_locks.setdefault(structure_id, asyncio.Lock())
+        async with lock:
+            st = self._open_structures.get(structure_id)
+            if st is None or (retry_round == 0 and st.status != "OPEN") or (retry_round > 0 and st.status not in ("OPEN", "CLOSING")):
+                if retry_round > 0:
+                    return None
+                if st is not None and st.status == "CLOSING":
+                    raise ValueError(f"Structure {structure_id} already has a close order in flight.")
+                raise ValueError(f"Open structure {structure_id} not found.")
+
+            # Ensure any resting +200% TP order is cancelled & confirmed first so Alpaca releases the legs
+            already_filled = await self._cancel_resting_tp_before_close(st)
+            if already_filled or structure_id not in self._open_structures:
                 return None
-            raise ValueError(f"Open structure {structure_id} not found.")
+            st = self._open_structures[structure_id]
 
-        # Ensure any resting +200% TP order is cancelled & confirmed first so Alpaca releases the legs
-        already_filled = await self._cancel_resting_tp_before_close(st)
-        if already_filled or structure_id not in self._open_structures:
-            return None
-        st = self._open_structures[structure_id]
+            spx_snap = self._get_latest_snapshot("SPX")
+            xsp_snap = (await self._get_xsp_snapshot_cached()) if st.instrument == "XSP" else None
+            try:
+                close_intent = build_close_intent_for_structure(
+                    st,
+                    self._config,
+                    reason=reason,
+                    urgent_marketable=urgent_marketable,
+                    spx_snapshot=spx_snap,
+                    xsp_snapshot=xsp_snap,
+                    extra_ticks_past_natural=extra_ticks_past_natural,
+                )
+            except ValueError as quote_exc:
+                await self._notify(
+                    f"CRITICAL: MISSING EXIT QUOTES ({st.env}) • {st.source_tag}",
+                    str(quote_exc),
+                    {"event": "CRITICAL_MISSING_EXIT_QUOTES", "structure_id": structure_id},
+                )
+                if retry_round > 0:
+                    return None
+                raise
 
-        spx_snap = self._get_latest_snapshot("SPX")
-        xsp_snap = (await self._get_xsp_snapshot_cached()) if st.instrument == "XSP" else None
-        close_intent = build_close_intent_for_structure(
-            st,
-            self._config,
-            reason=reason,
-            urgent_marketable=urgent_marketable,
-            spx_snapshot=spx_snap,
-            xsp_snapshot=xsp_snap,
-            extra_ticks_past_natural=extra_ticks_past_natural,
-        )
-        approved = close_intent.model_copy(
-            update={"verdict": "PASSED", "verdict_detail": f"Closing structure ({reason})."}
-        )
-        self._open_structures[structure_id] = st.model_copy(
-            update={"status": "CLOSING", "exit_reason": reason}
-        )
-        self._intents_by_id[approved.intent_id] = approved
-        await self._db.upsert_execution_structure(self._open_structures[structure_id])
-        await self._db.upsert_execution_intent(approved)
-        ttl_override = 12.0 if retry_round > 0 else None
-        await self._dispatch_intent(
-            approved,
-            order_role="EXIT",
-            retry_round=retry_round,
-            ttl_override_seconds=ttl_override,
-        )
-        return approved
+            attempt_num = self._close_attempts.get(structure_id, 0)
+            if retry_round == 0:
+                self._close_attempts[structure_id] = attempt_num + 1
+
+            approved = close_intent.model_copy(
+                update={"verdict": "PASSED", "verdict_detail": f"Closing structure ({reason})."}
+            )
+            self._open_structures[structure_id] = st.model_copy(
+                update={"status": "CLOSING", "exit_reason": reason}
+            )
+            self._intents_by_id[approved.intent_id] = approved
+            await self._db.upsert_execution_structure(self._open_structures[structure_id])
+            await self._db.upsert_execution_intent(approved)
+            ttl_override = 12.0 if retry_round > 0 else None
+            await self._dispatch_intent(
+                approved,
+                order_role="EXIT",
+                retry_round=retry_round,
+                close_attempt=attempt_num,
+                ttl_override_seconds=ttl_override,
+            )
+            return approved
 
     async def flatten_all(self) -> ExecutionFlattenResponse:
         """Emergency Halt & Flatten All for this Challenge lane."""
@@ -1043,57 +1179,90 @@ class AlpacaExecutionEngine:
 
         for t in list(self._walk_tasks):
             t.cancel()
-        self._pending_approvals.clear()
+        for iid, pend in list(self._pending_approvals.items()):
+            self._pending_approvals.pop(iid, None)
+            cleared_p = pend.model_copy(
+                update={"verdict": "EXPIRED_APPROVAL", "verdict_detail": "Cleared by Emergency Flatten All."}
+            )
+            self._intents_by_id[iid] = cleared_p
+            await self._db.upsert_execution_intent(cleared_p)
 
         cancelled = 0
         closed = 0
-        target_env: Optional[AlpacaEnv] = (
-            prev_mode if prev_mode in ("PAPER", "LIVE") else (
-                "PAPER" if self._alpaca.is_configured("PAPER") else None
-            )  # type: ignore[assignment]
-        )
+        affected_envs: set[AlpacaEnv] = set()
+        if prev_mode in ("PAPER", "LIVE"):
+            affected_envs.add(prev_mode)  # type: ignore[arg-type]
+        for st in self._open_structures.values():
+            if st.env in ("PAPER", "LIVE") and st.status in ("OPEN", "CLOSING"):
+                affected_envs.add(st.env)  # type: ignore[arg-type]
+        for od in self._active_orders.values():
+            if od.env in ("PAPER", "LIVE") and od.status not in _TERMINAL_ORDER_STATUSES and od.status != "REPLACED":
+                affected_envs.add(od.env)  # type: ignore[arg-type]
 
-        if not self._settings.mock_mode and target_env is not None and self._alpaca.is_configured(target_env):
-            try:
-                c_res = await self._alpaca.cancel_all_orders(target_env)
-                cancelled = len(c_res)
-            except Exception as exc:
-                logger.warning("Flatten (%s) cancel_all_orders warning: %s", self._account_lane, exc)
-            try:
-                p_res = await self._alpaca.close_all_positions(target_env, cancel_orders=True)
-                closed = len(p_res)
-            except Exception as exc:
-                logger.warning("Flatten (%s) close_all_positions warning: %s", self._account_lane, exc)
+        env_ok: dict[str, bool] = {}
+        errors: list[str] = []
+        if not self._settings.mock_mode:
+            for target_env in sorted(affected_envs):
+                if not self._alpaca.is_configured(target_env):
+                    env_ok[target_env] = False
+                    errors.append(f"{target_env} credentials not configured")
+                    continue
+                ok_env = True
+                try:
+                    c_res = await self._alpaca.cancel_all_orders(target_env)
+                    cancelled += len(c_res)
+                except Exception as exc:
+                    ok_env = False
+                    errors.append(f"{target_env} cancel_all_orders failed: {exc}")
+                    logger.error("Flatten (%s %s) cancel_all_orders error: %s", self._account_lane, target_env, exc)
+                try:
+                    p_res = await self._alpaca.close_all_positions(target_env, cancel_orders=True)
+                    closed += len(p_res)
+                except Exception as exc:
+                    ok_env = False
+                    errors.append(f"{target_env} close_all_positions failed: {exc}")
+                    logger.error("Flatten (%s %s) close_all_positions error: %s", self._account_lane, target_env, exc)
+                env_ok[target_env] = ok_env
+        else:
+            for target_env in affected_envs:
+                env_ok[target_env] = True
 
         for sid, st in list(self._open_structures.items()):
-            if st.status in ("OPEN", "CLOSING"):
-                fin = st.model_copy(
-                    update={
-                        "status": "CLOSED",
-                        "resting_tp_order_id": None,
-                        "resting_tp_alpaca_id": None,
-                        "exit_reason": "EMERGENCY_FLATTEN_ALL",
-                        "exit_price": st.current_mark if st.current_mark is not None else st.entry_price,
-                        "realized_pnl_usd": st.unrealized_pnl_usd,
-                        "closed_at": now_iso,
-                    }
-                )
-                self._open_structures.pop(sid, None)
-                await self._db.upsert_execution_structure(fin)
-                if target_env is None:
-                    closed += 1
+            if st.status not in ("OPEN", "CLOSING"):
+                continue
+            if st.env in ("PAPER", "LIVE") and not env_ok.get(st.env, False):
+                # Do NOT mask failed broker flatten by marking local structure CLOSED!
+                continue
+            fin = st.model_copy(
+                update={
+                    "status": "CLOSED",
+                    "resting_tp_order_id": None,
+                    "resting_tp_alpaca_id": None,
+                    "exit_reason": "EMERGENCY_FLATTEN_ALL",
+                    "exit_price": st.current_mark if st.current_mark is not None else st.entry_price,
+                    "realized_pnl_usd": st.unrealized_pnl_usd,
+                    "closed_at": now_iso,
+                }
+            )
+            self._open_structures.pop(sid, None)
+            await self._db.upsert_execution_structure(fin)
+            if st.env == "SHADOW" or self._settings.mock_mode:
+                closed += 1
 
+        all_ok = len(errors) == 0
         detail = (
             f"{self._account_lane} execution disarmed ({prev_mode} -> OFF). "
             f"Cancelled {cancelled} working orders; flattened {closed} open positions."
+            if all_ok
+            else f"{self._account_lane} disarmed ({prev_mode} -> OFF) WITH BROKER ERRORS: {'; '.join(errors)}. Remaining open structures preserved."
         )
         await self._notify(
-            "EMERGENCY HALT & FLATTEN ALL",
+            "EMERGENCY HALT & FLATTEN ALL" if all_ok else "CRITICAL: FLATTEN ALL PARTIAL FAILURE",
             detail,
-            {"event": "FLATTEN_ALL", "cancelled": cancelled, "closed": closed},
+            {"event": "FLATTEN_ALL" if all_ok else "CRITICAL_FLATTEN_FAILED", "cancelled": cancelled, "closed": closed},
         )
         return ExecutionFlattenResponse(
-            ok=True,
+            ok=all_ok,
             account_lane=self._account_lane,
             mode_after="OFF",
             cancelled_orders=cancelled,
@@ -1133,10 +1302,18 @@ class AlpacaExecutionEngine:
         *,
         order_role: ExecutionOrderRole = "ENTRY",
         retry_round: int = 0,
+        close_attempt: int = 0,
         ttl_override_seconds: Optional[float] = None,
     ) -> None:
         now_iso = self._now_iso()
-        role_code = "o" if intent.action == "OPEN" else (f"r{retry_round}c" if retry_round > 0 else "c")
+        if intent.action == "OPEN":
+            role_code = "o"
+        elif retry_round > 0:
+            role_code = f"r{retry_round}c"
+        elif close_attempt > 0:
+            role_code = f"a{close_attempt}c"
+        else:
+            role_code = "c"
         cid = self._make_client_order_id_for_role(
             intent.session_date,
             intent.source_tag,
@@ -1494,13 +1671,27 @@ class AlpacaExecutionEngine:
             spx_snap = self._get_latest_snapshot("SPX")
             xsp_snap = (await self._get_xsp_snapshot_cached()) if od.instrument == "XSP" else None
             target_snap = xsp_snap if od.instrument == "XSP" else spx_snap
-            _, live_mid, live_nat = price_legs_from_snapshot(
-                od.legs,
+            fresh_legs = [lg.model_copy(update={"bid": 0.0, "ask": 0.0, "mid": 0.0}) for lg in od.legs]
+            upd_legs, live_mid, live_nat = price_legs_from_snapshot(
+                fresh_legs,
                 od.order_side,
                 od.instrument,
                 target_snap,
                 fallback_spx_snapshot=spx_snap,
             )
+            if (
+                live_mid <= 0.0
+                or live_nat <= 0.0
+                or any(lg.ask <= 0.0 or lg.ask < lg.bid for lg in upd_legs)
+            ):
+                logger.warning(
+                    "Price-walk step %d skipped on %s: missing/crossed OPRA leg quotes (mid=%.2f nat=%.2f)",
+                    step_idx,
+                    cur_cid,
+                    live_mid,
+                    live_nat,
+                )
+                continue
 
             tick = cboe_tick_size(od.current_limit_price, od.instrument, is_mleg=is_mleg)
             slip_frac = min(1.0, max(0.0, self._config.max_slippage_pct_of_spread / 100.0))
@@ -1508,6 +1699,21 @@ class AlpacaExecutionEngine:
             # Adaptive spread-aware stepping: traverse Mid -> worst_cap smoothly across remaining walk steps
             # (tight spreads still step gently by 1 Cboe tick; wide 4-leg spreads reach Natural before TTL).
             remaining_steps = max(1, max_steps - step_idx)
+
+            # Mirror the 50% fire-sale collar on CREDIT orders so transient $0.00-bid glitches never dump spreads
+            eff_live_nat = live_nat
+            credit_collar_floor = 0.0
+            if od.order_side == "CREDIT":
+                ref_mark = max(
+                    float(live_mid or 0.0),
+                    float(od.initial_mid or 0.0),
+                    float(od.current_limit_price or 0.0),
+                )
+                has_zero_sell_bid = any(lg.side == "sell" and lg.bid <= 0.0 for lg in upd_legs)
+                if ref_mark >= 0.50:
+                    credit_collar_floor = max(tick, round(0.50 * ref_mark, 2))
+                    if has_zero_sell_bid or eff_live_nat < credit_collar_floor:
+                        eff_live_nat = max(eff_live_nat, credit_collar_floor)
 
             if od.order_side == "DEBIT":
                 worst_cap = live_mid + (max(live_mid, live_nat) - live_mid) * slip_frac
@@ -1517,9 +1723,11 @@ class AlpacaExecutionEngine:
                 step_delta = max(tick, remaining_gap / remaining_steps)
                 next_px = min(worst_cap, od.current_limit_price + step_delta)
             else:
-                worst_cap = max(tick, live_mid - (live_mid - min(live_mid, live_nat)) * slip_frac)
+                worst_cap = max(tick, live_mid - (live_mid - min(live_mid, eff_live_nat)) * slip_frac)
                 if is_urgent:
-                    worst_cap = max(tick, live_nat - extra_ticks * tick)
+                    worst_cap = max(tick, eff_live_nat - extra_ticks * tick)
+                if credit_collar_floor > 0.0:
+                    worst_cap = max(worst_cap, credit_collar_floor)
                 remaining_gap = max(0.0, od.current_limit_price - worst_cap)
                 step_delta = max(tick, remaining_gap / remaining_steps)
                 next_px = max(worst_cap, od.current_limit_price - step_delta)
@@ -1539,14 +1747,17 @@ class AlpacaExecutionEngine:
                 if (not is_mleg or od.order_side == "DEBIT")
                 else f"-{next_rounded:.2f}"
             )
+            base_cid_prefix = cur_cid.rsplit("s", 1)[0] if "s" in cur_cid else cur_cid
+            walk_cid = f"{base_cid_prefix}s{step_idx}"[:48]
             try:
                 rep = await self._alpaca.replace_order_limit(
                     env,
                     od.alpaca_order_id,
                     new_signed_limit_price=signed_limit,
+                    client_order_id=walk_cid,
                 )
                 new_aid = str(rep.get("id") or od.alpaca_order_id)
-                new_cid = str(rep.get("client_order_id") or cur_cid)
+                new_cid = str(rep.get("client_order_id") or walk_cid or cur_cid)
                 latest_od = self._active_orders.get(cur_cid, od)
                 if latest_od.status in _TERMINAL_ORDER_STATUSES:
                     return
@@ -1557,14 +1768,17 @@ class AlpacaExecutionEngine:
                         "current_limit_price": next_rounded,
                         "natural_price": live_nat,
                         "walk_step": step_idx,
-                        "status": "REPLACED",
+                        "status": "SUBMITTED",
                         "status_detail": f"Walk step {step_idx}: limit -> ${next_rounded:.2f} (Nat ${live_nat:.2f})",
                         "updated_at": self._now_iso(),
                     }
                 )
                 self._active_orders[new_cid] = walked
                 if new_cid != cur_cid:
-                    self._active_orders[cur_cid] = latest_od.model_copy(update={"status": "REPLACED"})
+                    superseded = latest_od.model_copy(update={"status": "REPLACED", "updated_at": self._now_iso()})
+                    self._active_orders[cur_cid] = superseded
+                    await self._db.upsert_execution_order(superseded)
+                    self._walked_order_ids.add(new_cid)
                     cur_cid = new_cid
                 self._alpaca_id_to_client_id[new_aid] = cur_cid
                 await self._db.upsert_execution_order(walked)
@@ -1588,9 +1802,10 @@ class AlpacaExecutionEngine:
                 else:
                     logger.info("Price-walk PATCH skipped on %s (%s)", cur_cid, exc)
 
-        # TTL reached: cancel if still unfilled
+        # TTL reached: cancel if still unfilled, and confirm terminal status before marking CANCELED or retrying
         od_final = self._active_orders.get(cur_cid)
         if od_final and od_final.status not in _TERMINAL_ORDER_STATUSES:
+            confirmed_terminal = False
             if od_final.alpaca_order_id:
                 try:
                     await self._alpaca.cancel_order(env, od_final.alpaca_order_id)
@@ -1602,25 +1817,71 @@ class AlpacaExecutionEngine:
                         od_final.alpaca_order_id,
                         cancel_exc,
                     )
-                # Re-check in case it filled right before cancel landed
-                try:
-                    chk_end = await self._alpaca.get_order(env, od_final.alpaca_order_id)
-                    await self._apply_remote_order_state(od_final, chk_end, intent=intent)
-                    od_final = self._active_orders.get(cur_cid, od_final)
-                    if od_final.status == "FILLED":
-                        return
-                except Exception as end_exc:
-                    logger.warning(
-                        "Price-walk TTL final get_order failed (lane=%s cid=%s aid=%s): %s",
-                        self._account_lane,
-                        cur_cid,
-                        od_final.alpaca_order_id,
-                        end_exc,
+                for poll_i in range(8):
+                    if poll_i > 0:
+                        await asyncio.sleep(0.5)
+                    try:
+                        chk_end = await self._alpaca.get_order(env, od_final.alpaca_order_id)
+                        await self._apply_remote_order_state(od_final, chk_end, intent=intent)
+                        od_final = self._active_orders.get(cur_cid, od_final)
+                        if od_final.status == "FILLED":
+                            return
+                        if od_final.status in _TERMINAL_ORDER_STATUSES:
+                            confirmed_terminal = True
+                            break
+                    except Exception as end_exc:
+                        logger.warning(
+                            "Price-walk TTL get_order confirm failed (lane=%s cid=%s aid=%s poll=%d): %s",
+                            self._account_lane,
+                            cur_cid,
+                            od_final.alpaca_order_id,
+                            poll_i,
+                            end_exc,
+                        )
+            else:
+                confirmed_terminal = True
+
+            if not confirmed_terminal:
+                struct_id = od_final.structure_id or (intent.structure_id if intent else None)
+                pending_od = od_final.model_copy(
+                    update={
+                        "status": "PENDING_CANCEL",
+                        "status_detail": f"Cancel unconfirmed after {ttl_sec:.0f}s TTL; lane halted for manual triage.",
+                        "updated_at": self._now_iso(),
+                    }
+                )
+                self._active_orders[cur_cid] = pending_od
+                await self._db.upsert_execution_order(pending_od)
+                if od_final.action == "CLOSE" and is_urgent:
+                    await self._trip_lane_halt(
+                        (
+                            f"{self._account_lane} urgent CLOSE cancel unconfirmed on {cur_cid} "
+                            f"(Alpaca order {od_final.alpaca_order_id}). Lane halted to prevent duplicate order; inspect broker."
+                        ),
+                        title=f"CRITICAL: UNCONFIRMED CANCEL HALT ({env}) • {od_final.source_tag}",
+                        event_code="CRITICAL_CANCEL_UNCONFIRMED",
+                        extra={
+                            "client_order_id": cur_cid,
+                            "alpaca_order_id": od_final.alpaca_order_id or "",
+                            "structure_id": struct_id or "",
+                        },
                     )
+                else:
+                    await self._notify(
+                        f"CRITICAL: CANCEL UNCONFIRMED ({env}) • {od_final.source_tag}",
+                        f"Order {cur_cid} cancel was not confirmed within 4s; refusing to assume CANCELED.",
+                        {
+                            "event": "CRITICAL_CANCEL_UNCONFIRMED",
+                            "client_order_id": cur_cid,
+                            "alpaca_order_id": od_final.alpaca_order_id or "",
+                            "structure_id": struct_id or "",
+                        },
+                    )
+                return
 
             cancelled = od_final.model_copy(
                 update={
-                    "status": "CANCELED",
+                    "status": od_final.status if od_final.status in _TERMINAL_ORDER_STATUSES else "CANCELED",
                     "status_detail": f"Unfilled after {ttl_sec:.0f}s Smart Walk TTL; auto-cancelled.",
                     "updated_at": self._now_iso(),
                 }
@@ -1628,10 +1889,12 @@ class AlpacaExecutionEngine:
             self._active_orders[cur_cid] = cancelled
             await self._db.upsert_execution_order(cancelled)
 
-            # 3-Round Urgent Exit Escalation Loop (Gap #6b)
+            # 3-Round Urgent Exit Escalation Loop (Gap #6b) — ONLY when cancel is broker-confirmed!
             struct_id = od_final.structure_id or (intent.structure_id if intent else None)
             if (
                 self._running
+                and not self._daily_halt_tripped
+                and cancelled.status in ("CANCELED", "EXPIRED")
                 and od_final.action == "CLOSE"
                 and is_urgent
                 and struct_id
@@ -1731,21 +1994,21 @@ class AlpacaExecutionEngine:
                 if latest.status in ("CANCELED", "EXPIRED", "REJECTED"):
                     confirmed_cancel = True
                     break
-            except Exception:
-                confirmed_cancel = True
-                break
+            except Exception as poll_exc:
+                logger.warning(
+                    "422 fallback cancel-confirm get_order error (lane=%s cid=%s aid=%s): %s",
+                    self._account_lane,
+                    cur_cid,
+                    od.alpaca_order_id,
+                    poll_exc,
+                )
+                continue
 
         if not confirmed_cancel:
             return cur_cid
 
-        role_code = "o" if od.action == "OPEN" else (f"r{od.retry_round}c" if od.retry_round > 0 else "c")
-        new_cid = self._make_client_order_id_for_role(
-            od.session_date or self._today_cst(),
-            od.source_tag,
-            od.tranche_key,
-            role=role_code,
-            step=step_idx,
-        )
+        base_cid_prefix = cur_cid.rsplit("s", 1)[0] if "s" in cur_cid else cur_cid
+        new_cid = f"{base_cid_prefix}s{step_idx}"[:48]
         new_req = build_alpaca_order_request(
             client_order_id=new_cid,
             order_class=od.order_class,
@@ -1809,7 +2072,10 @@ class AlpacaExecutionEngine:
                 "updated_at": self._now_iso(),
             }
         )
-        self._active_orders[cur_cid] = od.model_copy(update={"status": "REPLACED"})
+        superseded_od = od.model_copy(update={"status": "REPLACED", "updated_at": self._now_iso()})
+        self._active_orders[cur_cid] = superseded_od
+        await self._db.upsert_execution_order(superseded_od)
+        self._walked_order_ids.add(new_cid)
         if new_cid not in self._active_orders or self._active_orders[new_cid].status not in _TERMINAL_ORDER_STATUSES:
             self._active_orders[new_cid] = walked
             await self._db.upsert_execution_order(walked)
@@ -1968,6 +2234,8 @@ class AlpacaExecutionEngine:
                 entry_price=fill_px,
                 current_mark=fill_px,
                 max_risk_usd=max_risk,
+                failsafe_stop_price=intent.failsafe_stop_price if intent is not None else None,
+                failsafe_deadline_utc=intent.failsafe_deadline_utc if intent is not None else None,
                 unrealized_pnl_usd=0.0,
                 status="OPEN",
                 opened_at=now_iso,
@@ -2007,6 +2275,9 @@ class AlpacaExecutionEngine:
             else:
                 realized = round((st.entry_price - fill_px) * 100.0 * closed_qty, 2)
 
+            prev_realized = float(st.realized_pnl_usd or 0.0)
+            acc_realized = round(prev_realized + realized, 2)
+
             if closed_qty < st.qty:
                 rem_qty = st.qty - closed_qty
                 rem_risk = round(st.max_risk_usd * (rem_qty / max(1, st.qty)), 2)
@@ -2016,10 +2287,12 @@ class AlpacaExecutionEngine:
                         "max_risk_usd": rem_risk,
                         "status": "OPEN",
                         "current_mark": fill_px,
+                        "realized_pnl_usd": acc_realized,
                     }
                 )
                 self._open_structures[st.structure_id] = updated_st
                 await self._db.upsert_execution_structure(updated_st)
+                await self._compute_today_pnl(updated_st.session_date)
                 await self._notify(
                     f"PARTIAL CLOSE ({order.env}) • {order.source_tag}",
                     f"Closed {closed_qty}/{st.qty}x @ ${fill_px:.2f} (Realized ${realized:+,.2f}); {rem_qty}x remain OPEN.",
@@ -2052,7 +2325,7 @@ class AlpacaExecutionEngine:
                     "exit_price": fill_px,
                     "current_mark": fill_px,
                     "unrealized_pnl_usd": 0.0,
-                    "realized_pnl_usd": realized,
+                    "realized_pnl_usd": acc_realized,
                     "closed_at": now_iso,
                 }
             )
@@ -2166,7 +2439,7 @@ class AlpacaExecutionEngine:
         else:
             if acct.status and acct.status.upper() != "ACTIVE":
                 issues.append(f"Alpaca account status is {acct.status}")
-            if acct.options_approved_level > 0 and acct.options_approved_level < 3:
+            if acct.options_approved_level < 3:
                 issues.append(f"Options approval Level {acct.options_approved_level} < required Level 3 (mleg)")
             if acct.options_buying_power < 500.0:
                 issues.append(f"Low options buying power (${acct.options_buying_power:,.0f})")
@@ -2174,6 +2447,12 @@ class AlpacaExecutionEngine:
                 issues.append("Alpaca TradingStream WebSocket disconnected")
             if acct.orphan_broker_symbols:
                 issues.append(f"Unmapped broker positions present ({', '.join(acct.orphan_broker_symbols[:4])})")
+            if not self._settings.mock_mode and is_us_trading_day(datetime.now(timezone.utc).astimezone(CENTRAL_TZ).date()):
+                root_sym = "SPXW" if self._config.default_instrument == "SPXW" else "XSP"
+                today_str = self._today_cst()
+                listed = await self._alpaca.get_listed_contracts_map(env, root_sym, today_str)
+                if not listed:
+                    issues.append(f"No active {root_sym} option contracts returned by Alpaca for {today_str}")
 
         ok = len(issues) == 0
         detail = (
@@ -2212,15 +2491,40 @@ class AlpacaExecutionEngine:
             if p.get("symbol") and abs(float(p.get("qty") or 0.0)) > 0.0
         }
         reconciled = 0
-        now_iso = self._now_iso()
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
         for sid, st in list(self._open_structures.items()):
-            if st.env != env or st.status not in ("OPEN", "CLOSING"):
+            if st.env != env or st.status != "OPEN":
                 continue
+            # 45s grace period after entry fill for Alpaca /v2/positions eventual consistency
+            try:
+                opened_dt = datetime.fromisoformat(st.opened_at.replace("Z", "+00:00"))
+                if opened_dt.tzinfo is None:
+                    opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                if (now_utc - opened_dt).total_seconds() < 45.0:
+                    continue
+            except Exception:
+                pass
+
             st_syms = {lg.occ_symbol.strip().upper() for lg in st.legs if lg.occ_symbol}
             if not st_syms:
                 continue
+            present = st_syms & broker_syms
+            # Partial-leg (legged-out) broker mismatch -> halt lane & alert operator immediately!
+            if 0 < len(present) < len(st_syms):
+                missing = sorted(st_syms - broker_syms)
+                await self._trip_lane_halt(
+                    (
+                        f"{self._account_lane} partial-leg drift detected on {sid}: "
+                        f"present={sorted(present)} missing={missing}. Lane halted for manual triage."
+                    ),
+                    title=f"CRITICAL: LEGGED-OUT POSITION DRIFT ({env}) • {st.source_tag}",
+                    event_code="CRITICAL_PARTIAL_LEG_DRIFT",
+                    extra={"structure_id": sid, "present": sorted(present), "missing": missing},
+                )
+                continue
             # If ZERO legs of this tracked structure remain open on Alpaca, it was closed externally (e.g. dashboard/risk desk)
-            if not (st_syms & broker_syms):
+            if not present:
                 if st.resting_tp_alpaca_id:
                     try:
                         await self._alpaca.cancel_order(env, st.resting_tp_alpaca_id)
@@ -2256,6 +2560,74 @@ class AlpacaExecutionEngine:
             await self._compute_today_pnl(self._today_cst())
         return reconciled
 
+    async def _evaluate_execution_failsafes(self, now_utc: Optional[datetime] = None) -> int:
+        """Broker-independent safety net for actively managed desks with persisted failsafe stop/deadline.
+
+        Only fires on OPEN structures that explicitly recorded `failsafe_stop_price` or `failsafe_deadline_utc`
+        at entry (e.g., GAMMA_FLIP, LONG_OTM, OPENING_BELL_SCALP, VWAP_THETA, LONG_STRANGLE_ME, CONVEX_CALL_1DTE).
+        Defined-risk hold-to-15:00-CST spreads have both fields set to None and are left untouched.
+        """
+        if self._config.mode == "OFF" or not self._open_structures:
+            return 0
+        now_ref = now_utc or datetime.now(timezone.utc)
+        now_iso = now_ref.strftime("%Y-%m-%dT%H:%M:%SZ")
+        spx_snap = self._get_latest_snapshot("SPX")
+        need_xsp = any(s.instrument == "XSP" for s in self._open_structures.values())
+        xsp_snap = (await self._get_xsp_snapshot_cached()) if need_xsp else None
+
+        triggered = 0
+        for sid, st in list(self._open_structures.items()):
+            if st.status != "OPEN":
+                continue
+            if st.failsafe_stop_price is None and not st.failsafe_deadline_utc:
+                continue
+
+            if st.failsafe_deadline_utc and now_iso >= st.failsafe_deadline_utc:
+                try:
+                    await self.close_structure(
+                        sid,
+                        reason="EXEC_FAILSAFE_DEADLINE",
+                        urgent_marketable=True,
+                    )
+                    triggered += 1
+                    continue
+                except Exception as exc:
+                    logger.warning("Execution failsafe deadline close failed (%s): %s", sid, exc)
+
+            if st.failsafe_stop_price is not None and st.failsafe_stop_price > 0.0:
+                target_snap = xsp_snap if st.instrument == "XSP" else spx_snap
+                if target_snap is None and spx_snap is None:
+                    continue
+                fresh_legs = [lg.model_copy(update={"bid": 0.0, "ask": 0.0, "mid": 0.0}) for lg in st.legs]
+                upd_legs, net_mid, _ = price_legs_from_snapshot(
+                    fresh_legs,
+                    st.order_side,
+                    st.instrument,
+                    target_snap,
+                    fallback_spx_snapshot=spx_snap,
+                )
+                if (
+                    net_mid <= 0.0
+                    or any(lg.ask <= 0.0 or lg.ask < lg.bid for lg in upd_legs)
+                    or any(lg.bid <= 0.0 and lg.ask > 0.15 for lg in upd_legs)
+                ):
+                    continue
+                breached = (
+                    (st.order_side == "DEBIT" and net_mid <= st.failsafe_stop_price)
+                    or (st.order_side == "CREDIT" and net_mid >= st.failsafe_stop_price)
+                )
+                if breached:
+                    try:
+                        await self.close_structure(
+                            sid,
+                            reason="EXEC_FAILSAFE_STOP",
+                            urgent_marketable=True,
+                        )
+                        triggered += 1
+                    except Exception as exc:
+                        logger.warning("Execution failsafe stop close failed (%s): %s", sid, exc)
+        return triggered
+
     async def _housekeeping_loop(self) -> None:
         while self._running:
             try:
@@ -2269,6 +2641,10 @@ class AlpacaExecutionEngine:
                 if self._clear_expired_daily_halt_if_needed(today_str):
                     await self._persist_halt_state()
                 self._prune_stale_memory_caches(today_str)
+
+                # 0b. Broker-independent failsafe stop/deadline evaluation for actively managed desks
+                if self._open_structures:
+                    await self._evaluate_execution_failsafes(now_utc)
 
                 # 1. Expire stale 1-click approvals past 60s TTL
                 for iid, pend in list(self._pending_approvals.items()):
@@ -2413,6 +2789,7 @@ class AlpacaMultiAccountManager:
         alpaca_clients: Optional[dict[ExecutionAccountLane, AlpacaTradingClient]] = None,
     ) -> None:
         clients = alpaca_clients or {}
+        self._settings = settings
         self._lanes: dict[ExecutionAccountLane, AlpacaExecutionEngine] = {
             "5K": AlpacaExecutionEngine(
                 settings=settings,
@@ -2438,7 +2815,22 @@ class AlpacaMultiAccountManager:
         norm = str(account_lane or "5K").strip().upper()
         return self._lanes["3K"] if norm == "3K" else self._lanes["5K"]
 
+    def _validate_distinct_lane_credentials(self, env: AlpacaEnv) -> None:
+        """Fail closed if 5K and 3K lanes share the exact same Alpaca API key for the same environment."""
+        if self._settings.mock_mode:
+            return
+        if self._settings.alpaca_lane_configured("5K", env) and self._settings.alpaca_lane_configured("3K", env):
+            _, k5, _ = self._settings.alpaca_credentials_for("5K", env)
+            _, k3, _ = self._settings.alpaca_credentials_for("3K", env)
+            if k5.strip() and k3.strip() and k5.strip() == k3.strip():
+                raise ValueError(
+                    f"Alpaca {env} credentials for 5K and 3K lanes share the same API key. "
+                    f"Configure distinct Alpaca accounts/keys for 5K and 3K to prevent position collisions."
+                )
+
     async def start(self) -> None:
+        for env_name in ("PAPER", "LIVE"):
+            self._validate_distinct_lane_credentials(env_name)  # type: ignore[arg-type]
         await asyncio.gather(*(eng.start() for eng in self._lanes.values()))
 
     async def stop(self) -> None:
@@ -2470,6 +2862,8 @@ class AlpacaMultiAccountManager:
         upd: ExecutionConfigUpdate,
         account_lane: Optional[str] = None,
     ) -> ExecutionConfig:
+        if upd.mode in ("PAPER", "LIVE"):
+            self._validate_distinct_lane_credentials(upd.mode)  # type: ignore[arg-type]
         return await self.lane(account_lane).update_config(upd)
 
     async def approve_intent(

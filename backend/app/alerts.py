@@ -148,6 +148,7 @@ class AlertDispatcher:
         self._mobile_push_enabled: bool = True
         self._mobile_push_token_count: int = 0
         self._execution_listener: Optional[Callable[[AlertEvent], Any]] = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def register_execution_listener(self, callback: Callable[[AlertEvent], Any]) -> None:
         """Attach non-blocking Alpaca Execution Engine subscriber for live RTH desk alerts."""
@@ -303,6 +304,14 @@ class AlertDispatcher:
         self._worker_task = asyncio.create_task(self._dispatch_loop(), name="alert-dispatcher")
 
     async def stop(self) -> None:
+        for t in list(self._bg_tasks):
+            t.cancel()
+        for t in list(self._bg_tasks):
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._bg_tasks.clear()
         if self._worker_task is not None:
             self._worker_task.cancel()
             try:
@@ -319,10 +328,12 @@ class AlertDispatcher:
         alert_id = await self._db.log_alert(event)
         persisted = event.model_copy(update={"id": alert_id})
         if self._execution_listener is not None and self._is_live_desk_event(persisted):
-            asyncio.create_task(
+            task = asyncio.create_task(
                 self._invoke_execution_listener(persisted),
                 name=f"alpaca-exec-alert-{alert_id}",
             )
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
         if self.webhooks_configured:
             try:
                 self._queue.put_nowait((alert_id, persisted))
@@ -414,8 +425,10 @@ class AlertDispatcher:
             return False
 
         session_date = str(details.get("session_date") or "").strip()
+        # Allow Day T+1 exit alerts for overnight 1DTE positions whose entry `session_date` < today
         if session_date and session_date != now_cst.date().isoformat():
-            return False
+            if event.event_type == "NEW_TICKET" or session_date > now_cst.date().isoformat():
+                return False
 
         return True
 
@@ -836,14 +849,15 @@ class AlertDispatcher:
 
     async def _send_telegram(self, event: AlertEvent) -> bool:
         detail_lines = "\n".join(
-            f"• <b>{k.replace('_', ' ').title()}:</b> <code>{v}</code>"
+            f"• <b>{html.escape(k.replace('_', ' ').title(), quote=False)}:</b> "
+            f"<code>{html.escape(str(v), quote=False)}</code>"
             for k, v in event.details.items()
         )
         text = (
-            f"<b>[{event.ticker}] {event.title}</b>\n"
-            f"{event.message}\n"
+            f"<b>[{html.escape(event.ticker, quote=False)}] {html.escape(event.title, quote=False)}</b>\n"
+            f"{html.escape(event.message, quote=False)}\n"
             f"{detail_lines}\n"
-            f"<i>{event.timestamp}</i>"
+            f"<i>{html.escape(event.timestamp, quote=False)}</i>"
         )
         url = f"https://api.telegram.org/bot{self._settings.telegram_bot_token}/sendMessage"
         payload = {

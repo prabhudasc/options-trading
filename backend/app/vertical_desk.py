@@ -26,7 +26,7 @@ import pickle
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -35,6 +35,8 @@ import numpy as np
 import polars as pl
 
 from app.last30m import DEFAULT_FEE_PER_LEG
+from app.market_calendar import is_us_half_day, market_close_cst_minutes
+from app.safety_utils import atomic_write_json, is_valid_live_option_quote, safe_read_json
 from app.models import (
     AlertEvent,
     Last30mDataSource,
@@ -114,32 +116,28 @@ class VerticalDeskKillSwitchManager:
         self._load_state()
 
     def _load_state(self) -> None:
-        if self._state_path is None or not self._state_path.exists():
+        if self._state_path is None:
             return
-        try:
-            data = json.loads(self._state_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                self._live_trades = list(data.get("live_trades") or [])
-                self._rearm_desk_offset = int(data.get("rearm_desk_offset") or 0)
-                self._rearm_tranche_offsets = {
-                    str(k): int(v) for k, v in (data.get("rearm_tranche_offsets") or {}).items()
-                }
-                self._rearm_watermark_iso = data.get("rearm_watermark_iso")
-        except Exception:
-            pass
+        data = safe_read_json(self._state_path, context="VerticalDeskKillSwitchManager")
+        if isinstance(data, dict):
+            self._live_trades = list(data.get("live_trades") or [])
+            self._rearm_desk_offset = int(data.get("rearm_desk_offset") or 0)
+            self._rearm_tranche_offsets = {
+                str(k): int(v) for k, v in (data.get("rearm_tranche_offsets") or {}).items()
+            }
+            self._rearm_watermark_iso = data.get("rearm_watermark_iso")
 
     def _save_state(self) -> None:
         if self._state_path is None:
             return
         try:
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "live_trades": self._live_trades,
                 "rearm_desk_offset": self._rearm_desk_offset,
                 "rearm_tranche_offsets": self._rearm_tranche_offsets,
                 "rearm_watermark_iso": self._rearm_watermark_iso,
             }
-            self._state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._state_path, payload)
         except Exception:
             pass
 
@@ -154,7 +152,7 @@ class VerticalDeskKillSwitchManager:
             return
         try:
             res = run_vertical_desk_backtest(
-                VerticalDeskBacktestRequest(ticker="SPX", start_date="2024-01-01", end_date="2026-12-31"),
+                VerticalDeskBacktestRequest(ticker="SPX", start_date="2024-01-01", end_date=date.today().isoformat()),
                 cache_dir=self._cache_dir,
             )
             self._seed_trades = [
@@ -297,7 +295,7 @@ class VerticalDeskKillSwitchManager:
                 tranches=tranche_statuses,
             )
 
-_INDEX_LOCK = threading.Lock()
+_INDEX_LOCK = threading.RLock()
 _INDEX_MEM_CACHE: dict[str, dict[str, dict[str, Any]]] = {}
 _PREV_RET_CACHE: dict[str, dict[str, float]] = {}
 _SMA200_CACHE: dict[str, dict[str, tuple[float, bool]]] = {}
@@ -310,8 +308,9 @@ def _fk(val: float) -> str:
 def _compute_daily_regime_maps(cache_dir: Path, ticker: str = "SPX") -> tuple[dict[str, float], dict[str, tuple[float, bool]]]:
     """Strictly causal prior-day return (%) and 200-DMA bull-regime map for every cached session."""
     key = f"{ticker.upper()}::{cache_dir}"
-    if key in _PREV_RET_CACHE and key in _SMA200_CACHE:
-        return _PREV_RET_CACHE[key], _SMA200_CACHE[key]
+    with _INDEX_LOCK:
+        if key in _PREV_RET_CACHE and key in _SMA200_CACHE:
+            return _PREV_RET_CACHE[key], _SMA200_CACHE[key]
     daily_close: dict[str, float] = {}
     for folder in sorted(cache_dir.glob(f"{ticker.upper()}_*_1m")):
         parts = folder.name.split("_")
@@ -347,8 +346,9 @@ def _compute_daily_regime_maps(cache_dir: Path, ticker: str = "SPX") -> tuple[di
             sma_out[ds] = (round(sma, 2), prev_c > sma)
         else:
             sma_out[ds] = (0.0, False)
-    _PREV_RET_CACHE[key] = ret_out
-    _SMA200_CACHE[key] = sma_out
+    with _INDEX_LOCK:
+        _PREV_RET_CACHE[key] = ret_out
+        _SMA200_CACHE[key] = sma_out
     return ret_out, sma_out
 
 
@@ -488,22 +488,38 @@ def _extract_0dte_chain_from_df(
     sub = chain_df
     if "expiration" in cols:
         exps = sorted(str(e) for e in chain_df["expiration"].unique().to_list() if e is not None)
-        exp0 = session_date if session_date in exps else (exps[0] if exps else None)
-        if exp0 is not None:
-            sub = chain_df.filter(pl.col("expiration").cast(pl.Utf8) == exp0)
+        if session_date not in exps:
+            return c0
+        sub = chain_df.filter(pl.col("expiration").cast(pl.Utf8) == session_date)
     for row in sub.iter_rows(named=True):
-        k = float(row.get("strike") or 0.0)
-        r = str(row.get("right") or "").upper()[:1]
-        if k <= 0.0 or r not in ("C", "P"):
+        try:
+            k = float(row.get("strike") or 0.0)
+            r = str(row.get("right") or "").upper()[:1]
+            if not (math.isfinite(k) and k > 0.0 and r in ("C", "P")):
+                continue
+            b = float(row.get("bid") or 0.0)
+            a = float(row.get("ask") or 0.0)
+            if not is_valid_live_option_quote(b, a):
+                continue
+            raw_m = row.get("mid")
+            m = float(raw_m) if (raw_m is not None and math.isfinite(float(raw_m)) and float(raw_m) > 0.0) else 0.5 * (b + a)
+            dl = float(row.get("delta") or 0.0)
+            gm = float(row.get("gamma") or 0.0)
+            iv = float(row.get("iv") or 0.0)
+            oi = float(row.get("open_interest") or 0.0)
+            if not math.isfinite(dl):
+                continue
+        except (TypeError, ValueError):
             continue
-        b = float(row.get("bid") or 0.0)
-        a = float(row.get("ask") or 0.0)
-        m = float(row.get("mid") or (0.5 * (b + a) if a > 0.0 else 0.0))
-        dl = float(row.get("delta") or 0.0)
-        gm = float(row.get("gamma") or 0.0)
-        iv = float(row.get("iv") or 0.0)
-        oi = float(row.get("open_interest") or 0.0)
-        c0[(k, r)] = (b, a, m, dl, gm, iv, oi)
+        c0[(k, r)] = (
+            b,
+            a,
+            m,
+            dl,
+            gm if math.isfinite(gm) else 0.0,
+            iv if math.isfinite(iv) else 0.0,
+            oi if math.isfinite(oi) else 0.0,
+        )
     return c0
 
 
@@ -740,11 +756,12 @@ def _build_session_record(
     cols = ["bar_epoch", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv", "open_interest"]
     chain_0: dict[int, dict[tuple[float, str], tuple[float, float, float, float, float, float, float]]] = {}
     for ep, k, r, b, a, m, dl, gm, iv, oi in c_df.filter(pl.col("expiration") == exp0).select(cols).iter_rows():
+        dl_f = float(dl) if (dl is not None and math.isfinite(float(dl))) else 0.0
         chain_0.setdefault(int(ep), {})[(float(k), str(r).upper()[:1])] = (
             float(b or 0.0),
             float(a or 0.0),
             float(m or 0.0),
-            float(dl or 0.0),
+            dl_f,
             float(gm or 0.0),
             float(iv or 0.0),
             float(oi or 0.0),
@@ -761,7 +778,9 @@ def _build_session_record(
         if (hh, mm) not in cst_map:
             continue
         ent_ep, ent_i = cst_map[(hh, mm)]
-        c0_e = chain_0.get(ent_ep)
+        # Causal fill: closes[ent_i] is known at ent_ep + 60 -> pair with chain[ent_ep + 60] (fallback ent_ep if absent)
+        fill_ep = (ent_ep + 60) if (ent_ep + 60) in chain_0 else ent_ep
+        c0_e = chain_0.get(fill_ep)
         if not c0_e or len(c0_e) < 20:
             continue
         spot = closes[ent_i]
@@ -779,7 +798,7 @@ def _build_session_record(
         if cand is None:
             continue
         cob_pnl, nat_pnl, ex_tm, ex_rsn = _eval_vertical_trade_on_session(
-            cand, ent_ep, settle_spot, chain_0, sorted_epochs, fee_per_leg=DEFAULT_FEE_PER_LEG
+            cand, fill_ep, settle_spot, chain_0, sorted_epochs, fee_per_leg=DEFAULT_FEE_PER_LEG
         )
         tranches_out[t_id] = {
             "entry_time_cst": t_lbl,
@@ -1092,20 +1111,24 @@ def evaluate_vertical_desk_live(
 
     spot = float(snapshot.spot) if snapshot else 0.0
     vix = float(snapshot.vix or 0.0) if snapshot else 0.0
-    op_px = float(open_price) if (open_price and open_price > 0.0) else spot
-    op_vix = float(open_vix) if (open_vix and open_vix > 0.0) else vix
-    ret_open = ((spot - op_px) / op_px * 100.0) if op_px > 0.0 else 0.0
-    dvix_am = (vix - op_vix) if op_vix > 0.0 else 0.0
-    quad = (
-        "UP_VOL_BID"
-        if (ret_open >= 0.0 and dvix_am > 0.0)
-        else "UP_VOL_CRUSH"
-        if (ret_open >= 0.0 and dvix_am <= 0.0)
-        else "DN_VOL_EXP"
-        if (ret_open < 0.0 and dvix_am > 0.0)
-        else "DN_VOL_CRUSH"
-    )
-    is_up_vol_crush = quad == "UP_VOL_CRUSH"
+    has_open_ctx = bool(open_price and open_price > 0.0 and open_vix and open_vix > 0.0 and spot > 0.0 and vix > 0.0)
+    op_px = float(open_price) if (open_price and open_price > 0.0) else 0.0
+    op_vix = float(open_vix) if (open_vix and open_vix > 0.0) else 0.0
+    ret_open = ((spot - op_px) / op_px * 100.0) if (has_open_ctx and op_px > 0.0) else 0.0
+    dvix_am = (vix - op_vix) if (has_open_ctx and op_vix > 0.0) else 0.0
+    if not has_open_ctx:
+        quad = "MISSING_OPEN_CTX"
+    else:
+        quad = (
+            "UP_VOL_BID"
+            if (ret_open >= 0.0 and dvix_am > 0.0)
+            else "UP_VOL_CRUSH"
+            if (ret_open >= 0.0 and dvix_am <= 0.0)
+            else "DN_VOL_EXP"
+            if (ret_open < 0.0 and dvix_am > 0.0)
+            else "DN_VOL_CRUSH"
+        )
+    is_up_vol_crush = has_open_ctx and (quad == "UP_VOL_CRUSH")
 
     if prev_day_ret_pct is not None:
         prev_ret = float(prev_day_ret_pct)
@@ -1116,9 +1139,14 @@ def evaluate_vertical_desk_live(
 
     if sma200_override is not None and sma200_override > 0.0:
         sma200 = float(sma200_override)
-        above_sma200 = spot > sma200 if spot > 0.0 else True
+        above_sma200 = bool(spot > sma200) if spot > 0.0 else False
     else:
         sma200, above_sma200 = get_live_sma200_regime(t_up, ds, cache_dir, spot=spot)
+        if sma200 <= 0.0:
+            above_sma200 = False
+
+    half_day = is_us_half_day(dt_cst.date())
+    close_mins = market_close_cst_minutes(dt_cst.date())
 
     c0 = _extract_0dte_chain_from_df(snapshot.chain if snapshot else None, ds)
     mv = _compute_vertical_micro(c0, spot) if (c0 and spot > 0.0) else {
@@ -1154,7 +1182,7 @@ def evaluate_vertical_desk_live(
                     key="bull_sma200",
                     label="Bull Regime (SPX > 200-DMA)",
                     status="PASS" if g0 else "FAIL",
-                    value=f"{spot:.1f} vs 200-DMA {sma200:.0f}" if sma200 > 0 else "BULL (Warmup)",
+                    value=f"{spot:.1f} vs 200-DMA {sma200:.0f}" if sma200 > 0 else "Missing 200-DMA (Fail-Closed)",
                     detail="Auto-enables V1 in bull markets (SPX > 200-DMA); disables in bear regimes (2022 guard)",
                 ),
                 Last30mGateItem(
@@ -1255,8 +1283,9 @@ def evaluate_vertical_desk_live(
                 )
             )
 
-        all_pass = all(g.status == "PASS" for g in gates)
-        in_win = s_start <= sec <= s_end
+        half_day_blocked = half_day and (s_start >= close_mins * 60)
+        all_pass = (not half_day_blocked) and all(g.status == "PASS" for g in gates)
+        in_win = (not half_day_blocked) and (s_start <= sec <= s_end)
         mins_to = max(0, int((s_start - sec + 59) // 60)) if sec < s_start else 0
 
         cand = _build_vertical_candidate(c0, spot, t_id, ds) if (c0 and spot > 0.0 and all_pass) else None
@@ -1443,24 +1472,39 @@ class VerticalDeskLiveAlertTracker:
                 t.alert_id = alert_id
                 t.webhook_dispatched = ok
 
+    def restore_triggered(self, alerts: list[VerticalDeskTriggeredAlert]) -> None:
+        with self._lock:
+            for al in alerts:
+                if not al.session_date:
+                    continue
+                if self._session_date != al.session_date:
+                    self._session_date = al.session_date
+                    self._triggered = {}
+                self._triggered[al.tranche] = al.model_copy(deep=True)
+                self._fired_keys_from_db.add((al.session_date, al.tranche))
+
     def process_snapshot(
         self,
         snapshot: RawMarketSnapshot,
         prev_day_ret_override: Optional[float] = None,
         webhooks_configured: bool = False,
+        sma200_override: Optional[float] = None,
     ) -> tuple[VerticalDeskLiveResponse, list[tuple[VerticalDeskTrancheId, AlertEvent]]]:
         now = snapshot.timestamp
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         dt_cst = now.astimezone(CENTRAL_TZ)
         ds = dt_cst.date().isoformat()
+        cur_mins = dt_cst.hour * 60 + dt_cst.minute
 
         with self._lock:
             self._reset_if_new_day(ds)
-            if self._open_price <= 0.0 and snapshot.spot > 0.0:
-                self._open_price = float(snapshot.spot)
-            if self._open_vix <= 0.0 and (snapshot.vix or 0.0) > 0.0:
-                self._open_vix = float(snapshot.vix or 0.0)
+            # Only capture live 08:30-08:35 CST open; mid-day restarts must rely on seed_intraday_context (fail-closed!)
+            if 8 * 60 + 30 <= cur_mins <= 8 * 60 + 35:
+                if self._open_price <= 0.0 and snapshot.spot > 0.0:
+                    self._open_price = float(snapshot.spot)
+                if self._open_vix <= 0.0 and (snapshot.vix or 0.0) > 0.0:
+                    self._open_vix = float(snapshot.vix or 0.0)
             op_px = self._open_price
             op_vix = self._open_vix
             fired_copy = {k: v.model_copy(deep=True) for k, v in self._triggered.items()}
@@ -1469,9 +1513,10 @@ class VerticalDeskLiveAlertTracker:
         live_res = evaluate_vertical_desk_live(
             snapshot=snapshot,
             now_utc=now,
-            open_price=op_px,
-            open_vix=op_vix,
+            open_price=op_px if op_px > 0.0 else None,
+            open_vix=op_vix if op_vix > 0.0 else None,
             prev_day_ret_pct=prev_day_ret_override,
+            sma200_override=sma200_override,
             cache_dir=self._cache_dir,
             triggered_by_tranche=fired_copy,
             kill_switch_status=ks_status,
@@ -1568,8 +1613,10 @@ class VerticalDeskLiveAlertTracker:
                                 )
                             )
 
-            # Auto-settle any still-open V1-V4 triggered trades at/after 15:00 CST into Kill Switch ledger
-            if dt_cst.hour >= 15 and live_res.spot > 0.0:
+            # Auto-settle any still-open V1-V4 triggered trades at/after session close (12:00 CST half-days, 15:00 CST normal)
+            close_m = market_close_cst_minutes(dt_cst.date())
+            close_lbl = "12:00 CST" if close_m == 12 * 60 else "15:00 CST"
+            if cur_mins >= close_m and live_res.spot > 0.0:
                 for tid_open, tr_open in self._triggered.items():
                     if tr_open.exit_reason is not None:
                         continue
@@ -1584,7 +1631,7 @@ class VerticalDeskLiveAlertTracker:
                     s_cob = round((exp_v - cob_deb) * 100.0 - 2.0 * DEFAULT_FEE_PER_LEG, 2)
                     s_nat = round((exp_v - nat_deb) * 100.0 - 2.0 * DEFAULT_FEE_PER_LEG, 2)
                     tr_open.exit_reason = "EXPIRY_SETTLE"
-                    tr_open.exit_time_cst = "15:00 CST"
+                    tr_open.exit_time_cst = close_lbl
                     tr_open.settled_cob_pnl = s_cob
                     tr_open.settled_nat_pnl = s_nat
                     if self._kill_switch is not None:
@@ -1650,11 +1697,12 @@ def run_vertical_desk_simulation(
     cols = ["bar_epoch", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv", "open_interest"]
     chain_0: dict[int, dict[tuple[float, str], tuple[float, float, float, float, float, float, float]]] = {}
     for ep, k, r, b, a, m, dl, gm, iv, oi in c_df.filter(pl.col("expiration") == exp0).select(cols).iter_rows():
+        dl_f = float(dl) if (dl is not None and math.isfinite(float(dl))) else 0.0
         chain_0.setdefault(int(ep), {})[(float(k), str(r).upper()[:1])] = (
             float(b or 0.0),
             float(a or 0.0),
             float(m or 0.0),
-            float(dl or 0.0),
+            dl_f,
             float(gm or 0.0),
             float(iv or 0.0),
             float(oi or 0.0),

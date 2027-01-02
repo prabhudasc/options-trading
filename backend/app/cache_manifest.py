@@ -17,6 +17,28 @@ from typing import Any
 import polars as pl
 
 _PICKLE_IO_BUFFER = 16 * 1024 * 1024
+_GC_SUSPEND_LOCK = threading.Lock()
+_GC_SUSPEND_DEPTH = 0
+_GC_WAS_ENABLED = True
+
+
+def _suspend_gc() -> None:
+    global _GC_SUSPEND_DEPTH, _GC_WAS_ENABLED
+    with _GC_SUSPEND_LOCK:
+        if _GC_SUSPEND_DEPTH == 0:
+            _GC_WAS_ENABLED = gc.isenabled()
+            if _GC_WAS_ENABLED:
+                gc.disable()
+        _GC_SUSPEND_DEPTH += 1
+
+
+def _resume_gc() -> None:
+    global _GC_SUSPEND_DEPTH
+    with _GC_SUSPEND_LOCK:
+        if _GC_SUSPEND_DEPTH > 0:
+            _GC_SUSPEND_DEPTH -= 1
+            if _GC_SUSPEND_DEPTH == 0 and _GC_WAS_ENABLED:
+                gc.enable()
 
 
 def fast_pickle_load(path: Path) -> Any:
@@ -25,31 +47,31 @@ def fast_pickle_load(path: Path) -> Any:
     Prevents CPython's O(N^2) Generation-2 cyclic GC sweeps across multi-million-dict option chain bundles
     (14x+ speedup on 1+ GB bundles) and streams via a 16 MB buffer without double-buffering file bytes.
     """
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
+    _suspend_gc()
     try:
         with path.open("rb", buffering=_PICKLE_IO_BUFFER) as fh:
             return pickle.load(fh)
     finally:
-        if gc_was_enabled:
-            gc.enable()
+        _resume_gc()
 
 
 def fast_pickle_dump_atomic(obj: Any, target_path: Path) -> None:
     """Stream `obj` to a sibling temp file with cyclic GC suspended and atomically replace `target_path`."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.parent / f".{target_path.name}.{threading.get_ident()}.tmp"
-    gc_was_enabled = gc.isenabled()
-    if gc_was_enabled:
-        gc.disable()
+    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    _suspend_gc()
     try:
         with tmp_path.open("wb", buffering=_PICKLE_IO_BUFFER) as fh:
             pickle.dump(obj, fh, protocol=pickle.HIGHEST_PROTOCOL)
         tmp_path.replace(target_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     finally:
-        if gc_was_enabled:
-            gc.enable()
+        _resume_gc()
 
 _MANIFEST_LOCK = threading.Lock()
 # (resolved_cache_dir, ticker) -> (dir_mtime_ns, dir_entry_hint, mono_ts, sorted_dates)

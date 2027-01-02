@@ -143,37 +143,37 @@ class Last5mKillSwitchManager:
         self._latched_reason: Optional[str] = None
         self._latched_at: Optional[str] = None
         self._updated_at: Optional[str] = None
+        self._rearm_watermark_date: Optional[str] = None
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                recs = raw.get("records")
-                if isinstance(recs, list):
-                    self._records = recs[-LAST5M_KS_WINDOW_SIZE:]
-                self._latched_tripped = bool(raw.get("latched_tripped", False))
-                self._latched_reason = raw.get("latched_reason")
-                self._latched_at = raw.get("latched_at")
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="Last5mKillSwitchManager")
+        if isinstance(raw, dict):
+            recs = raw.get("records")
+            if isinstance(recs, list):
+                self._records = recs[-LAST5M_KS_WINDOW_SIZE:]
+            self._latched_tripped = bool(raw.get("latched_tripped", False))
+            self._latched_reason = raw.get("latched_reason")
+            self._latched_at = raw.get("latched_at")
+            self._updated_at = raw.get("updated_at")
+            wm = raw.get("rearm_watermark_date")
+            self._rearm_watermark_date = str(wm).strip()[:10] if wm else None
 
     def _save_locked(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records[-LAST5M_KS_WINDOW_SIZE:],
                 "latched_tripped": self._latched_tripped,
                 "latched_reason": self._latched_reason,
                 "latched_at": self._latched_at,
                 "updated_at": self._updated_at,
+                "rearm_watermark_date": self._rearm_watermark_date,
             }
-            tmp = self._path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            tmp.replace(self._path)
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -240,13 +240,15 @@ class Last5mKillSwitchManager:
             return self.get_state()
         chrono = list(reversed(bt.trades))[-LAST5M_KS_WINDOW_SIZE:]
         with self._lock:
+            wm = self._rearm_watermark_date or ""
+            filtered = [t for t in chrono if not (wm and t.date <= wm)]
             self._records = [
                 {
                     "date": t.date,
                     "natural_pnl": round(float(t.natural_pnl), 2),
                     "is_win": bool(t.natural_pnl > 0.0),
                 }
-                for t in chrono
+                for t in filtered
             ]
             now_iso = datetime.now(timezone.utc).isoformat()
             self._updated_at = now_iso
@@ -264,11 +266,19 @@ class Last5mKillSwitchManager:
             )
 
     def rearm(self) -> Last5mKillSwitchState:
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.isoformat()
+        today_cst = now_utc.astimezone(CENTRAL_TZ).date().isoformat()
         with self._lock:
+            max_rec = max((str(r.get("date") or "")[:10] for r in self._records), default="")
+            self._rearm_watermark_date = max(self._rearm_watermark_date or "", max_rec, today_cst)
             self._latched_tripped = False
             self._latched_reason = None
             self._latched_at = None
-            self._updated_at = datetime.now(timezone.utc).isoformat()
+            st = _evaluate_last5m_kill_switch(self._records, updated_at=now_iso)
+            if st.status == "STAND_DOWN":
+                self._records = []
+            self._updated_at = now_iso
             self._save_locked()
             return _evaluate_last5m_kill_switch(self._records, updated_at=self._updated_at)
 
@@ -511,7 +521,7 @@ def build_last5m_signal(
             detail="Month-end session skipped by optional Research Mode calendar guard.",
         )
 
-    if require_contango and vix > 0.0 and vix1d > 0.0 and vix1d >= vix:
+    if require_contango and (vix <= 0.0 or vix1d <= 0.0 or vix1d >= vix):
         return Last5mSignal(
             status="NO_SIGNAL",
             session_date=session_date,
@@ -882,7 +892,7 @@ def evaluate_last5m_live(
     spot = round(float(latest_snapshot.spot), 2) if latest_snapshot is not None else 0.0
     vix = round(float(latest_snapshot.vix), 2) if latest_snapshot is not None else 0.0
     vix1d = round(float(latest_snapshot.vix1d), 2) if latest_snapshot is not None else 0.0
-    is_contango = (vix1d < vix) if (vix > 0.0 and vix1d > 0.0) else True
+    is_contango = (vix > 0.0 and vix1d > 0.0 and vix1d < vix)
     is_me = is_month_end_trading_day(s_date)
     day_open_val = round(float(day_open), 2) if (day_open is not None and day_open > 0.0) else None
     net_gex_val: Optional[float] = round(float(net_gex), 2) if net_gex is not None else None

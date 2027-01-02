@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+import threading
 import time as time_mod
 import uuid
 from collections import Counter, OrderedDict, defaultdict, deque
@@ -155,34 +156,43 @@ class HistoricalDayDataset:
 
 
 def _next_trading_day(d: date) -> date:
+    from app.market_calendar import is_us_trading_day
+
     nxt = d + timedelta(days=1)
-    while nxt.weekday() >= 5:
+    while not is_us_trading_day(nxt):
         nxt += timedelta(days=1)
     return nxt
 
 
 def _normalize_timestamp_column(df: pl.DataFrame, sim_date: date) -> pl.DataFrame:
-    """Normalize ThetaData v3 timestamp (or legacy date+ms_of_day) into ET naive epoch seconds."""
+    """Normalize ThetaData v3 timestamp (or legacy date+ms_of_day) into UTC epoch seconds."""
     if df.is_empty():
         return df
 
     if "timestamp" in df.columns:
         dtype = df.schema["timestamp"]
+        if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+            return (
+                df.filter(pl.col("timestamp").is_not_null())
+                .with_columns(
+                    pl.col("timestamp").dt.convert_time_zone("UTC").dt.epoch("s").cast(pl.Int64).alias("bar_epoch")
+                )
+            )
         if dtype == pl.Utf8:
-            # Strip trailing Z/offset if present and parse flexible ISO format
-            cleaned = df.with_columns(
-                pl.col("timestamp")
-                .str.replace(r"Z$", "")
-                .str.replace(r"[+-]\d{2}:\d{2}$", "")
-                .str.to_datetime(strict=False)
-                .alias("_dt")
-            )
+            sample_ts = str(df.select(pl.col("timestamp").drop_nulls().first()).item() or "")
+            has_tz = sample_ts.endswith("Z") or bool(re.search(r"[+-]\d{2}:\d{2}$", sample_ts))
+            if has_tz:
+                return (
+                    df.with_columns(
+                        pl.col("timestamp").str.to_datetime(time_zone="UTC", strict=False).alias("_dt_utc")
+                    )
+                    .filter(pl.col("_dt_utc").is_not_null())
+                    .with_columns(pl.col("_dt_utc").dt.epoch("s").cast(pl.Int64).alias("bar_epoch"))
+                    .drop("_dt_utc")
+                )
+            cleaned = df.with_columns(pl.col("timestamp").str.to_datetime(strict=False).alias("_dt"))
         elif isinstance(dtype, pl.Datetime):
-            cleaned = df.with_columns(
-                pl.col("timestamp").dt.replace_time_zone(None).alias("_dt")
-                if dtype.time_zone is not None
-                else pl.col("timestamp").alias("_dt")
-            )
+            cleaned = df.with_columns(pl.col("timestamp").alias("_dt"))
         else:
             cleaned = df.with_columns(pl.col("timestamp").cast(pl.Datetime).alias("_dt"))
 
@@ -602,15 +612,25 @@ class ThetaDataHistoricalLoader:
         bars_cols = ["bar_epoch", "open", "high", "low", "close", "vix", "vix1d"]
         chain_cols = ["bar_epoch", *list(CHAIN_SCHEMA.keys())]
 
-        bars_tmp = entry_dir / "bars.parquet.tmp"
-        chains_tmp = entry_dir / "chains.parquet.tmp"
+        pid = os.getpid()
+        tid = threading.get_ident()
+        bars_tmp = entry_dir / f"bars.{pid}.{tid}.parquet.tmp"
+        chains_tmp = entry_dir / f"chains.{pid}.{tid}.parquet.tmp"
         bars_final = entry_dir / "bars.parquet"
         chains_final = entry_dir / "chains.parquet"
 
-        timeline.select(bars_cols).write_parquet(bars_tmp)
-        all_chains.select(chain_cols).write_parquet(chains_tmp)
-        os.replace(bars_tmp, bars_final)
-        os.replace(chains_tmp, chains_final)
+        try:
+            timeline.select(bars_cols).write_parquet(bars_tmp)
+            all_chains.select(chain_cols).write_parquet(chains_tmp)
+            os.replace(bars_tmp, bars_final)
+            os.replace(chains_tmp, chains_final)
+        finally:
+            for tmp_f in (bars_tmp, chains_tmp):
+                if tmp_f.exists():
+                    try:
+                        tmp_f.unlink()
+                    except OSError:
+                        pass
         logger.info(
             "Saved ThetaData historical data to local Parquet cache (%s)",
             entry_dir,
@@ -1741,6 +1761,9 @@ class SimulationSession:
         bar_epoch = float(bar.timestamp_utc.timestamp())
 
         # 1. Exact production Polars GEX, Volatility Regime, & Intraday Greeks/Structure Tracker
+        pdh_sim, pdl_sim = load_prior_day_high_low(
+            self._settings.resolved_cache_dir, ticker, self.dataset.sim_date.isoformat()
+        )
         ctx = self._context_tracker.update(
             timestamp_utc=bar.timestamp_utc,
             open_px=bar.candle.open,
@@ -1749,6 +1772,8 @@ class SimulationSession:
             close_px=bar.spot,
             vix1d=bar.vix1d,
             chain=bar.chain,
+            prev_day_high=pdh_sim,
+            prev_day_low=pdl_sim,
         )
         min_warmup = (
             self._settings.long_otm_min_warmup_bars
@@ -1788,6 +1813,8 @@ class SimulationSession:
                 trailing_arm_multiplier=self._settings.long_otm_trailing_arm_multiplier,
                 trailing_pullback_pct=self._settings.long_otm_trailing_pullback_pct,
                 trailing_floor_multiplier=self._settings.long_otm_trailing_floor_multiplier,
+                trailing_stage2_arm_multiplier=self._settings.long_otm_trailing_stage2_arm_multiplier,
+                trailing_stage2_pullback_pct=self._settings.long_otm_trailing_stage2_pullback_pct,
                 time_stop_minutes=self._settings.long_otm_time_stop_minutes,
             )
             meta["peak_mark"] = max(meta["peak_mark"], current_mark)
@@ -3033,6 +3060,11 @@ class SimulationManager:
             blackouts=self._blackouts,
             speed=speed,
         )
+        # Evict oldest completed simulation sessions to keep RAM bounded
+        if len(self._sessions) >= 5:
+            for old_id, old_sess in list(self._sessions.items()):
+                if old_sess.record.status in ("COMPLETED", "ERROR", "STOPPED") and len(self._sessions) >= 5:
+                    self._sessions.pop(old_id, None)
         self._sessions[record.id] = session
         session.start()
         return record
@@ -3189,6 +3221,12 @@ class SimulationManager:
         afternoon_min = parse_hhmm_minutes(self._settings.ic_afternoon_entry_cst, 765)
         window_mins = max(1, int(self._settings.ic_entry_window_minutes))
         skip_fomc = is_fomc_decision_date(sim_date_iso)
+        skip_thu = bool(self._settings.ic_skip_thursday and is_thursday_date(sim_date_iso))
+        skip_me = bool(self._settings.ic_skip_month_end and is_month_end_trading_date(sim_date_iso))
+        skip_nfp_am = bool(self._settings.ic_skip_nfp_morning and is_nfp_friday_date(sim_date_iso))
+        morning_closes_ic: list[float] = []
+        morning_short_range_ic: Optional[tuple[float, float]] = None
+        open_vix_ic: Optional[float] = None
 
         candles_out: list[CandleBar] = []
         indicators_out: list[BacktestIndicatorPoint] = []
@@ -3234,8 +3272,14 @@ class SimulationManager:
                     )
                 )
 
+            if open_vix_ic is None and bar.vix > 0.0:
+                open_vix_ic = float(bar.vix)
+            if mins_cst <= morning_min:
+                morning_closes_ic.append(float(bar.spot))
+
             in_morning = (
                 "MORNING" not in fired_tranches
+                and not skip_nfp_am
                 and morning_min <= mins_cst < (morning_min + window_mins)
             )
             in_afternoon = (
@@ -3253,8 +3297,33 @@ class SimulationManager:
                 pw_samples.append(gex_metrics.put_wall)
                 flip_samples.append(gex_metrics.gamma_flip)
 
-            if skip_fomc or not (in_morning or in_afternoon):
+            if skip_fomc or skip_thu or skip_me or not (in_morning or in_afternoon):
                 continue
+
+            # G3+ Morning / Afternoon guards matching iron_condor.py & LiveAlertReplaySession
+            if in_morning and self._settings.ic_max_morning_eff_ratio > 0.0 and len(morning_closes_ic) >= 5:
+                ker = compute_kaufman_efficiency_ratio(morning_closes_ic)
+                if ker > self._settings.ic_max_morning_eff_ratio:
+                    fired_tranches.add("MORNING")
+                    continue
+            if in_afternoon:
+                if (
+                    self._settings.ic_afternoon_skip_morning_breach
+                    and morning_short_range_ic is not None
+                    and (bar.spot <= morning_short_range_ic[0] or bar.spot >= morning_short_range_ic[1])
+                ):
+                    fired_tranches.add("AFTERNOON")
+                    continue
+                if (
+                    self._settings.ic_afternoon_max_vix_chg > 0.0
+                    and open_vix_ic is not None
+                    and (bar.vix - open_vix_ic) > self._settings.ic_afternoon_max_vix_chg
+                ):
+                    fired_tranches.add("AFTERNOON")
+                    continue
+                if self._settings.ic_require_contango and bar.vix > 0.0 and bar.vix1d >= bar.vix:
+                    fired_tranches.add("AFTERNOON")
+                    continue
 
             time_cb = check_time_blackout_breakers(
                 timestamp_utc=bar.timestamp_utc,
@@ -3731,7 +3800,7 @@ class SimulationManager:
                             exit_bid_1m,
                             bar_et_str,
                             exit_reason,
-                            bar.candle.time,
+                            int(bar_epoch),
                             bar.spot,
                             bar_epoch,
                         )

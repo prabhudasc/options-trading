@@ -23,7 +23,7 @@ import type {
   TrackedPosition,
 } from "@/types/market";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { API_BASE } from "@/lib/apiClient";
 
 interface MarketStreamContextValue {
   ticker: TickerSymbol;
@@ -54,23 +54,28 @@ export function MarketStreamProvider({ children }: { children: ReactNode }) {
 
   const stream = useMarketStream(ticker, interval);
 
-  const refreshStaticData = useCallback(async () => {
+  const refreshStaticData = useCallback(async (signal?: AbortSignal) => {
     try {
       const [blackoutsRes, configRes] = await Promise.all([
-        fetch(`${API_BASE}/api/blackouts`),
-        fetch(`${API_BASE}/api/config`),
+        fetch(`${API_BASE}/api/blackouts`, { signal }),
+        fetch(`${API_BASE}/api/config`, { signal }),
       ]);
+      if (signal?.aborted) return;
       if (blackoutsRes.ok) setBlackouts(await blackoutsRes.json());
       if (configRes.ok) setEngineConfig(await configRes.json());
     } catch {
-      // Ignore transient startup network errors
+      // Ignore transient startup or aborted network errors
     }
   }, []);
 
   useEffect(() => {
-    refreshStaticData();
-    const timer = window.setInterval(refreshStaticData, 30000);
-    return () => window.clearInterval(timer);
+    const controller = new AbortController();
+    void refreshStaticData(controller.signal);
+    const timer = window.setInterval(() => void refreshStaticData(controller.signal), 30000);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
   }, [refreshStaticData]);
 
   const value = useMemo<MarketStreamContextValue>(

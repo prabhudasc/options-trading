@@ -31,7 +31,8 @@ import polars as pl
 
 from app.config import Settings
 from app.long_strangle import is_fomc_month_end_date
-from app.market_calendar import is_us_half_day
+from app.market_calendar import is_us_half_day, market_close_cst_minutes
+from app.safety_utils import resolve_live_exit_bid
 from app.models import (
     AlertEvent,
     DeskSimpleState,
@@ -161,19 +162,20 @@ class LongOtmConfigManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="LongOtmConfigManager")
+        if isinstance(raw, dict):
+            try:
                 self._cfg = LongOtmConfig.model_validate(raw)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(self._cfg.model_dump_json(indent=2), encoding="utf-8")
+            atomic_write_json(self._path, self._cfg.model_dump())
         except Exception:
             pass
 
@@ -208,22 +210,20 @@ class LongOtmKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
-                self._updated_at = raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="LongOtmKillSwitchManager")
+        if isinstance(raw, dict):
+            self._records = list(raw.get("records", []))[-KS_WINDOW_SIZE:]
+            self._updated_at = raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            self._path.write_text(
-                json.dumps({"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at}, indent=2),
-                encoding="utf-8",
+            atomic_write_json(
+                self._path,
+                {"records": self._records[-KS_WINDOW_SIZE:], "updated_at": self._updated_at},
             )
         except Exception:
             pass
@@ -371,11 +371,32 @@ class LongOtmLiveTracker:
         self._cur_bar_by_date: dict[str, dict[str, Any]] = {}
         self._pdh_pdl_by_date: dict[str, tuple[Optional[float], Optional[float]]] = {}
         self._tickets_by_date: dict[str, LongOtmTriggeredTicket] = {}
+        self._zero_bid_streaks: dict[str, int] = {}
 
     def get_ticket(self, session_date: str) -> Optional[LongOtmTriggeredTicket]:
         with self._lock:
             tk = self._tickets_by_date.get(session_date)
             return tk.model_copy() if tk is not None else None
+
+    def restore_ticket(self, ticket: LongOtmTriggeredTicket) -> None:
+        with self._lock:
+            self._tickets_by_date[ticket.session_date] = ticket.model_copy()
+
+    def _prune_old_dates_unlocked(self, session_date: str) -> None:
+        for d in [k for k in self._ctx_by_date if k < session_date]:
+            self._ctx_by_date.pop(d, None)
+        for d in [k for k in self._last_ctx_by_date if k < session_date]:
+            self._last_ctx_by_date.pop(d, None)
+        for d in [k for k in self._last_bar_min_by_date if k < session_date]:
+            self._last_bar_min_by_date.pop(d, None)
+        for d in [k for k in self._cur_bar_by_date if k < session_date]:
+            self._cur_bar_by_date.pop(d, None)
+        for d in [k for k in self._pdh_pdl_by_date if k < session_date]:
+            self._pdh_pdl_by_date.pop(d, None)
+        for d in [k for k in self._tickets_by_date if k < session_date]:
+            self._tickets_by_date.pop(d, None)
+        for d in [k for k in self._zero_bid_streaks if k < session_date]:
+            self._zero_bid_streaks.pop(d, None)
 
     def _get_pdh_pdl_unlocked(self, session_date: str) -> tuple[Optional[float], Optional[float]]:
         if session_date not in self._pdh_pdl_by_date:
@@ -425,9 +446,14 @@ class LongOtmLiveTracker:
         settled_ks: list[tuple[str, float]] = []
 
         with self._lock:
+            self._prune_old_dates_unlocked(session_date)
+            close_mins = market_close_cst_minutes(dt_cst.date())
+            close_lbl = "12:00 CST" if close_mins == 12 * 60 else "15:00 CST"
             pdh, pdl = self._get_pdh_pdl_unlocked(session_date)
             ctx_tracker = self._ctx_by_date.setdefault(session_date, IntradayContextTracker())
             ctx_snap: Optional[IntradaySignalSnapshot] = self._last_ctx_by_date.get(session_date)
+            bar_closed = False
+            completed_bar_spot = spot
             if spot > 0.0 and 510 <= cur_mins <= 905:
                 cur_bar = self._cur_bar_by_date.get(session_date)
                 if cur_bar is None:
@@ -465,12 +491,14 @@ class LongOtmLiveTracker:
                     cur_bar["vix1d"] = vix1d
                 else:
                     # Minute rolled over: commit the completed 1m OHLC candle so close_strength is accurate
+                    bar_closed = True
+                    completed_bar_spot = float(cur_bar["close"])
                     ctx_snap = ctx_tracker.update(
                         timestamp_utc=cur_bar["ts_utc"],
                         open_px=float(cur_bar["open"]),
                         high_px=float(cur_bar["high"]),
                         low_px=float(cur_bar["low"]),
-                        close_px=float(cur_bar["close"]),
+                        close_px=completed_bar_spot,
                         vix1d=float(cur_bar["vix1d"]),
                         chain=chain_0dte,
                         prev_day_high=pdh,
@@ -495,7 +523,7 @@ class LongOtmLiveTracker:
             vix1d_ratio = (vix1d / vix) if (vix > 0.0 and vix1d > 0.0) else 1.0
             in_window = ENTRY_START_MINS <= cur_mins < ENTRY_END_MINS
 
-            # 1. Monitor open Long OTM position for 2-Stage Trail (+30%/+75%), -48% SL, or 15:00 EOD Close
+            # 1. Monitor open Long OTM position for 2-Stage Trail (+30%/+75%), -48% SL, or session close
             tk = self._tickets_by_date.get(session_date)
             if tk is not None and not tk.settled and spot > 0.0:
                 q_row = None
@@ -506,49 +534,62 @@ class LongOtmLiveTracker:
                     )
                     if not sub_q.is_empty():
                         q_row = sub_q.row(0, named=True)
-                if q_row is not None:
-                    cur_bid = float(q_row["bid"] or 0.0)
+                raw_bid = float(q_row["bid"] or 0.0) if q_row is not None else None
+                raw_ask = float(q_row["ask"] or 0.0) if q_row is not None else None
+                eff_bid, new_streak = resolve_live_exit_bid(
+                    raw_bid, raw_ask, self._zero_bid_streaks.get(session_date, 0)
+                )
+                self._zero_bid_streaks[session_date] = new_streak
+                quote_valid_for_exit = eff_bid is not None
+
+                if eff_bid is not None and q_row is not None:
+                    cur_bid = eff_bid
                     cur_ask = float(q_row["ask"] or 0.0)
-                    cur_mid = float(q_row["mid"] or 0.0) if float(q_row.get("mid") or 0.0) > 0.0 else 0.5 * (cur_bid + cur_ask)
+                    raw_m = float(q_row.get("mid") or 0.0)
+                    cur_mid = raw_m if (math.isfinite(raw_m) and raw_m > 0.0 and cur_bid > 0.0) else 0.5 * (cur_bid + cur_ask)
+                    tk.current_mid_px = round(cur_mid, 2)
+                    tk.current_mtm_spx_usd = round((cur_bid - tk.spx_entry_ask) * 100.0 - SPX_SINGLE_FEE_RT, 2)
+                    if cur_mid > tk.peak_mid_px:
+                        tk.peak_mid_px = round(cur_mid, 2)
+                    if tk.peak_mid_px >= tk.trail_stage1_px:
+                        tk.stage1_armed = True
+                    if tk.peak_mid_px >= tk.trail_stage2_px:
+                        tk.stage2_armed = True
                 else:
-                    intr = max(0.0, spot - tk.spx_strike) if tk.right == "C" else max(0.0, tk.spx_strike - spot)
-                    cur_bid = intr
-                    cur_mid = intr
+                    cur_bid = max(0.0, spot - tk.spx_strike) if tk.right == "C" else max(0.0, tk.spx_strike - spot)
+                    cur_mid = tk.current_mid_px
 
-                tk.current_mid_px = round(cur_mid, 2)
-                tk.current_mtm_spx_usd = round((cur_bid - tk.spx_entry_ask) * 100.0 - SPX_SINGLE_FEE_RT, 2)
-                if cur_mid > tk.peak_mid_px:
-                    tk.peak_mid_px = round(cur_mid, 2)
-                if tk.peak_mid_px >= tk.trail_stage1_px:
-                    tk.stage1_armed = True
-                if tk.peak_mid_px >= tk.trail_stage2_px:
-                    tk.stage2_armed = True
-
-                temp_pos = TrackedPosition(
-                    id=1,
-                    ticker="SPX",
-                    strategy=tk.direction,
-                    expiration=session_date,
-                    short_strike=tk.spx_strike,
-                    long_strike=None,
-                    entry_price=tk.spx_entry_mid,
-                    quantity=1,
-                    take_profit=0.0,
-                    stop_loss=tk.stop_loss_px,
-                    opened_at=tk.triggered_at,
-                    peak_price=tk.peak_mid_px,
-                )
-                exit_trig = evaluate_mechanical_exit(
-                    position=temp_pos,
-                    current_mid=cur_mid,
-                    now_utc=dt_utc,
-                    trailing_arm_multiplier=TRAIL_STAGE1_ARM,
-                    trailing_floor_multiplier=TRAIL_STAGE1_FLOOR,
-                    trailing_pullback_pct=TRAIL_STAGE1_PB,
-                    trailing_stage2_arm_multiplier=TRAIL_STAGE2_ARM,
-                    trailing_stage2_pullback_pct=TRAIL_STAGE2_PB,
-                    time_stop_minutes=0,
-                )
+                exit_trig = None
+                if quote_valid_for_exit:
+                    temp_pos = TrackedPosition(
+                        id=1,
+                        ticker="SPX",
+                        strategy=tk.direction,
+                        expiration=session_date,
+                        short_strike=tk.spx_strike,
+                        long_strike=tk.spx_strike,
+                        short_delta=tk.delta,
+                        entry_credit=tk.spx_entry_mid,
+                        max_risk=tk.spx_entry_mid,
+                        take_profit=0.0,
+                        stop_loss=tk.stop_loss_px,
+                        current_mark=cur_mid,
+                        unrealized_pnl=0.0,
+                        pnl_pct_of_max=0.0,
+                        status="OPEN",
+                        opened_at=tk.triggered_at,
+                    )
+                    _, exit_trig = evaluate_mechanical_exit(
+                        temp_pos,
+                        chain_0dte,
+                        peak_mark=tk.peak_mid_px,
+                        trailing_arm_multiplier=TRAIL_STAGE1_ARM,
+                        trailing_floor_multiplier=TRAIL_STAGE1_FLOOR,
+                        trailing_pullback_pct=TRAIL_STAGE1_PB,
+                        trailing_stage2_arm_multiplier=TRAIL_STAGE2_ARM,
+                        trailing_stage2_pullback_pct=TRAIL_STAGE2_PB,
+                        time_stop_minutes=0,
+                    )
                 # Update live active stop level for UI display
                 if tk.stage2_armed:
                     tk.active_stop_px = round(max(tk.spx_entry_mid * TRAIL_STAGE1_FLOOR, tk.peak_mid_px * (1.0 - TRAIL_STAGE2_PB)), 2)
@@ -558,7 +599,7 @@ class LongOtmLiveTracker:
                     tk.active_stop_px = tk.stop_loss_px
 
                 exit_reason: Optional[str] = None
-                if cur_mins >= SETTLE_MINS:
+                if cur_mins >= close_mins:
                     exit_reason = "EOD_CLOSE"
                 elif allow_auto_fire and exit_trig is not None:
                     exit_reason = exit_trig.replace("EXIT_", "")
@@ -568,7 +609,7 @@ class LongOtmLiveTracker:
                     tk.settled = True
                     tk.settled_spot = round(spot, 2)
                     tk.exit_reason = exit_reason
-                    tk.exit_time_cst = "15:00 CST" if cur_mins >= SETTLE_MINS else time_cst
+                    tk.exit_time_cst = close_lbl if cur_mins >= close_mins else time_cst
                     tk.exit_bid_spx = exit_px
                     tk.spx_nat_pnl = round((exit_px - tk.spx_entry_ask) * 100.0 - SPX_SINGLE_FEE_RT, 2)
                     tk.spx_mid_pnl = round((cur_mid - tk.spx_entry_mid) * 100.0 - SPX_SINGLE_FEE_RT, 2)
@@ -578,7 +619,7 @@ class LongOtmLiveTracker:
                     if exit_reason != "EOD_CLOSE":
                         emitted.append(format_long_otm_exit_alert(tk, dt_utc.isoformat()))
 
-            # 2. Evaluate Live Candidate & Guardrail Preset
+            # 2. Evaluate Live Candidate & Guardrail Preset (use completed bar close for Pack L level-conquest)
             is_fomc = bool(is_fomc_month_end_date(session_date))
             is_me = bool(is_month_end_trading_date(session_date))
             is_hd = bool(is_us_half_day(session_date))
@@ -586,12 +627,14 @@ class LongOtmLiveTracker:
             strict_vol_ok = vix1d_ratio <= STRICT_MAX_VIX1D_RATIO
 
             raw_ticket = None
-            if gex is not None and ctx_snap is not None and not chain_0dte.is_empty() and spot > 0.0:
+            eval_spot = completed_bar_spot if (bar_closed and gmode != "UNFILTERED") else spot
+            if gex is not None and ctx_snap is not None and not chain_0dte.is_empty() and eval_spot > 0.0:
                 try:
                     raw_ticket = select_long_otm_option(
                         chain=chain_0dte,
-                        spot=spot,
+                        spot=eval_spot,
                         gex=gex,
+                        momentum=ctx_snap.momentum,
                         context=ctx_snap,
                         timestamp_utc=dt_utc,
                         ticker="SPX",
@@ -609,12 +652,13 @@ class LongOtmLiveTracker:
                         min_close_strength=self._settings.long_otm_min_close_strength,
                         min_ker15=self._settings.long_otm_min_ker15,
                         max_vix1d=self._settings.long_otm_max_vix1d if gmode != "UNFILTERED" else 60.0,
-                        min_convexity_spx=self._settings.long_otm_min_convexity_spx,
+                        min_norm_gamma_per_dollar=self._settings.long_otm_min_norm_gamma_per_dollar,
                         entry_start_et=self._settings.long_otm_entry_start_et,
                         entry_cutoff_et=self._settings.long_otm_entry_cutoff_et,
                         min_warmup_bars=self._settings.long_otm_min_warmup_bars,
                     )
-                except Exception:
+                except Exception as exc:
+                    logger.warning("LongOtmLiveTracker select_long_otm_option error: %s", exc)
                     raw_ticket = None
 
             cand: Optional[LongOtmCandidate] = None
@@ -636,8 +680,8 @@ class LongOtmLiveTracker:
                 if side_enabled and setup_enabled and strict_ok:
                     spx_k = float(raw_ticket.short_strike)
                     xsp_k = float(round(spx_k / 10.0))
-                    # Look up live OPRA ask for honest natural fill
-                    ent_mid = round(float(raw_ticket.credit), 2)
+                    # Look up live OPRA ask for honest natural fill (Long OTM stores debit in max_risk, credit=0.0)
+                    ent_mid = round(float(raw_ticket.max_risk), 2)
                     ent_ask = ent_mid
                     sub_c = chain_0dte.filter(
                         (pl.col("right").str.to_uppercase().str.starts_with(c_right))
@@ -686,7 +730,7 @@ class LongOtmLiveTracker:
                         xsp_order_ticket_text=xsp_tkt,
                     )
 
-                    if allow_auto_fire and in_window and tk is None:
+                    if allow_auto_fire and in_window and tk is None and (bar_closed or gmode == "UNFILTERED"):
                         new_tk = LongOtmTriggeredTicket(
                             session_date=session_date,
                             direction=c_dir,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bell,
@@ -29,6 +29,14 @@ export function TradeTicketAndAlerts({
 }: TradeTicketAndAlertsProps) {
   const [copied, setCopied] = useState(false);
   const [activeTab, setActiveTab] = useState<"alerts" | "positions">("alerts");
+  const [closingIds, setClosingIds] = useState<Set<number>>(() => new Set());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const ticket = marketState?.active_ticket ?? null;
   const cb = marketState?.circuit_breaker ?? { active: false, reason: null };
@@ -38,13 +46,37 @@ export function TradeTicketAndAlerts({
 
   const handleCopyTicket = () => {
     if (!ticket || !marketState) return;
+    const tpPart =
+      ticket.take_profit > 0
+        ? `TP $${ticket.take_profit.toFixed(2)}`
+        : "Trail +45% Arm (+20% Floor)";
     const summary = isLongOption(ticket.strategy)
-      ? `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | Buy ${ticket.long_strike} ${ticket.strategy === "LONG_CALL" ? "CALL" : "PUT"} (Δ ${ticket.short_delta}) | Debit $${ticket.max_risk.toFixed(2)} | +50% TP $${ticket.take_profit.toFixed(2)} | -35% SL $${ticket.stop_loss.toFixed(2)}`
+      ? `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | Buy ${ticket.long_strike} ${ticket.strategy === "LONG_CALL" ? "CALL" : "PUT"} (Δ ${ticket.short_delta}) | Debit $${ticket.max_risk.toFixed(2)} | ${tpPart} | SL $${ticket.stop_loss.toFixed(2)}`
       : `${marketState.ticker} ${ticket.strategy} | Exp ${ticket.expiration} | Short ${ticket.short_strike} / Long ${ticket.long_strike} (Δ ${ticket.short_delta}) | Credit $${ticket.credit.toFixed(2)} | Max Risk $${ticket.max_risk.toFixed(2)} | 50% TP $${ticket.take_profit.toFixed(2)} | 2x SL $${ticket.stop_loss.toFixed(2)}`;
-    navigator.clipboard?.writeText(summary).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
+    navigator.clipboard
+      ?.writeText(summary)
+      .then(() => {
+        setCopied(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
+      })
+      .catch(() => {});
+  };
+
+  const handleCloseClick = async (posId: number) => {
+    if (closingIds.has(posId)) return;
+    setClosingIds((prev) => new Set(prev).add(posId));
+    try {
+      await Promise.resolve(onClosePosition(posId));
+    } catch {
+      // Handled upstream
+    } finally {
+      setClosingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(posId);
+        return next;
+      });
+    }
   };
 
   return (
@@ -232,7 +264,9 @@ export function TradeTicketAndAlerts({
                       ? ticket.take_profit > 0
                         ? `+$${(ticket.take_profit - ticket.max_risk).toFixed(2)}`
                         : "Uncapped (+20% Trail Floor)"
-                      : `${((ticket.credit / ticket.max_risk) * 100).toFixed(1)}%`}
+                      : ticket.max_risk > 0
+                      ? `${((ticket.credit / ticket.max_risk) * 100).toFixed(1)}%`
+                      : "—"}
                   </strong>
                 </span>
                 <span>
@@ -366,7 +400,9 @@ export function TradeTicketAndAlerts({
                           ? "CALL SPREAD"
                           : pos.strategy === "LONG_CALL"
                           ? "LONG CALL"
-                          : "LONG PUT"}{" "}
+                          : pos.strategy === "LONG_PUT"
+                          ? "LONG PUT"
+                          : String(pos.strategy).replaceAll("_", " ")}{" "}
                         • {pos.expiration}
                       </div>
                     </td>
@@ -407,11 +443,12 @@ export function TradeTicketAndAlerts({
                     <td className="px-4 py-2 text-right">
                       {pos.status === "OPEN" ? (
                         <button
-                          onClick={() => onClosePosition(pos.id)}
-                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 transition-colors"
+                          disabled={closingIds.has(pos.id)}
+                          onClick={() => void handleCloseClick(pos.id)}
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300 hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50 transition-colors"
                         >
                           <XCircle className="h-3 w-3" />
-                          Close
+                          {closingIds.has(pos.id) ? "Closing..." : "Close"}
                         </button>
                       ) : (
                         <span className="text-[10px] text-slate-600">—</span>

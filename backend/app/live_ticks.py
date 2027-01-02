@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -11,6 +12,8 @@ import polars as pl
 from app.ingestion import CHAIN_SCHEMA
 
 logger = logging.getLogger(__name__)
+_SAFE_TICKER_RE = re.compile(r"^[A-Z0-9]{1,10}$")
+_SAFE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 _CHAIN_COLS = tuple(CHAIN_SCHEMA.keys())
 _QUOTE_COLS = ("expiration", "strike", "right", "bid", "ask", "mid", "delta", "gamma", "iv")
@@ -29,10 +32,17 @@ _QUOTE_SCHEMA = {
 
 def _tick_paths(base_dir: Path, ticker: str, date_str: str) -> tuple[Path, Path]:
     t_upper = ticker.strip().upper()
-    return (
-        base_dir / f"{t_upper}_{date_str}_ticks.jsonl",
-        base_dir / f"{t_upper}_{date_str}_chains.jsonl",
-    )
+    d_clean = date_str.strip()
+    if not _SAFE_TICKER_RE.match(t_upper):
+        raise ValueError(f"Invalid ticker format: {ticker!r}")
+    if not _SAFE_DATE_RE.match(d_clean):
+        raise ValueError(f"Invalid date format: {date_str!r}")
+    base_resolved = base_dir.resolve()
+    ticks_p = (base_dir / f"{t_upper}_{d_clean}_ticks.jsonl").resolve()
+    chains_p = (base_dir / f"{t_upper}_{d_clean}_chains.jsonl").resolve()
+    if not ticks_p.is_relative_to(base_resolved) or not chains_p.is_relative_to(base_resolved):
+        raise ValueError("Path escapes live_ticks directory")
+    return ticks_p, chains_p
 
 
 def has_recorded_live_day(base_dir: Path, ticker: str, date_str: str) -> bool:
@@ -102,6 +112,9 @@ class LiveTickRecorder:
                         + "\n"
                     )
                 self._last_chain_minute[key] = bar_min
+                if len(self._last_chain_minute) > 32:
+                    for old_k in sorted(self._last_chain_minute.keys(), key=lambda x: x[1])[:-16]:
+                        self._last_chain_minute.pop(old_k, None)
 
         quote_rows: list[dict[str, Any]] = []
         if not chain.is_empty():
@@ -155,10 +168,14 @@ def load_recorded_live_slices(
             text = line.strip()
             if not text:
                 continue
-            rec = json.loads(text)
-            rows = rec.get("rows") or []
-            if rows:
-                chains_by_min[int(rec["min_epoch"])] = pl.DataFrame(rows, schema=CHAIN_SCHEMA)
+            try:
+                rec = json.loads(text)
+                rows = rec.get("rows") or []
+                if rows:
+                    chains_by_min[int(rec["min_epoch"])] = pl.DataFrame(rows, schema=CHAIN_SCHEMA)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+                logger.warning("Skipping malformed chain JSONL line in %s: %s", chains_path.name, exc)
+                continue
 
     raw_ticks: list[dict[str, Any]] = []
     with ticks_path.open("r", encoding="utf-8") as tf:
@@ -166,7 +183,13 @@ def load_recorded_live_slices(
             text = line.strip()
             if not text:
                 continue
-            raw_ticks.append(json.loads(text))
+            try:
+                tick_obj = json.loads(text)
+                if isinstance(tick_obj, dict) and "epoch" in tick_obj and "spot" in tick_obj:
+                    raw_ticks.append(tick_obj)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                logger.warning("Skipping malformed tick JSONL line in %s: %s", ticks_path.name, exc)
+                continue
 
     if not raw_ticks:
         return None

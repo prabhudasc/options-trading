@@ -144,22 +144,20 @@ class MidMorningGexKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                for tr in ("M1_1000_BCS", "M2_1030_BPS"):
-                    t_raw = raw.get(tr, {})
-                    if isinstance(t_raw, dict):
-                        self._records[tr] = list(t_raw.get("records", []))[-KS_WINDOW_SIZE:]
-                        self._updated_at[tr] = t_raw.get("updated_at")
-        except Exception:
-            pass
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="MidMorningGexKillSwitchManager")
+        if isinstance(raw, dict):
+            for tr in ("M1_1000_BCS", "M2_1030_BPS"):
+                t_raw = raw.get(tr, {})
+                if isinstance(t_raw, dict):
+                    self._records[tr] = list(t_raw.get("records", []))[-KS_WINDOW_SIZE:]
+                    self._updated_at[tr] = t_raw.get("updated_at")
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 tr: {
                     "records": self._records[tr][-KS_WINDOW_SIZE:],
@@ -167,7 +165,7 @@ class MidMorningGexKillSwitchManager:
                 }
                 for tr in ("M1_1000_BCS", "M2_1030_BPS")
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -257,8 +255,12 @@ def _build_credit_candidate(
     r_ch = "C" if is_call else "P"
     sub = chain_0dte.filter(
         (pl.col("right").str.to_uppercase().str.slice(0, 1) == r_ch)
+        & pl.col("bid").cast(pl.Float64).is_finite()
+        & pl.col("ask").cast(pl.Float64).is_finite()
+        & pl.col("delta").cast(pl.Float64).is_finite()
         & (pl.col("ask") > 0.05)
         & (pl.col("bid") > 0.05)
+        & (pl.col("ask") >= pl.col("bid"))
     )
     if sub.is_empty():
         return None
@@ -541,8 +543,14 @@ def _index_path(cache_dir: Path, ticker: str) -> Path:
     return cache_dir / f".mid_morning_gex_index_v1_{ticker.upper()}.pkl"
 
 
-def _extract_slot(bars: pl.DataFrame, chains: pl.DataFrame, d_str: str, m_idx: int, right_ch: str) -> Optional[dict[str, Any]]:
-    if m_idx + 1 >= bars.height:
+def _extract_slot(bars: pl.DataFrame, chains: pl.DataFrame, d_str: str, target_cst_mins: int, right_ch: str) -> Optional[dict[str, Any]]:
+    epochs = bars["bar_epoch"].to_list()
+    idx_by_min: dict[int, int] = {}
+    for i, ep_val in enumerate(epochs):
+        dt_c = datetime.fromtimestamp(int(ep_val), tz=CENTRAL_TZ)
+        idx_by_min[dt_c.hour * 60 + dt_c.minute] = i
+    m_idx = idx_by_min.get(target_cst_mins)
+    if m_idx is None or m_idx < 1 or m_idx + 1 >= bars.height:
         return None
     ep0 = int(bars["bar_epoch"][m_idx])
     ep1 = int(bars["bar_epoch"][m_idx + 1])
@@ -554,7 +562,11 @@ def _extract_slot(bars: pl.DataFrame, chains: pl.DataFrame, d_str: str, m_idx: i
     g0 = chains.filter(pl.col("bar_epoch") == ep0)
     if g0.is_empty():
         return None
-    valid = g0.filter((pl.col("gamma") > 0.0) & (pl.col("open_interest") > 0.0))
+    valid = g0.filter(
+        (pl.col("expiration").cast(pl.Utf8) == d_str)
+        & (pl.col("gamma") > 0.0)
+        & (pl.col("open_interest") > 0.0)
+    )
     net_gex = 0.0
     if not valid.is_empty():
         gs = valid["gamma"].to_numpy().astype(np.float64)
@@ -594,8 +606,8 @@ def _build_session_record(day_dir: Path, d_str: str) -> Optional[dict[str, Any]]
     if dt0.hour != 8 or dt0.minute != 30:
         return None
 
-    m1 = _extract_slot(bars, chains, d_str, 90, "C")   # 10:00 CST
-    m2 = _extract_slot(bars, chains, d_str, 120, "P")  # 10:30 CST
+    m1 = _extract_slot(bars, chains, d_str, 10 * 60, "C")       # 10:00 CST
+    m2 = _extract_slot(bars, chains, d_str, 10 * 60 + 30, "P")  # 10:30 CST
     return {
         "date": d_str,
         "open_spot": float(bars["open"][0]),

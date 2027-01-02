@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from app.models import (
     AlpacaAccountSnapshot,
@@ -12,6 +14,8 @@ from app.models import (
     ExecutionIntentRecord,
     ExecutionStructureRecord,
 )
+
+_CENTRAL_TZ = ZoneInfo("America/Chicago")
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +147,7 @@ def evaluate_pre_trade_risk(
         )
 
     # 5b. 60% Challenge Ledger total concurrent deployed capital cap (open structures + working entry orders)
-    if max_deployed_cap_usd is not None and max_deployed_cap_usd > 0.0:
+    if max_deployed_cap_usd is not None:
         projected_deployed = round(current_deployed_risk_usd + intent.max_risk_usd, 2)
         if projected_deployed > max_deployed_cap_usd + 1e-6:
             return RiskVerdict(
@@ -156,7 +160,7 @@ def evaluate_pre_trade_risk(
                 ),
             )
 
-    # 5c. OPRA quote freshness gate (live RTH protection against lagged/frozen ThetaData snapshots)
+    # 5c. Two-tier OPRA quote freshness gate (chain-wide 0DTE <= 15s AND per-leg <= 60s)
     if enforce_quote_freshness:
         if intent.quote_age_seconds is None or intent.quote_age_seconds > cfg.max_quote_age_seconds:
             age_lbl = (
@@ -167,8 +171,34 @@ def evaluate_pre_trade_risk(
             return RiskVerdict(
                 False,
                 "BLOCKED_STALE_OPRA_QUOTES",
-                f"ThetaData OPRA quotes ({age_lbl}) exceed {cfg.max_quote_age_seconds:.0f}s freshness limit.",
+                f"ThetaData OPRA chain quotes ({age_lbl}) exceed {cfg.max_quote_age_seconds:.0f}s freshness limit.",
             )
+        if (
+            intent.max_leg_quote_age_seconds is not None
+            and intent.max_leg_quote_age_seconds > cfg.max_leg_quote_age_seconds
+        ):
+            return RiskVerdict(
+                False,
+                "BLOCKED_STALE_LEG_QUOTE",
+                f"Order leg OPRA quote ({intent.max_leg_quote_age_seconds:.1f}s old) exceeds {cfg.max_leg_quote_age_seconds:.0f}s leg freshness cap.",
+            )
+
+    # 5d. Optional configurable 0DTE broker entry cutoff (e.g., 14:25 CST for 15:30 ET cutoff accounts)
+    if cfg.zero_dte_entry_cutoff_cst and intent.legs:
+        is_0dte = any((lg.expiration or intent.session_date).strip()[:10] == intent.session_date for lg in intent.legs)
+        if is_0dte:
+            try:
+                ch, cm = cfg.zero_dte_entry_cutoff_cst.strip().split(":", 1)
+                cutoff_mins = int(ch) * 60 + int(cm)
+                now_cst = datetime.now(timezone.utc).astimezone(_CENTRAL_TZ)
+                if now_cst.date().isoformat() == intent.session_date and (now_cst.hour * 60 + now_cst.minute) >= cutoff_mins:
+                    return RiskVerdict(
+                        False,
+                        "BLOCKED_0DTE_CUTOFF",
+                        f"0DTE entry blocked at {now_cst.strftime('%H:%M CST')} (>= configured {cfg.zero_dte_entry_cutoff_cst} CST broker cutoff).",
+                    )
+            except ValueError:
+                pass
 
     # 6. Opposite-side OCC strike collision guard (prevents un-winging an open spread/butterfly)
     held_map = collect_open_leg_sides(open_structures, broker_positions)
@@ -185,7 +215,18 @@ def evaluate_pre_trade_risk(
                 f"Leg {lg.side.upper()} {sym} collides with an open {opposite.upper()} leg (would alter existing spread).",
             )
 
-    # 7. OPRA Bid-Ask quote sanity check
+    # 7. OPRA Bid-Ask quote sanity check & net price / natural credit validation
+    if (
+        not math.isfinite(intent.net_mid)
+        or intent.net_mid <= 0.0
+        or not math.isfinite(intent.initial_limit_price)
+        or intent.initial_limit_price <= 0.0
+    ):
+        return RiskVerdict(
+            False,
+            "BLOCKED_INVALID_NET_PRICE",
+            f"Non-positive net_mid (${intent.net_mid:.2f}) or limit price (${intent.initial_limit_price:.2f}).",
+        )
     for lg in intent.legs:
         if (
             not math.isfinite(lg.bid)
@@ -204,15 +245,24 @@ def evaluate_pre_trade_risk(
                 "BLOCKED_ZERO_SHORT_BID",
                 f"Short leg {lg.occ_symbol} has $0.00 bid.",
             )
-    if intent.net_mid > 0.0:
-        spread_gap = abs(intent.net_natural - intent.net_mid) * 2.0
-        spread_pct = (spread_gap / max(0.50, intent.net_mid)) * 100.0
-        if spread_pct > cfg.max_spread_pct:
+    if intent.order_side == "CREDIT":
+        raw_nat_credit = sum(lg.bid * lg.ratio_qty for lg in intent.legs if lg.side == "sell") - sum(
+            lg.ask * lg.ratio_qty for lg in intent.legs if lg.side == "buy"
+        )
+        if not math.isfinite(raw_nat_credit) or raw_nat_credit <= 0.0:
             return RiskVerdict(
                 False,
-                "BLOCKED_WIDE_SPREAD",
-                f"Net spread width ({spread_pct:.1f}% of mid) exceeds {cfg.max_spread_pct:.1f}% sanity cap.",
+                "BLOCKED_NEGATIVE_NATURAL_CREDIT",
+                f"Raw natural credit (${raw_nat_credit:.2f}) <= $0.00; spread is too wide or inverted.",
             )
+    leg_spread_sum = sum(max(0.0, lg.ask - lg.bid) * lg.ratio_qty for lg in intent.legs)
+    spread_pct = (leg_spread_sum / max(0.05, intent.net_mid)) * 100.0
+    if spread_pct > cfg.max_spread_pct:
+        return RiskVerdict(
+            False,
+            "BLOCKED_WIDE_SPREAD",
+            f"Net spread width ({spread_pct:.1f}% of mid) exceeds {cfg.max_spread_pct:.1f}% sanity cap.",
+        )
 
     # 8. Broker account level & buying power gate (PAPER / LIVE only; skipped in SHADOW)
     if cfg.mode in ("PAPER", "LIVE"):
@@ -224,7 +274,7 @@ def evaluate_pre_trade_risk(
                 f"Alpaca {cfg.mode} account not connected: {err}",
             )
         req_level = 3 if intent.order_class == "mleg" else 2
-        if account.options_approved_level > 0 and account.options_approved_level < req_level:
+        if account.options_approved_level < req_level:
             return RiskVerdict(
                 False,
                 "BLOCKED_OPTIONS_LEVEL",

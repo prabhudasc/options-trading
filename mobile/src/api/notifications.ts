@@ -101,3 +101,15 @@ export async function registerDeviceForExpoPush(
     message: "Device registered for live mobile push alerts.",
   };
 }
+
+export async function unregisterDeviceForExpoPush(
+  serverUrl: string,
+  token: string,
+  apiKey?: string
+): Promise<void> {
+  await apiFetch(serverUrl, "/api/mobile/push-token/unregister", {
+    method: "POST",
+    apiKey,
+    body: { token },
+  });
+}

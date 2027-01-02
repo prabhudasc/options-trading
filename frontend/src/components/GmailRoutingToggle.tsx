@@ -1,10 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Check, Loader2, Mail, MailX, Send, Settings } from "lucide-react";
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { API_BASE, readApiError } from "@/lib/apiClient";
 
 export type GmailAlertScope =
   | "THREE_K_CHALLENGE"
@@ -109,15 +108,35 @@ export function GmailRoutingToggle({
     void loadConfig();
   }, [loadConfig]);
 
-  const currentScope = config?.gmail_alert_scope ?? "THREE_K_CHALLENGE";
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showFeedback = useCallback((fb: { ok: boolean; text: string }, ms = 4000) => {
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    setFeedback(fb);
+    feedbackTimerRef.current = setTimeout(() => {
+      setFeedback(null);
+      feedbackTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  const currentScope = config?.gmail_alert_scope ?? null;
   const both3kAnd5k =
     Boolean(config?.three_k_alerts_mail) &&
     Boolean(config?.five_k_alerts_mail) &&
     !config?.consolidated_alerts_mail;
+  const fiveKWithCons =
+    Boolean(config?.five_k_alerts_mail) &&
+    Boolean(config?.consolidated_alerts_mail) &&
+    !config?.three_k_alerts_mail;
   const gmailReady = config?.gmail_configured ?? false;
 
   const handleSetScope = async (nextScope: SelectableScope) => {
-    if (saving || (!both3kAnd5k && config?.gmail_alert_scope === nextScope)) return;
+    if (saving || !config || (!both3kAnd5k && !fiveKWithCons && config.gmail_alert_scope === nextScope)) return;
     setSaving(true);
     setFeedback(null);
     try {
@@ -126,25 +145,27 @@ export function GmailRoutingToggle({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ gmail_alert_scope: nextScope }),
       });
-      const json = (await res.json()) as EmailConfigResponse & { detail?: string };
       if (!res.ok) {
-        throw new Error(json.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
+      const json = (await res.json()) as EmailConfigResponse;
       setConfig(json);
-      setFeedback({
-        ok: true,
-        text:
-          nextScope === "THREE_K_CHALLENGE"
-            ? "Gmail routed to 3K Challenge (Rank #1–#5) ONLY."
-            : nextScope === "FIVE_K_CHALLENGE"
-            ? "Gmail routed to 5K Challenge (P1 Rank #1–#5) ONLY."
-            : nextScope === "CONSOLIDATED_NON_3K"
-            ? "Gmail routed to Non-3K Consolidated desks ONLY."
-            : nextScope === "ALL"
-            ? "Gmail routed to All Live Desks."
-            : "Gmail alert emails paused.",
-      });
-      window.setTimeout(() => setFeedback(null), 4000);
+      showFeedback(
+        {
+          ok: true,
+          text:
+            nextScope === "THREE_K_CHALLENGE"
+              ? "Gmail routed to 3K Challenge (Rank #1–#6) ONLY."
+              : nextScope === "FIVE_K_CHALLENGE"
+              ? "Gmail routed to 5K Challenge (P1 Rank #1–#6) ONLY."
+              : nextScope === "CONSOLIDATED_NON_3K"
+              ? "Gmail routed to Non-3K Consolidated desks ONLY."
+              : nextScope === "ALL"
+              ? "Gmail routed to All Live Desks."
+              : "Gmail alert emails paused.",
+        },
+        4000
+      );
     } catch (err) {
       setFeedback({
         ok: false,
@@ -161,12 +182,11 @@ export function GmailRoutingToggle({
     setFeedback(null);
     try {
       const res = await fetch(`${API_BASE}/api/alerts/test-email`, { method: "POST" });
-      const json = (await res.json()) as { ok?: boolean; message?: string; detail?: string };
       if (!res.ok) {
-        throw new Error(json.detail || `HTTP ${res.status}`);
+        throw new Error(await readApiError(res, `HTTP ${res.status}`));
       }
-      setFeedback({ ok: true, text: json.message || "Test email sent." });
-      window.setTimeout(() => setFeedback(null), 5000);
+      const json = (await res.json()) as { ok?: boolean; message?: string };
+      showFeedback({ ok: true, text: json.message || "Test email sent." }, 5000);
     } catch (err) {
       setFeedback({
         ok: false,
@@ -191,12 +211,12 @@ export function GmailRoutingToggle({
         )}
         <span className="text-slate-400 font-semibold">Gmail:</span>
         {scopeOptions.map((opt) => {
-          const isActive = !both3kAnd5k && currentScope === opt.value;
+          const isActive = Boolean(config) && !both3kAnd5k && !fiveKWithCons && currentScope === opt.value;
           return (
             <button
               key={opt.value}
               type="button"
-              disabled={saving}
+              disabled={saving || !config}
               onClick={() => void handleSetScope(opt.value)}
               title={opt.title}
               className={`rounded border px-1.5 py-0.5 text-[10px] font-bold transition-colors ${

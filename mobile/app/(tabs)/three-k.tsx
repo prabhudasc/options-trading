@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Pressable,
   RefreshControl,
@@ -41,6 +41,13 @@ export default function ThreeKChallengeScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [cheatOpen, setCheatOpen] = useState(false);
   const [copiedUid, setCopiedUid] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -59,9 +66,17 @@ export default function ThreeKChallengeScreen() {
   );
 
   const copyText = async (uid: string, text: string) => {
-    await Clipboard.setStringAsync(text);
-    setCopiedUid(uid);
-    setTimeout(() => setCopiedUid((prev) => (prev === uid ? null : prev)), 1800);
+    try {
+      await Clipboard.setStringAsync(text);
+      setCopiedUid(uid);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(
+        () => setCopiedUid((prev) => (prev === uid ? null : prev)),
+        1800
+      );
+    } catch {
+      // Ignore clipboard permission failure
+    }
   };
 
   return (

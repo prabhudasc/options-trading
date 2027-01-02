@@ -10,14 +10,14 @@ import {
   TextInput,
   View,
 } from "react-native";
-import { apiFetch } from "@/api/client";
-import { registerDeviceForExpoPush } from "@/api/notifications";
+import { apiFetch, normalizeServerUrl } from "@/api/client";
+import { registerDeviceForExpoPush, unregisterDeviceForExpoPush } from "@/api/notifications";
 import { useAppContext } from "@/context/AppContext";
 import { COLORS } from "@/theme";
 import type { EngineHealth, MobileSettingsResponse } from "@/types/market";
 
 export default function SettingsScreen() {
-  const { serverUrl, apiKey, pushToken, setServerConfig, setPushToken, refreshNow } =
+  const { hydrated, serverUrl, apiKey, pushToken, setServerConfig, setPushToken, refreshNow } =
     useAppContext();
 
   const [urlInput, setUrlInput] = useState(serverUrl);
@@ -32,31 +32,43 @@ export default function SettingsScreen() {
     setKeyInput(apiKey);
   }, [serverUrl, apiKey]);
 
-  const loadBackendSettings = useCallback(async () => {
-    try {
-      const data = await apiFetch<MobileSettingsResponse>(serverUrl, "/api/mobile/settings", {
-        apiKey,
-      });
-      setMobileSettings(data);
-    } catch {
-      // Backend may not be configured yet
-    }
-  }, [serverUrl, apiKey]);
+  const loadBackendSettings = useCallback(
+    async (overrideUrl?: string, overrideKey?: string) => {
+      if (!hydrated && !overrideUrl) return;
+      const targetUrl = overrideUrl ? normalizeServerUrl(overrideUrl) : serverUrl;
+      const targetKey = overrideKey !== undefined ? overrideKey.trim() : apiKey;
+      try {
+        const data = await apiFetch<MobileSettingsResponse>(targetUrl, "/api/mobile/settings", {
+          apiKey: targetKey,
+        });
+        setMobileSettings(data);
+      } catch {
+        // Backend may not be configured yet
+      }
+    },
+    [hydrated, serverUrl, apiKey]
+  );
 
   useEffect(() => {
+    if (!hydrated) return;
     loadBackendSettings();
-  }, [loadBackendSettings]);
+  }, [hydrated, loadBackendSettings]);
 
   const handleSaveAndTest = async () => {
     setSaving(true);
     setStatusMsg(null);
+    const cleanUrl = normalizeServerUrl(urlInput);
+    const cleanKey = keyInput.trim();
     try {
-      await setServerConfig(urlInput, keyInput);
-      const h = await apiFetch<EngineHealth>(urlInput, "/api/health", { apiKey: keyInput });
+      await setServerConfig(cleanUrl, cleanKey);
+      const h = await apiFetch<EngineHealth>(cleanUrl, "/api/health", { apiKey: cleanKey });
       setStatusMsg(
         `Connected! Engine status: ${h.status.toUpperCase()} (${h.mock_mode ? "MOCK" : "LIVE"})`
       );
-      await Promise.all([refreshNow(), loadBackendSettings()]);
+      await Promise.all([
+        refreshNow({ serverUrl: cleanUrl, apiKey: cleanKey }),
+        loadBackendSettings(cleanUrl, cleanKey),
+      ]);
     } catch (err) {
       setStatusMsg(
         `Connection failed: ${err instanceof Error ? err.message : "Check PC IP & port 8000"}`
@@ -77,6 +89,21 @@ export default function SettingsScreen() {
       Alert.alert(res.ok ? "Push Enabled" : "Push Notice", res.message);
     } catch (err) {
       Alert.alert("Registration Failed", err instanceof Error ? err.message : "Unknown error");
+    } finally {
+      setBusyPush(false);
+    }
+  };
+
+  const handleUnregisterPush = async () => {
+    if (!pushToken) return;
+    setBusyPush(true);
+    try {
+      await unregisterDeviceForExpoPush(serverUrl, pushToken, apiKey);
+      await setPushToken(null);
+      await loadBackendSettings();
+      Alert.alert("Push Disabled", "This device was unregistered from mobile push alerts.");
+    } catch (err) {
+      Alert.alert("Unregister Failed", err instanceof Error ? err.message : "Unknown error");
     } finally {
       setBusyPush(false);
     }
@@ -120,14 +147,7 @@ export default function SettingsScreen() {
       await apiFetch(serverUrl, "/api/alerts/email-config", {
         method: "PUT",
         apiKey,
-        body: {
-          three_k_alerts_mail:
-            field === "three_k_alerts_mail" ? val : mobileSettings.three_k_alerts_mail,
-          five_k_alerts_mail:
-            field === "five_k_alerts_mail" ? val : mobileSettings.five_k_alerts_mail,
-          consolidated_alerts_mail:
-            field === "consolidated_alerts_mail" ? val : mobileSettings.consolidated_alerts_mail,
-        },
+        body: { [field]: val },
       });
       await loadBackendSettings();
     } catch (err) {
@@ -216,6 +236,17 @@ export default function SettingsScreen() {
             <Text style={styles.secondaryBtnText}>Send Test Push</Text>
           </Pressable>
         </View>
+        {pushToken ? (
+          <Pressable
+            onPress={handleUnregisterPush}
+            style={styles.secondaryBtn}
+            disabled={busyPush}
+          >
+            <Text style={[styles.secondaryBtnText, { color: COLORS.rose }]}>
+              Unregister This Device
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
       {/* Shared Backend Alert Routing */}

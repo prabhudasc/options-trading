@@ -5,7 +5,14 @@ import { Bell, Send } from "lucide-react";
 import { useMarketStreamContext } from "@/context/MarketStreamContext";
 import { formatCstDateTime } from "@/lib/timezone";
 
-type EventFilter = "ALL" | "NEW_TICKET" | "EXIT_TAKE_PROFIT" | "EXIT_STOP_LOSS" | "MANUAL_CLOSE";
+type EventFilter =
+  | "ALL"
+  | "NEW_TICKET"
+  | "EXIT_TAKE_PROFIT"
+  | "EXIT_STOP_LOSS"
+  | "EXIT_TRAILING_STOP"
+  | "EXIT_TIME_STOP"
+  | "MANUAL_CLOSE";
 type TickerFilter = "ALL" | "SPX" | "SPY";
 
 export default function AlertsLogPage() {
@@ -35,7 +42,15 @@ export default function AlertsLogPage() {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-4 py-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
-              ["ALL", "NEW_TICKET", "EXIT_TAKE_PROFIT", "EXIT_STOP_LOSS", "MANUAL_CLOSE"] as EventFilter[]
+              [
+                "ALL",
+                "NEW_TICKET",
+                "EXIT_TAKE_PROFIT",
+                "EXIT_STOP_LOSS",
+                "EXIT_TRAILING_STOP",
+                "EXIT_TIME_STOP",
+                "MANUAL_CLOSE",
+              ] as EventFilter[]
             ).map((evType) => (
               <button
                 key={evType}
@@ -76,11 +91,11 @@ export default function AlertsLogPage() {
               No alert events match the selected filters.
             </div>
           ) : (
-            filtered.map((ev) => {
+            filtered.map((ev, idx) => {
               const badgeStyle =
-                ev.event_type === "EXIT_TAKE_PROFIT"
+                ev.event_type === "EXIT_TAKE_PROFIT" || ev.event_type === "EXIT_TRAILING_STOP"
                   ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
-                  : ev.event_type === "EXIT_STOP_LOSS"
+                  : ev.event_type === "EXIT_STOP_LOSS" || ev.event_type === "EXIT_TIME_STOP"
                   ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
                   : ev.event_type === "NEW_TICKET"
                   ? "bg-sky-500/15 text-sky-300 border-sky-500/35"
@@ -91,7 +106,10 @@ export default function AlertsLogPage() {
               const detailEntries = Object.entries(ev.details || {});
 
               return (
-                <div key={ev.id} className="px-4 py-3 hover:bg-slate-800/25 transition-colors space-y-2">
+                <div
+                  key={ev.id ?? `${ev.timestamp}-${ev.event_type}-${idx}`}
+                  className="px-4 py-3 hover:bg-slate-800/25 transition-colors space-y-2"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono-num text-[11px] text-slate-500">

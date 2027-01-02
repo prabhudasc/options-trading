@@ -97,24 +97,24 @@ class OpeningDipFadeKillSwitchManager:
         self._load()
 
     def _load(self) -> None:
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                self._records = list(raw.get("records", []))[-self._window_size :]
-                self._updated_at = raw.get("updated_at")
-        except Exception:
+        from app.safety_utils import safe_read_json
+
+        raw = safe_read_json(self._path, context="OpeningDipFadeKillSwitchManager")
+        if isinstance(raw, dict):
+            self._records = list(raw.get("records", []))[-self._window_size :]
+            self._updated_at = raw.get("updated_at")
+        else:
             self._records = []
 
     def _save(self) -> None:
+        from app.safety_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "records": self._records[-self._window_size :],
                 "updated_at": self._updated_at,
             }
-            self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            atomic_write_json(self._path, payload)
         except Exception:
             pass
 
@@ -187,8 +187,12 @@ def _build_bps_candidate_from_chain(
         return None
     puts = chain_0dte.filter(
         (pl.col("right").str.to_uppercase().str.slice(0, 1) == "P")
+        & pl.col("bid").cast(pl.Float64).is_finite()
+        & pl.col("ask").cast(pl.Float64).is_finite()
+        & pl.col("delta").cast(pl.Float64).is_finite()
         & (pl.col("ask") > 0.05)
         & (pl.col("bid") > 0.05)
+        & (pl.col("ask") >= pl.col("bid"))
     )
     if puts.is_empty():
         return None
@@ -540,8 +544,12 @@ def _build_session_record(day_dir: Path, d_str: str) -> Optional[dict[str, Any]]
             put_quotes_by_m[m_idx] = qmap_m
 
         if 4 <= m_idx <= 15:
-            # Compute causal Net GEX across cached chain at t:00
-            valid = grp.filter((pl.col("gamma") > 0.0) & (pl.col("open_interest") > 0.0))
+            # Compute causal 0DTE Net GEX at t:00 (matching live compute_gex_metrics nearest_exp_only=True)
+            valid = grp.filter(
+                (pl.col("expiration").cast(pl.Utf8) == d_str)
+                & (pl.col("gamma") > 0.0)
+                & (pl.col("open_interest") > 0.0)
+            )
             if valid.is_empty():
                 net_gex = 0.0
             else:
